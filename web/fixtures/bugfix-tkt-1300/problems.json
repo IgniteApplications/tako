@@ -1,0 +1,9 @@
+[
+  {
+    "check": "parse",
+    "file": ".tako/runs/bugfix-tkt-1300/run.tako",
+    "line": 4,
+    "block": null,
+    "message": "line 4: cannot read \"}\" here — check the spelling, that reserved words are not used as names, and that the parts come in the order of docs/syntax.md."
+  }
+]

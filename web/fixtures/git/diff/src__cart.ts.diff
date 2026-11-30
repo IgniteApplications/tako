@@ -1,0 +1,7 @@
+diff --git a/src/cart.ts b/src/cart.ts
+new file mode 100644
+index 0000000..506075e
+--- /dev/null
++++ b/src/cart.ts
+@@ -0,0 +1 @@
++export const cart = [];

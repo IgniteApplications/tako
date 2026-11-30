@@ -1,0 +1,218 @@
+# ADR-020 phase 2, the language part (syntax.md §10, api.md §19.9): an
+# agent named with a project in front, `shop-web/frontend-engineer`. The
+# stage graph carries the handle; C10 and C12 check the handle and the
+# agent; known-contracts reads another project's agents; the builder
+# writes and re-reads such a performer. Nothing is read from the real HOME.
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Parse;
+use Tako::Builder;
+use Tako::Projects;
+
+my %known = 'analyst' => (), 'backend-engineer' => (), 'qa' => <clean blocking>, '/review' => <pass blocking>,
+            'shop-web/frontend-engineer' => (), 'shop-web/qa-engineer' => <clean blocking>;
+my %projects = 'shop-web' => '/dev/shop-web', 'shop' => '/dev/shop',
+               'frontend' => (Pair.new('a-frontend', '/a/frontend'), Pair.new('b-frontend', '/b/frontend'));
+
+sub parsed($text) { parse-text($text, :%known, :%projects, file => 'run.tako') }
+sub problems($text) { parsed($text).problems }
+sub p($body, $params = 'task: text') { "pipeline p($params) \{\n$body\n\}\n" }
+
+#| Exactly one problem of this check, on this line and block, saying this.
+sub fails($check, $text, :$line, :$block, :$says, :$why) {
+    subtest "$check: $why" => {
+        my @p = problems($text);
+        is @p».check.join(' '), $check, "fails with $check";
+        with @p[0] -> $p {
+            is $p.line, $line, "line $line";
+            is $p.block, $block, "block {$block // 'none'}";
+            is $p.message, $says, 'the message';
+        }
+    }
+}
+
+# --- The stage graph ----------------------------------------------------------------
+
+subtest 'the performer carries the project' => {
+    my $g = parsed(p("stage spec: analyst <- task\nstage ui: shop-web/frontend-engineer <- spec\nstage r: /review <- ui.diff"));
+    is problems(p("stage ui: shop-web/frontend-engineer <- task"))».message.join("\n"), '', 'a known agent of a known project passes';
+    my @b = $g.pipeline('p').data<blocks>.list;
+    is-deeply from-json(to-json(@b[1]<performer>)), { kind => 'agent', name => 'frontend-engineer', project => 'shop-web' },
+        'prefixed: kind agent, the name, the project';
+    is-deeply from-json(to-json(@b[0]<performer>)), { kind => 'agent', name => 'analyst', project => Any },
+        'not prefixed: project null';
+    is-deeply from-json(to-json(@b[2]<performer>)), { kind => 'skill', name => '/review', project => Any },
+        'a skill: project null';
+}
+
+subtest 'a prefixed name is never the parameter of that name' => {
+    my $g = parsed(p("stage ui: shop-web/qa-engineer <- task", 'task: text, qa-engineer: agent = qa'));
+    my $who = $g.pipeline('p').blocks[0].performer;
+    is $who.kind, 'agent', 'kind agent';
+    is $who.project, 'shop-web', 'of shop-web';
+}
+
+subtest 'defaults and start values keep the text' => {
+    my $g = parsed(p("stage ui: web <- task", 'task: text, web: agent = shop-web/frontend-engineer')
+                   ~ "start p \{ task \"x\" web shop-web/qa-engineer \}\n");
+    is $g.problems».message.join("\n"), '', 'no problems';
+    is $g.pipeline('p').parameters[1].default, 'shop-web/frontend-engineer', 'the default';
+    is $g.pipeline('p').blocks[0].performer.kind, 'parameter', 'the stage is run by the parameter';
+    is-deeply from-json(to-json($g.starts[0].values[1].data)),
+        { name => 'web', kind => 'name', value => 'shop-web/qa-engineer', line => 4 }, 'the start value';
+}
+
+# --- C10 ------------------------------------------------------------------------------
+
+fails 'C10', p("stage ui: shop-wb/frontend-engineer <- task"), line => 2, block => 'ui', why => 'unknown handle',
+    says => 'line 2, block "ui": "shop-wb" is no project Tako knows — add it (New run → Add project…) or check the spelling.';
+fails 'C10', p("stage ui: frontend/frontend-engineer <- task"), line => 2, block => 'ui', why => 'a handle two projects share',
+    says => 'line 2, block "ui": "frontend" names two projects (/a/frontend, /b/frontend): write a-frontend or b-frontend.';
+fails 'C10', p("stage ui: shop-web/designer <- task"), line => 2, block => 'ui', why => 'no such agent in that project',
+    says => 'line 2, block "ui": project "shop-web" has no agent "designer" — add .claude/agents/designer.md in '
+          ~ '/dev/shop-web, declare "agent designer { }" in its .tako/agents.tako, or check the spelling.';
+fails 'C10', p("stage ui: shop/frontend-engineer <- task"), line => 2, block => 'ui',
+    why => 'the agent is known in another project only',
+    says => 'line 2, block "ui": project "shop" has no agent "frontend-engineer" — add .claude/agents/frontend-engineer.md in '
+          ~ '/dev/shop, declare "agent frontend-engineer { }" in its .tako/agents.tako, or check the spelling.';
+
+subtest 'C10: with no projects known, every handle is unknown' => {
+    my @p = parse-text(p("stage ui: shop-web/frontend-engineer <- task"), :%known).problems;
+    is @p».check.join(' '), 'C10', 'C10';
+    like @p[0].message, /'"shop-web" is no project Tako knows'/, 'the unknown-project message';
+}
+
+# --- C6 with a prefixed agent's verdicts ---------------------------------------------------
+
+subtest 'C6 reads the verdicts of the prefixed agent' => {
+    is problems(p("loop until qa is clean, max 2 \{ stage qa: shop-web/qa-engineer <- task \}"))».message.join("\n"), '',
+        'clean is a verdict of shop-web/qa-engineer';
+    my @p = problems(p("loop until qa is done, max 2 \{ stage qa: shop-web/qa-engineer <- task \}"));
+    is @p».check.join(' '), 'C6', 'done is not';
+    like @p[0].message, /'use one of: clean, blocking'/, 'names its values';
+    is problems(p("loop until ui is done, max 2 \{ stage ui: shop-web/frontend-engineer <- task \}"))».message.join("\n"), '',
+        'an agent without verdicts takes the values tested on it (ADR-010)';
+}
+
+# --- C12 ------------------------------------------------------------------------------
+
+my $web = p("stage ui: web <- task", 'task: text, web: agent');
+fails 'C12', $web ~ "start p \{ task \"x\" web shop-wb/qa-engineer \}\n", line => 4, block => Str, why => 'start value, unknown handle',
+    says => 'line 4, start "p": "shop-wb/qa-engineer" given for "web": "shop-wb" is no project Tako knows — '
+          ~ 'add it (New run → Add project…) or check the spelling.';
+fails 'C12', $web ~ "start p \{ task \"x\" web shop-web/designer \}\n", line => 4, block => Str, why => 'start value, no such agent',
+    says => 'line 4, start "p": "shop-web/designer" given for "web": project "shop-web" has no agent "designer" — add '
+          ~ '.claude/agents/designer.md in /dev/shop-web, declare "agent designer { }" in its .tako/agents.tako, or check the spelling.';
+fails 'C12', $web ~ "start p \{ task \"x\" web frontend/qa \}\n", line => 4, block => Str, why => 'start value, shared handle',
+    says => 'line 4, start "p": "frontend/qa" given for "web": "frontend" names two projects (/a/frontend, /b/frontend): '
+          ~ 'write a-frontend or b-frontend.';
+fails 'C12', p("stage ui: web <- task", 'task: text, web: agent = shop-wb/qa') ~ "start p \{ task \"x\" \}\n",
+    line => 4, block => Str, why => 'a used default, unknown handle',
+    says => 'line 4, start "p": the default web "shop-wb/qa": "shop-wb" is no project Tako knows — '
+          ~ 'add it (New run → Add project…) or check the spelling.';
+fails 'C12', p("stage s: analyst <- task", 'task: text') ~ "start p \{ task shop-web/qa-engineer \}\n",
+    line => 4, block => Str, why => 'a prefixed name for a text parameter',
+    says => 'line 4, start "p": "task" is of kind text, so its value must be a text in quotes — write task "shop-web/qa-engineer".';
+fails 'C12', p("stage s: analyst <- t", 't: text = shop-web/qa-engineer'), line => 1, block => Str,
+    why => 'a prefixed default for a text parameter',
+    says => 'line 1, pipeline "p": the default of "t" must be a text in quotes, because "t" is of kind text — '
+          ~ 'write t: text = "shop-web/qa-engineer".';
+
+subtest 'C6 with a prefixed agent given in start' => {
+    my $loop = p("loop until ui is clean, max 2 \{ stage ui: web <- task \}", 'task: text, web: agent');
+    is problems($loop ~ "start p \{ task \"x\" web shop-web/qa-engineer \}\n")».message.join("\n"), '', 'clean fits';
+    my @p = problems($loop.subst('is clean', 'is done') ~ "start p \{ task \"x\" web shop-web/qa-engineer \}\n");
+    is @p».check.join(' '), 'C6', 'done does not';
+    like @p[0].message, /'"shop-web/qa-engineer" (given for "web")'/, 'names the prefixed agent';
+}
+
+# --- Reading another project's agents --------------------------------------------------------
+
+subtest "known-contracts reads each project's agents as handle/name" => {
+    my $base = temp-dir('tako-prefix');
+    my ($repo, $web, $home) = <shop shop-web home>.map({ $base.add($_) });
+    .add('.claude/agents').mkdir for $repo, $web, $home;
+    $web.add('.tako').mkdir;
+    $repo.add('.claude/agents/backend-engineer.md').spurt('x');
+    $web.add('.claude/agents/frontend-engineer.md').spurt('x');
+    $web.add('.claude/skills/review').mkdir;
+    $home.add('.claude/agents/helper.md').spurt('x');
+    $web.add('.tako/agents.tako').spurt("agent qa-engineer \{ verdict clean | blocking \}\nskill /lint \{ \}\n");
+    my $known := known-contracts(:$repo, :$home, defaults => Nil, projects => %('shop-web' => ~$web, 'shop' => ~$repo));
+    ok $known<shop-web/frontend-engineer>:exists, "the project's agent file";
+    is-deeply $known<shop-web/qa-engineer>.List, <clean blocking>, "its .tako/agents.tako contract";
+    ok $known<shop-web/helper>:exists, "~/.claude/agents, as for the home repository";
+    ok $known<shop/backend-engineer>:exists, "the home's own handle names the home's agents";
+    nok $known<shop-web/backend-engineer>:exists, "not the home's agents under another handle";
+    nok $known<frontend-engineer>:exists, "never under the plain name";
+    nok ($known.keys.grep(*.contains('lint' | 'review'))), 'skills take no project';
+    my $g = parse-text(p("stage ui: shop-web/qa-engineer <- task\nstage b: shop/backend-engineer <- ui.diff"), :$known);
+    is $g.problems».message.join("\n"), '', 'parse-text takes the projects from known-contracts';
+    is parse-text(p("stage ui: shop-wb/qa-engineer <- task"), :$known).problems».check.join(' '), 'C10',
+        '... and reports a handle it was not given';
+    my %contracts = run-contracts($known, $g, $g.pipeline('p'));
+    is-deeply %contracts<shop-web/qa-engineer><verdicts>.List, <clean blocking>, 'run-contracts keys them as handle/name';
+    run('rm', '-rf', ~$base);
+}
+
+subtest 'handle-paths: the map known-contracts takes, from E13 rows' => {
+    my %m = handle-paths((
+        { id => '1', name => 'frontend', path => '/a/frontend' },
+        { id => '2', name => 'frontend', path => '/b/frontend' },
+        { id => '3', name => 'shop-web', path => '/dev/shop-web' },
+        { id => '4', name => 'b-c',      path => '/a/b-c' },
+        { id => '5', name => 'c',        path => '/a-b/c' },
+    ));
+    is %m<shop-web>, '/dev/shop-web', 'handle => path';
+    is %m<a-frontend>, '/a/frontend', 'a clash takes the parent folder';
+    is-deeply %m<frontend>.map({ .key => .value }).List, ('a-frontend' => '/a/frontend', 'b-frontend' => '/b/frontend'),
+        'the shared folder name lists the handles to write';
+    nok %m<a-b-c>:exists, 'two different folders are not a clash';
+    my %again = handle-paths((
+        { id => '1', name => 'frontend', path => '/x/a/frontend' },
+        { id => '2', name => 'frontend', path => '/y/a/frontend' },
+    ));
+    is %again<frontend>.elems, 2, 'still clashing: listed under the folder name';
+    nok %again<frontend>.grep(*.key.defined), '... with no handle';
+    like parse-text(p("stage ui: frontend/qa <- task"), :%known, projects => %again).problems[0].message,
+        /'names two projects (/x/a/frontend, /y/a/frontend): rename one of their folders.'/, 'the message then';
+}
+
+# --- Syntax messages for the slash -----------------------------------------------------------
+
+subtest 'a wrong slash gets its own message' => {
+    my sub says($text, $message) {
+        my $p = parse-text($text, known => %()).problems[0];
+        is $p.message, $message, $text.lines.first(*.contains('/'));
+    }
+    says p("stage ui: shop-web / qa"), 'line 2: write "shop-web/qa" without spaces around "/".';
+    says p("stage ui: shop-web/ qa"), 'line 2: write "shop-web/qa" without spaces around "/".';
+    says p("stage ui: shop-web /qa"), 'line 2: write "shop-web/qa" without spaces around "/".';
+    says p("stage ui: shop-web//review"), 'line 2: "shop-web//review" has one "/" too many — write "shop-web/review".';
+    says p("stage ui: /review/x"),
+        'line 2: a skill takes no project — write "/review" for the skill, or "project/agent" for an agent of another project.';
+    says "start p \{ w shop-web / qa \}\n", 'line 1: write "shop-web/qa" without spaces around "/".';
+    says p("", 'w: agent = shop-web // qa'), 'line 1: "shop-web // qa" has one "/" too many — write "shop-web/qa".';
+}
+
+# --- The builder (api.md §19.9 E28) -------------------------------------------------------------
+
+subtest 'the builder writes and re-reads a prefixed performer' => {
+    my $text = "pipeline p(task: text) \{\n  stage spec: analyst <- task\n\}\n";
+    my %r = apply-ops($text, 'p', [{ op => 'add-stage', name => 'ui', agent => 'shop-web/frontend-engineer', inputs => ['spec'] },]);
+    nok %r<error>, 'add-stage takes PROJECT/AGENT';
+    is %r<text>, "pipeline p(task: text) \{\n  stage spec: analyst <- task\n  stage ui: shop-web/frontend-engineer <- spec\n\}\n",
+        'written in the canonical form';
+    my %s = apply-ops(%r<text>, 'p', [{ op => 'set-agent', block => 'spec', agent => 'shop/analyst' },]);
+    is %s<text>.lines[1], '  stage spec: shop/analyst <- task', 'set-agent takes PROJECT/AGENT';
+    my %back = apply-ops(%s<text>, 'p', [{ op => 'set-agent', block => 'spec', agent => 'analyst' },]);
+    is %back<text>, %r<text>, 'and back to a plain agent, byte for byte';
+    is parse-text(%s<text>, known => %()).pipeline('p').blocks[1].performer.project, 'shop-web', 're-read: the project';
+    for 'shop-web / qa', 'shop-web//qa', '/review/x', 'Shop/qa' -> $bad {
+        ok apply-ops($text, 'p', [{ op => 'set-agent', block => 'spec', agent => $bad },])<error>, "refused: $bad";
+    }
+}
+
+done-testing;

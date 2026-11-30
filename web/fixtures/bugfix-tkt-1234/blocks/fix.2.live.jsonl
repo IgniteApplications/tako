@@ -1,0 +1,5 @@
+{"id":2,"parts":[{"text":"Round 1 left one finding: the reminder mail can go out twice when the retry queue runs after the nightly job."},{"tool":"Read","about":"src/main/kotlin/reminder/ReminderJob.kt"}]}
+{"id":5,"parts":[{"text":"The mail goes out twice because the retry queue runs ReminderJob again without checking what was sent."},{"tool":"Grep","about":"reminderSentAt"}]}
+{"id":9,"parts":[{"text":"I'll fix the job."},{"tool":"Edit","about":"src/main/kotlin/reminder/ReminderJob.kt"}]}
+{"id":11,"parts":[{"tool":"Bash","about":"./gradlew test --tests ReminderSentOnceIT"}]}
+{"id":14,"parts":[{"text":"ReminderSentOnceIT passes. The job now records reminderSentAt and returns early when it is set."}]}

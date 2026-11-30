@@ -1,0 +1,14 @@
+{
+  "pipeline": "solo",
+  "line": 1,
+  "values": [
+    {
+      "name": "task",
+      "kind": "text",
+      "value": "Explain how the run list is ordered.",
+      "line": 2
+    }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

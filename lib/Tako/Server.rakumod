@@ -1,0 +1,2343 @@
+use JSON::Fast;
+use Tako::Runs;
+use Tako::Runner;
+use Tako::Parse;
+use Tako::EventLog;
+use Tako::Projects;
+use Tako::Session;
+use Tako::Claude;
+use Tako::Base64;
+use Tako::Worktree;
+use Tako::Git;
+use Tako::Framework;
+use Tako::Builder;
+use Tako::Grammar;
+use Tako::Readiness;
+use Tako::Attention;
+use Tako::State;
+use Tako::Usage;
+use Tako::Estimate;
+use Tako::Linear;
+use Tako::Jira;
+use Tako::Graph;
+use Tako::GitPanel;
+
+#| The local HTTP API (docs/api.md, ADR-004): plain Raku on
+#| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
+#| projects (api.md §9, ADR-009). Every answer is computed from the files
+#| on disk. Held in memory: one Runner per run (its log lock and its runner
+#| lock), keyed by project and run id, and the background task that drives
+#| it; and E33's two memos (Tako::Attention, api.md §15.4, §18.2), each rebuilt
+#| from the files when a stat shows a change, never read by a POST. A POST
+#| writes its event first, then acts.
+unit class Tako::Server;
+
+has IO::Path $.repo is required;    #= `--repo`: the first project, if it is one
+has Int  $.port = 8256;             #= 0: any free port (tests)
+has      $.home = $*HOME;           #= where ~/.tako and ~/.claude live
+has      @.claude = (%*ENV<TAKO_CLAUDE> // 'claude').words;
+#| The built web app: `--web` (bin/tako), else TAKO_WEB, else the
+#| checkout's web/dist. A folder whose `dist/` holds the build works too.
+has IO::Path $.dist = (%*ENV<TAKO_WEB> || $?FILE.IO.parent.parent.parent.add('web/dist')).IO;
+has Real $.ping = 15;               #= seconds between SSE keep-alive comments
+has Real $.poll = 1;                #= seconds between checks of events.jsonl besides the watch
+has Real $.chat-idle = 1800;        #= seconds a chat's process may idle on "your turn"
+#| Calls `&then` after `seconds` (api.md §23.4: the resume after the 5-hour
+#| reset). Tests pass one that fires at once and notes the seconds.
+has &.timer = -> Real $seconds, &then { Promise.in($seconds).then({ then() }); Nil };
+has &.clock = { DateTime.now };     #= the local time the pace is computed at (api.md §32.3; tests fake it)
+
+has $!tap;
+has Int $!bound;
+has %!runners;                      # "project id\0run id" -> Tako::Runner
+has %!drivers;                      # "project id\0run id" -> { active, again }
+has Lock $!lock  = Lock.new;        # one command at a time; guards the hashes above
+has Lock $!drive = Lock.new;
+has atomicint $!streams = 0;
+has Tako::Attention $!attention;    # E33's memos
+has atomicint $!refreshing = 0;     # 1 while E35's call runs
+has $!backoff;                      # api.md §31.2: no poll calls before this Instant (memory only)
+has Tako::Estimate $!estimate;      # E38's memos
+has %!resets;                       # "project id\0run id" -> seq of the run-paused a reset timer is armed for
+has Tako::Linear::Memo $!linear;    # E39's memo of Linear's answers (api.md §26.3)
+has Tako::Jira::Memo $!jira;        # E44's memo of Jira's answers (api.md §28.5)
+has %!git-actions;                  # project id -> the panel action or E21 merge running there (api.md §29.3)
+has %!drafts;                       # project id -> True while E53's call runs there
+has Lock $!git-lock = Lock.new;     # guards the two hashes above; taken inside $!lock, never around it
+
+submethod TWEAK() {
+    $!attention = Tako::Attention.new(serve => $!repo, home => ($!home // $*HOME).IO);
+    $!estimate = Tako::Estimate.new(home => ($!home // $*HOME).IO);
+    $!linear = Tako::Linear::Memo.new(home => ($!home // $*HOME).IO);
+    $!jira = Tako::Jira::Memo.new(home => ($!home // $*HOME).IO);
+}
+
+#| E39's memo, for tests: how many calls went to Linear.
+method linear-memo(--> Tako::Linear::Memo) { $!linear }
+
+#| E44's Jira memo, for tests: how many calls went to Jira.
+method jira-memo(--> Tako::Jira::Memo) { $!jira }
+
+#| E33's memos, for tests: how many logs it folded, how many lists it read.
+method attention-memo(--> Tako::Attention) { $!attention }
+
+my %STATUS = 200 => 'OK', 204 => 'No Content', 400 => 'Bad Request', 403 => 'Forbidden',
+             404 => 'Not Found', 405 => 'Method Not Allowed', 409 => 'Conflict', 413 => 'Payload Too Large',
+             431 => 'Request Header Fields Too Large', 500 => 'Internal Server Error', 502 => 'Bad Gateway';
+
+my %TYPES = html => 'text/html; charset=utf-8', js => 'text/javascript; charset=utf-8',
+            css => 'text/css; charset=utf-8', json => 'application/json',
+            svg => 'image/svg+xml', png => 'image/png', ico => 'image/x-icon',
+            woff2 => 'font/woff2', woff => 'font/woff', map => 'application/json',
+            txt => 'text/plain; charset=utf-8', jpg => 'image/jpeg', jpeg => 'image/jpeg',
+            gif => 'image/gif', webp => 'image/webp', pdf => 'application/pdf', md => 'text/markdown; charset=utf-8';
+
+#| At most this many bytes per request body (api.md §1).
+my constant MAX-BODY = 32 * 1024 * 1024;
+
+# --- Life cycle ------------------------------------------------------------------
+
+#| Listens, then recovers the runs a previous Tako left unfinished
+#| (runner.md §6); commands wait for the recovery. Returns self; `port` is
+#| the port bound. Dies with a one-line message when it cannot listen, so
+#| nothing is recovered by a server that cannot serve.
+method start(--> Tako::Server) {
+    my $refused = Promise.new;
+    $!tap = IO::Socket::Async.listen('127.0.0.1', $!port).tap(-> $conn {
+        start {
+            CATCH { default { note "Tako server: {.message}"; try $conn.close } }
+            self!connection($conn);
+        }
+    }, quit => { $refused.keep($_) unless $refused });
+    await Promise.anyof($!tap.socket-port, $refused);
+    if $refused {
+        my $why = $refused.result.message;
+        die $why ~~ /:i 'in use'/
+            ?? "port $!port is in use — use --port N"
+            !! "cannot listen on 127.0.0.1:$!port: $why";
+    }
+    $!bound = $!tap.socket-port.result;
+    remove-mcp-leftovers(home => ($!home // $*HOME).IO);
+    $!lock.protect: { self!recover-all };
+    self
+}
+
+method port(--> Int) { $!bound // $!port }
+
+#| Stops listening and ends the chat processes: each ends with its input
+#| closed, and its MCP file goes with it (api.md §10.1: the sessions stay).
+#| The runner locks are given up, so another server may take the runs.
+method stop() {
+    .close with $!tap;
+    for $!lock.protect({ %!runners.values.List }) { .close-chats; .release }
+}
+
+#| How many SSE streams are open right now.
+method streams(--> Int) { ⚛$!streams }
+
+#| True while a background task drives the run (of the first project, or
+#| of the project with id `project`).
+method driving(Str $id, Str $project? --> Bool) {
+    my $p = $project // (self!project // return False)<id>;
+    $!drive.protect: { so %!drivers{"$p\0$id"}<active> }
+}
+
+#| At start: the unfinished runs of every listed project (api.md §9.1).
+method !recover-all() {
+    my @all = list-projects(serve => $!repo, :$!home);
+    for @all -> %p {
+        try { self!recover-project(project(%p)); CATCH { default { note "Tako server: {%p<path>}: {.message}" } } }
+        self!orphans(%p, @all);
+    }
+}
+
+#| At start, in a project Tako ran in: `git worktree prune`, then one line
+#| naming the worktree folders, `tako/*` branches and pins without a run
+#| (E13 `orphans`), which are kept (runner.md §12, "Orphans"). Then the
+#| leftover pins (api.md §30.3) are removed, one line naming their runs.
+method !orphans(%p, @all) {
+    my $path = %p<path>.IO;
+    my $home = ($!home // $*HOME).IO;
+    return unless $path.add('.tako').d || worktrees-home($path, :$home).d;
+    try git-call($path, 'worktree', 'prune');
+    my %o = %p<orphans> // return;
+    note "Tako server: {%p<name>}: {%o<count>} left over without a run, nothing removed: "
+         ~ (|%o<folders>, |%o<branches>, |%o<pins>).join(', ') if %o<count>;
+    my @gone = leftover-pins($path, :$home).grep({ !run-claimed(@all, %p, $_) });
+    my @removed = @gone.grep({ with unpin-run($path, $_) { note "Tako server: {%p<name>}: $_"; False } else { True } });
+    note "Tako server: {%p<name>}: removed the pins of {+@removed} run{@removed == 1 ?? '' !! 's'} "
+         ~ "that are gone: {@removed.join(', ')}" if @removed;
+}
+
+method !recover-project(%proj) {
+    for run-ids(%proj<path>) -> $id {
+        my %run = self!load(%proj, $id) // next;
+        next if %run<state><imported>;        # a record: never recovered (api.md §8)
+        # A worktree with an open step (runner.md §12, "Recovery").
+        if (%run<state><worktrees> // []).first(!*<removed>) {
+            {
+                with self!runner(%proj, %run) -> $runner {
+                    note "Tako server: {%proj<name>}: $id: {$!.message}" unless try { $runner.recover-worktree; True };
+                }
+            }
+        }
+        next unless %run<state><run> eq any <running waiting paused>;
+        my $runner = self!runner(%proj, %run) // next;
+        unless try { $runner.recover; True } {
+            note "Tako server: {%proj<name>}: $id: {$!.message}";
+            next;
+        }
+        self!kick(%proj, $id);
+    }
+}
+
+#| A project as the server uses it: id, name, path (an IO::Path).
+sub project(%p --> Hash) { %( id => %p<id>, name => %p<name>, path => %p<path>.IO ) }
+
+#| The project with id `p`, or the first project when `p` is not given;
+#| Nil when there is none. The `--repo` project is found without reading
+#| the other sources.
+method !project(Str $p?) {
+    if is-project($!repo) {
+        my $real = $!repo.resolve;
+        my $id = project-id($real.Str);
+        return %( :$id, name => $real.basename, path => $real ) if !$p.defined || $p eq $id;
+    }
+    my @all = list-projects(serve => $!repo, :$!home);
+    my $found = $p.defined ?? @all.first(*<id> eq $p) !! @all.head;
+    $found ?? project($found) !! Nil
+}
+
+method !load(%proj, Str $id) { load-run(repo => %proj<path>, :$id, :$!home, handles => self!handles) }
+
+#| The handles a .tako file may name (api.md §19.1, §19.9), from E33's
+#| memo of the project list: what known-contracts takes as `projects`.
+method !handles(--> Hash) { handle-paths($!attention.projects) }
+
+#| A project of the run's `run-started.projects` (api.md §19.2) as
+#| `project` gives one: id, name, path. Nil for an unknown handle.
+sub other-project(%run, Str $h) {
+    my $path = (%run<state><projects> // {}){$h} // return Nil;
+    %( id => project-id($path), name => $path.IO.basename, path => $path.IO )
+}
+
+#| The `project` a result call names (api.md §19.12: a handle, absent for
+#| home), or an error response (it has `bytes`): 400 when not a handle,
+#| 404 when the run has no worktree there.
+sub result-project(%run, $project) {
+    return error(400, 'project must be a handle, like {"project": "shop-web"}.')
+        if $project.defined && $project !~~ Str;
+    my $k = $project // '';
+    return error(404, $project.defined ?? "Run %run<id> has no worktree in $project." !! "Run %run<id> has no worktree; it worked in the main tree.")
+        unless (%run<state><worktrees> // []).first({ (.<project> // '') eq $k });
+    { project => $project }
+}
+
+# --- Connections -------------------------------------------------------------------
+
+method !connection($conn) {
+    my $buf = Buf.new;
+    my $handled = False;
+    my $stream = False;
+    react {
+        whenever $conn.Supply(:bin) -> $chunk {
+            unless $handled {
+                $buf.append($chunk);
+                with read-request($buf) -> %req {
+                    $handled = True;
+                    my %r = %req<status> ?? error(%req<status>, %req<error>) !! self!route(%req);
+                    CATCH {
+                        default {
+                            note "Tako server: {%req<method> // ''} {%req<target> // ''}: {.message}";
+                            try await $conn.write(error(500, "Tako failed: {.message}")<bytes>);
+                            done;
+                        }
+                    }
+                    if %r<sse> -> %sse {
+                        $stream = True;
+                        atomic-inc-fetch($!streams);
+                        my &pull = %sse<pull>;
+                        my sub send(Str $text) {
+                            done unless try { await $conn.print($text); True }
+                        }
+                        # `pull` gives the messages not sent yet, and True
+                        # when the stream ends after them.
+                        my sub push-new() {
+                            my ($texts, $end) = pull();
+                            send($_) for @$texts;
+                            done if $end;
+                        }
+                        send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                             ~ "Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n");
+                        push-new;
+                        if %sse<watch>.d { whenever %sse<watch>.watch { push-new } }
+                        whenever Supply.interval($!poll, $!poll) { push-new }
+                        whenever Supply.interval($!ping, $!ping) { send(": ping\n\n") }
+                    }
+                    else {
+                        try await $conn.write(%r<bytes>);
+                        done;
+                    }
+                }
+            }
+            LAST { done }
+            QUIT { default { done } }
+        }
+    }
+    atomic-dec-fetch($!streams) if $stream;
+    $conn.close;
+}
+
+#| A complete request from the bytes so far: method, target, headers
+#| (lower-case names), body. Nil while incomplete; `status` and `error`
+#| when it cannot be read.
+sub read-request(Buf $buf) {
+    # Bytes, not characters: "\r\n" is a single character in Raku.
+    my $end = (0 .. $buf.elems - 4).first({
+        $buf[$_] == 13 && $buf[$_ + 1] == 10 && $buf[$_ + 2] == 13 && $buf[$_ + 3] == 10
+    });
+    without $end {
+        return $buf.elems > 65536 ?? { status => 431, error => 'Request headers too large.' } !! Nil;
+    }
+    my @lines = $buf.subbuf(0, $end).decode('latin-1').split("\r\n");
+    my ($method, $target) = @lines.shift.words;
+    return { status => 400, error => 'Cannot read the request line.' } unless $method && $target;
+    my %headers = @lines.map({ my ($k, $v) = .split(':', 2); $k.trim.lc => ($v // '').trim });
+    my $length = %headers<content-length> // '0';
+    return { status => 400, error => 'Bad Content-Length.' } unless $length ~~ /^ \d+ $/;
+    return %( status => 413, error => "The body is larger than {MAX-BODY div (1024 * 1024)} MiB." )
+        if +$length > MAX-BODY;
+    return Nil if $buf.elems - ($end + 4) < +$length;
+    { :$method, :$target, :%headers, body => $buf.subbuf($end + 4, +$length) }
+}
+
+#| Every line of the log that ends in a line break, unchanged.
+sub complete-lines(IO::Path $path --> List) {
+    my @lines = $path.slurp(:enc<utf8-c8>).split("\n");
+    @lines.pop;     # empty after the last line break, or a line still being written
+    @lines.List
+}
+
+sub seq-of(Str $line) {
+    my $e = try from-json($line);
+    $e ~~ Associative && $e<seq> ~~ Int ?? $e<seq> !! Nil
+}
+
+#| E3: the log's lines with `seq` greater than `after`, as SSE messages.
+sub events-pull(IO::Path $path, Int $after --> Callable) {
+    my $sent = $after;
+    my $size = -1;
+    sub () {
+        return ((), False) unless $path.e && $path.s != $size;
+        $size = $path.s;
+        my @out;
+        for complete-lines($path) -> $line {
+            my $seq = seq-of($line) // next;
+            next if $seq <= $sent;
+            @out.push: "id: $seq\ndata: $line\n\n";
+            $sent = $seq;
+        }
+        (@out, False)
+    }
+}
+
+#| E12: the stream file's lines after line `after` that show something
+#| (live-message), id = line number; ends when the execution no longer
+#| runs and every line is sent. `subagents` (`?only=subagents`, api.md
+#| §25.7): only the `started` and `ended` messages, with the same ids.
+sub live-pull(IO::Path $file, IO::Path $log, Str $block, Int $exec, Int $after, Bool :$subagents --> Callable) {
+    my $sent = $after;
+    my $size = -1;
+    sub () {
+        # Ended first: the runner writes the stream before the end event.
+        my @events = read-events($log);
+        my $end = live-ended(@events, $block, $exec);
+        my @out;
+        if $file.e && $file.s != $size {
+            $size = $file.s;
+            my @turns = turn-starts(@events, $block, $exec);
+            for complete-lines($file).kv -> $i, $line {
+                next if $i + 1 <= $sent;
+                $sent = $i + 1;
+                with live-message($line) -> %m {
+                    next if $subagents && !(%m<started> || %m<ended>);
+                    with turn-of(@turns, $sent) { %m<turn> = $_ }
+                    @out.push: "id: $sent\ndata: {to-json(%m, :!pretty, :sorted-keys)}\n\n";
+                }
+            }
+        }
+        (@out, $end)
+    }
+}
+
+#| A chat execution's turn starts, `stream` => `turn`, in order (api.md §9.4).
+sub turn-starts(@events, Str $block, Int $exec --> List) {
+    @events.grep({ (.<block> // '') eq $block && (.<exec> // 0) == $exec
+                   && .<type> eq any(<block-started block-continued>)
+                   && (.<turn>:exists) && (.<stream>:exists) })
+           .map({ +.<stream> => +.<turn> }).List
+}
+
+#| The turn stream line `n` (from 1) belongs to: that of the last start
+#| with fewer lines before it. Nil for an execution that is no chat.
+sub turn-of(@starts, Int $n) {
+    my $turn;
+    for @starts { $turn = .value if .key < $n }
+    $turn // (@starts ?? @starts.head.value !! Nil)
+}
+
+#| Whether the run has ended for E3 and E12: the one rule of runner.md §4
+#| (Tako::State::run-ending). E54's `run-rewound` opens it again, so E3
+#| reconnects after a rewind instead of answering 204.
+sub run-over(@events --> Bool) { run-ending(@events).defined }
+
+#| Whether execution `exec` of `block` no longer runs: the run is over, or
+#| the block's last event is not its `block-started` or `block-continued`.
+sub live-ended(@events, Str $block, Int $exec --> Bool) {
+    return True if run-over(@events);
+    my $last = @events.reverse.first({ (.<block> // '') eq $block }) // return True;
+    # After Stop the turn still runs until its wait (block-interrupted).
+    !($last<type> eq any(<block-started block-continued block-interrupted>) && ($last<exec> // 0) == $exec)
+}
+
+sub uri-decode(Str $s --> Str) {
+    return $s unless $s.contains('%');
+    my $bytes = Buf.new;
+    my $i = 0;
+    while $i < $s.chars {
+        if $s.substr($i, 1) eq '%' && $s.substr($i + 1, 2) ~~ /^ <xdigit>**2 $/ {
+            $bytes.push: :16($s.substr($i + 1, 2));
+            $i += 3;
+        }
+        else { $bytes.append: $s.substr($i, 1).encode('utf8').list; $i++ }
+    }
+    $bytes.decode('utf8')
+}
+
+sub query-param(Str $query, Str $name) {
+    for $query.split('&') {
+        my ($k, $v) = .split('=', 2);
+        return uri-decode($v // '') if uri-decode($k) eq $name;
+    }
+    Nil
+}
+
+# --- Responses ----------------------------------------------------------------------
+
+sub response(Int $status, $body, Str $type --> Hash) {
+    my $bytes = $body ~~ Blob ?? $body !! $body.encode('utf8');
+    my $head = "HTTP/1.1 $status %STATUS{$status}\r\n"
+             ~ ($status == 204 ?? '' !! "Content-Type: $type\r\nContent-Length: {$bytes.elems}\r\n")
+             ~ "Connection: close\r\n\r\n";
+    { bytes => $head.encode('latin-1') ~ ($status == 204 ?? Blob.new !! $bytes) }
+}
+
+sub json(Int $status, $data --> Hash) {
+    response($status, to-json($data, :!pretty, :sorted-keys), 'application/json')
+}
+
+sub error(Int $status, Str $message --> Hash) { json($status, { error => $message }) }
+
+# --- Routing ------------------------------------------------------------------------
+
+method !route(%req --> Hash) {
+    my $host = %req<headers><host> // '';
+    return error(403, 'Tako answers only requests for 127.0.0.1 or localhost.')
+        unless $host eq "127.0.0.1:{self.port}" | "localhost:{self.port}";
+    my ($path, $query) = %req<target>.split('?', 2);
+    $query //= '';
+    my @raw = $path.split('/', :skip-empty);
+    return self!static(%req<method>, @raw) unless @raw && @raw[0] eq 'api';
+    my @p = @raw[1..*].map(&uri-decode);
+    my $method = %req<method>;
+    return error(404, 'No such endpoint.') unless @p;
+    # /api/runs… is an alias for the first project's runs (api.md §9.1).
+    if @p[0] eq 'runs' {
+        my %proj = self!project // return error(404, 'There is no project: start Tako in a git repository, '
+                                                     ~ 'or add one with POST /api/projects.');
+        return self!run-route(%proj, @p[1..*].List, %req, $query);
+    }
+    if @p[0] eq 'all-runs' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return error(405, 'Use GET.') unless $method eq 'GET';
+        my %all = $!attention.all-runs;
+        # api.md §26.7: a ticket's title and state from E39's memo; the memo's rows stay as they are.
+        %all<projects> = %all<projects>.map({ %( |$_, runs => .<runs>.map({ self!ticket-row($_) }).Array ) }).Array;
+        return json(200, %( |%all, usage => self!paced($!attention.usage),
+                            daily_budget => read-daily-budget(home => self!home) ));
+    }
+    if @p[0] eq 'linear' {
+        if @p.elems == 1 { return $method eq 'GET' ?? self!linear($query) !! error(405, 'Use GET.') }
+        return error(404, 'No such endpoint.') unless @p.elems == 2 && @p[1] eq 'key';
+        return $method eq 'POST' ?? self!linear-key(%req) !! error(405, 'Use POST.');
+    }
+    if @p[0] eq 'ticket' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return $method eq 'GET' ?? self!ticket($query) !! error(405, 'Use GET.');
+    }
+    if @p[0] eq 'jira' {
+        return error(404, 'No such endpoint.') unless @p.elems == 2 && @p[1] eq 'key';
+        return $method eq 'POST' ?? self!jira-key(%req) !! error(405, 'Use POST.');
+    }
+    if @p[0] eq 'usage' {
+        return error(404, 'No such endpoint.') unless @p.elems == 2 && @p[1] eq any <refresh daily-budget>;
+        return error(405, 'Use POST.') unless $method eq 'POST';
+        return @p[1] eq 'refresh' ?? self!refresh-usage(%req) !! self!daily-budget(%req);
+    }
+    if @p[0] eq 'frameworks' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return $method eq 'GET' ?? self!frameworks !! error(405, 'Use GET.');
+    }
+    return error(404, 'No such endpoint.') unless @p[0] eq 'projects';
+    if @p.elems == 1 {
+        return self!list-projects if $method eq 'GET';
+        return self!add-project(%req) if $method eq 'POST';
+        return error(405, 'Use GET or POST.');
+    }
+    return error(404, 'No such endpoint.') unless @p.elems >= 3 && @p[2] eq any <runs templates framework agents archive hide sessions estimate git>;
+    my %proj = self!project(@p[1]) // return error(404, "There is no project {@p[1]}.");
+    return self!git-route(%proj, @p[3..*].List, %req, $query) if @p[2] eq 'git';
+    if @p[2] eq 'estimate' {
+        return error(404, 'No such endpoint.') unless @p.elems == 3;
+        return $method eq 'POST' ?? self!estimate(%proj, %req) !! error(405, 'Use POST.');
+    }
+    if @p[2] eq 'hide' {
+        return error(404, 'No such endpoint.') unless @p.elems == 3;
+        return $method eq 'POST' ?? self!hide-project(%proj) !! error(405, 'Use POST.');
+    }
+    if @p[2] eq 'archive' {
+        return error(404, 'No such endpoint.') unless @p.elems == 5 && @p[4] eq 'restore';
+        return $method eq 'POST' ?? self!restore-template(%proj, @p[3], %req) !! error(405, 'Use POST.');
+    }
+    if @p[2] eq 'templates' {
+        given @p.elems {
+            when 3 {
+                return self!templates(%proj, $query) if $method eq 'GET';
+                return self!new-template(%proj, %req) if $method eq 'POST';
+                return error(405, 'Use GET or POST.');
+            }
+            when 4 { return $method eq 'GET' ?? self!template(%proj, @p[3]) !! error(405, 'Use GET.') }
+            when 5 {
+                return error(404, 'No such endpoint.') unless @p[4] eq any <edit text archive rename>;
+                return error(405, 'Use POST.') unless $method eq 'POST';
+                return self!archive-template(%proj, @p[3], %req) if @p[4] eq 'archive';
+                return self!rename-template(%proj, @p[3], %req) if @p[4] eq 'rename';
+                return @p[4] eq 'edit' ?? self!edit-template(%proj, @p[3], %req) !! self!save-text(%proj, @p[3], %req);
+            }
+        }
+        return error(404, 'No such endpoint.');
+    }
+    if @p[2] eq 'agents' {
+        return error(404, 'No such endpoint.') unless @p.elems == 3;
+        return $method eq 'GET' ?? json(200, { agents => agent-details(repo => %proj<path>, :$!home).Array,
+                                               projects => self!agent-projects(%proj).Array })
+                                !! error(405, 'Use GET.');
+    }
+    if @p[2] eq 'sessions' {
+        if @p.elems == 3 { return $method eq 'GET' ?? self!sessions(%proj, $query) !! error(405, 'Use GET.') }
+        return error(404, 'No such endpoint.') unless @p.elems == 5 && @p[4] eq 'import';
+        return $method eq 'POST' ?? self!import(%proj, @p[3], %req) !! error(405, 'Use POST.');
+    }
+    if @p[2] eq 'framework' {
+        return error(404, 'No such endpoint.') unless @p.elems == 3;
+        return $method eq 'POST' ?? self!set-framework(%proj, %req) !! error(405, 'Use POST.');
+    }
+    self!run-route(%proj, @p[3..*].List, %req, $query)
+}
+
+#| E25 `projects` (api.md §19.9): per other E13 project with a handle and
+#| its own `.claude/agents/*.md`, `{id, handle, agents}` (the rows E25
+#| gives, its own files only: ~/.claude/agents are in the home list).
+method !agent-projects(%proj --> List) {
+    my @all = $!attention.projects;
+    my %handles = project-handles(@all);
+    @all.grep({ .<id> ne %proj<id> && %handles{.<id>}<handle>.defined }).map(-> %p {
+        my @agents = agent-details(repo => %p<path>.IO, home => Nil).grep(*<source> eq 'repository');
+        @agents ?? %( id => %p<id>, handle => %handles{%p<id>}<handle>, agents => @agents.Array ) !! Empty
+    }).List
+}
+
+#| E1 to E12 under one project's `runs`; `@p` is the path after it.
+method !run-route(%proj, @p, %req, Str $query --> Hash) {
+    my $method = %req<method>;
+    given @p.elems {
+        when 0 {
+            return self!list(%proj, $query) if $method eq 'GET';
+            return self!create(%proj, %req) if $method eq 'POST';
+            return error(405, 'Use GET or POST.');
+        }
+        when 1 { return $method eq 'GET' ?? self!show(%proj, @p[0]) !! error(405, 'Use GET.') }
+        when 3 {
+            if @p[1] eq 'attachments' {
+                return $method eq 'GET' ?? self!attachment(%proj, @p[0], @p[2]) !! error(405, 'Use GET.');
+            }
+        }
+        when 4 {
+            if @p[1] eq 'blocks' && @p[3] eq any <chat interrupt> {
+                return $method eq 'POST' ?? self!chat-command(%proj, @p[0], @p[2], @p[3], %req)
+                                         !! error(405, 'Use POST.');
+            }
+        }
+        when 2 {
+            if @p[1] eq 'events' {
+                return $method eq 'GET' ?? self!events(%proj, @p[0], %req<headers>, $query)
+                                        !! error(405, 'Use GET.');
+            }
+            if @p[1] eq any <start answer pause resume stop> {
+                return $method eq 'POST' ?? self!command(%proj, @p[0], @p[1], %req) !! error(405, 'Use POST.');
+            }
+            if @p[1] eq 'diff' {
+                return $method eq 'GET' ?? self!result-diff(%proj, @p[0], $query) !! error(405, 'Use GET.');
+            }
+            if @p[1] eq 'merge' {
+                return self!merge(%proj, @p[0], $method eq 'POST', %req, $query) if $method eq any <GET POST>;
+                return error(405, 'Use GET or POST.');
+            }
+            if @p[1] eq 'discard' {
+                return $method eq 'POST' ?? self!discard(%proj, @p[0], %req) !! error(405, 'Use POST.');
+            }
+            if @p[1] eq 'ticket' {
+                return $method eq 'POST' ?? self!run-ticket(%proj, @p[0], %req) !! error(405, 'Use POST.');
+            }
+            if @p[1] eq 'rename' {
+                return $method eq 'POST' ?? self!rename-run(%proj, @p[0], %req) !! error(405, 'Use POST.');
+            }
+            if @p[1] eq 'rerun' {
+                return $method eq 'POST' ?? self!rerun(%proj, @p[0], %req) !! error(405, 'Use POST.');
+            }
+            if @p[1] eq any <archive restore> {
+                return $method eq 'POST' ?? self!archive-run(%proj, @p[0], @p[1] eq 'restore', %req)
+                                         !! error(405, 'Use POST.');
+            }
+        }
+        when 5 {
+            if @p[1] eq 'blocks' && @p[4] eq any <output diff> {
+                return $method eq 'GET' ?? self!block-file(%proj, @p[0], @p[2], @p[3], @p[4], $query)
+                                        !! error(405, 'Use GET.');
+            }
+            if @p[1] eq 'blocks' && @p[4] eq 'live' {
+                return $method eq 'GET' ?? self!live(%proj, @p[0], @p[2], @p[3], %req<headers>, $query)
+                                        !! error(405, 'Use GET.');
+            }
+        }
+    }
+    error(404, 'No such endpoint.')
+}
+
+# --- Projects (E13 to E15) ----------------------------------------------------------
+
+#| E13, each project with its `readiness` (api.md §14.2): read from the
+#| files here only, not in every lookup of a project.
+method !list-projects(--> Hash) {
+    my $stamp = $!attention.stamp;
+    my @listed = list-projects(serve => $!repo, :$!home);
+    $!attention.keep-projects(@listed, $stamp);      # every E13 replaces E33's list
+    my @projects = @listed.map({
+        %( |$_, readiness => readiness(repo => .<path>.IO, home => self!home, framework => .<framework>) )
+    });
+    json(200, { projects => @projects.Array })
+}
+
+#| E14: add a project by path, then recover its unfinished runs.
+method !add-project(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'path must be a text: {"path": "/abs/path"} or {"path": "~/dir"}.')
+        unless $body<path> ~~ Str && $body<path>.chars;
+    $!lock.protect: {
+        my %r = add-project($body<path>, serve => $!repo, :$!home);
+        return error(400, $_) with %r<error>;
+        self!recover-project(project(%r<project>)) if %r<added>;
+        json(200, { project => %r<project> })
+    }
+}
+
+#| E34: "Remove from list": the project's id goes on `hidden` in
+#| ~/.tako/projects.json; nothing is deleted. Refused for the `--repo`
+#| folder and while one of its runs is running, waiting or paused (api.md §9.1).
+method !hide-project(%proj --> Hash) {
+    $!lock.protect: {
+        return error(409, "Tako was started on {%proj<name>} (--repo), so it stays in the list.")
+            if is-project($!repo) && project-id($!repo.resolve.Str) eq %proj<id>;
+        my @busy = $!attention.busy-ids(%proj<path>.IO);
+        return error(409, "{%proj<name>} has runs that are running, waiting or paused ({@busy.join(', ')}). "
+                          ~ "Stop them or let them finish, then remove it from the list.") if @busy;
+        with hide-project(%proj<id>, :$!home) { return error(500, $_) }
+        json(200, { hidden => %proj<id> })
+    }
+}
+
+#| E36 (api.md §22): the project's Claude Code sessions, newest (last
+#| written) first; the newest 50 unless `?all=1`. Each with the runs
+#| already imported from it.
+method !sessions(%proj, Str $query --> Hash) {
+    my $repo = %proj<path>;
+    my @files = session-files(:$repo, home => self!home);
+    my @shown = (query-param($query, 'all') // '') eq '1' ?? @files !! @files.head(50);
+    my %imported = imported-runs($repo);
+    json(200, { total => @files.elems, sessions => @shown.map({
+        my %s = session-summary($_);
+        my $m = %s<message>;
+        %( id => %s<id>, short => %s<id>.substr(0, 8), started => %s<started> // Any, updated => %s<updated>,
+           message => $m.chars > 120 ?? $m.substr(0, 119) ~ '…' !! $m, calls => %s<calls>,
+           imported => (%imported{%s<id>} // []).Array )
+    }).Array })
+}
+
+#| E37 (api.md §22): what `tako import SESSION --name NAME` does, for one
+#| session E36 lists (an exact id; never a path). All or nothing.
+method !import(%proj, Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $name = $body<name>;
+    if $name.defined {
+        return error(400, 'name must be a text, like {"name": "fix-the-mail"}, or left out.') unless $name ~~ Str;
+        return error(400, "\"$name\" is not a name — use lower-case letters, digits and single hyphens, "
+                          ~ "starting with a letter.") unless is-name($name);
+        return error(400, '"agents" is the contracts file (.tako/agents.tako); pick another name.')
+            if $name eq 'agents';
+    }
+    my $repo = %proj<path>;
+    my $file = session-files(:$repo, home => self!home).first(*.basename eq "$id.jsonl")
+        // return error(404, "There is no Claude Code session $id for {%proj<name>}.");
+    my %session = read-session($file);
+    my $short = $id.substr(0, 8);
+    return error(409, "Session $short has no agent calls; there is nothing to import.") unless %session<calls>;
+    return error(409, "Session $short has no time stamps; there is nothing to import.") without %session<started>;
+    my $n = import-name(%session, $name);
+    $!lock.protect: {
+        with template-infos(:$repo, :$!home).first(*<name> eq $n) -> %taken {
+            return error(409, "There is already a template \"$n\" (%taken<source>). Nothing written; "
+                              ~ "choose another name.");
+        }
+        my %r = import-session(:$repo, home => self!home, :$file, name => $n, :%session);
+        CATCH { default { return error(.message.starts-with('Nothing written') ?? 409 !! 500, .message) } }
+        return error(409, "Nothing written: {%r<exists>.join(', ')} already exist{%r<exists> == 1 ?? 's' !! ''}. "
+                          ~ "Choose another name.") if %r<exists>;
+        json(200, %( template => %r<name>, imported => %r<imported>.IO.basename, ready => %r<ready>.IO.basename,
+                     calls => %r<calls>, parallels => %r<parallels>, missing => %r<missing> ))
+    }
+}
+
+#| E24: every framework, read from the files (api.md §12.2).
+method !frameworks(--> Hash) {
+    json(200, { frameworks => list-frameworks(home => self!home).Array })
+}
+
+method !home(--> IO::Path) { ($!home // $*HOME).IO }
+
+#| E35 (api.md §20, §31.2): `claude -p "/usage"` in `~/.tako/tmp/usage`,
+#| free; its reading goes to `~/.tako/usage.json` and is returned as
+#| `{usage, refreshed}`. No body: the button, which falls back to the haiku
+#| call (about $0.002), 409 while a refresh runs, 500 in plain words when
+#| Claude Code is missing or gives no reading. `{"max_age": s}`: a poll,
+#| never 409 and never the fallback; it calls only when the reading is
+#| older than `max_age`, no refresh runs and no back-off holds (30 min
+#| after a read without numbers, in memory).
+method !refresh-usage(%req --> Hash) {
+    my $body = {};
+    if %req<body> && %req<body>.elems {
+        $body = json-body(%req);
+        return $body if $body<bytes>:exists;
+    }
+    return self!refresh-call unless $body ~~ Associative && ($body<max_age>:exists);
+    my $age = $body<max_age>;
+    return error(400, 'max_age: seconds between 60 and 3600, e.g. 300.')
+        unless $age ~~ Int && $age !~~ Bool && 60 <= $age <= 3600;
+    my &kept = -> $why, *%more { json(200, %( usage => self!paced(read-usage(home => self!home)),
+                                               refreshed => False, :$why, |%more )) };
+    with read-usage(home => self!home) -> $u {
+        my $seen = try DateTime.new($u<seen_at> // '');
+        return kept('fresh') if $seen && now - $seen.Instant < $age;
+    }
+    with $!backoff -> $until {
+        return kept('backoff', retry_at => DateTime.new($until, timezone => $*TZ).truncated-to('second').Str)
+            if now < $until;
+    }
+    return kept('busy') unless cas($!refreshing, 0, 1) == 0;
+    # A LEAVE fires on every exit of its block, reached or not: in the
+    # method it would drop another request's flag on a fresh/busy return.
+    my %r = do { LEAVE { $!refreshing ⚛= 0 }; usage-refresh(@!claude, home => self!home, :!fallback) };
+    return error(500, %r<error>) if %r<missing>;
+    if %r<error> {
+        $!backoff = now + 1800;
+        return kept('failed');
+    }
+    $!backoff = Nil;
+    json(200, { usage => self!paced(%r<usage>), :refreshed })
+}
+
+#| E35's button: 409 while a refresh runs; else takes the flag and gives
+#| it back however the call ends.
+method !refresh-call(--> Hash) {
+    return error(409, 'A usage refresh is already running. Wait for it to finish.')
+        unless cas($!refreshing, 0, 1) == 0;
+    my %r = do { LEAVE { $!refreshing ⚛= 0 }; usage-refresh(@!claude, home => self!home) };
+    return error(500, %r<error>) if %r<error>;
+    $!backoff = Nil;                # api.md §31.2: numbers again, polls may read again
+    json(200, { usage => self!paced(%r<usage>), :refreshed })
+}
+
+#| A reading with its `pace` (api.md §32.4) at the clock's now, from the
+#| daily budget's days; Nil stays Nil. The reading itself is not changed.
+method !paced($u) {
+    return Nil unless $u.defined && $u ~~ Associative;
+    %( |$u, pace => pace($u, read-daily-budget(home => self!home)<days>.list, &!clock()) )
+}
+
+#| E55 (api.md §32.4): saves `~/.tako/daily-budget.json`; both keys
+#| required. It takes effect at the next check and resumes nothing.
+method !daily-budget(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    with daily-budget-problem($body) { return error(400, $_) }
+    my %b = try save-daily-budget($body, home => self!home);
+    return error(500, "Cannot save {daily-budget-file(self!home).Str}: {$!.message}") unless %b;
+    json(200, { daily_budget => %b })
+}
+
+#| The 409 of E11 and E4 while the week is ahead of its pace in `pause`
+#| mode (api.md §32.5), or Nil: never for a body with `daily_budget:
+#| false`, never for a pipeline of chats only (`solo`). The reading as it
+#| is: no call in a request.
+method !daily-refusal(%graph, $body --> Hash) {
+    return Nil if ($body<daily_budget> // True) === False || chats-only(%graph);
+    my %b = read-daily-budget(home => self!home);
+    return Nil unless %b<mode> eq 'pause';
+    my $u = read-usage(home => self!home);
+    my $now = &!clock();
+    my $pace = pace($u, %b<days>.list, $now);
+    return Nil unless pace-ahead($u, $pace);
+    json(409, { error => "{ahead-words($u, $pace)} New runs wait until {when-words(pace-resumes($pace), $now)}, or start anyway.",
+                code => 'daily_budget' })
+}
+
+#| Why a body's `daily_budget` (E4, E11, api.md §32.5) cannot be used, or Nil.
+sub daily-flag-problem($body --> Str) {
+    return Nil unless $body ~~ Associative && ($body<daily_budget>:exists);
+    $body<daily_budget> ~~ Bool ?? Nil !! 'daily_budget: false starts the run anyway, e.g. {"daily_budget": false}.'
+}
+
+#| Whether every stage of a graph (nested ones too) is a chat: Just Claude.
+sub chats-only(%graph --> Bool) {
+    my @stages = graph-index(%graph).values.map(*<node>).grep(*<kind> eq 'stage');
+    so @stages && !@stages.first({ !.<interactive> }).defined
+}
+
+#| E38 (api.md §23.3): the rough cost of a run of `template` with the body's
+#| agent parameters and `skipped`, from every project's logs (hidden ones
+#| too) and `~/.tako/usage.jsonl`. Writes nothing, runs no checks.
+method !estimate(%proj, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $name = $body<template>;
+    return error(400, 'template must be the name of a template, like {"template": "solo"}.')
+        unless $name ~~ Str && $name.chars;
+    with body-refusal($body) { return $_ }
+    my $repo = %proj<path>;
+    my @lookup = template-lookup(:$repo, :$!home);
+    with @lookup.first({ $_ ~~ Tako::Runs::Broken ?? $name ∈ .names !! .pipeline.name eq $name }) {
+        if $_ ~~ Tako::Runs::Broken {
+            my $at = .line.defined ?? " (line {.line})" !! '';
+            return error(400, "The template \"$name\" does not parse$at — fix it in the builder's Text.");
+        }
+    }
+    my @templates = @lookup.grep(Tako::Runs::Template);
+    my $t = @templates.first(*.pipeline.name eq $name)
+        // return error(400, "There is no template \"$name\" in {%proj<name>}.");
+    # The blocks E11 would freeze: the template and every pipeline it uses.
+    my $p = parse-text($t.text, file => $t.file, known => %(), library => @templates».pipeline).pipeline($name);
+    my %graph = ($p // $t.pipeline).data;
+    my $stamp = $!attention.stamp<text>;
+    my @paths = $!estimate.projects($stamp, { list-projects(serve => $!repo, :$!home, :brief, :hidden) });
+    json(200, estimate(%graph, parameters => ($body<parameters> // {}).Hash,
+                       skipped => ($body<skipped> // []).list, runs => $!estimate.runs(@paths),
+                       here => $repo.Str, handles => self!handles,
+                       per-dollar => $!estimate.per-dollar, template => $name,
+                       defaults => self!stage-defaults($repo)))
+}
+
+#| api.md §24.2: what rows 4 and 5 of §24.1 give a performer, for E38's
+#| rows: `h/name` is read from the main tree of the project `h` names.
+method !stage-defaults(IO::Path $repo --> Callable) {
+    my %handles = self!handles;
+    -> Str $performer {
+        my ($place, $agent) = $repo, $performer;
+        if $performer.contains('/') && !$performer.starts-with('/') {
+            my ($h, $bare) = $performer.split('/', 2);
+            my $path = %handles{$h};
+            ($place, $agent) = ($path ~~ Str ?? $path.IO !! $repo), $bare;
+        }
+        %( model  => stage-model($agent || 'claude', default => 'sonnet', repo => $place, home => self!home),
+           effort => $agent ?? stage-effort($agent, repo => $place, home => self!home) !! Nil )
+    }
+}
+
+#| E23: the project's default framework, kept in ~/.tako/projects.json.
+method !set-framework(%proj, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $name = $body<framework>;
+    return error(400, 'framework must be the name of a framework, like {"framework": "full"}.')
+        unless $name ~~ Str && $name.chars;
+    $!lock.protect: {
+        with framework-refusal($name, home => self!home) { return error(400, $_) }
+        with set-project-framework(%proj<path>.Str, $name, :$!home) { return error(500, $_) }
+        my %p = list-projects(serve => $!repo, :$!home).first(*<id> eq %proj<id>)
+            // return error(404, "There is no project {%proj<id>}.");
+        json(200, { project => %p })
+    }
+}
+
+#| The framework of a new run (E11, E4): the body's `framework`, else the
+#| project's default (E13). An error response (it has `bytes`) when it is
+#| unknown, `legacy`, or has a problem (api.md §12.4).
+method !body-framework(%proj, $body --> Hash) {
+    my $name = $body<framework> // project-framework(%proj<path>.Str, :$!home);
+    return error(400, 'framework must be the name of a framework, like {"framework": "full"}.')
+        unless $name ~~ Str && $name.chars;
+    with framework-refusal($name, home => self!home) { return error(400, $_) }
+    find-framework($name, home => self!home)
+}
+
+#| E15: the templates the project can start, and the agents an `agent`
+#| parameter can name. `task` is the first `text` parameter without a
+#| default, `context` the `text` parameter of that name. With
+#| `?framework=NAME` only the templates that framework offers, without it
+#| those of the project's default framework (§9.2, §12.2).
+method !templates(%proj, Str $query = '' --> Hash) {
+    my $name = query-param($query, 'framework') // project-framework(%proj<path>.Str, :$!home);
+    my %fw = find-framework($name, home => self!home)
+        // return error(400, "There is no framework \"$name\".");
+    return error(400, "Framework $name cannot be used: %fw<problem>") without %fw<templates>;
+    # `tree`: where a run of it works (api.md §11.1), by the runner's rule.
+    my %shape;
+    %shape{.pipeline.name} //= .pipeline.data for templates(repo => %proj<path>, :$!home);
+    my @templates = template-infos(repo => %proj<path>, :$!home)
+                    .grep({ offers-template(%fw, .<name>) }).map(-> %t {
+        my @params = %t<parameters>.list;
+        %( name => %t<name>, source => %t<source>, purpose => %t<purpose>,
+           tree => wants-worktree(%shape{%t<name>} // {}) ?? 'worktree' !! 'main',
+           parameters => @params.Array, optional => %t<optional>.Array,
+           task => (@params.first({ .<kind> eq 'text' && !.<default>.defined }) // {})<name> // Any,
+           context => (@params.first({ .<kind> eq 'text' && .<name> eq 'context' }) ?? 'context' !! Any),
+           problem => %t<problem> // Any )
+    });
+    json(200, { templates => @templates.Array, agents => agent-names(repo => %proj<path>, :$!home).Array,
+                archived => archived-templates(repo => %proj<path>).Array })
+}
+
+# --- Building a pipeline (E26 to E28, api.md §13) ------------------------------------
+
+#| E27: one template as the builder shows it, or Nil when the lookup has
+#| no template `name`. `version` is the sha256 of the file's bytes. A
+#| file in .tako/ that does not parse is listed with its problem (§16.1)
+#| and shown with graph null; `at` is the file E30 just wrote, for when
+#| the lookup no longer finds the name in it.
+method !template-view(%proj, Str $name, Str :$at --> Hash) {
+    return Nil unless is-name($name);
+    my $repo = %proj<path>;
+    my $file = $at // ".tako/$name.tako";
+    my %info = template-infos(:$repo, :$!home).first(*<name> eq $name)
+        // ($repo.add($file).f ?? %( :$file, source => 'repository' ) !! return Nil);
+    my $path = %info<file>.IO.is-absolute ?? %info<file>.IO !! $repo.add(%info<file>);
+    my $bytes = (try $path.slurp(:bin)) // return Nil;
+    my $text = (try $bytes.decode('utf8')) // '';
+    my $known := known-contracts(:$repo, :$!home, projects => self!handles);
+    my @library = templates(:$repo, :$!home)».pipeline;
+    my $parsed = parse-text($text, file => %info<file>, :$known, :@library);
+    my $parses = so Tako::Grammar.parse($text.subst("\r\n", "\n", :g));
+    my $graph = $parses ?? $parsed.pipeline($name) !! Nil;
+    %( :$name, file => %info<file>, source => %info<source>, :$path, :$parses,
+       editable => %info<source> eq 'repository' && $path.basename ne 'agents.tako',
+       version => 'sha256:' ~ sha256-hex($bytes), :$text, graph => ($graph ?? $graph.data !! Any),
+       problems => check-text($text, file => %info<file>, :$repo, :$!home, handles => self!handles)».data.Array )
+}
+
+sub view-json(%v --> Hash) { %v{<name file source editable version text graph problems>}:p.Hash }
+
+#| E27.
+method !template(%proj, Str $name --> Hash) {
+    my %v = self!template-view(%proj, $name) // return error(404, "There is no template \"$name\".");
+    json(200, view-json(%v))
+}
+
+#| Writes `text` to `.tako/tmp/<name>.tako`, then renames it onto `path`
+#| unless `path` changed since it held `version` (re-hashed just before
+#| the rename), or, without `version`, unless `path` appeared meanwhile.
+#| False when it changed. The tmp file never stays, a failure included.
+sub write-template(IO::Path $repo, Str $name, IO::Path $path, Str $text, Str $version? --> Bool) is export {
+    my $tmp-dir = $repo.add('.tako/tmp');
+    my $tmp = $tmp-dir.add("$name.tako");
+    LEAVE { try $tmp.unlink if $tmp.e; try $tmp-dir.rmdir }    # rmdir only when empty
+    $tmp-dir.mkdir;
+    $tmp.spurt($text);
+    return False if $version.defined
+        ?? 'sha256:' ~ sha256-hex((try $path.slurp(:bin)) // Blob.new) ne $version
+        !! $path.e;
+    $tmp.rename($path);
+    True
+}
+
+#| E26: a new template in `.tako/<name>.tako`, empty or a copy of `from`.
+method !new-template(%proj, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my ($name, $purpose, $from) = $body<name purpose from>;
+    return error(400, 'name must be a text, like {"name": "review-fix"}.') unless $name ~~ Str;
+    return error(400, "\"$name\" is not a name — use lower-case letters, digits and single hyphens.")
+        unless is-name($name);
+    return error(400, '"agents" is the contracts file (.tako/agents.tako); pick another name.') if $name eq 'agents';
+    return error(400, 'purpose must be one line of text.')
+        if $purpose.defined && !($purpose ~~ Str && $purpose !~~ / \v /);
+    return error(400, 'from must be the name of a template.') if $from.defined && !($from ~~ Str && is-name($from));
+    my $repo = %proj<path>;
+    $!lock.protect: {
+        my @infos = template-infos(:$repo, :$!home);
+        my $text;
+        with $from {
+            my %f = @infos.first(*<name> eq $from) // return error(404, "There is no template \"$from\".");
+            my $file = %f<file>.IO.is-absolute ?? %f<file>.IO !! $repo.add(%f<file>);
+            $text = copied-template-text((try $file.slurp) // '', $from, $name)
+                // return error(409, "The template \"$from\" does not parse — fix the text first.");
+        }
+        else { $text = new-template-text($name, $purpose) }
+        with @infos.first(*<name> eq $name) -> %taken {
+            return error(409, "There is already a template \"$name\" (%taken<source>). Pick another name, "
+                              ~ "or copy it with from: \"$name\".")
+                unless ($from // '') eq $name && %taken<source> ne 'repository';
+        }
+        my $path = $repo.add(".tako/$name.tako");
+        return error(409, "There is already a file .tako/$name.tako. Pick another name.") if $path.e;
+        $repo.add('.tako').mkdir;
+        write-template($repo, $name, $path, $text)
+            || return error(409, "There is already a file .tako/$name.tako. Pick another name.");
+        json(200, view-json(self!template-view(%proj, $name)))
+    }
+}
+
+#| E28: apply graph edits all or none to the text whose `version` the UI
+#| last saw; under the lock, re-hashed just before the rename (§13.2).
+method !edit-template(%proj, Str $name, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'version must be the version E27 gave, like "sha256:4b1e…".')
+        unless $body<version> ~~ Str && $body<version>.starts-with('sha256:');
+    return error(400, 'ops must be a list of graph edits.') unless $body<ops> ~~ Positional;
+    $!lock.protect: {
+        my %v = self!template-view(%proj, $name) // return error(404, "There is no template \"$name\".");
+        return copy-first(%v) unless %v<source> eq 'repository';
+        return json(409, %( error => 'The file changed on disk; your edit was not applied. The canvas now shows the file.',
+                            |view-json(%v) )) if %v<version> ne $body<version>;
+        return error(409, "The file {%v<file>} does not parse — fix it in Text first.") unless %v<parses>;
+        return json(200, view-json(%v)) unless $body<ops>.elems;
+        my %r = apply-ops(%v<text>, $name, $body<ops>.list);
+        return json(400, %( error => %r<error>, op => %r<op> )) with %r<error>;
+        # Nothing changed (connect: already there): not written, a CRLF file keeps its CRLF.
+        return json(200, view-json(%v)) if %r<text> eq %v<text>.subst("\r\n", "\n", :g);
+        unless write-template(%proj<path>, $name, %v<path>, %r<text>, %v<version>) {
+            return json(409, %( error => 'The file changed on disk; your edit was not applied. The canvas now shows the file.',
+                                |view-json(self!template-view(%proj, $name)) ));
+        }
+        json(200, view-json(self!template-view(%proj, $name)))
+    }
+}
+
+sub text-stale(%now --> Hash) {
+    json(409, %( error => 'The file changed on disk; your text was not saved. It is still in the box.', |view-json(%now) ))
+}
+
+sub copy-first(%v --> Hash) {
+    error(409, "The template \"%v<name>\" is {%v<source> eq 'home' ?? 'in ~/.tako' !! 'shipped with Tako'}"
+               ~ " and is not edited here — copy it first (from: \"%v<name>\").")
+}
+
+#| E30 (api.md §16.1): replace the whole file with `text` when the file is
+#| still `version`. Text that does not parse is saved (16.9 #1); text
+#| that parses must still declare `pipeline NAME`. `\r\n` becomes `\n`,
+#| nothing else is changed. Under the lock, re-hashed before the rename.
+method !save-text(%proj, Str $name, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'version must be the version E27 gave, like "sha256:4b1e…".')
+        unless $body<version> ~~ Str && $body<version>.starts-with('sha256:');
+    return error(400, 'text must be the whole file as a text, like {"version": "sha256:…", "text": "pipeline …"}.')
+        unless $body<text> ~~ Str;
+    my $text = $body<text>.subst("\r\n", "\n", :g);
+    $!lock.protect: {
+        my %v = self!template-view(%proj, $name) // return error(404, "There is no template \"$name\".");
+        return copy-first(%v) unless %v<source> eq 'repository';
+        return text-stale(%v) if %v<version> ne $body<version>;
+        return error(409, "The file {%v<file>} is the contracts file and is not edited here.") unless %v<editable>;
+        with Tako::Grammar.parse($text) -> $m {
+            return error(400, "The text no longer declares pipeline \"$name\" — the template is named after it. "
+                              ~ "Keep \"pipeline {$name}(\", or make a new template.")
+                unless $m<declaration>.first({ .Str.starts-with('pipeline') && ~.<name> eq $name });
+        }
+        # The same text: not written, a CRLF file keeps its CRLF.
+        return json(200, view-json(%v)) if $text eq %v<text>.subst("\r\n", "\n", :g);
+        write-template(%proj<path>, $name, %v<path>, $text, %v<version>)
+            || return text-stale(self!template-view(%proj, $name, at => %v<file>));
+        json(200, view-json(self!template-view(%proj, $name, at => %v<file>)))
+    }
+}
+
+# --- Runs ----------------------------------------------------------------------------
+
+#| E1; `?archived=1` lists the runs in History instead (api.md §17.3).
+method !list(%proj, Str $query = '' --> Hash) {
+    my %l = run-listing(repo => %proj<path>, :$!home, archived => (query-param($query, 'archived') // '') eq '1',
+                        handles => self!handles);
+    json(200, { runs => %l<runs>.map({ self!ticket-row($_) }).Array, archived => %l<archived> })
+}
+
+# --- The ticket: Linear and Jira (E39 to E41, E44, E45, api.md §26, §28) ---------------
+
+#| An E1 or E33 row with its ticket's title and state from its tracker's
+#| memo (a ticket without `tracker` is Linear's, api.md §28.1).
+method !ticket-row(%row --> Hash) {
+    my $t = %row<ticket>;
+    return %row unless $t ~~ Associative;
+    %( |%row, ticket => ($t<tracker> // 'linear') eq 'jira' ?? $!jira.overlay($t) !! $!linear.overlay($t) )
+}
+
+#| Which tracker a pasted ref names (api.md §28.2): `{tracker, id, url, site?}` or `{error}`.
+method !resolve(Str $ref --> Hash) {
+    resolve-ref($ref, linear => $!linear.has-key, sites => $!jira.saved)
+}
+
+#| The ticket a run freezes from a ref (E11, E4, E41): `{tracker, …}` from
+#| the parse plus the tracker's memo, never a call; or a 400 response.
+method !frozen-ticket($ref --> Hash) {
+    return error(400, $NOT-ANY-TICKET) unless $ref ~~ Str;
+    my %p = self!resolve($ref);
+    return error(400, %p<error>) if %p<error>;
+    %p<tracker> eq 'jira' ?? $!jira.frozen(%p) !! %( tracker => 'linear', |$!linear.frozen(%p) )
+}
+
+#| The ticket of a start body (E11, E4): Nil when none is given, the frozen
+#| ticket, or a 400 response.
+method !body-ticket($body) {
+    return Nil unless $body<ticket>.defined;
+    self!frozen-ticket($body<ticket>)
+}
+
+#| E44: which trackers and Jira sites are set up; with `ref`, that ticket
+#| from its tracker's memo or one call with that site's credentials.
+method !ticket(Str $query --> Hash) {
+    my $ref = query-param($query, 'ref');
+    return json(200, { linear => { key => $!linear.has-key }, jira => $!jira.sites.Array }) without $ref;
+    my %p = self!resolve($ref);
+    return error(400, %p<error>) if %p<error>;
+    return json(200, $!jira.lookup(%p)) if %p<tracker> eq 'jira';
+    my %r = $!linear.lookup(%p);
+    json(200, { tracker => 'linear', credentials => %r<key>, ticket => { tracker => 'linear', |%r<ticket> },
+                checked => %r<checked>, error => %r<error> })
+}
+
+#| E45: save one Jira site's email and token once `/myself` accepts them,
+#| or remove that site (`token: null`).
+method !jira-key(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'site must be a Jira Cloud site, token a Jira API token or null to remove it.')
+        unless $body<site> ~~ Str && ($body<token>:exists) && (!$body<token>.defined || $body<token> ~~ Str)
+            && (!$body<token>.defined || $body<email> ~~ Str);
+    without $body<token> {
+        my %r = $!jira.remove-site($body<site>);
+        return error(%r<status>, %r<error>) if %r<status>;
+        return json(200, { credentials => False, site => %r<site> });
+    }
+    my %r = $!jira.set-site($body<site>, $body<email>.trim, $body<token>.trim);
+    return error(%r<status>, %r<error>) if %r<status>;
+    json(200, { credentials => True, site => %r<site>, name => %r<name> })
+}
+
+#| E39: whether a key is saved; with `ticket`, that ticket from the memo
+#| or one call to Linear.
+method !linear(Str $query --> Hash) {
+    my $ref = query-param($query, 'ticket');
+    return json(200, { key => $!linear.has-key }) without $ref;
+    my %p = parse-ticket($ref) // return error(400, $NOT-A-TICKET);
+    json(200, $!linear.lookup(%p))
+}
+
+#| E40: save the key once Linear accepts it, or remove it (`null`).
+method !linear-key(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'key must be a Linear API key, or null to remove it.')
+        unless ($body<key>:exists) && (!$body<key>.defined || $body<key> ~~ Str);
+    without $body<key> {
+        $!linear.remove-key;
+        return json(200, { key => False });
+    }
+    my %r = $!linear.set-key($body<key>.trim);
+    return error(%r<status>, %r<error>) if %r<status>;
+    json(200, { key => True, name => %r<name> })
+}
+
+#| E41: `run-ticket` on a started run, written through its runner, as E31.
+method !run-ticket(%proj, Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'ticket must be a Linear or Jira URL or id, or null to unpin it.')
+        unless ($body<ticket>:exists) && (!$body<ticket>.defined || $body<ticket> ~~ Str);
+    my $ticket = Any;
+    with $body<ticket> {
+        $ticket = self!frozen-ticket($_);
+        return $ticket if $ticket<bytes>:exists;
+    }
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        return error(409, "Run $id has not started. Pick the ticket in the Start panel.")
+            if %run<state><run> eq 'ready';
+        my %e = self!with-runner(%proj, %run, *.ticket($ticket));
+        CATCH { when X::Tako::Conflict { return error(409, .message) } }
+        json(200, { seq => %e<seq> })
+    }
+}
+
+# --- Names (E42, E43, api.md §27) -----------------------------------------------------
+
+#| E42's rule for a run's name (api.md §27.2): trimmed; empty means the
+#| default (Nil); else 1 to 80 graphemes, one line, no control character.
+#| Returns `(ok, name)`; not ok is a 400.
+sub run-name($given --> List) {
+    return (True, Nil) without $given;
+    my $name = $given.trim;
+    return (True, Nil) unless $name.chars;
+    return (False, Nil) if $name.chars > 80 || $name ~~ / <:Cc> | \v /;
+    (True, $name)
+}
+
+#| E42: `run-renamed` on any run, written through its runner, as E31 and
+#| E41. The same name as now writes nothing (`seq` null).
+method !rename-run(%proj, Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'name must be a text, or null to go back to the default, like {"name": "Discount field"}.')
+        unless ($body<name>:exists) && (!$body<name>.defined || $body<name> ~~ Str);
+    my ($ok, $name) = run-name($body<name>);
+    return error(400, "A run's name is one line of at most 80 characters.") unless $ok;
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        return json(200, { seq => Any }) if (%run<state><name> // '') eq ($name // '');
+        my %e = self!with-runner(%proj, %run, *.rename($name));
+        CATCH {
+            when X::Tako::Conflict {
+                return error(409, "Run $id is conducted by another Tako process. Rename it there, or when it has ended.")
+            }
+        }
+        json(200, { seq => %e<seq> })
+    }
+}
+
+#| The `.tako/` templates and `ready` runs of the project that name
+#| pipeline `name` (E43 `still_named`, api.md §27.4): a `use` in another
+#| template, a ready run's `start`.
+method !still-named(%proj, Str $name --> Hash) {
+    my $repo = %proj<path>;
+    my $repo-dir = $repo.add('.tako').absolute ~ $*SPEC.dir-sep;
+    my @templates = templates(:$repo, :$!home).grep({
+        my $path = .file.IO.is-absolute ?? .file.IO !! $repo.add(.file);
+        $path.absolute.starts-with($repo-dir) && .pipeline.name ne $name && uses-pipeline(.pipeline.blocks, $name)
+    }).map(*.pipeline.name).unique.sort;
+    my @runs = run-ids($repo).grep(-> $id {
+        my $dir = runs-dir($repo).add($id);
+        !read-events($dir.add('events.jsonl')).first(&moves-run)
+            && (named-pipeline((try $dir.add('run.tako').slurp) // '') // '') eq $name
+    }).sort;
+    %( runs => @runs.Array, templates => @templates.Array )
+}
+
+#| Whether a block list has `use …: NAME` at any depth.
+sub uses-pipeline(@blocks, Str $name --> Bool) {
+    so @blocks.first({
+        $_ ~~ Tako::Graph::Use ?? .pipeline eq $name
+            !! $_ ~~ Tako::Graph::Loop | Tako::Graph::Parallel && uses-pipeline(.children, $name)
+    })
+}
+
+#| The pipeline a run's `start` names, read from the text (a ready run).
+sub named-pipeline(Str $source) {
+    $source ~~ /^^ \h* 'start' \h+ (<-[\s{]>+)/ && is-name(~$0) ?? ~$0 !! Nil
+}
+
+#| E43 (api.md §27.4): renames a pipeline of this project's `.tako/`: its
+#| `pipeline` line and the purpose's leading `OLD:`, then its file, all
+#| under the lock. References stay as they are (27.6 #2) and are listed in
+#| `still_named`. The new file is written to .tako/tmp and renamed into
+#| place, never over an existing file; the old file is removed after.
+method !rename-template(%proj, Str $name, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(404, "There is no template \"$name\".") unless is-name($name);
+    return error(400, 'version must be the version E27 gave, like "sha256:4b1e…".')
+        unless $body<version> ~~ Str && $body<version>.starts-with('sha256:');
+    my $new = $body<name>;
+    return error(400, 'name must be a text, like {"version": "sha256:…", "name": "build-and-check"}.') unless $new ~~ Str;
+    return error(400, "\"$new\" is not a name — use lower-case letters, digits and single hyphens.") unless is-name($new);
+    return error(400, '"agents" is the contracts file (.tako/agents.tako); pick another name.') if $new eq 'agents';
+    my $repo = %proj<path>;
+    $!lock.protect: {
+        # Step 1: a template of this project's .tako/, not the contracts file, that parses.
+        my @infos = template-infos(:$repo, :$!home);
+        my %t = @infos.first(*<name> eq $name) // return error(404, "There is no template \"$name\".");
+        return error(409, "The template \"$name\" is {%t<source> eq 'home' ?? 'in ~/.tako' !! 'shipped with Tako'}. "
+                          ~ "Copy it under the new name: New pipeline from it.") unless %t<source> eq 'repository';
+        my $path = $repo.add(%t<file>);
+        return error(409, "The file %t<file> is the contracts file; its pipelines are not renamed here.")
+            if $path.basename eq 'agents.tako';
+        return error(409, "The file %t<file> does not parse — fix the text first.") if %t<problem>.defined;
+        # Step 2: the new name, free in every source.
+        my %v = self!template-view(%proj, $name) // return error(404, "There is no template \"$name\".");
+        return json(200, %( |view-json(%v), still_named => self!still-named(%proj, $name) )) if $new eq $name;
+        with @infos.first(*<name> eq $new) -> %taken {
+            return error(409, "There is already a template \"$new\" (%taken<source>). Pick another name.");
+        }
+        # Step 3: the file as the UI saw it.
+        return json(409, %( error => 'The file changed on disk; nothing was renamed.', |view-json(%v) ))
+            if %v<version> ne $body<version>;
+        # Step 4: the declaration's name and the purpose's `OLD:`; every other byte stays.
+        my $text = renamed-template-text(%v<text>, $name, $new)
+            // return error(409, "The file %t<file> does not parse — fix the text first.");
+        # Step 5: never over another file (rename(2) would replace it silently).
+        my $own-file = $path.basename eq "$name.tako";
+        my $target = $own-file ?? $repo.add(".tako/$new.tako") !! $path;
+        return error(409, "There is already a file .tako/$new.tako. Pick another name, or move that file first.")
+            if $own-file && ($target.e || $target.l);
+        # Step 6: tmp, re-hash, rename into place, then remove the old file.
+        unless write-renamed($repo, $new, $path, $target, $text, %v<version>) {
+            my %now = self!template-view(%proj, $name) // %v;
+            return json(409, %( error => 'The file changed on disk; nothing was renamed.', |view-json(%now) ));
+        }
+        my $at = $own-file ?? ".tako/$new.tako" !! %t<file>;
+        my %after = self!template-view(%proj, $new, :$at) // return error(500, "The template \"$new\" was written to $at but cannot be read back.");
+        json(200, %( |view-json(%after), still_named => self!still-named(%proj, $name) ))
+    }
+}
+
+#| E43 step 6: `text` to `.tako/tmp/<new>.tako`; `from` hashed again (False
+#| when it is no longer `version`); then the tmp file renamed to `to`, which
+#| must not exist unless it is `from` itself, then `from` removed. A crash
+#| in between leaves both files, each a valid template. The tmp file never
+#| stays.
+sub write-renamed(IO::Path $repo, Str $new, IO::Path $from, IO::Path $to, Str $text, Str $version --> Bool) is export {
+    my $tmp-dir = $repo.add('.tako/tmp');
+    my $tmp = $tmp-dir.add("$new.tako");
+    LEAVE { try $tmp.unlink if $tmp.e; try $tmp-dir.rmdir }    # rmdir only when empty
+    $tmp-dir.mkdir;
+    $tmp.spurt($text);
+    return False if 'sha256:' ~ sha256-hex((try $from.slurp(:bin)) // Blob.new) ne $version;
+    my $same = $from.absolute eq $to.absolute;
+    return False if !$same && ($to.e || $to.l);
+    $tmp.rename($to, createonly => !$same);
+    $from.unlink unless $same;
+    True
+}
+
+method !show(%proj, Str $id --> Hash) {
+    my %run = self!load(%proj, $id) // return no-run($id);
+    json(200, %( id => $id, state => %run<state><run>, source => %run<source>,
+                 pipeline => run-summary(%run)<pipeline>,
+                 graph => %run<graph> // Any, start => (%run<start> ?? %run<start>.data !! Any),
+                 problems => %run<problems>.Array, events => %run<events>.Array,
+                 worktree => %run<state><worktree> // Any, worktrees => (%run<state><worktrees> // []).Array,
+                 archived => %run<state><archived> // Any ))
+}
+
+sub no-run(Str $id --> Hash) { error(404, "There is no run $id.") }
+
+#| Where an SSE stream begins: Last-Event-ID, else `after`, else 0; Nil
+#| when that is not a whole number.
+sub sse-after(%headers, Str $query) {
+    my $after = %headers<last-event-id> // query-param($query, 'after') // '0';
+    $after ~~ /^ \d+ $/ ?? +$after !! Nil
+}
+
+#| E3: the stream itself is set up by the connection; this decides where
+#| it begins, or answers 204 / 404.
+method !events(%proj, Str $id, %headers, Str $query --> Hash) {
+    my %run = self!load(%proj, $id) // return no-run($id);
+    my $after = sse-after(%headers, $query)
+        // return error(400, 'Last-Event-ID and after must be whole numbers.');
+    my $last = %run<events> ?? %run<events>.tail<seq> !! 0;
+    # A worktree step still to come (its end after Stop, a merge's clean-up) keeps it open.
+    my $pending = so (%run<state><worktrees> // []).first({
+        .<state> eq 'open' || (.<state> eq any(<merged discarded>) && !.<removed> && !.<failed>)
+    });
+    return response(204, '', '') if run-over(%run<events>) && !$pending && $last <= $after;
+    { sse => { watch => %run<dir>, pull => events-pull(%run<dir>.add('events.jsonl'), $after) } }
+}
+
+#| E12: live text of one stage execution, from its stream file (api.md
+#| §9.4). 404 unless the block is a stage with a `block-started` for that
+#| execution; 204 when it no longer runs and nothing new is left.
+method !live(%proj, Str $id, Str $block, Str $exec, %headers, Str $query --> Hash) {
+    my %run = self!load(%proj, $id) // return no-run($id);
+    my $after = sse-after(%headers, $query)
+        // return error(400, 'Last-Event-ID and after must be whole numbers.');
+    return error(404, "Block $block has no execution $exec.") unless $exec ~~ /^ \d+ $/;
+    my $node = find-block((%run<graph> // {})<blocks> // [], $block);
+    return error(404, "Block $block is not a stage; only stages have live text.")
+        unless $node && $node<kind> eq 'stage';
+    return error(404, "Block $block has no execution $exec.")
+        unless %run<events>.first({ .<type> eq 'block-started' && (.<block> // '') eq $block
+                                    && (.<exec> // 0) == +$exec });
+    my $only = query-param($query, 'only');
+    return error(400, 'only must be "subagents".') if $only.defined && $only ne 'subagents';
+    my $file = %run<dir>.add("blocks/{$block.subst('/', '--', :g)}.{+$exec}.stream.jsonl");
+    my &pull = live-pull($file, %run<dir>.add('events.jsonl'), $block, +$exec, $after, subagents => $only.defined);
+    if live-ended(%run<events>, $block, +$exec) {
+        my ($texts) = pull();
+        return response(204, '', '') unless @$texts;
+        # Send what is left, then end.
+        my $sent = False;
+        return { sse => { watch => %run<dir>.add('blocks'),
+                          pull => sub () { my $t = $sent ?? () !! $texts; $sent = True; ($t, True) } } };
+    }
+    { sse => { watch => %run<dir>.add('blocks'), :&pull } }
+}
+
+#| The block with id `id` anywhere in the graph's blocks, or Nil.
+sub find-block(@blocks, Str $id) {
+    for @blocks -> $b {
+        return $b if ($b<id> // '') eq $id;
+        with find-block($b<children> // [], $id) { return $_ }
+    }
+    Nil
+}
+
+#| E9, E10: blocks/<id>.<exec>.output.md | .diff, as the runner names
+#| them (a `/` in an id becomes `--`). E10 with `?turn=N`: a chat turn's
+#| diff, blocks/<id>.<exec>.turn-N.diff (api.md §10.4).
+method !block-file(%proj, Str $id, Str $block, Str $exec, Str $kind, Str $query = '' --> Hash) {
+    my %run = self!load(%proj, $id) // return no-run($id);
+    my $turn = $kind eq 'diff' ?? query-param($query, 'turn') !! Nil;
+    # api.md §19.6: `project`, a handle of run-started.projects: that tree's diff.
+    my $project = $kind eq 'diff' ?? query-param($query, 'project') !! Nil;
+    my $missing = error(404, "Block $block has no $kind for execution $exec"
+                             ~ ($turn.defined ?? ", turn $turn" !! '')
+                             ~ ($project.defined ?? " in $project." !! '.'));
+    return $missing unless $block ~~ /^ <[a..z0..9:/-]>+ $/ && $exec ~~ /^ \d+ $/;
+    return $missing if $turn.defined && $turn !~~ /^ \d+ $/;
+    return $missing if $project.defined && $project ∉ (%run<state><projects> // {}).keys;
+    my $diff = ($turn.defined ?? "turn-{+$turn}." !! '') ~ ($project.defined ?? "$project." !! '') ~ 'diff';
+    my $file = %run<dir>.add("blocks/{$block.subst('/', '--', :g)}.{+$exec}."
+                             ~ ($kind eq 'output' ?? 'output.md' !! $diff));
+    return $missing unless $file.f;
+    response(200, $file.slurp(:bin),
+             $kind eq 'output' ?? 'text/markdown; charset=utf-8' !! 'text/plain; charset=utf-8')
+}
+
+#| The built frontend: a file of the web app's build, else its index.html.
+method !static(Str $method, @raw --> Hash) {
+    return error(405, 'Use GET.') unless $method eq 'GET';
+    my $dist = $!dist.add('index.html').f || !$!dist.add('dist/index.html').f ?? $!dist !! $!dist.add('dist');
+    my $index = $dist.add('index.html');
+    return response(404, not-built($dist), 'text/plain; charset=utf-8') unless $index.f;
+    my @parts = @raw.map(&uri-decode);
+    my $file = $index;
+    if @parts && !@parts.first({ $_ eq '..' || .starts-with('.') || .contains(any('\\', ':', "\0")) }) {
+        my $candidate = $dist.add(@parts.join('/'));
+        $file = $candidate if $candidate.f;
+    }
+    response(200, $file.slurp(:bin), %TYPES{$file.extension.lc} // 'application/octet-stream')
+}
+
+#| What to do when there is no built web app, with full paths.
+sub not-built(IO::Path $dist --> Str) {
+    my $web = $dist.parent;
+    "The web app is not built: there is no {$dist.add('index.html').absolute}.\n"
+    ~ ($web.add('package.json').f
+        ?? "Build it:  cd {$web.absolute} && npm install && npm run build\n"
+         ~ "Or start Tako with --web <dir> (or TAKO_WEB=<dir>) naming a built web/dist.\n"
+        !! "Start Tako with --web <dir> (or TAKO_WEB=<dir>) naming a built web/dist. To build one "
+         ~ "from a Tako checkout:  cd <checkout>/web && npm install && npm run build\n")
+}
+
+# --- Commands (E4 to E8, E11) -----------------------------------------------------------
+
+my %DONE = start => 'started', answer => 'answered', pause => 'paused', resume => 'resumed',
+           stop => 'stopped';
+
+#| The JSON object a POST sends, or an error response (it has `bytes`).
+sub json-body(%req --> Hash) {
+    return error(400, 'A POST must send Content-Type: application/json.')
+        unless (%req<headers><content-type> // '') ~~ /^ \s* 'application/json' \s* [ ';' | $ ] /;
+    my $body = try from-json(%req<body>.decode('utf8'));
+    return error(400, 'The body must be a JSON object, like {}.') unless $body ~~ Associative;
+    $body.Hash
+}
+
+method !command(%proj, Str $id, Str $command, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        return error(409, "Run $id was imported from a Claude Code session; it is a record "
+                          ~ "and cannot be {%DONE{$command}}.") if %run<state><imported>;
+        return in-history($id) if $command eq 'start' && by-hand(%run);
+        given $command {
+            when 'start'  { my $r = self!start-run(%proj, %run, $body);
+                            $r ~~ Int ?? json(200, { seq => $r }) !! $r }
+            when 'answer' { self!answer(%proj, %run, $body) }
+            default       { self!control(%proj, %run, $command, $body) }
+        }
+    }
+}
+
+#| Why `parameters` or `skipped` of a body cannot be used, or Nil.
+sub body-refusal($body) {
+    my $given = $body<parameters> // {};
+    my $skip  = $body<skipped>;
+    return error(400, 'parameters must be an object of texts: {"name": "value"}.')
+        unless $given ~~ Associative && $given.values.all ~~ Str && $given.keys.all.&is-name;
+    return error(400, 'skipped must be a list of block names.')
+        if $skip.defined && !($skip ~~ Positional && $skip.all ~~ Str);
+    if $skip.defined && $skip.first({ !is-name($_) }) -> $bad {
+        return error(400, "Run has problems: \"$bad\" cannot be skipped — skip may only name optional blocks.");
+    }
+    Nil
+}
+
+#| Another run whose block works in the project's main tree, as `{id,
+#| project}` (`project` the E13 id of the project the run belongs to), or
+#| Nil: one working turn per working tree (api.md §11.2, R2's reason across
+#| runs). A run with a worktree works only there, so only the main tree is
+#| ever shared. A chat of any project whose `run-started.projects` names
+#| this one holds its main tree too (api.md §19.5). `except` is a run of
+#| the project `home` (default: this one).
+method !busy(%proj, Str $except?, :%home = %proj) {
+    my &mine = -> %p, $id { $except.defined && $id eq $except && %p<id> eq %home<id> };
+    # Only runs whose log is not over can hold it (the memo says which).
+    for $!attention.live-ids(%proj<path>.IO) -> $id {
+        next if mine(%proj, $id);
+        my %run = self!load(%proj, $id) // next;
+        next if %run<state><worktrees>;
+        return %( :$id, project => %proj<id> ) if works(%run);
+    }
+    for $!attention.holders(%proj<id>) -> %h {
+        my %p = project(%h<project>);
+        next if %p<id> eq %proj<id> || mine(%p, %h<id>);
+        my %run = self!load(%p, %h<id>) // next;
+        next if %run<state><worktrees>;     # phase 2 (api.md §19.10): it works in worktrees only
+        return %( id => %h<id>, project => %p<id> ) if works(%run);
+    }
+    Nil
+}
+
+#| A chat holds the working tree while a turn works or a tool request
+#| waits; at "your turn" it holds nothing (api.md §10.3).
+sub works(%run --> Bool) { so %run<state><run> eq 'running' || %run<state><chat-working> }
+
+#| The other projects a run's chat holds (api.md §19.5), each as `project`
+#| gives one, by handle.
+sub held-projects(%run --> List) {
+    (%run<state><projects> // {}).sort(*.key).map({
+        my $path = .value.IO;
+        %( id => project-id(.value), name => $path.basename, path => $path )
+    }).List
+}
+
+#| A 409 when a chat's next turn may not work now: its home main tree or
+#| one it holds is busy with another run (api.md §19.5). Else Nil.
+method !trees-busy(%proj, %run) {
+    with self!busy(%proj, %run<id>) { return busy-error(%proj, $_) }
+    for held-projects(%run) -> %q {
+        with self!busy(%q, %run<id>, home => %proj) { return busy-error(%q, $_) }
+    }
+    Nil
+}
+
+#| E11 `projects` (api.md §19.3): `{projects: {handle -> path}}`, or a 400. `name` is
+#| the template, `main` whether it works in the main tree.
+method !body-projects(%proj, $list, Str $name, Bool $main) {
+    return { projects => {} } without $list;
+    return error(400, 'projects must be a list of project ids, like ["-Users-you-dev-shop-web"].')
+        unless $list ~~ Positional && $list.all ~~ Str;
+    return { projects => {} } unless $list.elems;
+    return error(400, "Only Just Claude can work in a second repository for now; template $name works in a worktree.")
+        unless $main;
+    my @all = list-projects(serve => $!repo, :$!home, :brief);
+    my %handles = project-handles(@all);
+    my %out;
+    my %named;
+    for $list.list -> $id {
+        my $p = @all.first(*<id> eq $id)
+            // return error(400, "\"$id\" is no project Tako knows — add it (New run → Add project…) first.");
+        return error(400, "{$p<name>} is this run's own project; projects names only the other ones.")
+            if $id eq %proj<id>;
+        return error(400, "{$p<name>} is named twice in projects.") if %named{$id}++;
+        my %h = %handles{$id};
+        return error(400, "{$p<name>} has no handle Tako can use: %h<why>.") without %h<handle>;
+        %out{%h<handle>} = $p<path>.Str;
+    }
+    { projects => %out }
+}
+
+#| The attachments of a body (api.md §10.2) as `{name, type, bytes}`, or an
+#| error response (it has `bytes`).
+sub body-attachments($list) {
+    return [] without $list;
+    return error(400, 'attachments must be a list of {"name", "type", "data"}.')
+        unless $list ~~ Positional;
+    return error(400, 'At most 10 attachments per message.') if $list.elems > 10;
+    my @out;
+    for $list.list -> $a {
+        return error(400, 'Each attachment needs "name", "type" and "data" (base64) as texts.')
+            unless $a ~~ Associative && ($a<name>, $a<type>, $a<data>).all ~~ Str && $a<name>.chars;
+        return error(400, "Attachment {$a<name>}: \"{$a<type>}\" is not a media type.")
+            unless $a<type> ~~ /^ <[\w.+-]>+ '/' <[\w.+-]>+ $/;
+        my $bytes = decode-base64($a<data>);
+        if $bytes ~~ Failure { $bytes.handled = True; return error(400, "Attachment {$a<name>}: data is not base64.") }
+        with attachment-problem($a<name>, $a<type>, $bytes.elems) { return error(400, $_) }
+        @out.push: %( name => $a<name>, type => $a<type>, :$bytes );
+    }
+    @out
+}
+
+#| Why an attachment is refused, or Nil: images up to 5 MB, anything else
+#| up to 10 MB (api.md §10.2).
+sub attachment-problem(Str $name, Str $type, Int $size --> Str) is export {
+    my $image = $type eq any <image/png image/jpeg image/gif image/webp>;
+    my $limit = $image ?? 5 !! 10;
+    $size > $limit * 1024 * 1024
+        ?? "Attachment $name is larger than $limit MiB{$image ?? ' (the limit for images)' !! ''}." !! Nil
+}
+
+#| The `model` and `effort` keys a chat message's body sent (api.md §24.2),
+#| as sent: a key with null stays, so the runner can tell null from absent.
+sub body-asked($body --> Hash) {
+    %( <model effort>.grep({ $body{$_}:exists }).map({ $_ => $body{$_} }) )
+}
+
+#| A 400 when the body's `mode` is not a chat mode, else Nil.
+sub body-mode($body) {
+    my $mode = $body<mode>;
+    return Nil without $mode;
+    $mode ~~ Str && $mode ∈ @CHAT-MODES
+        ?? Nil !! error(400, "mode must be one of: {@CHAT-MODES.join(', ')}.")
+}
+
+#| The 409 for a busy main tree: `run` the busy run's id, `run_project` the
+#| E13 id of the project it belongs to (api.md §19.5).
+sub busy-error(%proj, %other --> Hash) {
+    json(409, { error => "Claude is working in {%proj<name>}'s main tree (%other<id>). Wait for its turn to end, or press Stop.",
+                run => %other<id>, run_project => %other<project> })
+}
+
+#| The name a run is shown by (api.md §27.1): its own name, else its id
+#| without the date.
+method !shown-run(Str $project, Str $id --> Str) {
+    my %p = self!project($project) // return shown-id($id);
+    ((self!load(%p, $id) // {})<state> // {})<name> // shown-id($id)
+}
+
+sub shown-id(Str $id --> Str) { $id.subst(/^ \d ** 4 '-' \d ** 2 '-' \d ** 2 '-' <?before .>/, '') }
+
+#| E4: apply the body's parameters and skips to the `start`, check the
+#| result (and `stages`, api.md §24.2), freeze it into run.tako (write
+#| first), then write `run-started`
+#| and drive the run in the background. Returns the seq of `run-started`,
+#| or an error response.
+method !start-run(%proj, %run is copy, $body, :%projects) {
+    my $id = %run<id>;
+    with body-refusal($body) { return $_ }
+    my %framework = self!body-framework(%proj, $body);
+    return %framework if %framework<bytes>:exists;
+    my $given = $body<parameters> // {};
+    my $skip  = $body<skipped>;
+    my $budget = $body<budget>;
+    if $budget.defined { with budget-problem($budget) { return error(400, $_) } }
+    with daily-flag-problem($body) { return error(400, $_) }
+    my $stages = $body<stages>;
+    if $stages.defined && $stages !~~ Associative {
+        return error(400, stages-problem({}, $stages));
+    }
+    my $ticket = self!body-ticket($body);
+    return $ticket if $ticket && ($ticket<bytes>:exists);
+    return error(409, 'Run is already running.') unless %run<state><run> eq 'ready';
+    # A run that gets a worktree is never refused for a busy tree: its tree is new.
+    if !%run<graph> || !wants-worktree(%run<graph>) {
+        with self!busy(%proj, $id) { return busy-error(%proj, $_) }
+    }
+    my $text = start-text(%run, $given.Hash, $skip);
+    %run = load-run(repo => %proj<path>, :$id, :$!home, source => $text, handles => self!handles) if $text ne %run<source>;
+    return error(400, "Run has problems: {%run<problems>».<message>.join("\n")}") if %run<problems>;
+    return error(409, 'Run has no pipeline to start.') without %run<pipeline>;
+    with start-refusal(%run<start>.conductor) { return error(400, $_) }
+    # api.md §24.2: checked against the pipeline that is frozen, before run.tako is written.
+    if $stages { with stages-problem(%run<graph>, $stages) { return error(400, $_) } }
+    with self!daily-refusal(%run<graph>, $body) { return $_ }
+    my $frozen = frozen-text(%run, repo => %proj<path>, :$!home);
+    if $frozen ne (try %run<dir>.add('run.tako').slurp) {
+        %run<dir>.add('run.tako').spurt($frozen);
+        %run = self!load(%proj, $id);
+        return error(409, "Run has problems: {%run<problems>».<message>.join("\n")}") if %run<problems>;
+    }
+    ignore-runs(%proj<path>);
+    my $runner = self!runner(%proj, %run);
+    my %parameters = |%run<pipeline>.parameters.grep(*.default.defined).map({ .name => .default }),
+                     |%run<start>.values.map({ .name => .value });
+    my %e = $runner.start(:%parameters, skip => %run<start>.skip».name,
+                          conductor => %run<start>.conductor, :%framework, :%projects, handles => self!handles,
+                          budget => ($budget // {}).Hash, stages => ($stages // {}).Hash,
+                          ticket => ($ticket // {}).Hash,
+                          |(daily-budget => False if ($body<daily_budget> // True) === False));
+    CATCH {
+        when X::Tako::Conflict { return error(409, .message) }
+        when X::Tako::Invalid  { return error(400, .message) }
+    }
+    self!kick(%proj, $id);
+    %e<seq>
+}
+
+#| E11: create a run from a template and start it (api.md §9.3). Nothing
+#| is written before the checks pass; the folder is built in .tako/tmp/
+#| and renamed into .tako/runs/, then E4 starts it. A crash between the
+#| two leaves a `ready` run.
+method !create(%proj, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $name = $body<template>;
+    return error(400, 'template must be the name of a template, like {"template": "solo"}.')
+        unless $name ~~ Str && $name.chars;
+    with body-refusal($body) { return $_ }
+    my %given = ($body<parameters> // {}).Hash;
+    my $skip  = $body<skipped>;
+    my $repo  = %proj<path>;
+    my $files = body-attachments($body<attachments>);
+    return $files if $files ~~ Associative;
+    my $budget = $body<budget>;
+    if $budget.defined { with budget-problem($budget) { return error(400, $_) } }
+    with daily-flag-problem($body) { return error(400, $_) }
+    my $stages = $body<stages>;
+    return error(400, stages-problem({}, $stages)) if $stages.defined && $stages !~~ Associative;
+    # api.md §26.5, §28.7: step 1, never a call to Linear or Jira.
+    my $ticket = self!body-ticket($body);
+    return $ticket if $ticket && ($ticket<bytes>:exists);
+    $!lock.protect: {
+        my %framework = self!body-framework(%proj, $body);
+        return %framework if %framework<bytes>:exists;
+        my @lookup = template-lookup(:$repo, :$!home);
+        # The first of the name decides, as in E15: a broken project copy
+        # never lets a home or shipped one run in its place (§16.1).
+        with @lookup.first({ $_ ~~ Tako::Runs::Broken ?? $name ∈ .names !! .pipeline.name eq $name }) {
+            if $_ ~~ Tako::Runs::Broken {
+                my $at = .line.defined ?? " (line {.line})" !! '';
+                return error(400, "The template \"$name\" does not parse$at — fix it in the builder's Text.");
+            }
+        }
+        my @templates = @lookup.grep(Tako::Runs::Template);
+        my $t = @templates.first(*.pipeline.name eq $name)
+            // return error(400, "There is no template \"$name\" in {%proj<name>}.");
+        return error(400, "The template \"$name\" has no blocks yet.") unless $t.pipeline.blocks;
+        return error(400, "Framework %framework<name> does not offer the template $name.")
+            unless offers-template(%framework, $name);
+        my $task = $t.pipeline.parameters.first({ .kind eq 'text' && !.default.defined });
+        if $task && !(%given{$task.name} // '').trim {
+            return error(400, "The task \"{$task.name}\" is empty.");
+        }
+        # A chat that takes the task gets the files in its first message;
+        # any other pipeline gets their paths in `context` (else the task),
+        # so its agents read them, and run-started names them (api.md §9.3).
+        my $chat = $task && chat-takes(($t.pipeline.data<blocks> // []).list, $task.name);
+        my $target = $chat ?? Nil !! $t.pipeline.parameters.first({ .kind eq 'text' && .name eq 'context' });
+        if @$files && !$chat && !$target {
+            return error(400, "The template \"$name\" has no context parameter to name the attachments in.");
+        }
+        my $main = !wants-worktree($t.pipeline.data);
+        my $given = self!body-projects(%proj, $body<projects>, $name, $main);
+        return $given if $given<bytes>:exists;
+        my %projects = $given<projects>;
+        if $main {
+            with self!busy(%proj) { return busy-error(%proj, $_) }
+            # Step 2 for every project named (api.md §19.3).
+            for %projects.sort(*.key)».value -> $path {
+                my %q = id => project-id($path), name => $path.IO.basename, path => $path.IO;
+                with self!busy(%q) { return busy-error(%q, $_) }
+            }
+        }
+
+        # api.md §19.10: the id is free in every project the pipeline names.
+        my %values = |$t.pipeline.parameters.grep(*.default.defined).map({ .name => .default }), |%given;
+        my %handles = self!handles;
+        my @others = named-handles($t.pipeline.data, %values).map({ %handles{$_} }).grep(Str).map(*.IO);
+        my $id = self!new-id(%proj, $name, $task ?? %given{$task.name} !! '', :@others, :$ticket);
+        my @names = @$files ?? attachment-names(@$files).List !! ();
+        if @names && !$chat {
+            # Absolute, so a stage in a worktree finds them (api.md §9.3, V14).
+            my $line = "Attached files: {@names.map({ runs-dir($repo).add("$id/attachments/$_").absolute }).join(', ')}";
+            my $before = (%given{$target.name} // $target.default // '').trim;
+            %given{$target.name} = $before ?? "$before\n\n$line" !! $line;
+        }
+        my $empty = "start $name \{\n\}\n";
+        my $start = parse-text($empty, known => %(), library => @templates».pipeline).starts.head;
+        my $text = start-text(%( source => $empty, :$start, pipeline => $t.pipeline ), %given, $skip);
+        my %run = load-run(:$repo, :$id, :$!home, source => $text, :new, handles => self!handles);
+        return error(400, "Run has problems: {%run<problems>».<message>.join("\n")}") if %run<problems>;
+        my $frozen = frozen-text(%run, :$repo, :$!home);
+        %run = load-run(:$repo, :$id, :$!home, source => $frozen, :new, handles => self!handles);
+        return error(400, "Run has problems: {%run<problems>».<message>.join("\n")}") if %run<problems>;
+        # Step 3 (api.md §24.2): the stages of the pipeline E11 freezes.
+        if $stages { with stages-problem(%run<graph>, $stages) { return error(400, $_) } }
+        # api.md §32.5: ahead of the week's pace in `pause` mode, nothing is written.
+        with self!daily-refusal(%run<graph>, $body) { return $_ }
+
+        ignore-runs($repo);
+        runs-dir($repo).mkdir;
+        my $tmp = $repo.add(".tako/tmp/$id");
+        remove-tree($tmp) if $tmp.e;                        # left by a crash: never renamed
+        $tmp.mkdir;
+        $tmp.add('run.tako').spurt($frozen);
+        save-attachments($tmp, @$files) if @$files;     # the first stage's block-started names them
+        $tmp.rename(runs-dir($repo).add($id));
+        try $repo.add('.tako/tmp').rmdir;                   # only when empty
+
+        my $r = self!start-run(%proj, self!load(%proj, $id), { framework => %framework<name>,
+                                                               |(budget => $budget if $budget.defined),
+                                                               |(stages => $stages if $stages),
+                                                               |(daily_budget => False if ($body<daily_budget> // True) === False),
+                                                               |(ticket => $body<ticket> if $ticket) }, :%projects);
+        $r ~~ Int ?? json(200, { :$id, seq => $r }) !! $r
+    }
+}
+
+sub remove-tree(IO::Path $p) {
+    if $p.d && !$p.l { remove-tree($_) for $p.dir; $p.rmdir } else { $p.unlink }
+}
+
+#| Whether an interactive stage among `blocks` (nested ones too) takes the
+#| parameter `task` as an input: E11's attachments go to its first message.
+sub chat-takes(@blocks, Str $task --> Bool) {
+    for @blocks -> $b {
+        return True if $b<kind> eq 'stage' && $b<interactive>
+                       && ($b<inputs> // []).first({ .<ref> eq $task });
+        return True if chat-takes(($b<children> // []).list, $task);
+    }
+    False
+}
+
+#| `<date>-<template>-<slug>`, the slug from the task text (at most 4
+#| words; with a ticket, see api.md §26.5); `-2`, `-3` when the folder exists.
+#| `others`: the main trees of the projects the pipeline names (api.md
+#| §19.10). The id is taken there too when a `tako/<id>` branch, a run
+#| folder of that id (its run may make the branch later) or a worktree
+#| folder of that id exists: the lazy worktree would refuse it at start.
+method !new-id(%proj, Str $template, Str $task, :@others, :$ticket --> Str) {
+    # api.md §26.5: with a ticket, its id (one word), then the title's words, else the task's.
+    my $words = $ticket ?? ($ticket<id>.lc, slug($ticket<title> // $task, :3words)).grep(*.chars).join('-')
+                        !! slug($task, :4words);
+    my $base = ("{Date.today}-$template", $words).grep(*.chars).join('-');
+    my $runs = runs-dir(%proj<path>);
+    my ($id, $n) = $base, 1;
+    my &taken = -> IO::Path $p {
+        so branch-at($p, worktree-branch($id)) || runs-dir($p).add($id).e
+           || worktrees-home($p, home => self!home).add($id).e
+    };
+    $id = "$base-{++$n}" while $runs.add($id).e || @others.first(&taken);
+    $id
+}
+
+#| E5: `human-answered`, then the runner acts on it.
+method !answer(%proj, %run, $body --> Hash) {
+    my ($waiting, $choice, $text) = $body<waiting choice text>;
+    return error(400, 'waiting must be the seq of a block-waiting event.') unless $waiting ~~ Int;
+    return error(400, 'choice must be a text.') unless $choice ~~ Str;
+    return error(400, 'text must be a text.') if $text.defined && $text !~~ Str;
+    my $wait = %run<events>.first({ .<seq> == $waiting && .<type> eq 'block-waiting' })
+        // return error(409, "Event $waiting is not a block waiting.");
+    return error(409, "Block $wait<block> is no longer waiting: the run is {%run<state><run>}.")
+        unless %run<state><run> eq any <running waiting paused>;
+    my $runner = self!runner(%proj, %run) // return error(409, 'Run has no pipeline.');
+    with $runner.refusal($wait<block>, $choice) { return error(409, $_) }
+    my @choices = ($wait<choices> // []).list;
+    return error(400, "choice must be one of: {@choices.join(', ')}.") unless $choice ∈ @choices;
+    my $files = body-attachments($body<attachments>);
+    return $files if $files ~~ Associative;
+    with body-mode($body) { return $_ }
+    return error(400, 'verdict must be a text.') if $body<verdict>.defined && $body<verdict> !~~ Str;
+    return error(400, 'The choice answer needs a text.')
+        if $choice eq 'answer' && !($text // '').trim && !@$files;
+    # A chat's next message edits the working tree: one editing run at a time.
+    if ($wait<reason> // '') eq 'turn' && $choice eq 'answer' && !%run<state><worktrees> {
+        with self!trees-busy(%proj, %run) { return $_ }
+    }
+    my %e = $runner.answer(:$waiting, :$choice, |(:$text with $text), files => @$files,
+                           |(mode => $_ with $body<mode>), |(verdict => $_ with $body<verdict>),
+                           |(answers => $_ with $body<answers>), asked => body-asked($body));
+    CATCH {
+        when X::Tako::Invalid { return error(400, .message) }
+        when X::Tako::Conflict {
+            return error(409, .message.starts-with('Another' | 'Wait for') ?? .message
+                                                              !! "Block $wait<block> is no longer waiting.");
+        }
+    }
+    self!kick(%proj, %run<id>);
+    json(200, { seq => %e<seq> })
+}
+
+#| E16 (`chat`): continue a finished stage as a chat; E17 (`interrupt`):
+#| stop Claude's current turn (api.md §10.4). The runner writes the
+#| event, then acts; the turn is driven in the background.
+method !chat-command(%proj, Str $id, Str $block, Str $command, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $files = body-attachments($body<attachments>);
+    return $files if $files ~~ Associative;
+    with body-mode($body) { return $_ }
+    return error(400, 'text must be a text.') if $body<text>.defined && $body<text> !~~ Str;
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        return error(409, "Run $id was imported from a Claude Code session; it is a record "
+                          ~ "and cannot be continued.") if %run<state><imported>;
+        # Before a runner is made for it: a run in History by hand is not continued.
+        return in-history($id) if $command eq 'chat' && by-hand(%run);
+        my $runner = self!runner(%proj, %run) // return error(409, 'Run has no pipeline.');
+        my %e;
+        if $command eq 'chat' {
+            unless %run<state><worktrees> {
+                with self!trees-busy(%proj, %run) { return $_ }
+            }
+            %e = $runner.continue-chat($block, text => $body<text> // '', files => @$files,
+                                       mode => $body<mode> // 'manual', asked => body-asked($body));
+        }
+        else { %e = $runner.interrupt($block) }
+        CATCH {
+            when X::Tako::Invalid  { return error(400, .message) }
+            when X::Tako::Conflict { return error(409, .message) }
+        }
+        self!kick(%proj, $id);
+        json(200, { seq => %e<seq> })
+    }
+}
+
+# --- The result of a run in a worktree (E19 to E22, api.md §11.4) ----------------------
+
+#| E19: `<run>/result.diff`, base → end; `?project=<handle>`: that
+#| project's `result.<handle>.diff` (api.md §19.12).
+method !result-diff(%proj, Str $id, Str $query = '' --> Hash) {
+    my %run = self!load(%proj, $id) // return no-run($id);
+    my $project = query-param($query, 'project');
+    my $at = result-project(%run, $project);
+    return $at if $at<bytes>:exists;
+    my $w = %run<state><worktrees>.first({ (.<project> // '') eq ($project // '') });
+    my $file = %run<dir>.add($project.defined ?? "result.$project.diff" !! 'result.diff');
+    return error(404, "Run $id has no result yet{$project.defined ?? " in $project" !! ''}.") unless $w<end> && $file.f;
+    response(200, $file.slurp(:bin), 'text/plain; charset=utf-8')
+}
+
+#| E20 (GET, `?project=`): can the result be merged now, from git, never
+#| stored. E21 (POST, body `project`): `worktree-merged`, the merge, the
+#| clean-up. 409 with `dirty`, `conflicts` or `run` in the body when it
+#| cannot. Another project's result is judged in its own main tree (§19.12).
+method !merge(%proj, Str $id, Bool $post, %req, Str $query = '' --> Hash) {
+    my $body = {};
+    if $post {
+        $body = json-body(%req);
+        return $body if $body<bytes>:exists;
+    }
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        my $at = result-project(%run, $post ?? $body<project> !! query-param($query, 'project'));
+        return $at if $at<bytes>:exists;
+        my $project = $at<project>;
+        my $runner = self!runner(%proj, %run) // return error(409, 'Run has no pipeline.');
+        my %where = $project.defined ?? other-project(%run, $project) !! %proj;
+        # api.md §29.3: never while a panel action runs in that main tree.
+        my $mine = False;
+        LEAVE { $!git-lock.protect({ %!git-actions{%where<id>}:delete }) if $mine }
+        if $post {
+            with $!git-lock.protect({ %!git-actions{%where<id>} }) -> $a {
+                return json(409, { error => "Tako is running git $a in {%where<name>}. Merge when it is done.",
+                                   git_action => $a });
+            }
+            $!git-lock.protect({ %!git-actions{%where<id>} = 'merge' });
+            $mine = True;
+        }
+        my $busy = $project.defined ?? self!busy(%where, $id, home => %proj) !! self!busy(%proj, $id);
+        my %b = busy => ($busy // {})<id>, busy-project => ($busy // {})<project>;
+        my %r = $post ?? $runner.merge(|%b, :$project, project-name => %where<name>,
+                                       busy-name => ($busy ?? self!shown-run($busy<project>, $busy<id>) !! Str))
+                      !! $runner.merge-check(|%b, :$project);
+        CATCH { when X::Tako::Conflict { return json(409, %( error => .message, |.extra )) } }
+        return json(200, { seq => %r<seq> }) if $post;
+        json(200, %r{<into busy_git conflicts dirty run run_project applied can hand_edits>}:p.Hash)
+    }
+}
+
+#| E54 (api.md §30.5): run again from a stage. The checks and
+#| `run-rewound` are the runner's, under `runner.lock`, through
+#| `!with-runner` as E31 and E41; then the run is kicked as E7 does. The
+#| background task that drove the run before (a Stop still ending) is
+#| waited for first, so no step of the old run lands on the reopened one.
+method !rerun(%proj, Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'Body: block (a stage id), text and force optional.')
+        unless $body<block> ~~ Str && (!($body<text>:exists) || $body<text> ~~ Str)
+               && (!($body<force>:exists) || $body<force> ~~ Bool);
+    my $key = "{%proj<id>}\0$id";
+    my $ended = $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        %run<state><run> eq any <finished stopped>
+    };
+    for ^100 { last unless $ended && $!drive.protect({ so %!drivers{$key}<active> }); sleep 0.1 }
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        return error(409, 'An imported session has no worktree snapshots to go back to.') if %run<state><imported>;
+        return error(409, "Run again needs the run's own worktree; this run worked in your main folder.")
+            unless %run<graph>;
+        return json(409, %( error => "Another Tako runner is already running {%run<dir>}. Only one runner may run a run at a time.",
+                            code => 'busy' )) if $!drive.protect({ so %!drivers{$key}<active> });
+        my %e = self!with-runner(%proj, %run, *.rerun(block => $body<block>, |(text => $_ with $body<text>),
+                                                       force => so $body<force>));
+        CATCH {
+            when X::Tako::Conflict { return json(409, %( error => .message, |.extra )) }
+            when X::Tako::Invalid  { return error(400, .message) }
+        }
+        self!kick(%proj, $id);
+        json(200, { seq => %e<seq> })
+    }
+}
+
+#| E22 (body `project`, absent: home): `worktree-discarded`, then that
+#| worktree and its branch go.
+method !discard(%proj, Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'force must be true or false.') if $body<force>.defined && $body<force> !~~ Bool;
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        my $at = result-project(%run, $body<project>);
+        return $at if $at<bytes>:exists;
+        my $runner = self!runner(%proj, %run) // return error(409, 'Run has no pipeline.');
+        my %e = $runner.discard(force => so $body<force>, project => $at<project>);
+        CATCH { when X::Tako::Conflict { return json(409, %( error => .message, |.extra )) } }
+        json(200, { seq => %e<seq> })
+    }
+}
+
+# --- The Changes panel (E46 to E53, api.md §29) ------------------------------------------
+
+#| E46 to E53 under one project's `git`; `@p` is the path after it.
+method !git-route(%proj, @p, %req, Str $query --> Hash) {
+    my $method = %req<method>;
+    return $method eq 'GET' ?? self!git-status(%proj, $query) !! error(405, 'Use GET.') unless @p;
+    return error(404, 'No such endpoint.') unless @p.elems == 1;
+    return ($method eq 'GET' ?? self!git-diff(%proj, $query) !! error(405, 'Use GET.')) if @p[0] eq 'diff';
+    return error(404, 'No such endpoint.') unless @p[0] eq any <stage commit fetch pull push draft>;
+    return error(405, 'Use POST.') unless $method eq 'POST';
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    @p[0] eq 'draft' ?? self!git-draft(%proj) !! self!git-post(%proj, @p[0], $body)
+}
+
+#| The run whose block works in the project's main tree and the start of
+#| its working turn (api.md §29.3): `{run, run_project, turn_started}`.
+method !git-turn(%proj --> Hash) {
+    my %none = run => Nil, run_project => Nil, turn_started => Nil;
+    my $b = self!busy(%proj) // return %none;
+    my %p = self!project($b<project>) // return %none;
+    my %run = self!load(%p, $b<id>) // return %none;
+    %( run => $b<id>, run_project => $b<project>, turn_started => turn-start(%run<events>) )
+}
+
+#| The E46 body (api.md §29.4): git's part, the turn, the panel action.
+method !git-body(%proj, Int $log = 10, :%turn = self!git-turn(%proj) --> Hash) {
+    my %git = git-status(%proj<path>, panel-env(%proj<path>), :$log, turn-started => %turn<turn_started>);
+    %( |%git, |%turn, git_action => $!git-lock.protect({ %!git-actions{%proj<id>} }) )
+}
+
+#| E46: `?log=N`, 1 to 50 (default 10).
+method !git-status(%proj, Str $query --> Hash) {
+    my $log = query-param($query, 'log') // '10';
+    return error(400, 'log must be a number from 1 to 50.') unless $log ~~ /^ \d ** 1..2 $/ && 1 <= +$log <= 50;
+    CATCH { when X::Tako::Git { return json(.status, .body) } }
+    json(200, self!git-body(%proj, +$log))
+}
+
+#| E47: one listed file's diff as text, staged (`staged=1`) or not.
+method !git-diff(%proj, Str $query --> Hash) {
+    my $path = query-param($query, 'path') // return error(400, 'Name the file: ?path=src/app.ts.');
+    CATCH { when X::Tako::Git { return json(.status, .body) } }
+    my %env = panel-env(%proj<path>);
+    my %file = listed-file(git-status(%proj<path>, %env, :log(1)), $path);
+    response(200, git-file-diff(%proj<path>, %env, %file, staged => (query-param($query, 'staged') // '') eq '1'),
+             'text/plain; charset=utf-8')
+}
+
+#| Why the body of E48 or E49 cannot be used, or Nil.
+sub git-body-refusal(Str $action, $body) {
+    if $action eq 'stage' {
+        return error(400, 'paths must be a list of file names, like ["src/app.ts"].')
+            unless $body<paths> ~~ Positional && $body<paths> && $body<paths>.all ~~ Str;
+        return error(400, 'staged must be true or false.') unless $body<staged> ~~ Bool;
+    }
+    if $action eq 'commit' {
+        my $m = $body<message>;
+        return error(400, 'Write a commit message first.') unless $m ~~ Str && $m.trim.chars;
+        return error(400, 'The commit message is longer than 65536 characters.') if $m.trim.chars > 65536;
+    }
+    Nil
+}
+
+#| E48 to E52: one panel action per project, never during E21 there. The
+#| flag is taken under $!lock; git runs outside it (a commit may take
+#| 300 s). Answers the fresh E46 body.
+method !git-post(%proj, Str $action, $body --> Hash) {
+    with git-body-refusal($action, $body) { return $_ }
+    my %turn;
+    $!lock.protect: {
+        %turn = self!git-turn(%proj);
+        $!git-lock.protect: {
+            with %!git-actions{%proj<id>} -> $a {
+                return json(409, { error => $a eq 'merge'
+                                       ?? "Tako is merging a result into {%proj<name>}. Wait for it to finish."
+                                       !! "Tako is already running git $a in {%proj<name>}. Wait for it to finish.",
+                                   git_action => $a });
+            }
+            %!git-actions{%proj<id>} = $action;
+        }
+    }
+    with self!git-acting(%proj, $action, $body, %turn) { return $_ }
+    CATCH { when X::Tako::Git { return json(.status, .body) } }
+    json(200, self!git-body(%proj))
+}
+
+#| The action after its flag is taken; gives the flag back however it
+#| ends. Nil, or the refusal.
+method !git-acting(%proj, Str $action, $body, %turn) {
+    LEAVE { $!git-lock.protect({ %!git-actions{%proj<id>}:delete }) }
+    CATCH { when X::Tako::Git { return json(.status, .body) } }
+    my $dir = %proj<path>;
+    my %env = panel-env($dir);
+    my %status = git-status($dir, %env, turn-started => %turn<turn_started>);
+    if $action eq 'stage' { listed-file(%status, $_) for $body<paths>.list }
+    writable(%status, %proj<name>) unless $action eq 'fetch';
+    given $action {
+        when 'stage'  { stage-files($dir, %env, %status, $body<paths>.list, staged => $body<staged>, :%turn) }
+        when 'commit' { commit-staged($dir, %env, %status, $body<message>, home => self!home) }
+        when 'fetch'  { fetch-upstream($dir, %env, %status) }
+        when 'pull'   {
+            if %turn<run> {
+                my $chat = $!lock.protect({ self!shown-run(%turn<run_project>, %turn<run>) });
+                return json(409, { error => "Claude is working in the main folder (chat $chat). Pull waits until its turn ends.",
+                                   run => %turn<run>, run_project => %turn<run_project> });
+            }
+            pull-ff($dir, %env, %status);
+        }
+        when 'push'   { push-upstream($dir, %env, %status) }
+    }
+    Nil
+}
+
+#| E53: one draft per project at a time.
+method !git-draft(%proj --> Hash) {
+    $!git-lock.protect: {
+        return error(409, "A draft is already being written for {%proj<name>}.") if %!drafts{%proj<id>};
+        %!drafts{%proj<id>} = True;
+    }
+    self!git-drafting(%proj)
+}
+
+#| E53 after its flag is taken; gives the flag back however it ends.
+method !git-drafting(%proj --> Hash) {
+    LEAVE { $!git-lock.protect({ %!drafts{%proj<id>}:delete }) }
+    CATCH { when X::Tako::Git { return json(.status, .body) } }
+    my %env = panel-env(%proj<path>);
+    my %r = draft-message(@!claude, %proj<path>, %env, git-status(%proj<path>, %env), home => self!home);
+    %r<error> ?? error(500, %r<error>) !! json(200, %r)
+}
+
+# --- History (E31, E32, api.md §17) ---------------------------------------------------
+
+#| Whether the run was put in History by hand (`run-archived` last).
+sub by-hand(%run --> Bool) { ((%run<state><archived> // {})<by> // '') eq 'user' }
+
+sub in-history(Str $id --> Hash) { error(409, "Run $id is in History. Restore it first.") }
+
+#| Why E31 does not archive the run (api.md §17.2), or Nil.
+sub archive-refusal(Str $id, %s) {
+    return error(409, "Run $id is still %s<run>. Stop it first.") if %s<run> eq any <running waiting paused>;
+    return error(409, "Run $id is already in History.") if %s<archived>;
+    return json(409, { error => "Run $id has a result to merge. Merge or discard it — either sends it to History.",
+                       result => True }) if has-result(%s<worktrees>);
+    return error(409, "Run $id is still committing its result. Try again in a moment.")
+        if (%s<worktrees> // []).first(*<state> eq 'open');
+    Nil
+}
+
+#| E31: `run-archived` or `run-restored`, written through the run's
+#| runner (`runner.lock`), as E21 and E22 do.
+method !archive-run(%proj, Str $id, Bool $restore, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        if $restore { return error(409, "Run $id is not in History.") unless %run<state><archived> }
+        else        { with archive-refusal($id, %run<state>) { return $_ } }
+        my %e = self!with-runner(%proj, %run, *.archive(:$restore));
+        CATCH { when X::Tako::Conflict { return error(409, .message) } }
+        json(200, { seq => %e<seq> })
+    }
+}
+
+#| Calls `&act` with the run's runner. A `ready` run (or one without a
+#| graph) gets a runner for this call only, released after: a ready run
+#| follows its template, so E4 must build its runner from the graph of then.
+method !with-runner(%proj, %run, &act) {
+    with $!lock.protect({ %!runners{"{%proj<id>}\0{%run<id>}"} }) { return act($_) }
+    if %run<graph> && %run<state><run> ne 'ready' { return act(self!runner(%proj, %run)) }
+    my $runner = Tako::Runner.new(dir => %run<dir>, project => %proj<path>, graph => %run<graph> // {},
+                                  home => ($!home // $*HOME).IO);
+    LEAVE { $runner.release if $runner }
+    act($runner)
+}
+
+#| E32 moves files only inside `.tako/` (one rename in one folder tree):
+#| a `.tako/archive` that is a link or not a folder is refused, nothing moved.
+sub archive-dir-refusal(IO::Path $dir) {
+    return Nil unless $dir.l || ($dir.e && !$dir.d);
+    error(409, ".tako/archive is {$dir.l ?? 'a link' !! 'not a folder'}; Tako moves pipelines only inside .tako/. "
+               ~ "Make .tako/archive a plain folder, then try again.")
+}
+
+#| E32 archive: `.tako/<file>` to `.tako/archive/`, as `<stem>.2.tako`,
+#| `.3`… when the name is taken. One rename, under the lock.
+method !archive-template(%proj, Str $name, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(404, "There is no template \"$name\".") unless is-name($name);
+    my $repo = %proj<path>;
+    $!lock.protect: {
+        my @infos = template-infos(:$repo, :$!home);
+        my %t = @infos.first(*<name> eq $name) // return error(404, "There is no template \"$name\".");
+        return error(409, "The template \"$name\" is {%t<source> eq 'home' ?? 'in ~/.tako' !! 'shipped with Tako'}"
+                          ~ " and is not a file of this project; only .tako/ files go to History.")
+            unless %t<source> eq 'repository';
+        my $from = $repo.add(%t<file>);
+        return error(409, "The file %t<file> is the contracts file and does not go to History.")
+            if $from.basename eq 'agents.tako';
+        my @names = @infos.grep(*<file> eq %t<file>).map(*<name>);
+        my $dir = $repo.add('.tako/archive');
+        with archive-dir-refusal($dir) { return $_ }
+        $dir.mkdir;
+        my $stem = $from.basename.subst(/ '.tako' $ /, '');
+        my ($to, $n) = $dir.add($from.basename), 1;
+        $to = $dir.add("{$stem}.{++$n}.tako") while $to.e;
+        $from.rename($to, :createonly);
+        json(200, { file => ".tako/archive/{$to.basename}", names => @names.Array })
+    }
+}
+
+#| E32 restore: `.tako/archive/<file>` back to `.tako/<stem>.tako`; 409
+#| when that file exists, nothing moved.
+method !restore-template(%proj, Str $file, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $missing = error(404, "There is no archived pipeline $file.");
+    return $missing unless $file ~~ /^ <-[/\\:\0]>+ '.tako' $/ && !$file.starts-with('.');
+    my $repo = %proj<path>;
+    $!lock.protect: {
+        with archive-dir-refusal($repo.add('.tako/archive')) { return $_ }
+        my $from = $repo.add(".tako/archive/$file");
+        return $missing unless $from.f;
+        my $stem = restore-stem($file);
+        my $to = $repo.add(".tako/$stem.tako");
+        return error(409, "There is a .tako/$stem.tako already. Archive it first, or rename its pipeline in Text.")
+            if $to.e;
+        $from.rename($to, :createonly);
+        my @names = template-infos(:$repo, :$!home).grep(*<file> eq ".tako/$stem.tako").map(*<name>);
+        json(200, { file => ".tako/$stem.tako", names => @names.Array })
+    }
+}
+
+#| E18: one attachment as stored, its type from the file name.
+method !attachment(%proj, Str $id, Str $name --> Hash) {
+    my %run = self!load(%proj, $id) // return no-run($id);
+    my $missing = error(404, "Run $id has no attachment $name.");
+    return $missing unless $name ~~ /^ <[a..zA..Z0..9._-]>+ $/ && !$name.starts-with('.');
+    my $file = %run<dir>.add("attachments/$name");
+    return $missing unless $file.f;
+    response(200, $file.slurp(:bin), %TYPES{$file.extension.lc} // 'application/octet-stream')
+}
+
+#| E6 to E8: the runner writes one event, then acts (stop ends the
+#| running stages' processes itself).
+#| E7 passes the body's `budget` on when it has one (api.md §23.4).
+method !control(%proj, %run, Str $command, $body = {} --> Hash) {
+    my $runner = self!runner(%proj, %run) // return error(409, "Run is {%run<state><run>}; it has no pipeline.");
+    my %e = do given $command {
+        when 'pause'  { $runner.pause }
+        when 'resume' { $runner.resume(|(budget => $body<budget> if $body<budget>:exists),
+                                       |(daily_budget => $body<daily_budget> if $body<daily_budget>:exists)) }
+        when 'stop'   { $runner.stop }
+    };
+    CATCH {
+        when X::Tako::Conflict { return error(409, .message) }
+        when X::Tako::Invalid  { return error(400, .message) }
+    }
+    self!kick(%proj, %run<id>) if $command eq 'resume';
+    json(200, { seq => %e<seq> })
+}
+
+#| The one Runner of a run, keyed by project and run id; Nil when run.tako
+#| gives no pipeline.
+method !runner(%proj, %run) {
+    my $key = "{%proj<id>}\0{%run<id>}";
+    $!lock.protect: {
+        %!runners{$key} //= do {
+            return Nil without %run<graph>;
+            Tako::Runner.new(dir => %run<dir>, project => %proj<path>, :worktrees, graph => %run<graph>,
+                             contracts => %run<contracts>, :@!claude, :$!chat-idle, :&!clock,
+                             home => ($!home // $*HOME).IO)
+        }
+    }
+}
+
+#| Drives a run in the background until it waits, finishes or stops. A
+#| kick while it drives makes it look again when it is done.
+method !kick(%proj, Str $id) {
+    my $key = "{%proj<id>}\0$id";
+    my $runner = $!lock.protect({ %!runners{$key} }) // return;
+    my $go = $!drive.protect: {
+        my $d = %!drivers{$key} //= { active => False, again => False };
+        $d<again> = True;
+        $d<active> ?? False !! ($d<active> = True)
+    };
+    return unless $go;
+    start {
+        loop {
+            $!drive.protect: { %!drivers{$key}<again> = False };
+            try { $runner.run; CATCH { default { note "Tako server: {%proj<name>}: run $id: {.message}" } } }
+            last if $!drive.protect: {
+                my $d = %!drivers{$key};
+                $d<active> = False unless $d<again>;
+                !$d<active>
+            };
+        }
+        self!arm-reset(%proj, $id, $runner);
+    }
+}
+
+#| A run paused at its `five_hour` budget resumes by itself at `resumes_at`
+#| (api.md §23.4, #2), one at the daily budget too (§32.5): one timer per `run-paused`. When it fires, the runner
+#| writes `run-resumed` only if that pause still holds (a Stop or a Resume
+#| before then wrote over it), then the run is driven. A run recovered
+#| after a restart is driven, pauses again as the log says, and is armed
+#| here; a time already past fires at once.
+method !arm-reset(%proj, Str $id, $runner) {
+    my $due = $runner.reset-due // return;
+    my $key = "{%proj<id>}\0$id";
+    return if $!drive.protect: {
+        (%!resets{$key} // 0) == $due<seq> ?? True !! do { %!resets{$key} = $due<seq>; False }
+    };
+    &!timer(max(0, $due<at>.Instant - now).Real, {
+        my $e = try $!lock.protect({ $runner.window-reset($due<seq>) });
+        note "Tako server: {%proj<name>}: run $id: $!" if $!;
+        self!kick(%proj, $id) if $e;
+    });
+}

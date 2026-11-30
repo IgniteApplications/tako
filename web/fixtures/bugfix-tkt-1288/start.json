@@ -1,0 +1,11 @@
+{
+  "pipeline": "bugfix",
+  "line": 1,
+  "values": [
+    { "name": "ticket",  "kind": "text", "value": "TKT-1288: the weekly digest lists archived teams", "line": 2 },
+    { "name": "context", "kind": "text", "value": "DigestService.collectTeams reads every team of the account,\narchived ones included. TeamRepository already has findActive.", "line": 3 },
+    { "name": "builder", "kind": "name", "value": "backend-engineer", "line": 5 }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

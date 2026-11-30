@@ -1,0 +1,21 @@
+start bugfix {
+  ticket   "TKT-1234: reminder mail sent twice"
+  context  "Reminders go out from the nightly ReminderJob and from the
+            REMINDER_RETRY queue. The retry queue does not check
+            whether ReminderJob already sent the mail."
+  builder  backend-engineer
+  skip     explain
+}
+
+pipeline bugfix(ticket: text, context: text, builder: agent) {
+
+  loop until qa is clean, max 3 {
+    stage fix:    builder       <- ticket, context, review?, qa?
+    stage review: /code-review  <- fix.diff
+    stage qa:     qa-engineer   <- fix.diff, ticket, review
+  }
+
+  gate approve <- fix.diff, qa
+
+  optional interactive stage explain: /walkthrough <- fix.diff
+}

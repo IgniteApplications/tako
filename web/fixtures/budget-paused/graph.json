@@ -1,0 +1,73 @@
+{
+  "pipeline": "bugfix",
+  "file": ".tako/runs/bugfix-tkt-1234/run.tako",
+  "line": 10,
+  "parameters": [
+    { "name": "ticket",  "kind": "text",  "default": null, "line": 10 },
+    { "name": "context", "kind": "text",  "default": null, "line": 10 },
+    { "name": "builder", "kind": "agent", "default": null, "line": 10 }
+  ],
+  "blocks": [
+    {
+      "id": "loop:1", "kind": "loop", "name": null, "line": 12, "optional": false,
+      "until": { "block": "qa", "not": false, "value": "clean" },
+      "max": 3,
+      "children": [
+        {
+          "id": "fix", "kind": "stage", "name": "fix", "line": 13, "optional": false,
+          "interactive": false,
+          "performer": { "kind": "parameter", "name": "builder" },
+          "inputs": [
+            { "ref": "ticket",  "result": null, "maybe": false },
+            { "ref": "context", "result": null, "maybe": false },
+            { "ref": "review",  "result": null, "maybe": true },
+            { "ref": "qa",      "result": null, "maybe": true }
+          ],
+          "task": null,
+          "when": null
+        },
+        {
+          "id": "review", "kind": "stage", "name": "review", "line": 14, "optional": false,
+          "interactive": false,
+          "performer": { "kind": "skill", "name": "/code-review" },
+          "inputs": [
+            { "ref": "fix", "result": "diff", "maybe": false }
+          ],
+          "task": null,
+          "when": null
+        },
+        {
+          "id": "qa", "kind": "stage", "name": "qa", "line": 15, "optional": false,
+          "interactive": false,
+          "performer": { "kind": "agent", "name": "qa-engineer" },
+          "inputs": [
+            { "ref": "fix",    "result": "diff", "maybe": false },
+            { "ref": "ticket", "result": null,   "maybe": false },
+            { "ref": "review", "result": null,   "maybe": false }
+          ],
+          "task": null,
+          "when": null
+        }
+      ]
+    },
+    {
+      "id": "approve", "kind": "gate", "name": "approve", "line": 18, "optional": false,
+      "inputs": [
+        { "ref": "fix", "result": "diff", "maybe": false },
+        { "ref": "qa",  "result": null,   "maybe": false }
+      ],
+      "message": null,
+      "when": null
+    },
+    {
+      "id": "explain", "kind": "stage", "name": "explain", "line": 20, "optional": true,
+      "interactive": true,
+      "performer": { "kind": "skill", "name": "/walkthrough" },
+      "inputs": [
+        { "ref": "fix", "result": "diff", "maybe": false }
+      ],
+      "task": null,
+      "when": null
+    }
+  ]
+}

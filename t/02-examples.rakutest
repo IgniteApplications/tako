@@ -1,0 +1,125 @@
+# The pipelines in docs/examples.md and .claude/agents/ai-engineer.md parse.
+# Copied in as literal text: the test does not read the markdown.
+use Test;
+use Tako::Grammar;
+
+my %examples =
+    'quick' => q:to/END/,
+        pipeline quick(task: text, builder: agent, verify: text = "make verify") {
+          stage build: builder <- task
+          run   check: verify
+        }
+        END
+
+    'bugfix' => q:to/END/,
+        pipeline bugfix(ticket: text, context: text, builder: agent) {
+
+          loop until qa is clean, max 3 {
+            stage fix:    builder       <- ticket, context, review?, qa?
+            stage review: /code-review  <- fix.diff
+            stage qa:     qa-engineer   <- fix.diff, ticket, review
+          }
+
+          gate approve <- fix.diff, qa
+
+          optional interactive stage explain: /walkthrough <- fix.diff
+        }
+        END
+
+    'feature' => q:to/END/,
+        pipeline feature(ticket: text, context: text, builder: agent) {
+
+          stage spec: business-analyst <- ticket, context
+          gate  approve-spec <- spec
+
+          optional stage fit: software-architect <- spec, context
+
+          loop until review is pass, max 3 {
+            loop until qa is clean, max 3 {
+              stage build: builder     <- spec, context, qa?, review?
+              stage qa:    qa-engineer <- build.diff, spec
+            }
+            stage review: code-reviewer <- build.diff, spec
+          }
+
+          run  gated: "scripts/gate-check"
+          gate gated-work <- build.diff, review   when gated is failed
+
+          optional stage accept: product-owner-validator <- build.diff, spec
+          gate final <- build.diff, review, accept?
+
+          optional interactive stage explain: /walkthrough <- build.diff
+          stage test-plan: test-plan-author <- build.diff
+        }
+        END
+
+    'analysis' => q:to/END/,
+        pipeline analysis(question: text, context: text) {
+
+          parallel {
+            stage architecture: software-architect    <- question, context
+            stage constraints:  constraint-challenger <- question, context
+            optional stage performance: performance-engineer <- question, context
+          }
+
+          stage summary: ai-engineer <- question, architecture, constraints, performance?
+
+          optional interactive stage discuss: ai-engineer <- summary
+        }
+        END
+
+    'hotfix-and-document' => q:to/END/,
+        pipeline hotfix-and-document(ticket: text, context: text, builder: agent) {
+          use   fix: bugfix <- ticket, context, builder
+          stage adr: software-architect <- fix.diff, ticket
+        }
+        END
+
+    'run file' => q:to/END/,
+        start bugfix {
+          ticket   "TKT-1234: reminder mail sent twice"
+          context  "Reminders go out from the nightly ReminderJob and from the
+                    REMINDER_RETRY queue. The retry queue does not check
+                    whether ReminderJob already sent the mail."
+          builder  backend-engineer
+          skip     explain
+        }
+        END
+
+    'backend-slice and frontend-slice (ai-engineer.md)' => q:to/END/;
+        pipeline backend-slice(task: text, builder: agent) {
+          parallel {
+            stage constraints: constraint-challenger <- task
+            stage fit:         software-architect    <- task
+          }
+          loop until qa is clean, max 3 {
+            stage build: builder    <- task, constraints, fit, qa?
+            stage qa:    backend-qa <- build.diff, task
+          }
+          run   tests: "prove6 -Ilib t xt"
+          stage dx:     dx-reviewer             <- build.diff
+          stage accept: product-owner-validator <- build.diff, task
+          gate  final <- build.diff, qa, dx, accept
+          optional stage adr: software-architect <- build.diff, task
+        }
+
+        pipeline frontend-slice(task: text) {
+          loop until qa is clean, max 3 {
+            stage build: react-engineer <- task, qa?
+            stage qa:    frontend-qa    <- build.diff, task
+          }
+          run   tests: "cd web && npm run lint && npm run test && npm run build"
+          stage ux:     ux-reviewer             <- build.diff
+          stage accept: product-owner-validator <- build.diff, task
+          gate  final <- build.diff, qa, ux, accept
+        }
+        END
+
+for %examples.sort(*.key) -> (:key($name), :value($text)) {
+    ok Tako::Grammar.parse($text).defined, "parses: $name";
+}
+
+is Tako::Grammar.parse(%examples{'backend-slice and frontend-slice (ai-engineer.md)'})<declaration>.elems, 2,
+    'ai-engineer.md holds two pipelines';
+
+done-testing;

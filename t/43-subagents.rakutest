@@ -1,0 +1,414 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use TakoFixtures;
+use JSON::Fast;
+use Tako::Claude;
+use Tako::Projects;
+use Tako::Server;
+use Tako::Runner;
+
+# Subagents as cards (docs/api.md §25, ADR-025): `outcome-of` skips every
+# subagent line (the reply is the main thread's), `--forward-subagent-text`
+# on chats and stages, E12's four new message kinds and `?only=subagents`,
+# the `tool` wait's `subagent` and `subagent_type`, two requests at once
+# queued one wait at a time. The stream lines are the probe's
+# (docs/decisions/notes/subagent-linear-probe.md). HOME is always a scratch
+# folder; Claude is always the fake.
+# TAKO_RECORD_FIXTURES=1 records web/fixtures/solo-subagents/ and
+# web/fixtures/bugfix-subagents/ from the real server.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+sub j(Str $s) { from-json($s) }
+sub arg-has(@args, Str $flag --> Bool) { @args.first($flag).defined }
+
+# --- The probe's lines (ids as recorded; the second subagent's lines are beta's) -------
+
+my $ALPHA = 'a8d6af5b1de151cd8';
+my $BETA  = 'acfec6638d4daa628';
+my $CALL-A = 'toolu_01QKCx37nTqzepJo7BCG1QhK';
+my $CALL-B = 'toolu_012dcEY8svjjXXpMFVmfHW5q';
+
+my %agent-a = j(q:to/END/);
+    {"type":"assistant","message":{"model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"toolu_01QKCx37nTqzepJo7BCG1QhK","name":"Agent","input":{"description":"Echo alpha","prompt":"alpha","subagent_type":"echoer"},"caller":{"type":"direct"}}]},"parent_tool_use_id":null}
+    END
+my %started-a = j(q:to/END/);
+    {"type":"system","subtype":"task_started","task_id":"a8d6af5b1de151cd8","run_id":"0mx1lpegv-84af8711","tool_use_id":"toolu_01QKCx37nTqzepJo7BCG1QhK","description":"Echo alpha","subagent_type":"echoer","is_backgrounded":false,"spawn_depth":1,"task_type":"local_agent","prompt":"alpha"}
+    END
+my %bash-a = j(q:to/END/);
+    {"type":"assistant","message":{"model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"toolu_01PADw7MGv38zSHHia1qBfh5","name":"Bash","input":{"command":"echo alpha","description":"Echo the given word"}}]},"parent_tool_use_id":"toolu_01QKCx37nTqzepJo7BCG1QhK","agent_id":"a8d6af5b1de151cd8","subagent_type":"echoer","task_description":"Echo alpha"}
+    END
+my %user-a = j(q:to/END/);
+    {"type":"user","message":{"content":[{"tool_use_id":"toolu_01PADw7MGv38zSHHia1qBfh5","type":"tool_result","content":"alpha","is_error":false}]},"parent_tool_use_id":"toolu_01QKCx37nTqzepJo7BCG1QhK","agent_id":"a8d6af5b1de151cd8","subagent_type":"echoer","task_description":"Echo alpha"}
+    END
+my %progress-a = j(q:to/END/);
+    {"type":"system","subtype":"task_progress","task_id":"a8d6af5b1de151cd8","tool_use_id":"toolu_01QKCx37nTqzepJo7BCG1QhK","description":"Running Echo the given word","subagent_type":"echoer","usage":{"total_tokens":26413,"tool_uses":1,"duration_ms":1251},"last_tool_name":"Bash"}
+    END
+my %text-a = j(q:to/END/);
+    {"type":"assistant","message":{"type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"I wrote `alpha.txt` containing the word \"alpha\"."}],"stop_reason":null},"parent_tool_use_id":"toolu_01QKCx37nTqzepJo7BCG1QhK","agent_id":"a8d6af5b1de151cd8","subagent_type":"echoer","task_description":"Echo alpha"}
+    END
+my %updated-b = j(q:to/END/);
+    {"type":"system","subtype":"task_updated","task_id":"acfec6638d4daa628","patch":{"status":"completed","end_time":1795942353350}}
+    END
+my %ended-b = j(q:to/END/);
+    {"type":"system","subtype":"task_notification","task_id":"acfec6638d4daa628","tool_use_id":"toolu_012dcEY8svjjXXpMFVmfHW5q","status":"completed","output_file":"/tmp/tasks/acfec6638d4daa628.output","summary":"BETA","usage":{"total_tokens":33125,"tool_uses":1,"duration_ms":2685}}
+    END
+my %handback-b = j(q:to/END/);
+    {"type":"user","message":{"content":[{"tool_use_id":"toolu_012dcEY8svjjXXpMFVmfHW5q","type":"tool_result","content":[{"type":"text","text":"[Subagent hand-back] BETA"}]}]},"parent_tool_use_id":null}
+    END
+
+#| Beta's versions of alpha's lines: the second subagent of one message.
+sub as-beta(%line --> Hash) {
+    from-json(to-json(%line).subst($ALPHA, $BETA, :g).subst($CALL-A, $CALL-B, :g)
+                            .subst('alpha', 'beta', :g).subst('Echo alpha', 'Echo beta', :g))
+}
+my %agent-b    = as-beta(%agent-a);
+my %started-b  = as-beta(%started-a);
+my %bash-b     = as-beta(%bash-a);
+my %ended-a    = from-json(to-json(%ended-b).subst($BETA, $ALPHA, :g).subst($CALL-B, $CALL-A, :g).subst('BETA', 'ALPHA', :g));
+my %text-b     = as-beta(%text-a);
+
+sub main-text(Str $text) {
+    { type => 'assistant', parent_tool_use_id => Any,
+      message => { model => 'claude-haiku-5-5', content => [{ type => 'text', :$text },] } }
+}
+sub lm(%line) { live-message(to-json(%line, :!pretty)) }
+
+# --- outcome-of: the bug of today first (api.md §25.6) -------------------------------
+
+subtest 'outcome-of skips every subagent line (the bug of today)' => {
+    # The main thread wrote its reply; a subagent's tool_use came after it
+    # (two subagents interleave, probe finding 4). Before the fix that
+    # tool_use cleared the main reply.
+    my @lines = init-line(), main-text('Main reply: both echoers ran.'), %bash-a, %user-a, result-line();
+    is reply-text(outcome-of(@lines)), 'Main reply: both echoers ran.', "a subagent's tool_use does not clear the main reply";
+    # With --forward-subagent-text the subagent's own words arrive before
+    # the main thread's last reply; they are not part of it.
+    @lines = init-line(), %agent-a, %started-a, %bash-a, %text-a, %ended-a, main-text('Done: ALPHA.'), result-line();
+    is reply-text(outcome-of(@lines)), 'Done: ALPHA.', "a subagent's forwarded text is not in the reply";
+    is outcome-of(@lines)<model>, 'claude-haiku-5-5', "the model: the main thread's";
+    @lines = init-line(), main-text('Plan.'), %agent-a, %text-a, result-line(text => 'r');
+    is reply-text(outcome-of(@lines)), 'r', "the main Agent call still ends the text before it; the subagent's text is not taken";
+}
+
+subtest '--forward-subagent-text on every stage and chat launch' => {
+    my %c = message => 'm', session => 's', schema => '{}', model => 'sonnet', plugin-dir => '/tmp/plugin';
+    ok arg-has(cli-args(|%c, mode => 'fresh'), '--forward-subagent-text'), 'a stage, fresh';
+    ok arg-has(cli-args(|%c, mode => 'resume'), '--forward-subagent-text'), 'a stage, --resume';
+    my %h = session => 's', permission-mode => 'manual', model => 'sonnet', plans-dir => '/tmp/p', plugin-dir => '/tmp/plugin';
+    ok arg-has(chat-args(|%h, how => 'fresh'), '--forward-subagent-text'), 'a chat, fresh';
+    ok arg-has(chat-args(|%h, how => 'resume'), '--forward-subagent-text'), 'a chat, --resume';
+}
+
+# --- E12's message kinds, one stream line each (api.md §25.2) --------------------------
+
+subtest 'live-message: the four kinds, keyed by subagent' => {
+    is-deeply lm(%agent-a), { parts => [{ tool => 'Agent', about => 'echoer — Echo alpha', call => $CALL-A },] },
+        'the main Agent call: its part gains call';
+    is-deeply lm(%started-a), { subagent => $ALPHA, started => { call => $CALL-A, agent => 'echoer', job => 'Echo alpha',
+                                                               prompt => 'alpha' } }, 'task_started: started';
+    is-deeply lm(%bash-a), { subagent => $ALPHA, parts => [{ tool => 'Bash', about => 'echo alpha' },] },
+        "the subagent's tool call: parts with subagent";
+    is-deeply lm(%text-a), { subagent => $ALPHA, parts => [{ text => 'I wrote `alpha.txt` containing the word "alpha".' },] },
+        'its forwarded text: parts with subagent';
+    is-deeply lm(%progress-a), { subagent => $ALPHA, progress => { doing => 'Running Echo the given word', tokens => 26413,
+                                                                 tools => 1, ms => 1251 } }, 'task_progress: progress';
+    is-deeply lm(%ended-b), { subagent => $BETA, ended => { status => 'completed', summary => 'BETA', tokens => 33125,
+                                                          tools => 1, ms => 2685 } }, 'task_notification: ended';
+    nok lm($_).defined, "{.<subtype> // .<type>}: nothing" for %updated-b, %user-a, %handback-b;
+    my %long = %started-a, prompt => 'x' x 2500;
+    is lm(%long)<started><prompt>, ('x' x 2000) ~ '…', 'a long prompt: its first 2,000 characters, then …';
+    is-deeply lm({ type => 'assistant', message => { content => [{ type => 'tool_use', id => 't1', name => 'Bash',
+                                                                   input => { command => 'ls' } },] } }),
+        { parts => [{ tool => 'Bash', about => 'ls' },] }, 'a main-thread Bash call: no call field';
+    nok lm({ type => 'stream_event', parent_tool_use_id => $CALL-A,
+             event => { delta => { type => 'text_delta', text => 'x' } } }).defined,
+        "a delta tagged with a parent is never the main thread's";
+}
+
+# --- A chat over HTTP: E12, the waits, the queue --------------------------------------
+
+my $repo = make-repo();
+$repo.add('.claude/agents/echoer.md').spurt("---\nname: echoer\ndescription: Echoes a word\n---\nEcho the word.\n");
+$repo.add('.tako').mkdir;
+$repo.add('.tako/templates.tako').spurt(q:to/END/);
+    pipeline review(task: text) {
+      stage build: builder <- task
+      gate  approve
+    }
+    END
+my $home = temp-home();
+fake-calls([{ chat => [] },]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub post(Str $path, $body = {}) { http-request($port, 'POST', $path, :$body) }
+sub events(Str $id) { get("/api/runs/$id")<json><events>.list }
+
+#| An SSE read for `wait` seconds: the text and whether the server closed it.
+sub sse(Str $path, Real :$wait = 5 --> List) {
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $got = '';
+    my $end = Promise.new;
+    $conn.Supply.tap({ $got ~= $_ }, done => { $end.keep unless $end }, quit => { $end.keep unless $end });
+    await $conn.print("GET $path HTTP/1.1\r\nHost: localhost:$port\r\n\r\n");
+    await Promise.anyof($end, Promise.in($wait));
+    my $closed = so $end;
+    $conn.close;
+    ($got, $closed)
+}
+
+sub messages(Str $text --> List) {
+    $text.split("\n\n").grep(*.contains('data: ')).map({
+        my %m = .lines.map({ .split(': ', 2) }).grep(*.elems == 2).map({ .[0] => .[1] });
+        %( id => +%m<id>, |from-json(%m<data>) )
+    }).List
+}
+
+sub wait-until(Str $id, Str $reason, Real :$seconds = 90) {
+    my $end = now + $seconds;
+    while now < $end {
+        my $last = events($id).tail;
+        return $last if $last && $last<type> eq 'block-waiting' && $last<reason> eq $reason
+                        && !$server.driving($id);
+        sleep 0.1;
+    }
+    diag "no $reason wait in $id: {events($id).tail.raku}";
+    Nil
+}
+
+my $solo;
+subtest 'a chat: a subagent asks, two ask at once (queued), E12 kinds and ?only=subagents' => {
+    my $log = fake-calls([{ chat => [[
+        { say => 'I will ask two echoers.' },
+        { line => %agent-a }, { line => %started-a }, { line => %agent-b }, { line => %started-b },
+        { line => %bash-a }, { line => %bash-b },
+        { tool => 'Write', input => { file_path => 'alpha.txt', content => "alpha\n" }, agent_id => $ALPHA,
+          parent => $CALL-A, files => { 'alpha.txt' => "alpha\n" } },
+        { tools => [{ tool => 'Bash', input => { command => 'echo beta > beta.txt' }, agent_id => $BETA, parent => $CALL-B,
+                      files => { 'beta.txt' => "beta\n" } },
+                    { tool => 'Write', input => { file_path => 'alpha2.txt', content => "alpha\n" }, agent_id => $ALPHA,
+                      parent => $CALL-A, files => { 'alpha2.txt' => "alpha\n" } }] },
+        { line => %progress-a }, { line => %text-a }, { line => %text-b },
+        { line => %updated-b }, { line => %ended-b }, { line => %ended-a }, { line => %handback-b },
+        { say => 'Both echoers are done: ALPHA, BETA.' },
+    ],] },]);
+    my $r = post('/api/runs', { template => 'solo', parameters => { task => 'Use the repo agents to echo alpha and beta.' } });
+    is $r<status>, 200, 'solo: 200' or diag $r<json>;
+    $solo = $r<json><id>;
+
+    my %w1 = wait-until($solo, 'tool');
+    is-deeply %w1<tool subagent subagent_type>:v.List, ('Write', $ALPHA, 'echoer'),
+        'a request from inside a subagent: the tool wait names it and its type';
+    ok %w1<tool_use_id>.defined, '...with its tool_use_id';
+    my $row = get('/api/runs')<json><runs>.first(*<id> eq $solo);
+    is-deeply $row<waits>, [{ block => 'work', reason => 'tool', tool => 'Write', subagent_type => 'echoer' },],
+        'E1 waits: subagent_type';
+    my $all = get('/api/all-runs')<json><projects>.map(*<runs>.list).flat.first(*<id> eq $solo);
+    is $all<waits>[0]<subagent_type>, 'echoer', 'E33 waits: subagent_type';
+
+    is post("/api/runs/$solo/answer", { waiting => %w1<seq>, choice => 'allow' })<status>, 200, 'allow: 200';
+    my %w2 = wait-until($solo, 'tool');
+    ok %w2 && %w2<seq> > %w1<seq>, 'two requests at once: the first becomes the next wait';
+    is-deeply %w2<tool subagent subagent_type>:v.List, ('Bash', $BETA, 'echoer'), "...beta's";
+    my @open = events($solo).grep({ .<seq> > %w1<seq> && .<type> eq 'block-waiting' });
+    is @open.elems, 1, '...and only one wait is open: the other request stays queued';
+    is post("/api/runs/$solo/answer", { waiting => %w2<seq>, choice => 'allow' })<status>, 200, 'allow beta: 200';
+    my %w3 = wait-until($solo, 'tool');
+    is-deeply %w3<tool subagent>:v.List, ('Write', $ALPHA), 'the queued request is the next wait: nothing lost';
+    is post("/api/runs/$solo/answer", { waiting => %w3<seq>, choice => 'allow' })<status>, 200, 'allow alpha: 200';
+    my %turn = wait-until($solo, 'turn');
+    ok %turn, 'the turn ends';
+    ok $repo.add($_).f, "$_ written" for <alpha.txt beta.txt alpha2.txt>;
+    my @stdin = "$log.stdin".IO.lines.map(&from-json).grep(*<type> eq 'control_response');
+    is-deeply @stdin.map(*<response><request_id>).List, <req-1 req-2 req-3>, 'each request answered once, in order';
+
+    my ($text, $closed) = sse("/api/runs/$solo/blocks/work/1/live", wait => 5);
+    ok $closed, 'E12 of a chat on "your turn": read to its end';
+    my @m = messages($text);
+    my %call = @m.first({ .<parts> && !.<subagent> && .<parts>.first(*<call>) });
+    is %call<parts>.first(*<call>)<call>, $CALL-A, "the main Agent part carries its call";
+    is-deeply @m.grep(*<started>).map({ .<subagent>, .<started><agent>, .<started><call> }).List,
+        (($ALPHA, 'echoer', $CALL-A), ($BETA, 'echoer', $CALL-B)), 'started: one per subagent, with its call';
+    is-deeply @m.grep({ .<subagent> && .<parts> }).map({ .<subagent> => .<parts>[0]<tool> // 'text' }).List,
+        ($ALPHA => 'Bash', $BETA => 'Bash', $ALPHA => 'Write', $BETA => 'Bash', $ALPHA => 'Write', $ALPHA => 'text', $BETA => 'text'),
+        "every subagent line keyed by its subagent, interleaved, tool calls and forwarded text";
+    is-deeply @m.grep(*<progress>).map(*<progress><tokens>).List, (26413,), 'progress';
+    is-deeply @m.grep(*<ended>).map({ .<subagent> => .<ended><summary> }).List, ($BETA => 'BETA', $ALPHA => 'ALPHA'),
+        'ended: in completion order';
+    ok @m.grep(*<subagent>).map(*<turn>).all == 1, 'each with its turn';
+    nok @m.first({ !.<subagent> && .<parts> && .<parts>.first({ (.<tool> // '') eq 'Bash' }) }),
+        "no subagent tool call shows as the main agent's";
+
+    my ($only, $closed2) = sse("/api/runs/$solo/blocks/work/1/live?only=subagents", wait => 5);
+    ok $closed2, '?only=subagents of a finished turn: read once, to its end';
+    my @o = messages($only);
+    is-deeply @o.map({ .<started> ?? 'started' !! .<ended> ?? 'ended' !! 'other' }).List, <started started ended ended>,
+        'only started and ended';
+    is-deeply @o.map(*<id>).List, @m.grep({ .<started> || .<ended> }).map(*<id>).List, '...with the same ids as the full E12';
+    is get("/api/runs/$solo/blocks/work/1/live?only=other")<status>, 400, 'another only: 400';
+}
+
+subtest 'recovery names the subagent that asked (api.md §25.4)' => {
+    my $r-repo = make-repo();
+    my %g = graph(stage('work', 'claude', interactive => True, inputs => [input('task'),]));
+    %g<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+    my %contracts = claude => {};
+    fake-calls([{ chat => [[{ line => %started-a },
+                            { tool => 'Write', input => { file_path => 'alpha.txt', content => "alpha\n" }, agent_id => $ALPHA }],] },]);
+    my $r = fake-runner($r-repo, %g, :%contracts);
+    $r.start(parameters => { task => 'Echo alpha.' });
+    is $r.run, 'waiting', 'the subagent asks';
+    is $r.log.events.tail<subagent_type>, 'echoer', 'the runner wait names its type';
+    $r.release;
+    my $again = Tako::Runner.new(dir => $r.dir, repo => $r-repo, graph => %g, :%contracts,
+                                 claude => fake-command(), home => temp-home(), sleep => -> $ { });
+    $again.recover;
+    is $again.log.events.tail<text>, 'Tako restarted while echoer asked to use Write. That request was not run. Send a message to go on.',
+        'the sentence names echoer';
+    $again.close-chats;
+    $r.close-chats;
+}
+
+# --- A stage: the reply, the flag, E12 held open while it runs --------------------------
+
+subtest 'a stage: subagent lines stay out of output.md; ?only=subagents held open while it runs' => {
+    my $log = fake-calls([
+        { lines => [init-line(), main-text('Plan: ask echoer.'), %agent-a, %started-a, %bash-a, %user-a, %text-a,
+                    %progress-a, %ended-a, main-text('Built it with echoer.'), result-line(so => {})] },
+        { lines => [init-line(), %agent-a, %started-a, %bash-a], sleep => 30 },
+    ]);
+    my $r = post('/api/runs', { template => 'review', parameters => { task => 'Build it.' } });
+    is $r<status>, 200, 'review: 200' or diag $r<json>;
+    my $id = $r<json><id>;
+    my %g = wait-until($id, 'gate');
+    ok %g, 'build finished, the gate waits';
+    is $repo.add(".tako/runs/$id/blocks/build.1.output.md").slurp.trim, 'Built it with echoer.',
+        "output.md: the main thread's reply only";
+    ok arg-has(fake-args($log)[*-1], '--forward-subagent-text'), 'the stage ran with --forward-subagent-text';
+    my @o = messages(sse("/api/runs/$id/blocks/build/1/live?only=subagents", wait => 5)[0]);
+    is-deeply @o.map({ .<started> ?? 'started' !! 'ended' }).List, <started ended>, 'a finished stage: its children, once';
+
+    # A second run whose stage works: E12 ?only=subagents stays open.
+    post("/api/runs/$id/stop");
+    $r = post('/api/runs', { template => 'review', parameters => { task => 'Build more.' } });
+    is $r<status>, 200, 'a second review: 200' or diag $r<json>;
+    my $id2 = $r<json><id>;
+    my $file = $repo.add(".tako/runs/$id2/blocks/build.1.stream.jsonl");
+    my $end = now + 60;
+    sleep 0.1 until now > $end || ($file.e && $file.lines.elems >= 4);
+    my ($text, $closed) = sse("/api/runs/$id2/blocks/build/1/live?only=subagents", wait => 2);
+    nok $closed, 'a running stage: held open';
+    is-deeply messages($text).map({ .<subagent>, .<started><agent> }).List, (($ALPHA, 'echoer'),), '...with its started';
+    post("/api/runs/$id2/stop");
+}
+
+$server.stop;
+
+# --- Fixtures from the real server (api.md §25.8) ---------------------------------------
+
+subtest 'solo-subagents and bugfix-subagents, from the real server with the fake' => sub {
+    plan :skip-all('set TAKO_RECORD_FIXTURES=1 to record') unless %*ENV<TAKO_RECORD_FIXTURES>;
+    my $shop = make-repo();
+    for <backend-engineer qa-engineer echoer explorer> {
+        $shop.add(".claude/agents/$_.md").spurt("---\nname: $_\ndescription: The $_\n---\nYou are the $_.\n");
+    }
+    my $shop-home = temp-home();
+    my $s = Tako::Server.new(repo => $shop, port => 0, home => $shop-home, claude => fake-command(), poll => 0.2).start;
+    my $to = $s.port;
+    my sub sget(Str $p) { http-request($to, 'GET', $p) }
+    my sub spost(Str $p, $body = {}) { http-request($to, 'POST', $p, :$body) }
+    my sub sevents(Str $id) { sget("/api/runs/$id")<json><events>.list }
+    my sub swait(Str $id, &cond, Real :$seconds = 90) {
+        my $end = now + $seconds;
+        sleep 0.1 until now > $end || cond(sevents($id));
+        cond(sevents($id))
+    }
+    my sub slive(Str $id, Str $block, Int $exec) {
+        my $conn = await IO::Socket::Async.connect('127.0.0.1', $to);
+        my $got = '';
+        my $done = Promise.new;
+        $conn.Supply.tap({ $got ~= $_ }, done => { $done.keep unless $done }, quit => { $done.keep unless $done });
+        await $conn.print("GET /api/runs/$id/blocks/$block/$exec/live HTTP/1.1\r\nHost: localhost:$to\r\n\r\n");
+        await Promise.anyof($done, Promise.in(3));
+        $conn.close;
+        messages($got)
+    }
+
+    # solo: two subagents interleave, one asks to Write, both end, with forwarded text.
+    fake-calls([{ chat => [[
+        { say => 'I will ask two echoers.' },
+        { line => %agent-a }, { line => %started-a }, { line => %agent-b }, { line => %started-b },
+        { line => %bash-a }, { line => %bash-b },
+        { tool => 'Write', input => { file_path => 'alpha.txt', content => "alpha\n" }, agent_id => $ALPHA,
+          parent => $CALL-A, files => { 'alpha.txt' => "alpha\n" } },
+        { line => %progress-a }, { line => %text-b }, { line => %updated-b }, { line => %ended-b },
+        { line => %text-a }, { line => %ended-a }, { line => %handback-b },
+        { say => 'Both echoers are done: ALPHA, BETA.' },
+    ],] },]);
+    my $r = spost('/api/runs', { template => 'solo', parameters => { task => 'Use the repo agents: echo alpha and beta.' } });
+    my $sid = $r<json><id>;
+    my $w = swait($sid, { .tail && .tail<type> eq 'block-waiting' && .tail<reason> eq 'tool' });
+    ok $w, 'solo: the subagent asks';
+    spost("/api/runs/$sid/answer", { waiting => sevents($sid).tail<seq>, choice => 'allow' });
+    ok swait($sid, { .tail && .tail<type> eq 'block-waiting' && .tail<reason> eq 'turn' }), 'solo: the turn ends';
+    sleep 0.5;
+    my @live = slive($sid, 'work', 1);
+    record($shop, $shop-home, $sid, $to, 'solo-subagents');
+    record-live(@live, $shop, $shop-home, $sid, 'solo-subagents', 'work', 1);
+
+    # bugfix: round 1's review is done with one subagent; round 2's fix works with five.
+    my @five = <echoer explorer qa-engineer echoer explorer>.kv.map(-> $i, $agent {
+        my $tid = sprintf('b%016x', $i + 1);
+        my $call = "toolu_fix{$i + 1}";
+        %( agent => { type => 'assistant', parent_tool_use_id => Any,
+                      message => { content => [{ type => 'tool_use', id => $call, name => 'Agent',
+                                                 input => { description => "Job {$i + 1}", prompt => "Do job {$i + 1}.",
+                                                            subagent_type => $agent } },] } },
+           started => { type => 'system', subtype => 'task_started', task_id => $tid, tool_use_id => $call,
+                        description => "Job {$i + 1}", subagent_type => $agent, prompt => "Do job {$i + 1}." },
+           ended => { type => 'system', subtype => 'task_notification', task_id => $tid, tool_use_id => $call,
+                      status => 'completed', summary => "Job {$i + 1} done",
+                      usage => { total_tokens => 20000 + $i, tool_uses => 2, duration_ms => 3000 } } )
+    });
+    my @round2 = init-line(), |@five.map({ |(.<agent>, .<started>) }), @five[3]<ended>, @five[4]<ended>;
+    fake-calls([
+        ok-call('Fixed the rounding.', so => {}, write => { 'totals.txt' => "fixed\n" }),
+        { lines => [init-line(), %agent-a, %started-a, %bash-a, %text-a, %ended-a,
+                    main-text('One finding.'), result-line(so => { verdict => 'blocking' })] },
+        ok-call('Not clean yet.', so => { verdict => 'other' }),
+        { lines => @round2, sleep => 30 },
+    ]);
+    $r = spost('/api/runs', { template => 'bugfix', skipped => ['explain'],
+                              parameters => { ticket => 'TKT-1320: totals off by a cent', builder => 'backend-engineer',
+                                              context => 'Order totals round each line, then sum.' } });
+    is $r<status>, 200, 'bugfix: 200' or diag $r<json>;
+    my $bid = $r<json><id>;
+    ok swait($bid, { .first({ .<type> eq 'block-started' && .<block> eq 'fix' && .<exec> == 2 }) }), 'bugfix: fix round 2 works';
+    my $file = $shop.add(".tako/runs/$bid/blocks/fix.2.stream.jsonl");
+    my $end = now + 60;
+    sleep 0.1 until now > $end || ($file.e && $file.lines.elems >= @round2.elems);
+    record($shop, $shop-home, $bid, $to, 'bugfix-subagents');
+    record-live(slive($bid, 'fix', 2), $shop, $shop-home, $bid, 'bugfix-subagents', 'fix', 2);
+    record-live(slive($bid, 'review', 1), $shop, $shop-home, $bid, 'bugfix-subagents', 'review', 1);
+    spost("/api/runs/$_/stop") for $sid, $bid;
+    $s.stop;
+
+    my $web = fixtures-dir();
+    for <solo-subagents bugfix-subagents> X <run.tako events.jsonl graph.json start.json> -> ($name, $f) {
+        is-deeply leaks($web.add("$name/$f").slurp), (), "$name/$f: no real HOME, checkout or temp path";
+    }
+    for <solo-subagents/blocks/work.1.live.jsonl bugfix-subagents/blocks/fix.2.live.jsonl bugfix-subagents/blocks/review.1.live.jsonl> {
+        is-deeply leaks($web.add($_).slurp), (), "$_: no machine path";
+    }
+    my @fe = $web.add('solo-subagents/events.jsonl').lines.map(&from-json);
+    is @fe.first({ .<reason> && .<reason> eq 'tool' })<subagent_type>, 'echoer', 'the solo fixture holds the 25.4 event';
+    my @fl = $web.add('bugfix-subagents/blocks/fix.2.live.jsonl').lines.map(&from-json);
+    is @fl.grep(*<started>).elems, 5, 'the bugfix fixture: fix works with five subagents';
+    is @fl.grep(*<ended>).elems, 2, '...two of them done';
+}
+
+done-testing;

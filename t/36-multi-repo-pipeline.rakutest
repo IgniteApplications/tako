@@ -1,0 +1,336 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Server;
+use Tako::Runner;
+use Tako::Projects;
+use Tako::State;
+use Tako::Parse;
+
+# ADR-020 phase 2, the runner (api.md §19.10-19.13, runner.md §13): a stage
+# whose performer is `shop-web/frontend-engineer` runs that project's agent
+# in the run's worktree of that project, made right before its first block.
+# Events carry `project`; the fold keeps a worktree per project; each
+# result is merged or discarded on its own; the run stays listed until both
+# are settled. Two scratch repositories (shop, the home, and shop-web), a
+# scratch HOME and the fake claude; nothing is read from the real HOME.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+sub git(IO::Path $dir, *@args --> Str) {
+    my $p = run 'git', |@args, :cwd($dir), :out, :err;
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    die "git {@args}: $err" unless $p.exitcode == 0;
+    $out
+}
+
+#| A repository called `name` with one commit and the agent files `agents`.
+sub repo(IO::Path $root, Str $name, *@agents --> IO::Path) {
+    my $dir = $root.add($name);
+    $dir.add('.claude/agents').mkdir;
+    git($dir, 'init', '-q');
+    git($dir, 'config', 'user.email', 'test@example.invalid');
+    git($dir, 'config', 'user.name', 'Tako Test');
+    $dir.add('README.md').spurt("$name\n");
+    $dir.add(".claude/agents/$_.md").spurt("---\nname: $_\ndescription: The $_\n---\nYou are the $_.\n") for @agents;
+    git($dir, 'add', '-A');
+    git($dir, 'commit', '-q', '-m', 'start');
+    $dir.resolve
+}
+
+my $root = temp-dir('tako-t36');
+my $shop = repo($root, 'shop', <builder reviewer>);
+my $web  = repo($root, 'shop-web', <frontend-engineer>);
+$shop.add('.tako').mkdir;
+$shop.add('.tako/templates.tako').spurt(q:to/END/);
+    pipeline fullstack(task: text) {
+      stage build: builder <- task
+      stage ui: shop-web/frontend-engineer <- task, build.diff
+      stage qa: reviewer <- ui.diff
+    }
+    END
+my $home = temp-home();
+$home.add('.tako').mkdir;
+$home.add('.tako/projects.json').spurt(to-json({ projects => [$web.Str] }));
+
+my $calls = [ok-call('Built the API.', write => { 'api.txt' => "discount\n" }),
+             ok-call('Built the cart.', write => { 'cart.txt' => "discount shown\n" }),
+             ok-call('Reviewed.')];
+my $log = fake-calls($calls);
+my $server = Tako::Server.new(repo => $shop, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+sub get(Str $path) { http('GET', $path) }
+sub post(Str $path, $body = {}) { http('POST', $path, :$body) }
+
+#| Waits until the run's worktrees all have a state of `states` (in order).
+sub wait-for(Str $id, *@states --> Hash) {
+    my %r;
+    for ^300 {
+        %r = get("/api/runs/$id")<json> // {};
+        last if (%r<worktrees> // []).map(*<state>).List eqv @states.List;
+        sleep 0.1;
+    }
+    %r
+}
+
+my $shop-id = path-id-of($shop);
+my $web-id  = path-id-of($web);
+sub path-id-of(IO::Path $p) { $p.Str.subst(/<-[a..zA..Z0..9]>/, '-', :g) }
+
+my $id;
+my %run;
+
+subtest 'home -> shop-web/frontend-engineer -> home: two worktrees, events with project' => {
+    my $r = post('/api/runs', { template => 'fullstack', parameters => { task => 'Add the discount field' } });
+    is $r<status>, 200, 'E11: 200' or diag $r<body>;
+    $id = $r<json><id>;
+    %run = wait-for($id, 'committed', 'committed');
+    is %run<state>, 'finished', 'the run finishes';
+    my @e = %run<events>.list;
+    my %started = @e.first(*<type> eq 'run-started');
+    is-deeply %started<projects>, { 'shop-web' => $web.Str }, 'run-started.projects: the handle the pipeline names, resolved';
+    nok %started<append_file>:exists, 'no append.md: that is a phase 1 chat';
+    my @created = @e.grep(*<type> eq 'worktree-created');
+    is @created.elems, 2, 'two worktrees';
+    nok @created[0]<project>:exists, 'the home one first, without project';
+    is @created[1]<project>, 'shop-web', 'the second names shop-web';
+    is @created[1]<path>, $home.add(".tako/worktrees/$web-id/$id").absolute, "...in ~/.tako/worktrees/<shop-web's id>/<id>";
+    is @created[1]<branch>, "tako/$id", '...on branch tako/<id>';
+    my $ui = @e.first({ .<type> eq 'block-started' && .<block> eq 'ui' });
+    is $ui<project>, 'shop-web', 'block-started ui: project shop-web';
+    is $ui<performer>, 'shop-web/frontend-engineer', '...performer as written';
+    ok @e.first(*<type> eq 'worktree-created', :k, :end) < @e.first({ .<type> eq 'block-started' && .<block> eq 'ui' }, :k),
+        "shop-web's worktree is made right before ui's block-started (lazy)";
+    nok @e.first({ .<type> eq 'block-started' && .<block> eq 'build' })<project>:exists, 'build: no project (home)';
+    my @committed = @e.grep(*<type> eq 'worktree-committed');
+    is-deeply @committed.map({ .<project> // 'home', .<files>.List }).List,
+        (('home', ('api.txt',)), ('shop-web', ('cart.txt',))), 'one worktree-committed each: home api.txt, shop-web cart.txt';
+    nok $web.add('cart.txt').e, "shop-web's main tree is untouched";
+    ok @created[1]<path>.IO.add('cart.txt').e, 'the ui stage wrote in shop-web\'s worktree';
+    nok @created[0]<path>.IO.add('cart.txt').e, '...not in the home worktree';
+    is-deeply %run<worktrees>.map({ .<project> // 'home', .<state> }).List, (('home', 'committed'), ('shop-web', 'committed')),
+        'E2 worktrees: home first, then shop-web, both committed';
+    is %run<worktree><path>, @created[0]<path>, 'E2 worktree: still the home entry';
+    ok $id.IO.basename && $shop.add(".tako/runs/$id/result.diff").f && $shop.add(".tako/runs/$id/result.shop-web.diff").f,
+        'result.diff and result.shop-web.diff';
+}
+
+subtest "shop-web's agent from shop-web; a diff from the other repository names it" => {
+    my @args = fake-args($log);
+    is @args.elems, 3, 'three calls';
+    my $ui = @args[1];
+    my $agents = from-json($ui[$ui.first('--agents', :k) + 1]);
+    is $agents<frontend-engineer><prompt>.trim, 'You are the frontend-engineer.', "ui: shop-web's agent file, inline";
+    is $ui[$ui.first('--agent', :k) + 1], 'frontend-engineer', '...--agent frontend-engineer';
+    my $message = $ui[$ui.first('-p', :k) + 1];
+    like $message, /'## build.diff (repository shop)' \n\n .* 'api.txt'/, 'ui gets build.diff headed with its repository';
+    like $message, /'## task'/, '...the task as before';
+    like @args[2][@args[2].first('-p', :k) + 1], /'## ui.diff (repository shop-web)' \n\n .* 'cart.txt'/,
+        'qa (home) gets ui.diff headed with shop-web';
+}
+
+subtest 'E1 and E33: one row under shop, a result per repository, needs you' => {
+    my $row = get('/api/runs')<json><runs>.first(*<id> eq $id);
+    is-deeply $row<projects>, [$web-id], 'E1 projects: the E13 id of shop-web';
+    is-deeply $row<worktrees>, [{ project => Any, branch => "tako/$id", state => 'committed', files => ['api.txt'] },
+                                { project => 'shop-web', branch => "tako/$id", state => 'committed', files => ['cart.txt'] }],
+        'E1 worktrees: {project, branch, state, files}, home first';
+    ok needs-you($row<state>, $row<waits>.list, $row<worktrees>), 'needs you: results to merge';
+    my %a = get('/api/all-runs')<json>;
+    is-deeply %a<projects>.first(*<id> eq $shop-id)<runs>.first(*<id> eq $id)<worktrees>, $row<worktrees>, 'E33: the same row under shop';
+    nok (%a<projects>.first(*<id> eq $web-id) // {})<runs>.first(*<id> eq $id), '...never under shop-web';
+    my $p = get('/api/projects')<json><projects>.first(*<id> eq $web-id);
+    is $p<orphans><count>, 0, "E13: shop-web's worktree and branch are no orphans (shop's run names it)";
+}
+
+subtest 'E19 to E22 per repository: merge shop-web, the run stays; discard home, it goes to History' => {
+    is get("/api/runs/$id/diff?project=shop-web")<body>.contains('+discount shown'), True, 'E19 ?project=shop-web: its diff';
+    ok get("/api/runs/$id/diff")<body>.contains('+discount') && !get("/api/runs/$id/diff")<body>.contains('cart.txt'),
+        'E19 without project: the home diff';
+    is get("/api/runs/$id/diff?project=shop-api")<status>, 404, 'E19 for a project the run has no worktree in: 404';
+    my $c = get("/api/runs/$id/merge?project=shop-web");
+    is $c<status>, 200, 'E20 ?project=shop-web: 200';
+    is $c<json><into>, git($web, 'symbolic-ref', '--short', 'HEAD').trim, "...judged in shop-web's main tree";
+    ok $c<json><can>, '...can merge';
+    is post("/api/runs/$id/merge", { project => 'nope' })<status>, 404, 'E21 for an unknown project: 404';
+    my $m = post("/api/runs/$id/merge", { project => 'shop-web' });
+    is $m<status>, 200, 'E21 project shop-web: 200' or diag $m<body>;
+    my %r = wait-for($id, 'committed', 'merged');
+    ok %r<worktrees>[1]<removed>, "shop-web's worktree removed";
+    is $web.add('cart.txt').slurp, "discount shown\n", "the change is in shop-web's main tree";
+    like git($web, 'log', '-1', '--format=%B'), /"Tako run $id (from shop)"/, 'the commit message names the home';
+    nok $shop.add('api.txt').e, 'the home main tree is untouched';
+    my @merged = %r<events>.grep(*<type> eq 'worktree-merged');
+    is-deeply @merged.map(*<project>).List, ('shop-web',), 'worktree-merged carries project';
+    is %r<events>.first(*<type> eq 'worktree-removed')<project>, 'shop-web', 'worktree-removed carries project';
+    my $row = get('/api/runs')<json><runs>.first(*<id> eq $id);
+    ok $row, 'E1: still listed (the home result is not merged)';
+    ok needs-you($row<state>, $row<waits>.list, $row<worktrees>), '...and needs you';
+    is post("/api/runs/$id/archive")<status>, 409, 'E31: 409 while a result is left';
+    my $d = post("/api/runs/$id/discard", {});
+    is $d<status>, 200, 'E22 without project: the home result' or diag $d<body>;
+    %r = wait-for($id, 'discarded', 'merged');
+    ok %r<worktrees>[0]<removed>, 'the home worktree removed';
+    is %r<archived><by>, 'auto', 'every result settled: History, by auto';
+    nok get('/api/runs')<json><runs>.first(*<id> eq $id), 'E1: no longer listed';
+    ok get('/api/runs?archived=1')<json><runs>.first(*<id> eq $id), '...but in History';
+    is post("/api/runs/$id/discard", { project => 'shop-web' })<status>, 409, 'E22 on a merged result: 409';
+}
+
+subtest "E25 projects: shop-web's own agents, grouped" => {
+    my %a = get("/api/projects/$shop-id/agents")<json>;
+    is-deeply %a<projects>.map({ .<id>, .<handle>, .<agents>.map(*<name>).List }).List,
+        (($web-id, 'shop-web', ('frontend-engineer',)),), '{id, handle, agents}: only its .claude/agents files';
+    is %a<projects>[0]<agents>[0]<source>, 'repository', '...rows as E25 gives them';
+}
+
+$server.stop;
+
+subtest "a broken .tako/agents.tako of another project is a problem only where the file names it" => {
+    my $broken = repo($root, 'shop-admin', <admin>);
+    $broken.add('.tako').mkdir;
+    $broken.add('.tako/agents.tako').spurt("agent admin \{\n");
+    my %projects = 'shop-admin' => $broken.Str, 'shop-web' => $web.Str;
+    my $known := known-contracts(repo => $shop, :$home, :%projects);
+    my @named = parse-text("pipeline p(task: text) \{\n  stage a: shop-admin/admin <- task\n\}\n", :$known).problems;
+    ok @named.first({ .file.contains('shop-admin') }), 'naming shop-admin: its agents.tako problem is reported';
+    is parse-text("pipeline p(task: text) \{\n  stage a: shop-web/frontend-engineer <- task\n\}\n", :$known).problems.elems, 0,
+        'naming only shop-web: no problem';
+}
+
+# --- Recovery: Tako stops while shop-web's stage runs ---------------------------------
+
+subtest 'recovery after a restart while the stage in shop-web ran' => {
+    my $graph = graph(stage('build', 'builder', task => 'API.'),
+                      stage('ui', 'frontend-engineer', task => 'Cart.', inputs => [input('build', 'diff'),],
+                            performer => { kind => 'agent', name => 'frontend-engineer', project => 'shop-web' }),
+                      stage('qa', 'reviewer', inputs => [input('ui', 'diff'),]));
+    my %handles = shop => $shop.Str, 'shop-web' => $web.Str;
+    fake-calls([ok-call('API.', write => { 'api2.txt' => "a\n" }), ok-call('Cart.', write => { 'cart2.txt' => "c\n" }),
+                ok-call('Reviewed.')]);
+    my $full = fake-runner($shop, $graph, :worktrees, :$home);
+    $full.start(:%handles);
+    is $full.run, 'finished', 'the uninterrupted run finishes';
+    my @lines = $full.log.path.lines;
+    # What was on disk when Tako stopped: everything up to ui's block-started;
+    # the process had written cart2.txt in shop-web's worktree.
+    my $k = @lines.first({ from-json($_)<type> eq 'block-started' && from-json($_)<block> eq 'ui' }, :k);
+    $full.release;
+    $full.log.path.spurt(@lines[0..$k].join("\n") ~ "\n");
+    my $log2 = fake-calls([ok-call('Cart, continued.'), ok-call('Reviewed.')]);
+    my $r = Tako::Runner.new(dir => $full.dir, project => $shop, :worktrees, :$graph, claude => fake-command(),
+                             sleep => -> $ { }, :$home);
+    is-deeply $r.state<worktrees>.map({ .<project> // 'home', .<state> }).List, (('home', 'open'), ('shop-web', 'open')),
+        'the fold: both worktrees open';
+    is $r.recover-worktree.elems, 0, 'recover-worktree: nothing to finish';
+    my %rec = $r.recover;
+    is %rec<found>.first(*<block> eq 'ui')<process>, 'gone', 'recovered: ui running, its process gone';
+    is $r.run, 'finished', 'the run finishes';
+    my @e = $r.log.events;
+    is @e.grep({ .<type> eq 'worktree-created' && (.<project> // '') eq 'shop-web' }).elems, 1,
+        "shop-web's worktree is not made twice";
+    my $c = @e.first({ .<type> eq 'block-continued' && .<block> eq 'ui' });
+    is $c<reason>, 'process-died', 'ui continues as process-died';
+    is fake-args($log2)[0][fake-args($log2)[0].first('--resume', :k) + 1], $r.state<blocks><ui><session>,
+        '...by resuming its session';
+    is-deeply @e.grep(*<type> eq 'worktree-committed').map({ .<project> // 'home', .<files>.List }).List,
+        (('home', ('api2.txt',)), ('shop-web', ('cart2.txt',))), 'each worktree commits its own files once';
+    is $r.state<blocks><ui><finished><files>, ['cart2.txt'], "ui's diff is of shop-web's worktree";
+    is git($web, 'rev-parse', "tako/{$r.dir.basename}").trim, @e.grep(*<type> eq 'worktree-committed').tail<commit>,
+        "shop-web's branch is at its end commit";
+    for $r.state<worktrees>.reverse -> $w { $r.discard(project => $w<project>) }
+    nok $r.state<worktrees>.first(!*<removed>), 'both discarded and removed';
+}
+
+subtest 'refusals' => {
+    my $graph = graph(stage('ui', 'frontend-engineer',
+                            performer => { kind => 'agent', name => 'frontend-engineer', project => 'shop-web' }));
+    my $r = fake-runner($shop, $graph, :worktrees, :$home);
+    throws-like { $r.start(handles => {}) }, Exception, message => /'"shop-web" is no project Tako knows'/,
+        'a handle no project has refuses the start';
+    is $r.log.events.elems, 0, '...with nothing written';
+    my $own = fake-runner($shop, graph(stage('b', 'builder',
+                            performer => { kind => 'agent', name => 'builder', project => 'shop' })), :worktrees, :$home);
+    fake-calls([ok-call('Built.'),]);
+    $own.start(handles => { shop => $shop.Str });
+    nok $own.log.events.head<projects>:exists, "the home's own handle means home: no projects";
+    is $own.run, 'finished', '...and its stage runs at home';
+    nok $own.log.events.first(*<type> eq 'block-started')<project>:exists, '...without project';
+    # Another run's branch of this id in shop-web: cannot-start.
+    my $taken = fake-runner($shop, $graph, :worktrees, :$home);
+    git($web, 'branch', "tako/{$taken.dir.basename}");
+    $taken.start(handles => { 'shop-web' => $web.Str });
+    is $taken.run, 'waiting', 'the run waits';
+    is $taken.log.events.first(*<type> eq 'block-failed')<detail>, "Branch tako/{$taken.dir.basename} already exists in shop-web",
+        'block-failed cannot-start: the branch exists in shop-web';
+}
+
+subtest 'E11 picks an id free in every named project: branch, run folder, worktree folder' => {
+    my $new-id = Tako::Server.^find_private_method('new-id');
+    my %proj = id => $shop-id, name => 'shop', path => $shop;
+    my $base = "{Date.today}-fullstack-clash-test";
+    is $new-id($server, %proj, 'fullstack', 'Clash test', others => [$web]), $base, 'nothing taken: the plain id';
+    $web.add(".tako/runs/$base").mkdir(:p);
+    is $new-id($server, %proj, 'fullstack', 'Clash test', others => [$web]), "$base-2", "a run folder of that id in shop-web: -2";
+    git($web, 'branch', "tako/$base-2");
+    is $new-id($server, %proj, 'fullstack', 'Clash test', others => [$web]), "$base-3", 'a tako/<id> branch there: -3';
+    my $wt = $home.add(".tako/worktrees/$web-id/$base-3");
+    $wt.mkdir(:p);
+    is $new-id($server, %proj, 'fullstack', 'Clash test', others => [$web]), "$base-4", 'a worktree folder there: -4';
+    $wt.rmdir; $web.add(".tako/runs/$base").rmdir;
+    git($web, 'branch', '-D', "tako/$base-2");
+}
+
+subtest 'Stop while the stage in shop-web works: an end commit per repository; discard each, force for hand edits' => {
+    my $graph = graph(stage('build', 'builder', task => 'API.'),
+                      stage('ui', 'frontend-engineer', interactive => True,
+                            performer => { kind => 'agent', name => 'frontend-engineer', project => 'shop-web' }));
+    fake-calls([ok-call('API.', write => { 'api3.txt' => "a\n" }),
+                { chat => [[{ say => 'On it.', write => { 'cart3.txt' => "c\n" } },],] }]);
+    my $r = fake-runner($shop, $graph, :worktrees, :$home);
+    $r.start(handles => { 'shop-web' => $web.Str });
+    is $r.run, 'waiting', "the chat in shop-web's worktree waits";
+    $r.stop;
+    is-deeply $r.log.events.grep(*<type> eq 'worktree-committed').map({ .<project> // 'home', .<files>.List }).List,
+        (('home', ('api3.txt',)), ('shop-web', ('cart3.txt',))), 'stop: each worktree commits its own files, once';
+    is-deeply $r.state<worktrees>.map(*<state>).List, <committed committed>, 'two results';
+    ok has-result($r.state<worktrees>), 'needs you';
+    nok $r.state<archived>, 'not in History';
+
+    my $wt = $r.state<worktrees>.first({ .<project> eq 'shop-web' })<path>.IO;
+    $wt.add('cart3.txt').spurt("edited by hand\n");
+    throws-like { $r.discard(project => 'shop-web') }, X::Tako::Conflict, message => /'cart3.txt'/,
+        'discard shop-web with a hand edit there: refused, naming the file';
+    $r.discard(project => 'shop-web', :force);
+    nok $wt.e, 'with force: its worktree is gone';
+    is $r.state<worktrees>.first({ .<project> eq 'shop-web' })<state>, 'discarded', 'shop-web discarded';
+    is $r.state<worktrees>.first({ !.<project>.defined })<state>, 'committed', 'home still a result';
+    nok $r.state<archived>, 'one result left: still not in History';
+    $r.discard;
+    is $r.state<archived><by>, 'auto', 'both settled: History by itself';
+}
+
+subtest 'orphans: a run archived, renamed and restored before it started still claims its branch in shop-web' => {
+    my $rid = '2026-11-28-restored-then-started';
+    my $dir = $shop.add(".tako/runs/$rid");
+    $dir.mkdir(:p);
+    $dir.add('run.tako').spurt("start fullstack \{\n  task \"x\"\n}\n");
+    $dir.add('events.jsonl').spurt((
+        %( seq => 1, time => '2026-11-28T09:00:00+01:00', type => 'run-archived' ),
+        %( seq => 2, time => '2026-11-28T09:00:30+01:00', type => 'run-renamed', name => 'Cart' ),
+        %( seq => 3, time => '2026-11-28T09:01:00+01:00', type => 'run-restored' ),
+        %( seq => 4, time => '2026-11-28T09:02:00+01:00', type => 'run-started', pipeline => 'fullstack',
+           parameters => {}, skipped => [], conductor => 'tako', projects => { 'shop-web' => $web.Str } ),
+    ).map({ to-json($_, :!pretty) ~ "\n" }).join);
+    git($web, 'branch', "tako/$rid");
+    LEAVE { git($web, 'branch', '-D', "tako/$rid"); .unlink for $dir.dir; $dir.rmdir }
+    my $p = list-projects(serve => $shop, :$home).first(*<path> eq $web.Str);
+    nok $p<orphans><branches>.first("tako/$rid"), 'its branch is no orphan';
+}
+
+done-testing;

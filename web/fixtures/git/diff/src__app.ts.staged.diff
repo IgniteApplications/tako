@@ -1,0 +1,7 @@
+diff --git a/src/app.ts b/src/app.ts
+index 20568bb..d353062 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1 +1 @@
+-export const app = 1;
++export const app = 2;

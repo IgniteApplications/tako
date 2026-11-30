@@ -1,0 +1,31 @@
+{
+  "pipeline": "fullstack",
+  "file": ".tako/runs/2026-11-27-fullstack-discount/run.tako",
+  "line": 5,
+  "parameters": [
+    { "name": "task", "kind": "text", "default": null, "line": 5 }
+  ],
+  "blocks": [
+    {
+      "id": "build", "kind": "stage", "name": "build", "line": 6, "optional": false,
+      "interactive": false,
+      "performer": { "kind": "agent", "name": "backend-engineer", "project": null },
+      "inputs": [
+        { "ref": "task", "result": null, "maybe": false }
+      ],
+      "task": null,
+      "when": null
+    },
+    {
+      "id": "ui", "kind": "stage", "name": "ui", "line": 7, "optional": false,
+      "interactive": false,
+      "performer": { "kind": "agent", "name": "frontend-engineer", "project": "shop-web" },
+      "inputs": [
+        { "ref": "task", "result": null, "maybe": false },
+        { "ref": "build", "result": "diff", "maybe": false }
+      ],
+      "task": null,
+      "when": null
+    }
+  ]
+}

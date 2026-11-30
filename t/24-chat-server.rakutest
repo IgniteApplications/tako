@@ -1,0 +1,353 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Server;
+use Tako::Base64;
+
+# Chat stages over HTTP (api.md §10): E5 chat fields, E11 attachments,
+# E16 to E18, E10 ?turn, E12 deltas, the 400 / 409 / 413 cases, the idle
+# process. The fake claude plays Claude Code's chat (TAKO_FAKE_SCENARIO).
+
+my $repo = make-repo();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/templates.tako').spurt(q:to/END/);
+    pipeline review(task: text) {
+      stage build: builder <- task
+      gate  approve
+    }
+    END
+my $home = temp-home();
+fake-calls([{ chat => [] },]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+
+# --- HTTP -------------------------------------------------------------------------
+
+sub raw(Str $request, Int :$to = $port --> Str) { http-raw($to, $request).decode('latin-1') }
+
+sub http(Str $method, Str $path, :$body, Int :$to = $port --> Hash) { http-request($to, $method, $path, :$body) }
+sub get(Str $path, Int :$to = $port) { http('GET', $path, :$to) }
+sub post(Str $path, $body = {}, Int :$to = $port) { http('POST', $path, :$body, :$to) }
+
+sub sse(Str $path, :%headers, Real :$wait = 5 --> Str) {
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $got = '';
+    my $end = Promise.new;
+    $conn.Supply.tap({ $got ~= $_ }, done => { $end.keep unless $end }, quit => { $end.keep unless $end });
+    await $conn.print("GET $path HTTP/1.1\r\nHost: localhost:$port\r\n"
+                      ~ %headers.map({ "{.key}: {.value}\r\n" }).join ~ "\r\n");
+    await Promise.anyof($end, Promise.in($wait));
+    $conn.close;
+    $got
+}
+
+sub messages(Str $text --> List) {
+    $text.split("\n\n").grep(*.contains('data: ')).map({
+        my %m = .lines.map({ .split(': ', 2) }).grep(*.elems == 2).map({ .[0] => .[1] });
+        %( id => +%m<id>, |from-json(%m<data>) )
+    }).List
+}
+
+sub events(Str $id, Int :$to = $port) { get("/api/runs/$id", :$to)<json><events>.list }
+
+#| Waits until the run's last event is a `block-waiting` with `reason`
+#| (and nothing drives it); returns that event.
+sub wait-until(Str $id, Str $reason, Int :$to = $port, Real :$seconds = 90) {
+    my $end = now + $seconds;
+    while now < $end {
+        my $last = events($id, :$to).tail;
+        return $last if $last && $last<type> eq 'block-waiting' && $last<reason> eq $reason;
+        sleep 0.1;
+    }
+    diag "no $reason wait in $id: {events($id, :$to).tail.raku}";
+    Nil
+}
+
+#| Polls COND until it holds or SECONDS pass (generous: a loaded machine
+#| starts the fake slowly; a pass returns at once). Its last value.
+sub within(&cond, Real :$seconds = 60) {
+    my $end = now + $seconds;
+    loop { my $v = cond(); return $v if $v || now > $end; sleep 0.05 }
+}
+
+sub stdin(IO::Path $log --> List) {
+    my $f = "$log.stdin".IO;
+    # A line the fake is still writing is skipped, not fatal.
+    $f.e ?? $f.lines.map({ try from-json($_) }).grep(*.defined).List !! ()
+}
+
+my $png = Buf.new(0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10, 0, 1, 2);
+
+# --- Tests -----------------------------------------------------------------------------
+
+my $solo;
+my $chat-log;     # the fake log of the solo chat's process
+
+subtest 'E11 solo with a screenshot: saved, named, sent as an image block' => {
+    my $log = fake-calls([{ chat => [
+        [{ say => 'The token expired.', cost => 0.04 },],
+        [{ say => 'Fixing.' },
+         { tool => 'Bash', input => { command => 'npm test -- login', description => 'Run the login tests' },
+           files => { 'fixed.txt' => "yes\n" } },
+         { say => 'Fixed.', cost => 0.1 }],
+        [{ say => 'Counting…' }, { until-interrupt => True }],
+    ] },]);
+    $chat-log = $log;
+    my $r = post('/api/runs', { template => 'solo', parameters => { task => 'Why does login fail?' },
+                                attachments => [{ name => 'login error.png', type => 'image/png',
+                                                  data => encode-base64($png) },] });
+    is $r<status>, 200, 'E11: 200' or diag $r<json>;
+    $solo = $r<json><id>;
+    my %w = wait-until($solo, 'turn');
+    is %w<turn>, 1, 'turn 1 ended: your turn';
+    my %s = events($solo).first(*<type> eq 'block-started');
+    is-deeply %s<attachments>, ['1-login-error.png'], 'block-started names the attachment';
+    is %s<message>, 'Why does login fail?', 'block-started carries the first message';
+    ok $repo.add(".tako/runs/$solo/attachments/1-login-error.png").f, 'saved in the run folder';
+    my $first = stdin($log).first(*<type> eq 'user');
+    is $first<message><content>[0]<type>, 'image', 'Claude gets an image block';
+    is decode-base64($first<message><content>[0]<source><data>).list, $png.list, 'with the bytes';
+    my $e18 = get("/api/runs/$solo/attachments/1-login-error.png");
+    is-deeply ($e18<status>, $e18<headers><content-type>), (200, 'image/png'), 'E18: the file, typed by its name';
+    is $e18<bytes>.list, $png.list, 'E18: the bytes as stored';
+    is get("/api/runs/$solo/attachments/2-nothing.png")<status>, 404, 'E18: missing file 404';
+    is get("/api/runs/$solo/attachments/..%2Frun.tako")<status>, 404, 'E18: no way out of the folder';
+}
+
+subtest 'E5: a message with a mode, a tool request with Always, the turn diff, live deltas' => {
+    my $log = $chat-log;
+    my %w = events($solo).first({ .<type> eq 'block-waiting' && .<reason> eq 'turn' });
+    is post("/api/runs/$solo/answer", { waiting => %w<seq>, choice => 'answer', mode => 'bogus', text => 'x' })<status>,
+        400, 'unknown mode: 400';
+    is post("/api/runs/$solo/answer", { waiting => %w<seq>, choice => 'accept',
+                                        attachments => [{ name => 'a.png', type => 'image/png', data => encode-base64($png) },] })<status>,
+        400, 'attachments with accept: 400';
+    is post("/api/runs/$solo/answer", { waiting => %w<seq>, choice => 'answer',
+                                        attachments => [{ name => 'a.png', type => 'image/png', data => '!!' },] })<status>,
+        400, 'data that is not base64: 400';
+    is post("/api/runs/$solo/answer", { waiting => %w<seq>, choice => 'answer',
+                                        attachments => [{ name => 'a.txt', type => 'text/plain', data => 'YQ==' } xx 11] })<status>,
+        400, 'eleven attachments: 400';
+    nok $repo.add(".tako/runs/$solo/attachments/2-a.png").e, 'a refused answer saves nothing';
+
+    my $r = post("/api/runs/$solo/answer", { waiting => %w<seq>, choice => 'answer',
+                                             text => 'Fix it and run the tests.', mode => 'acceptEdits' });
+    is $r<status>, 200, 'E5 answer: 200';
+    my %t = wait-until($solo, 'tool');
+    is-deeply (%t<tool>, %t<input><command>, %t<choices>), ('Bash', 'npm test -- login', [<allow always deny>]),
+        'a tool wait';
+    ok %t<tool_use_id>, 'it names its tool_use line';
+    my %c = events($solo).first({ .<type> eq 'block-continued' });
+    is-deeply (%c<reason>, %c<turn>, %c<mode>), ('answer', 2, 'acceptEdits'), 'block-continued: turn 2, the mode';
+
+    # The tool request holds the working tree: another run cannot start.
+    my $busy = post('/api/runs', { template => 'solo', parameters => { task => 'Other.' } });
+    is $busy<status>, 409, 'E11 of a main-tree run while a chat\'s tool request waits: 409';
+    is $busy<json><run>, $solo, 'naming the chat\'s run';
+
+    is post("/api/runs/$solo/answer", { waiting => %t<seq>, choice => 'always' })<status>, 200, 'Always: 200';
+    my %w2 = wait-until($solo, 'turn');
+    is %w2<turn>, 2, 'turn 2 ended';
+    is-approx %w2<cost>, 0.1, 'its cost';
+    my $diff = get("/api/runs/$solo/blocks/work/1/diff?turn=2");
+    is $diff<status>, 200, 'E10 ?turn=2: 200';
+    like $diff<body>, /'fixed.txt'/, 'the turn\'s diff';
+    is get("/api/runs/$solo/blocks/work/1/diff?turn=9")<status>, 404, 'a turn without a diff: 404';
+    is get("/api/runs/$solo/blocks/work/1/diff")<status>, 404, 'the whole diff only at Done';
+
+    my @m = messages(sse("/api/runs/$solo/blocks/work/1/live", wait => 3));
+    ok @m.first(*<delta>), 'E12 sends deltas';
+    is-deeply @m.grep(*<delta>).map(*<turn>).unique.List, (1, 2), 'each with its turn';
+    is @m.first({ .<parts> && .<parts>.first(*<tool>) })<parts>.first(*<tool>)<about>, 'npm test -- login',
+        'a tool part with its about line';
+    is stdin($log).first({ .<type> eq 'control_request' })<request><mode>, 'acceptEdits', 'the mode was switched';
+}
+
+subtest 'on "your turn" the chat holds nothing: another run starts' => {
+    fake-calls([ok-call('Built.', so => {}),]);
+    my $r = post('/api/runs', { template => 'review', parameters => { task => 'Other work.' } });
+    is $r<status>, 200, 'E11 while the chat waits for the user: 200' or diag $r<json>;
+    my $other = $r<json><id>;
+    ok wait-until($other, 'gate'), 'the other run reaches its gate';
+    post("/api/runs/$other/stop");
+}
+
+subtest 'Stop (E17) and Done' => {
+    # The process of the first subtest is still open: its third turn counts.
+    my $log = $chat-log;
+    my %w = events($solo).grep({ .<type> eq 'block-waiting' }).tail;
+    is post("/api/runs/$solo/blocks/work/interrupt")<status>, 409, 'E17 on "your turn": 409';
+    is post("/api/runs/$solo/answer", { waiting => %w<seq>, choice => 'answer', text => 'Count.' })<status>, 200,
+        'a message';
+    for ^100 { last if stdin($log).grep(*<type> eq 'user') >= 3; sleep 0.05 }
+    sleep 0.3;
+    my $r = post("/api/runs/$solo/blocks/work/interrupt");
+    is $r<status>, 200, 'E17: 200';
+    is events($solo).first(*<seq> == $r<json><seq>)<type>, 'block-interrupted', 'block-interrupted';
+    my %t = wait-until($solo, 'turn');
+    ok %t<seq> > $r<json><seq>, 'the turn ends with its wait';
+    is post("/api/runs/$solo/answer", { waiting => %t<seq>, choice => 'accept', verdict => 'x' })<status>, 400,
+        'Done with a verdict nobody asked for: 400';
+    is post("/api/runs/$solo/answer", { waiting => %t<seq>, choice => 'accept' })<status>, 200, 'Done: 200';
+    for ^100 { last if get("/api/runs/$solo")<json><state> eq 'finished'; sleep 0.1 }
+    is get("/api/runs/$solo")<json><state>, 'finished', 'the run finished';
+    is get("/api/runs/$solo/blocks/work/1/diff")<status>, 200, 'the whole diff is there';
+}
+
+subtest 'E16 continues a finished stage; E3 streams again after the reopen' => {
+    my $log = fake-calls([{ chat => [[{ say => 'Renamed.' },],] },]);
+    is post("/api/runs/$solo/blocks/nosuch/chat", { text => 'x' })<status>, 409, 'no such stage: 409';
+    is post("/api/runs/$solo/blocks/work/chat", { text => 'x', mode => 'auto' })<status>, 400, 'unknown mode: 400';
+    is post("/api/runs/$solo/blocks/work/chat", {})<status>, 400, 'no text: 400';
+    my $last = events($solo).tail<seq>;
+    is get("/api/runs/$solo/events?after=$last")<status>, 204, 'before: a finished run with nothing new is 204';
+    my $r = post("/api/runs/$solo/blocks/work/chat", { text => 'Also rename sendTwice.', mode => 'acceptEdits' });
+    is $r<status>, 200, 'E16: 200' or diag $r<json>;
+    my $text = sse("/api/runs/$solo/events", headers => { 'Last-Event-ID' => $last }, wait => 3);
+    like $text, /'200 OK'/, 'E3 after the reopen: a stream, not 204';
+    ok ids($text).first(* == $r<json><seq>), 'with the new events';
+    my %w = wait-until($solo, 'turn');
+    is %w<turn>, 4, 'the next turn of the same execution';
+    is post("/api/runs/$solo/blocks/work/chat", { text => 'again' })<status>, 409, 'E16 while the chat is open: 409';
+    post("/api/runs/$solo/answer", { waiting => %w<seq>, choice => 'accept' });
+    for ^100 { last if get("/api/runs/$solo")<json><state> eq 'finished'; sleep 0.1 }
+    is events($solo).grep(*<type> eq 'run-finished').elems, 2, 'Done: a second run-finished';
+    ok fake-args($log).head.first('--resume'), 'the session was resumed';
+}
+
+subtest 'E12 after E16 on a finished run: the new turn streams word by word' => {
+    my $log = fake-calls([{ chat => [[{ say => 'Word by word.' }, { until-interrupt => True }],] },]);
+    is get("/api/runs/$solo")<json><state>, 'finished', 'the run is finished';
+    my $r = post("/api/runs/$solo/blocks/work/chat", { text => 'Tell me more.' });
+    is $r<status>, 200, 'E16: 200';
+    for ^200 { last if "$log.stdin".IO.e && from-json("$log.stdin".IO.lines.head)<type> eq 'user'; sleep 0.05 }
+    sleep 0.5;
+    my %c = events($solo).first(*<seq> == $r<json><seq>);
+    my $text = sse("/api/runs/$solo/blocks/work/1/live?after={%c<stream>}", wait => 3);
+    like $text, /^ 'HTTP/1.1 200'/, 'E12: a stream, not 204';
+    my @m = messages($text);
+    is-deeply @m.grep(*<delta>).map({ .<delta>, .<turn> }).List, (('Word by word.', %c<turn>),),
+        'the new turn\'s delta, with its turn';
+    is post("/api/runs/$solo/blocks/work/interrupt")<status>, 200, 'Stop';
+    my %w = wait-until($solo, 'turn');
+    post("/api/runs/$solo/answer", { waiting => %w<seq>, choice => 'accept' });
+    for ^100 { last if get("/api/runs/$solo")<json><state> eq 'finished'; sleep 0.1 }
+    is get("/api/runs/$solo")<json><state>, 'finished', 'Done: finished again';
+    my $last = events($solo).tail<seq>;
+    is get("/api/runs/$solo/events?after=$last")<status>, 204, 'E3: ended again, 204';
+    is get("/api/runs/$solo/blocks/work/1/live?after=100000")<status>, 204, 'E12: ended again, 204';
+}
+
+sub ids(Str $text --> List) { $text.lines.grep(*.starts-with('id: ')).map(*.substr(4).Int).List }
+
+subtest 'a working chat turn blocks the other answers of its run; "your turn" blocks none' => {
+    my $log = fake-calls([ok-call('Built.', so => {}), { chat => [[{ say => 'Hm…' }, { until-interrupt => True }],] }]);
+    my $id = post('/api/runs', { template => 'review', parameters => { task => 'Build.' } })<json><id>;
+    my %g = wait-until($id, 'gate');
+    is post("/api/runs/$id/blocks/build/chat", { text => 'One more thing.' })<status>, 200, 'E16 on build';
+    ok within({ stdin($log).first(*<type> eq 'user') }), 'the turn reached the process';
+    my $r = post("/api/runs/$id/answer", { waiting => %g<seq>, choice => 'approve' });
+    is $r<status>, 409, 'approving the gate while the turn works: 409';
+    like $r<json><error>, /"Wait for Claude's turn in build to end, or press Stop."/, 'saying why';
+    is post("/api/runs/$id/blocks/build/interrupt")<status>, 200, 'Stop';
+    wait-until($id, 'turn');
+    $r = post("/api/runs/$id/answer", { waiting => %g<seq>, choice => 'approve' });
+    is $r<status>, 200, 'on "your turn" the gate can be approved' or diag $r<json>;
+    ok within({ events($id).first({ .<type> eq 'block-finished' && .<block> eq 'approve' }) }), 'the gate finished';
+    post("/api/runs/$id/stop");
+}
+
+subtest 'limits: 413 for a body over 32 MiB, 400 for a large image' => {
+    my $t = raw("POST /api/runs HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\n"
+                ~ "Content-Length: {32 * 1024 * 1024 + 1}\r\n\r\n");
+    like $t, /^ 'HTTP/1.1 413'/, '413 at once, without reading the body';
+    like attachment-problem('a.png', 'image/png', 5 * 1024 * 1024 + 1), /'5 MiB'/, 'an image over 5 MiB';
+    nok attachment-problem('a.png', 'image/png', 5 * 1024 * 1024), 'exactly 5 MiB is fine';
+    ok attachment-problem('a.pdf', 'application/pdf', 10 * 1024 * 1024 + 1), 'a PDF over 10 MiB';
+    is post('/api/runs', { template => 'review', parameters => { task => 'x' },
+                           attachments => [{ name => 'a.png', type => 'image/png', data => 'YQ==' },] })<status>,
+        400, 'E11 attachments for a template with neither a chat nor a context: 400';
+}
+
+subtest 'E11 bugfix with a screenshot: saved, and named in context for the agents' => {
+    $repo.add('.claude/agents/qa-engineer.md').spurt("---\nname: qa-engineer\ndescription: QA\n---\nYou test.\n");
+    my $log = fake-calls([ok-call('Fixed.', so => {}), ok-call('Fine.', so => {}), ok-call('Clean.', so => { verdict => 'clean' })]);
+    my $r = post('/api/runs', { template => 'bugfix', skipped => ['explain'],
+                                parameters => { ticket => 'Login fails.', context => 'Since Monday.', builder => 'builder' },
+                                attachments => [{ name => 'login error.png', type => 'image/png', data => encode-base64($png) },] });
+    is $r<status>, 200, 'E11: 200' or diag $r<json>;
+    my $id = $r<json><id>;
+    my $path = ".tako/runs/$id/attachments/1-login-error.png";
+    ok $repo.add($path).f, 'the file is saved in the run folder';
+    my $abs = $repo.resolve.add($path).absolute;       # absolute: a stage in a worktree finds it
+    like $repo.add(".tako/runs/$id/run.tako").slurp, /'Attached files: ' $abs/, 'the frozen start shows it';
+    my %started = events($id).first(*<type> eq 'run-started');
+    is %started<parameters><context>, "Since Monday.\n\nAttached files: $abs", 'context: the text, then the absolute path';
+    for ^100 { last if fake-args($log); sleep 0.1 }
+    my @args = fake-args($log).head.list;
+    ok @args[@args.first('-p', :k) + 1].contains("Attached files: $abs"), 'the fix stage reads it in its message';
+    is-deeply from-json(@args[@args.first('--settings', :k) + 1])<permissions><allow>,
+        ["Read(/{$repo.resolve.add(".tako/runs/$id/attachments").absolute}/**)"],
+        'it may read the attachments folder from its worktree, read only (V14)';
+    post("/api/runs/$id/stop");
+    $repo.add('.claude/agents/qa-engineer.md').unlink;
+}
+
+subtest 'the idle process ends after the timeout; the next message resumes it' => {
+    my $r2 = make-repo();
+    my $log = fake-calls([{ chat => [[{ say => 'Hi.' },],] }, { chat => [[{ say => 'Back.' },],] }]);
+    my $s2 = Tako::Server.new(repo => $r2, port => 0, home => temp-home(), claude => fake-command(),
+                              poll => 0.2, chat-idle => 1).start;
+    my $to = $s2.port;
+    my $id = post('/api/runs', { template => 'solo', parameters => { task => 'Hello' } }, :$to)<json><id>;
+    my %w = wait-until($id, 'turn', :$to);
+    my $gone = False;
+    for ^60 {
+        $gone = !run('ps', '-A', '-o', 'args=', :out).out.slurp(:close).lines.first({
+            .contains('fake-claude') && .contains(events($id, :$to).first(*<type> eq 'block-started')<session>)
+        });
+        last if $gone;
+        sleep 0.1;
+    }
+    ok $gone, 'the process ended after the idle time';
+    is events($id, :$to).tail<seq>, %w<seq>, 'with no event: the chat is still open';
+    is get("/api/runs/$id", :$to)<json><state>, 'waiting', 'and waits for the user';
+    post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'Still there?' }, :$to);
+    my %w2 = wait-until($id, 'turn', :$to);
+    is %w2<turn>, 2, 'the next message ran';
+    ok fake-args($log)[1].first('--resume'), 'on a resumed session';
+    $s2.stop;
+}
+
+subtest 'E1: runs that need you first, then ready, then the rest; newest first in each' => {
+    use Tako::Runs;
+    my $r3 = make-repo();
+    my sub mk(Str $id, **@events) {
+        my $d = $r3.add(".tako/runs/$id");
+        $d.mkdir(:p);
+        $d.add('run.tako').spurt("start solo \{ task \"x\" }\n");
+        $d.add('events.jsonl').spurt(@events.kv.map(-> $i, %e { to-json(%( seq => $i + 1, |%e ), :!pretty) ~ "\n" }).join)
+            if @events;
+    }
+    my %start = type => 'run-started', pipeline => 'solo', parameters => {}, skipped => [], conductor => 'tako';
+    my sub at(Str $t) { "2026-11-26T{$t}+01:00" }
+    mk('old-wait',  %( |%start, time => at('08:00:00') ),
+       %( type => 'block-started', block => 'work', exec => 1, time => at('08:00:01'), turn => 1 ),
+       %( type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', time => at('08:00:02'), choices => [<answer accept>] ));
+    mk('done-new',  %( |%start, time => at('11:00:00') ),
+       %( type => 'run-finished', time => at('11:00:05') ));
+    mk('new-wait',  %( |%start, time => at('10:00:00') ),
+       %( type => 'block-started', block => 'work', exec => 1, time => at('10:00:01') ),
+       %( type => 'block-waiting', block => 'work', exec => 1, reason => 'failure', time => at('10:00:02'), choices => [<retry afresh skip>] ));
+    mk('ready-one');
+    mk('done-old',  %( |%start, time => at('07:00:00') ), %( type => 'run-finished', time => at('07:00:05') ));
+    is-deeply list-runs(repo => $r3, home => $home).map(*<id>).List,
+        <new-wait ready-one old-wait>,
+        'needs you (not a chat on your turn: api.md §15.8, 1), ready, the rest';
+    is-deeply list-runs(repo => $r3, home => $home, :archived).map(*<id>).List, <done-new done-old>,
+        'finished in the main tree: in History, newest first (api.md §17.3)';
+}
+
+$server.stop;
+done-testing;

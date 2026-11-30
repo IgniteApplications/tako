@@ -1,0 +1,7 @@
+{"seq":1,"time":"2026-11-24T15:00:00+01:00","type":"run-started","pipeline":"bugfix","parameters":{"ticket":"TKT-1295: the export button shows twice","context":"","builder":"backend-engineer"},"skipped":["explain"],"conductor":"tako"}
+{"seq":2,"time":"2026-11-24T15:00:00+01:00","type":"block-skipped","block":"explain","reason":"switched off"}
+{"seq":3,"time":"2026-11-24T15:00:00+01:00","type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-Tako/bugfix-tkt-1295","branch":"tako/bugfix-tkt-1295","base":"5e0c41d9b2a7e4c18f3d6a90b1c2d3e4f5a6b7c8","head":"c2a8e7105d3f9b1e6a4c8d2f0b7e5a3c1d9f8e6b","setup":[{"path":".claude","how":"copy"}]}
+{"seq":4,"time":"2026-11-24T15:00:04+01:00","type":"block-started","block":"fix","exec":1,"performer":"backend-engineer","inputs":["ticket","context"],"round":1}
+{"seq":5,"time":"2026-11-24T15:03:30+01:00","type":"run-stopped"}
+{"seq":6,"time":"2026-11-24T15:03:31+01:00","type":"worktree-committed","commit":"5e0c41d9b2a7e4c18f3d6a90b1c2d3e4f5a6b7c8","files":[]}
+{"seq":7,"time":"2026-11-26T18:05:00+01:00","type":"run-archived"}

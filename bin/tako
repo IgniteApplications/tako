@@ -1,0 +1,247 @@
+#!/usr/bin/env raku
+#| Tako's command line: `run` a .tako file that holds a `start` and its
+#| `pipeline` until it finishes or waits for the human, or `serve` the
+#| API and the web app for the runs in .tako/runs/.
+use Tako::Parse;
+use Tako::Check;
+use Tako::Runner;
+use Tako::Server;
+use Tako::Runs;
+use Tako::Session;
+use Tako::Framework;
+use Tako::Projects;
+use Tako::Claude;
+use Tako::Git;
+use JSON::Fast;
+
+my %*SUB-MAIN-OPTS = :named-anywhere;
+
+# Accept `--port 8256` as well as `--port=8256` for the options that take a value.
+my @value-options = <--port --repo --claude --max-turns --web --name>;
+@*ARGS = gather {
+    my @a = @*ARGS;
+    while @a {
+        my $arg = @a.shift;
+        if $arg eq any(@value-options) && @a && !@a[0].starts-with('--') { take "$arg={@a.shift}" }
+        else { take $arg }
+    }
+}
+
+#| Run FILE: freeze it, with the template it starts (from .tako/, ~/.tako/ or
+#| shipped, as `serve` finds them), into .tako/runs/<date>-<pipeline>-<name>/
+#| and execute it.
+multi MAIN('run', Str $file,
+           Str :$claude = %*ENV<TAKO_CLAUDE> // 'claude',  #= command that starts Claude Code
+           Int :$max-turns,                                 #= --max-turns for every stage
+) {
+    my $repo = $*CWD;
+    my $home = $*HOME;
+    my $text = (try $file.IO.slurp) // do { note "Cannot read $file: {$!.message}"; exit 1 };
+    # The handles of the projects Tako knows (api.md §19.9): a stage may be `handle/agent`.
+    my %handles = known-handles(serve => $repo, :$home);
+    my $known = known-contracts(:$repo, :$home, projects => %handles);
+    my @library = templates(:$repo, :$home)».pipeline;
+    my sub checked(Str $source, @skip = ()) {
+        my $parsed = parse-text($source, :$file, :$known, :@library, :@skip);
+        unless $parsed.ok {
+            note .message for $parsed.problems;
+            exit 1;
+        }
+        $parsed
+    }
+    # Like the UI's Start panel: optional interactive stages start switched off.
+    # Switched-off blocks are not checked, so the skip list comes first.
+    sub interactive-optionals(@blocks) {
+        gather for @blocks {
+            take .<id> if .<optional> && .<interactive>;
+            .take for interactive-optionals(.<children> // ());
+        }
+    }
+    my $first = parse-text($text, :$file, :$known, :@library);
+    my $start = $first.starts.head // do { checked($text); note "$file has no start"; exit 1 };
+    with start-refusal($start.conductor) { note "$file: $_"; exit 1 }
+    my $whole = frozen-text(%( :$start, source => $text ), :$repo, :$home);
+    my $shape = parse-text($whole, :$file, :$known, :@library).pipeline($start.pipeline)
+        // do { checked($whole); note "$file: there is no pipeline {$start.pipeline} in it or in the templates"; exit 1 };
+    my @skip = unique |$start.skip».name, |interactive-optionals($shape.data<blocks> // ());
+    # run.tako says what is off, so `serve` checks the run the same way.
+    my $frozen = frozen-text(%( :$start, source => start-text(%( source => $text, :$start, pipeline => $shape ), %(), @skip) ),
+                             :$repo, :$home);
+    my $parsed = checked($frozen, @skip);
+    my $pipeline = $parsed.pipeline($start.pipeline);
+
+    my %parameters = |$pipeline.parameters.grep(*.default.defined).map({ .name => .default }),
+                     |$start.values.map({ .name => .value });
+    my %contracts = run-contracts($known, $parsed, $pipeline, :$start, :@library);
+    # The project's default framework (api.md §12.4), checked before anything is written.
+    my $fw-name = project-framework(((try $repo.resolve) // $repo).Str, :$home);
+    with framework-refusal($fw-name, :$home) { note "$file: $_"; exit 1 }
+    my %framework = find-framework($fw-name, :$home);
+
+    my $dir = new-run-dir(:$repo, template => $pipeline.name,
+                          slug => $file.IO.basename.subst(/ '.tako' $ /, ''),
+                          run-tako => $frozen);
+    my %graph = $pipeline.data;
+    %graph<file> = $dir.add('run.tako').relative($repo);
+    # A pipeline run works in its own worktree (ADR-012); `solo` stays here.
+    my $runner = Tako::Runner.new(:$dir, project => $repo, :worktrees, :%graph, :%contracts,
+                                  claude => $claude.words, :$max-turns);
+    $runner.start(:%parameters, :@skip, conductor => $start.conductor, :%framework, :%handles);
+    CATCH { when X::Tako::Invalid { note "$file: {.message}"; exit 1 } }
+    my $state = $runner.run;
+    # A chat stops at its turn wait: its process ends, its session stays
+    # (the next message, from `tako serve`, resumes it).
+    $runner.close-chats;
+    say "{$dir.relative($repo)}: $state";
+}
+
+#| List the templates (the repository's .tako/, ~/.tako/, shipped): name, source, purpose, parameters, optional blocks.
+multi MAIN('templates',
+           Str  :$repo = '.',   #= the repository whose .tako/ templates come first
+           Bool :$json,         #= the same as JSON
+) {
+    # `optional` stays a list of names here; E15 adds `interactive`.
+    my @t = template-infos(repo => $repo.IO.absolute.IO, home => $*HOME)
+        .map({ %( |$_, optional => .<optional>».<name>.Array ) });
+    if $json { say to-json({ templates => @t }, :sorted-keys); return }
+    for @t -> %t {
+        say "%t<name>";
+        say "  purpose: {%t<purpose> || '(no comment above the pipeline)'}";
+        say "  from: %t<source> (%t<file>)";
+        say "  problem: %t<problem>" with %t<problem>;
+        say "  parameters:" ~ (%t<parameters> ?? '' !! ' none');
+        for %t<parameters>.list -> %p {
+            say "    %p<name>: %p<kind> "
+                ~ (%p<default>.defined ?? "= {%p<kind> eq 'text' ?? to-json(%p<default>) !! %p<default>}"
+                                        !! '(required)');
+        }
+        say "  optional blocks: {%t<optional> ?? %t<optional>.join(', ') !! 'none'}";
+        say '';
+    }
+}
+
+#| Check FILE (a .tako or run file) as `serve` does: print each problem as file:line: message; exit 1 if any.
+multi MAIN('check', Str $file,
+           Str :$repo = '.',    #= the repository whose agents and templates are known
+) {
+    my $text = (try $file.IO.slurp) // do { note "$file: cannot read the file: {$!.message}"; exit 1 };
+    my $repo-dir = $repo.IO.absolute.IO;
+    my @problems = check-text($text, :$file, repo => $repo-dir, home => $*HOME);
+    # A missing agent (C10) is one line, however many blocks use it, with
+    # the path relative to here; Claude Code's built-in types get a hint.
+    my sub here(Str $f) {
+        ($f eq $file ?? $f.IO !! $f.IO.is-absolute ?? $f.IO !! $repo-dir.add($f)).resolve.relative($*CWD.resolve)
+    }
+    my (@out, %agent);
+    for @problems -> $p {
+        if $p.check eq 'C10' && $p.message ~~ / '"' (<-["]>+) '" is no known agent' / {
+            my $key = "{here($p.file)}\0$0";
+            unless %agent{$key} {
+                %agent{$key} = { file => here($p.file), name => ~$0, lines => [], blocks => [] };
+                @out.push: %agent{$key};
+            }
+            %agent{$key}<lines>.push: $p.line if $p.line.defined;
+            %agent{$key}<blocks>.push: $p.block if $p.block.defined;
+            next;
+        }
+        my $where = $p.line.defined ?? "{$p.file}:{$p.line}" !! $p.file;
+        @out.push: "$where: {$p.message.subst(/^ 'line ' \d+ <[:,]>? \s*/, '')}";
+    }
+    for @out {
+        when Str { .say }
+        my ($n, @b) = .<name>, |.<blocks>.unique;
+        my $blocks = "(block{@b > 1 ?? 's' !! ''} {@b.map({ qq["$_"] }).join(', ')})";
+        say "{.<file>}:{.<lines>.unique.join(',')}: "
+            ~ ($n eq any(<general-purpose explore plan>)
+                ?? "\"$n\" was Claude Code's built-in agent $blocks — swap in one of your own agents, "
+                 ~ "or add .claude/agents/$n.md."
+                !! "\"$n\" is no known agent $blocks — add .claude/agents/$n.md, or declare "
+                 ~ "\"agent $n \{ \}\" in .tako/agents.tako.");
+    }
+    exit(@problems ?? 1 !! 0);
+}
+
+#| List the Claude Code sessions of REPO, newest first: id, last written, agent calls, first message.
+multi MAIN('sessions',
+           Str  :$repo = '.',   #= the repository whose sessions are listed
+           Bool :$json,         #= the same as JSON
+) {
+    my $path = $repo.IO.absolute.IO;
+    unless $path.d { note "--repo $repo: the folder $path does not exist."; exit 1 }
+    my @s = session-files(repo => $path, home => $*HOME).map(&session-summary);
+    if $json { say to-json({ sessions => @s }, :sorted-keys); return }
+    unless @s {
+        say "No Claude Code sessions for $path (looked in {project-dir(repo => $path, home => $*HOME)}).";
+        return;
+    }
+    for @s {
+        my $m = .<message>.chars > 60 ?? .<message>.substr(0, 59) ~ '…' !! .<message>;
+        say "{.<id>}  {.<updated>}  {.<calls>.fmt('%3d')} agent calls  $m";
+    }
+}
+
+#| Import SESSION (an id from `tako sessions`, or a .jsonl path; default the newest with agent calls)
+#| as a finished run, a template .tako/NAME.tako and a ready run that starts it.
+multi MAIN('import', Str $session?,
+           Str :$repo = '.',    #= the repository to write .tako/ in
+           Str :$name,          #= the template's name; default from the first message
+) {
+    my $path = $repo.IO.absolute.IO;
+    if $name.defined && !is-name($name) {
+        note "--name $name: a name is lower case letters, digits and single dashes, starting with a letter, "
+           ~ "and not a reserved word.";
+        exit 1;
+    }
+    my $file;
+    with $session {
+        my %found = find-session($_, repo => $path, home => $*HOME);
+        with %found<error> { note $_; exit 1 }
+        $file = %found<file>;
+    }
+    else {
+        $file = session-files(repo => $path, home => $*HOME).first({ session-summary($_)<calls> });
+        without $file {
+            note "No Claude Code session with agent calls for $path (looked in "
+               ~ "{project-dir(repo => $path, home => $*HOME)}).";
+            exit 1;
+        }
+    }
+    my %r = import-session(repo => $path, home => $*HOME, :$file, :$name);
+    CATCH { default { note .message; exit 1 } }
+    if %r<exists> -> @in-the-way {
+        note "Nothing written: {@in-the-way.join(', ')} already exist{@in-the-way == 1 ?? 's' !! ''}. "
+           ~ "Remove {@in-the-way == 1 ?? 'it' !! 'them'}, or choose another name with --name.";
+        exit 1;
+    }
+    say "Imported {%r<calls>} agent calls ({%r<parallels>} parallel groups) as {%r<name>}:";
+    say "  template      %r<template>";
+    say "  imported run  %r<imported>";
+    say "  ready run     %r<ready>";
+    say "{%r<missing>} call{%r<missing> == 1 ?? '' !! 's'} had no result yet (session still running?) — shown as failed"
+        if %r<missing>;
+    say "Next: tako serve" ~ ($repo eq '.' ?? '' !! " --repo $path");
+}
+
+#| Serve the API (docs/api.md) and the web app at http://127.0.0.1:PORT for REPO and every other project
+#| (~/.tako/projects.json, Claude Code's history).
+multi MAIN('serve',
+           Int :$port = 8256,   #= port on 127.0.0.1
+           Str :$repo = '.',    #= the git repository listed first (and behind /api/runs)
+           Str :$web,           #= the built web app (web/dist); else TAKO_WEB, else the checkout's
+           Str :$claude = %*ENV<TAKO_CLAUDE> // 'claude',  #= command that starts Claude Code
+) {
+    my $path = $repo.IO.absolute.IO;
+    my $git = try { my $p = run (git-bin() // die), 'rev-parse', '--is-inside-work-tree', :cwd($path), :out, :err;
+                    $p.out.slurp(:close); $p.err.slurp(:close); $p.exitcode == 0 };
+    note "Warning: $path is not a git repository; stages cannot start there (Tako diffs each stage with git)."
+        unless $git;
+    note "Claude Code not found: chats and stages can't start. Install it, or pass --claude."
+        unless command-found($claude.words.head // '');
+    my $server = Tako::Server.new(repo => $path, :$port, claude => $claude.words,
+                                  |(dist => $web.IO.absolute.IO with $web));
+    $server.start;
+    CATCH { default { note "Tako: {.message}"; exit 1 } }
+    say "Tako serves $path at http://127.0.0.1:{$server.port}";
+    $*OUT.flush;
+    react { whenever signal(SIGINT) { $server.stop; done } }
+}

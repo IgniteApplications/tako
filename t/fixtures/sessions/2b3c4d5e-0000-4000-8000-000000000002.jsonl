@@ -1,0 +1,6 @@
+{"type":"user","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"Second session: look for leaks."}}
+{"type":"assistant","timestamp":"2026-11-20T10:00:05.000Z","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_F","name":"Agent","input":{"description":"Look for leaks","prompt":"Look for leaks.","subagent_type":"reviewer","run_in_background":true}}]}}
+{"type":"user","timestamp":"2026-11-20T10:00:06.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_F","content":[{"type":"text","text":"Async agent launched successfully."}]}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"b0001"}}
+{"type":"assistant","timestamp":"2026-11-20T10:01:00.000Z","message":{"id":"msg_2","role":"assistant","content":[{"type":"tool_use","id":"toolu_G","name":"Agent","input":{"description":"Summarize","prompt":"Summarize.","subagent_type":"reviewer"}}]}}
+{"type":"user","timestamp":"2026-11-20T10:03:00.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_G","content":[{"type":"text","text":"Summary."}]}]},"toolUseResult":{"status":"completed","agentId":"b0002","toolsUsed":["Read"]}}
+{"type":"assistant","timestamp":"2026-11-20T10:30:00.000Z","message":{"id":"msg_3","role":"assistant","content":[{"type":"text","text":"Waiting."}]}}

@@ -1,0 +1,399 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Session;
+use Tako::Runs;
+use Tako::Server;
+use Tako::Parse;
+use Tako::Grammar;
+
+# tako sessions and tako import (docs/api.md §8, ADR-008) on hand-made
+# sessions in t/fixtures/sessions/:
+#   1a2b3c4d: a foreground call (Explore); two background calls from one
+#             message, read-only (one hands back, one only says its result);
+#             two from one message where one edits (plugin:x, builder).
+#   2b3c4d5e: a background call that never finished, then a foreground one.
+#   3c4d5e6f: no agent calls.
+
+my $root = $*PROGRAM.parent.parent.absolute.IO;
+my $fixtures = $root.add('t/fixtures/sessions');
+my $s1 = '1a2b3c4d-0000-4000-8000-000000000001';
+my $s2 = '2b3c4d5e-0000-4000-8000-000000000002';
+my $s3 = '3c4d5e6f-0000-4000-8000-000000000003';
+
+my $home = temp-home();
+my $repo = make-repo();
+$repo.add(".claude/agents/$_.md").spurt("---\nname: $_\n---\nYou help.\n") for <explore plugin-x>;
+
+sub copy-tree(IO::Path $from, IO::Path $to) {
+    if $from.d { $to.mkdir; copy-tree($_, $to.add(.basename)) for $from.dir }
+    else       { $from.copy($to) }
+}
+my $project = project-dir(:$repo, :$home);
+$project.mkdir;
+# Oldest first, so the last written is s3.
+for $s1, $s2, $s3 -> $id {
+    copy-tree($fixtures.add($id), $project.add($id)) if $fixtures.add($id).d;
+    $fixtures.add("$id.jsonl").copy($project.add("$id.jsonl"));
+    sleep 0.05;
+}
+
+sub tako(*@args) {
+    my $p = run $*EXECUTABLE, "-I{$root.add('lib')}", $root.add('bin/tako'), |@args, :cwd($repo), :out, :err,
+                :env(%*ENV, HOME => $home.absolute);
+    %( out => $p.out.slurp(:close), err => $p.err.slurp(:close), exit => $p.exitcode )
+}
+
+sub local(Str $utc) { DateTime.new($utc).local.truncated-to('second').Str }
+
+sub tree(IO::Path $dir) {
+    $dir.d ?? $dir.dir.map({ |(.relative($repo)), |(.d ?? tree($_) !! ()) }).sort.List !! ()
+}
+
+subtest 'project dir' => {
+    like $project.basename, /^ <[a..zA..Z0..9-]>+ $/, 'only letters, digits and dashes';
+    ok $project.basename.ends-with($repo.resolve.basename.subst(/<-[a..zA..Z0..9]>/, '-', :g)),
+       'ends with the repository folder';
+}
+
+subtest 'read-session: the calls and their results' => {
+    my %s = read-session($fixtures.add("$s1.jsonl"));
+    is %s<id>, $s1, 'id from the file name';
+    is %s<message>, 'Fix the reminder mail that is sent twice.', 'first user message, without meta lines and tags';
+    my @c = %s<calls>.list;
+    is @c.elems, 5, 'five agent calls; SendMessage and the non-JSON line are skipped';
+    is @c».<type>, <Explore reviewer reviewer plugin:x builder>, 'subagent_type as written, in launch order';
+    is @c».<group>, <msg_1 msg_2 msg_2 msg_3 msg_3>, 'the launching assistant message';
+    is @c».<agent>, <a0001 a0002 a0003 a0004 a0005>, 'agentId from the tool result';
+    is @c[0]<result>, 'Reminders go out in src/Mail.rakumod.', 'foreground: the tool_result';
+    is @c[1]<result>, 'API looks right.', 'background: the last SubagentHandback, not later text';
+    is @c[2]<result>, 'Docs are current.', 'background without a handback: the last assistant text';
+    is @c[1]<ended>, DateTime.new('2026-11-20T09:08:00Z'), 'end time: the handback line';
+    is @c».<writes>, (False, False, False, False, True), 'only the builder used Edit';
+    is @c[1]<prompt>, 'Review the API.', 'the prompt';
+
+    my %t = read-session($fixtures.add("$s2.jsonl"));
+    nok %t<calls>[0]<result>.defined, 'meta finished: false gives no result, even with assistant text';
+    is %t<calls>[1]<result>, 'Summary.', 'foreground result';
+    nok %t<calls>[1]<writes>, 'without a subagent file, toolsUsed decides';
+}
+
+subtest 'slug' => {
+    is slug('Check the docs!'), 'check-the-docs', 'other characters become one dash';
+    is slug('Explore'), 'explore', 'lower case';
+    is slug('plugin:x'), 'plugin-x', 'a colon becomes a dash';
+    is slug('3 Fix the bug now please', :4words), 'fix-the-bug-now', 'starts with a letter, at most 4 words';
+}
+
+subtest 'tako sessions' => {
+    my %r = tako('sessions', '--json');
+    is %r<exit>, 0, 'exit 0' or diag %r<err>;
+    my @s = from-json(%r<out>)<sessions>.list;
+    is @s».<id>, ($s3, $s2, $s1), 'newest first';
+    is @s».<calls>, (0, 2, 5), 'agent calls counted';
+    is @s[2]<message>, 'Fix the reminder mail that is sent twice.', 'first message';
+    %r = tako('sessions');
+    is %r<exit>, 0, 'plain text: exit 0';
+    like %r<out>, /$s1 .* '5 agent calls' .* 'Fix the reminder'/, 'one line per session';
+}
+
+subtest 'import by id: a finished run, a template, a ready run' => {
+    my %r = tako('import', $s1);
+    is %r<exit>, 0, 'exit 0' or diag %r<err>;
+    my $name = 'fix-the-reminder-mail';
+    my $imported = ".tako/runs/2026-11-20-{$name}-imported";
+    my $ready = ".tako/runs/{Date.today}-$name";
+    like %r<out>, /".tako/$name.tako"/, 'names the template';
+    like %r<out>, /$imported/, 'names the imported run';
+    like %r<out>, /$ready/, 'names the ready run';
+    like %r<out>, /'Next: tako serve'/, 'names the next command';
+    like %r<out>, /'5 agent calls (1 parallel groups)'/, 'counts';
+    nok $repo.add('.tako/tmp').e, 'no .tako/tmp left';
+
+    my $template = $repo.add(".tako/$name.tako").slurp;
+    is $template, q:to/END/, 'the template';
+        # Imported from Claude Code session 1a2b3c4d (2026-11-20). Edit freely.
+        pipeline fix-the-reminder-mail(task: text, context: text = "") {
+          stage explore-the-mailer-code: explore <- task, context
+          parallel {
+            stage review-api: reviewer <- task, context, explore-the-mailer-code
+            stage check-the-docs: reviewer <- task, context, explore-the-mailer-code
+          }
+          stage review-api-2: plugin-x <- task, context, review-api, check-the-docs
+          stage fix-the-bug: builder <- task, context, review-api-2
+        }
+        END
+    is check-text($template, file => ".tako/$name.tako", :$repo, :$home).elems, 0, 'the template passes check';
+    nok $template.contains('Review the API'), 'no prompt in the template';
+    is $repo.add("$ready/run.tako").slurp, "start $name \{\n  task \"Fix the reminder mail that is sent twice.\"\n}\n",
+       'the ready run starts the template';
+
+    my @e = $repo.add("$imported/events.jsonl").lines.map(&from-json);
+    is @e».<seq>, (1 .. 12).List, 'seq gapless from 1';
+    is @e».<type>, <run-started block-started block-finished block-started block-started block-finished
+                    block-finished block-started block-started block-finished block-finished run-finished>,
+       'events in time order: check-the-docs ends before review-api';
+    my %rs = @e[0];
+    is %rs<conductor>, 'session', 'conductor session';
+    is %rs<time>, local('2026-11-20T09:00:00Z'), 'run-started: the first line with a time';
+    is %rs<imported><session>, $s1, 'imported.session';
+    like %rs<imported><file>, /^ '~/.claude/projects/' .* "$s1.jsonl" $/, 'imported.file with ~';
+    ok %rs<imported><at>, 'imported.at';
+    is-deeply %rs<parameters>, { task => 'Fix the reminder mail that is sent twice.', context => '' }, 'parameters';
+    my %bs = @e[1];
+    is %bs<block performer session round message>:p.Hash,
+       { block => 'explore-the-mailer-code', performer => 'Explore', session => 'a0001', round => 1,
+         message => 'Find where reminders are sent.' }, 'block-started: performer as written, agentId, prompt';
+    is %bs<time>, local('2026-11-20T09:00:05Z'), 'block-started: the call line';
+    is @e[2]<duration>, 60, 'block-finished: duration in seconds';
+    is @e[6]<block duration>, ('review-api', 360), 'the handback ends review-api';
+    nok @e.first({ (.<cost>:exists) || (.<tree>:exists) }), 'no cost, no tree';
+    is $repo.add("$imported/blocks/review-api.1.output.md").slurp, 'API looks right.', 'output per call';
+    is $repo.add("$imported/blocks").dir.elems, 5, 'five outputs, no diff';
+
+    my %run = load-run(:$repo, id => "2026-11-20-{$name}-imported", :$home);
+    is %run<problems>.elems, 0, 'the imported run.tako has no problems';
+    is %run<state><run>, 'finished', 'folds to finished';
+    is %run<state><blocks><parallel:1><state>, 'done', 'the parallel is done';
+    is %run<start>.conductor, 'session', 'run.tako says conductor session';
+    is load-run(:$repo, id => "{Date.today}-$name", :$home)<state><run>, 'ready', 'the ready run is ready';
+}
+
+subtest 'import without SESSION: the newest with agent calls; a call without result' => {
+    my %r = tako('import', '--name', 'leaks');
+    is %r<exit>, 0, 'exit 0' or diag %r<err>;
+    my @e = $repo.add('.tako/runs/2026-11-20-leaks-imported/events.jsonl').lines.map(&from-json);
+    is @e».<type>, <run-started block-started block-started block-finished block-failed run-stopped>,
+       'the unfinished call fails at the end, then the run stops';
+    is @e[4]<block class>, ('look-for-leaks', 'process-died'), 'block-failed: process-died';
+    is @e[4]<detail>, 'imported: the session holds no result for this call', 'its detail';
+    is @e[4]<time>, local('2026-11-20T10:30:00Z'), 'block-failed: the session\'s last line';
+    is @e[5]<time>, local('2026-11-20T10:30:00Z'), 'run-stopped: the same time';
+    nok $repo.add('.tako/runs/2026-11-20-leaks-imported/blocks/look-for-leaks.1.output.md').e, 'no output for it';
+    my %run = load-run(:$repo, id => '2026-11-20-leaks-imported', :$home);
+    is %run<state><run>, 'stopped', 'folds to stopped';
+    is check-text($repo.add('.tako/leaks.tako').slurp, file => '.tako/leaks.tako', :$repo, :$home).elems, 0,
+       'the template passes check';
+}
+
+subtest 'an existing target path: nothing is written' => {
+    $repo.add(".tako/runs/{Date.today}-fresh").mkdir;
+    $repo.add('.tako/fresh.tako').spurt("# mine\n");
+    my @before = tree($repo.add('.tako'));
+    my %r = tako('import', $fixtures.add("$s1.jsonl").absolute, '--name', 'fresh');
+    is %r<exit>, 1, 'exit 1';
+    like %r<err>, /'Nothing written: .tako/fresh.tako, ' ".tako/runs/{Date.today}-fresh" ' already exist.'/,
+         'names every path in the way, in one message';
+    is %r<err>.lines.elems, 1, 'one message';
+    is tree($repo.add('.tako')), @before, 'nothing written';
+    is $repo.add('.tako/fresh.tako').slurp, "# mine\n", 'the template in the way is untouched';
+
+    %r = tako('import', $s1, '--name', 'Bad_Name');
+    is %r<exit>, 1, 'a bad --name: exit 1';
+    %r = tako('import', 'no-such-session');
+    is %r<exit>, 1, 'an unknown session: exit 1';
+    like %r<err>, /'There is no session no-such-session' .* 'see `tako sessions --repo ' .+ '`.'/,
+         'says so, and where to look';
+}
+
+subtest 'import: an id prefix, a path that is not there' => {
+    my %r = tako('import', '2b3c', '--name', 'by-prefix');
+    is %r<exit>, 0, 'a unique prefix imports' or diag %r<err>;
+    ok $repo.add('.tako/runs/2026-11-20-by-prefix-imported').d, 'that session';
+    like %r<out>, /^^ '1 call had no result yet (session still running?) — shown as failed' $$/,
+         'says how many calls had no result';
+    %r = tako('import', $s1.substr(0, 8), '--name', 'complete');
+    is %r<exit>, 0, 'an 8-character prefix, as the UI shows it';
+    unlike %r<out>, /'no result yet'/, 'no such line when every call has a result';
+
+    my $twin = '1a2b3c4d-0000-4000-8000-00000000000f';
+    $project.add("$s1.jsonl").copy($project.add("$twin.jsonl"));
+    %r = tako('import', '1a2b');
+    is %r<exit>, 1, 'an ambiguous prefix: exit 1';
+    like %r<err>, /'1a2b matches 2 sessions'/, 'says so';
+    ok %r<err>.contains($s1) && %r<err>.contains($twin), 'lists the matches';
+    $project.add("$twin.jsonl").unlink;
+
+    for 'gone/x.jsonl', 'gone.jsonl' -> $arg {
+        %r = tako('import', $arg);
+        is %r<exit>, 1, "$arg: exit 1";
+        is %r<err>.trim, "no such file: $arg", "$arg: no such file";
+    }
+}
+
+subtest 'sessions: a --repo that does not exist' => {
+    my %r = tako('sessions', '--repo', '/no/such/dir');
+    is %r<exit>, 1, 'exit 1';
+    like %r<err>, /'/no/such/dir' .* 'does not exist'/, 'says the folder does not exist';
+}
+
+subtest '.tako/.gitignore ignores tmp/' => {
+    is $repo.add('.tako/.gitignore').slurp, "runs/\ntmp/\n", 'runs/ and tmp/';
+}
+
+subtest 'the API: an imported run is a record' => {
+    my $server = Tako::Server.new(:$repo, port => 0, :$home, dist => temp-dir('tako-dist')).start;
+    my $port = $server.port;
+    sub http(Str $method, Str $path --> Hash) {
+        http-request($port, $method, $path, body => $method eq 'POST' ?? '{}' !! Nil)
+    }
+    my $id = '2026-11-20-fix-the-reminder-mail-imported';
+    # A finished imported run is in History by itself (api.md §17.8 #1).
+    my @runs = |http('GET', '/api/runs')<json><runs>.list, |http('GET', '/api/runs?archived=1')<json><runs>.list;
+    is http('GET', '/api/runs?archived=1')<json><runs>.first(*<id> eq $id)<archived><by>, 'auto', 'E1: the imported run is in History';
+    my %e1 = @runs.first(*<id> eq $id);
+    is %e1<state>, 'finished', 'E1: finished';
+    is %e1<imported><session>, $s1, 'E1: imported';
+    ok (%e1<cost>:exists) && !%e1<cost>.defined, 'E1: cost null';
+    my %ready = @runs.first(*<id> eq "{Date.today}-fix-the-reminder-mail");
+    ok (%ready<imported>:exists) && !%ready<imported>.defined, 'E1: imported null for a run Tako conducts';
+    is %ready<cost>, 0, 'E1: cost of a ready run stays 0';
+    my %e2 = http('GET', "/api/runs/$id")<json>;
+    is %e2<events>[0]<imported><session>, $s1, 'E2: the events carry imported';
+    ok %e2<graph>, 'E2: a graph';
+    for <start answer pause resume stop> -> $command {
+        my %r = http('POST', "/api/runs/$id/$command");
+        is %r<status>, 409, "E: $command answers 409";
+        like %r<json><error>, /'imported from a Claude Code session'/, "$command: says why";
+    }
+    is http('GET', "/api/runs/$id/blocks/review-api/1/diff")<status>, 404, 'E10: no diff';
+    is http('GET', "/api/runs/$id/blocks/review-api/1/output")<status>, 200, 'E9: the output';
+    $server.stop;
+}
+
+# --- Odd sessions, written here line by line ----------------------------------
+
+my $odd = temp-dir('tako-odd-sessions');
+
+#| A session file from hashes (one JSON line each) and raw strings (as they are).
+sub write-session(Str $id, **@lines, :%agents --> IO::Path) {
+    my $file = $odd.add("$id.jsonl");
+    $file.spurt(@lines.map({ $_ ~~ Str ?? $_ !! to-json($_, :!pretty) }).join("\n"));
+    for %agents.kv -> $agent, %a {
+        my $sub = $odd.add("$id/subagents");
+        $sub.mkdir;
+        $sub.add("agent-$agent.jsonl").spurt(%a<lines>.map({ to-json($_, :!pretty) }).join("\n") ~ "\n");
+        $sub.add("agent-$agent.meta.json").spurt(to-json(%a<meta>)) with %a<meta>;
+    }
+    $file
+}
+sub at(Int $m) { sprintf('2026-11-21T09:%02d:00.000Z', $m) }
+sub said(Str $text, :$m = 0) { %( type => 'user', timestamp => at($m), message => { role => 'user', content => $text } ) }
+sub call(Str $id, Str $desc, Str $type, :$name = 'Agent', :$msg = $id, :$m = 0) {
+    %( type => 'assistant', timestamp => at($m), message => { id => $msg, role => 'assistant',
+       content => [{ type => 'tool_use', :$id, :$name,
+                     input => { description => $desc, prompt => "Do $desc.", subagent_type => $type } },] } )
+}
+sub result(Str $id, Str $text, :$m = 0, *%use) {
+    %( type => 'user', timestamp => at($m), toolUseResult => %use,
+       message => { role => 'user', content => [{ type => 'tool_result', tool_use_id => $id,
+                                                  content => [{ type => 'text', :$text },] },] } )
+}
+sub handback(Str $text, :$m = 0) {
+    %( type => 'assistant', timestamp => at($m), isSidechain => True,
+       message => { role => 'assistant', content => [{ type => 'tool_use', id => "hb$m", name => 'SubagentHandback',
+                                                       input => { message => $text } },] } )
+}
+
+subtest 'read-session: odd transcripts' => {
+    my $file = write-session('odd-1',
+        said('Look at "this" \\ now', :m(0)),
+        call('t1', 'Old style', 'reviewer', :name<Task>, :m(1)),
+        result('t1', 'Task result.', :m(2), toolsUsed => ['Read']),
+        '{"type":"assistant","message": broken',
+        call('t2', 'Interrupted', 'reviewer', :m(3)),
+        call('t3', 'No file', 'reviewer', :m(4)),
+        result('t3', 'Async agent launched.', :m(4), :isAsync, agentId => 'c0003'),
+        call('t4', 'Still running', 'reviewer', :m(5)),
+        result('t4', 'Async agent launched.', :m(5), :isAsync, agentId => 'c0004'),
+        call('t5', 'Continued', 'reviewer', :m(6)),
+        result('t5', 'Async agent launched.', :m(6), :isAsync, agentId => 'c0005'),
+        call('t9', 'Cut off', 'reviewer', :m(20)).&to-json(:!pretty).substr(0, 60),
+        agents => %(
+            c0004 => %( lines => [handback('Early.', :m(7)),], meta => { agentType => 'reviewer' } ),
+            c0005 => %( lines => [handback('First answer.', :m(8)), handback('After SendMessage.', :m(12))],
+                        meta => { :finished } ),
+        ));
+    my %s = read-session($file);
+    my @c = %s<calls>.list;
+    is @c».<id>, <t1 t2 t3 t4 t5>, 'Task counts; a broken line and a cut-off last line are skipped';
+    is @c[0]<result>, 'Task result.', 'Task: the tool_result';
+    nok @c[1]<result>.defined, 'no tool_result: no result';
+    ok @c[1]<writes>, 'no tool_result: counted as writing (not run in parallel)';
+    nok @c[2]<result>.defined, 'isAsync without a subagent file: no result';
+    nok @c[3]<result>.defined, '.meta.json without a finished key: no result';
+    is @c[4]<result>, 'After SendMessage.', 'a SendMessage continuation: the last handback in the file';
+    is @c[4]<ended>, DateTime.new(at(12)), 'its time';
+    is %s<message>, 'Look at "this" \\ now', 'first message';
+
+    my %p = import-plan(%s, name => import-name(%s, Str), shown => 'x', at => 'now');
+    is %p<events>.grep(*<type> eq 'block-failed')».<block>, <interrupted no-file still-running>,
+       'each call without a result fails';
+    is %p<events>.tail<type>, 'run-stopped', 'the run stops';
+    is parse-text(%p<ready>, file => 'r', known => %()).starts.head.values.head.value, %s<message>,
+       'quotes and backslashes in the task survive the ready run';
+}
+
+subtest 'names: odd messages, types and descriptions' => {
+    my $d = DateTime.new(at(0));
+    sub session(Str $id, Str $message, **@calls) {
+        %( :$id, started => $d, ended => $d, :$message,
+           calls => @calls.map(-> ($type, $description) {
+               %( id => $description, :$type, :$description, prompt => '', group => $description,
+                  started => $d, ended => $d, result => 'ok', writes => False ) }).Array )
+    }
+    is import-name(session('1a2b3c4d-0000', '修复邮件'), Str), 'session-1a2b3c4d', 'unicode only: from the id';
+    is import-name(session('1a2b3c4d-0000', ''), Str), 'session-1a2b3c4d', 'empty: from the id';
+    is import-name(session('My_Copy (2)', '!!!'), Str), 'session-mycopy2', 'a path with odd characters: still a name';
+    is import-name(session('___', '...'), Str), 'session', 'nothing usable at all';
+    is import-name(session('x', 'Stage'), Str), 'session-x', 'a reserved word is not a name';
+    is import-name(session('x', '"Fix" it, café'), Str), 'fix-it-caf', 'quotes dropped';
+
+    my %s = session('1a2b3c4d', 'Go',
+                    ('', 'Stage'), ('123', 'Stage'), ('Agent', 'task'), ('日本', '日本'), ('x', 'Parallel run'));
+    my %p = import-plan(%s, name => 'go', shown => 'x', at => 'now');
+    ok Tako::Grammar.parse(%p<template>), 'the template parses' or diag %p<template>;
+    is %s<calls>».<name>, <stage-2 stage-3 task-2 call parallel-run>, 'reserved and repeated names get a number';
+    is %s<calls>».<performer>, <general-purpose general-purpose agent-agent general-purpose x>,
+       'performers are names, never the word agent';
+}
+
+subtest 'project dir: the real path' => {
+    if $*DISTRO.is-win { skip 'symlinks need rights on Windows'; return }
+    my $link = temp-dir('tako-link').add('repo');
+    $repo.symlink($link);
+    is project-dir(repo => $link, :$home), project-dir(:$repo, :$home), 'a symlinked repository: the same folder';
+    is project-dir(repo => '/tmp'.IO, :$home).basename, '/tmp'.IO.resolve.absolute.subst(/<-[a..zA..Z0..9]>/, '-', :g),
+       '/tmp as its real path (/private/tmp on macOS)';
+}
+
+subtest 'import: a race or a failure leaves nothing half written' => {
+    my $r = make-repo();
+    # Four sessions on four days, imported at once under one name: the
+    # imported runs differ, the template and the ready run do not.
+    my @files = (1..4).map(-> $i {
+        my $f = write-session("race-$i", said('Go'), call('t1', 'Work', 'reviewer'), result('t1', 'Done.'));
+        $f.spurt($f.slurp.subst('2026-11-21', "2026-11-0$i", :g));
+        $f
+    });
+    my @r = await @files.map(-> $file { start { (try import-session(repo => $r, :$home, :$file, name => 'race')) // $! } });
+    my $won = @r.grep(Hash).grep({ !.<exists> }).elems;
+    ok $won <= 1, 'at most one import wins' or diag @r».gist;
+    is runs-dir($r).dir.grep(*.basename.ends-with('-race-imported')).elems, $won, 'one imported run per winner, none per loser';
+    is $r.add('.tako/race.tako').e, so($won), 'the template only with a winner';
+    nok $r.add('.tako/tmp').e, 'no .tako/tmp left';
+
+    if $*DISTRO.is-win || $*USER eq 'root' { skip 'needs a read-only folder'; return }
+    my $tako = $r.add('.tako');
+    $tako.add('tmp').mkdir;
+    runs-dir($r).chmod(0o555);  # the template is renamed in first; the imported run cannot follow
+    my $failed = !(try import-session(repo => $r, :$home, file => @files[0], name => 'late'));
+    runs-dir($r).chmod(0o755);
+    ok $failed, 'the import fails';
+    nok $tako.add('late.tako').e, 'the template moved in is taken back';
+    nok runs-dir($r).dir.first(*.basename.contains('late')), 'no run moved in';
+    is ($tako.add('tmp').e ?? $tako.add('tmp').dir.elems !! 0), 0, 'its folder in .tako/tmp is gone';
+}
+
+done-testing;

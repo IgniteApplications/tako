@@ -1,0 +1,92 @@
+# Lesson 5: start, agent, skill, and whole files.
+# Run with:  raku -Ilib xt/grammar/05-declarations.rakutest
+use Test;
+use Tako::Grammar;
+
+sub accepts($text, $why = $text) { ok  Tako::Grammar.parse($text).defined, "accepts: $why" }
+sub rejects($text, $why = $text) { nok Tako::Grammar.parse($text).defined, "rejects: $why" }
+
+subtest 'start' => {
+    accepts 'start bugfix { }';
+    accepts 'start bugfix { ticket "TKT-1234" }';
+    accepts 'start bugfix { ticket "TKT-1234" builder backend-engineer }';
+    accepts 'start feature { ticket "x" skip fit, explain }';
+    accepts 'start feature { skip fit , explain ticket "x" }', 'spaces around the comma';
+    accepts 'start feature { ticket "x" conductor session }';
+    accepts 'start feature { skip fit conductor tako ticket "x" }', 'settings in any order';
+    rejects 'start feature { skip fit explain }', 'skip names are separated by commas';
+    rejects 'start feature { skip fit, }', 'no trailing comma';
+    rejects 'start { }', 'a pipeline name is required';
+    rejects 'start bugfix', 'braces are required';
+    rejects 'start bugfix { ticket }', 'a setting needs a value';
+    rejects 'start bugfix { skip }', 'skip needs at least one name';
+    rejects 'start bugfix { conductor claude }', 'unknown conductor';
+    rejects 'start bugfix { ticket: "x" }', 'no colon in settings';
+
+    my $m = Tako::Grammar.parse('start feature { ticket "x" builder backend-engineer skip fit, explain }');
+    my $s = $m<declaration>[0];
+    is ~$s<name>, 'feature', 'the pipeline name is captured';
+    is $s<setting>.elems, 3, 'three settings are captured';
+    is $s<setting>[2]<name>.elems, 2, 'skip captures two names';
+}
+
+subtest 'a start value from another project (syntax.md section 10)' => {
+    accepts 'start fullstack { task "x" web shop-web/frontend-engineer }';
+    accepts 'start fullstack { web shop-web/frontend-engineer skip fit }';
+    rejects 'start fullstack { web shop-web / frontend-engineer }', 'no space around the slash';
+    rejects 'start fullstack { web shop-web//frontend-engineer }', 'one slash';
+    rejects 'start fullstack { web Shop/qa }', 'a handle is a name';
+    rejects 'agent shop-web/qa { }', 'an agent is declared without a project';
+    rejects 'skill /shop/review { }', 'a skill takes no project';
+    my $s = Tako::Grammar.parse('start fullstack { web shop-web/frontend-engineer }')<declaration>[0];
+    is ~$s<setting>[0]<value>, 'shop-web/frontend-engineer', 'the value is captured whole';
+}
+
+subtest 'agent and skill' => {
+    accepts 'agent qa-engineer { }';
+    accepts 'agent qa-engineer { task "Harden this change and add tests." }';
+    accepts 'agent qa-engineer { verdict clean | blocking }';
+    accepts 'agent po { task "Check the build against the spec." verdict pass | reject | pass-with-concerns }';
+    accepts 'agent qa { verdict clean }', 'a single verdict value';
+    accepts 'skill /code-review { verdict pass | blocking }';
+    accepts 'skill /walkthrough { }';
+    rejects 'agent /qa { }', 'an agent name has no slash';
+    rejects 'skill code-review { }', 'a skill name needs a slash';
+    rejects 'agent qa { verdict }', 'verdict needs a value';
+    rejects 'agent qa { verdict clean, blocking }', 'values are separated by |';
+    rejects 'agent qa { verdict clean | }', 'no trailing separator';
+    rejects 'agent qa { task }', 'task needs a text';
+
+    my $m = Tako::Grammar.parse('agent po { verdict pass | reject | pass-with-concerns }');
+    is $m<declaration>[0]<contract-line>[0]<value>.elems, 3, 'three verdict values are captured in <value>';
+}
+
+subtest 'several declarations in one file' => {
+    my $m = Tako::Grammar.parse(q:to/END/);
+        # contracts
+        agent qa-engineer { verdict clean | blocking }
+        skill /code-review { verdict pass | blocking }
+
+        pipeline tiny(task: text, builder: agent) {
+          stage build: builder <- task
+        }
+
+        start tiny {
+          task    "Fix the typo in the README."
+          builder backend-engineer
+        }
+        END
+    ok $m.defined, 'a file with four declarations parses';
+    is $m<declaration>.elems, 4, 'four declarations are captured';
+    rejects 'stage build: builder', 'a block outside a pipeline';
+    rejects 'pipeline a() { } garbage', 'text after the last declaration';
+}
+
+subtest 'the run file in docs/examples.md' => {
+    my $doc = 'docs/examples.md'.IO.slurp;
+    my @code = $doc.match(/ ^^ '```' \n (.*?) \n '```' $$ /, :g).map(*[0].Str).grep(*.starts-with('start'));
+    is @code.elems, 1, 'found the example run file';
+    ok Tako::Grammar.parse(@code[0]).defined, 'it parses';
+}
+
+done-testing;

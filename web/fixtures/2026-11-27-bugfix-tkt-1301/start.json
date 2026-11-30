@@ -1,0 +1,11 @@
+{
+  "pipeline": "bugfix",
+  "line": 1,
+  "values": [
+    { "name": "ticket",  "kind": "text", "value": "TKT-1301: reminder mail sent twice", "line": 2 },
+    { "name": "context", "kind": "text", "value": "Reminders go out from the nightly ReminderJob and from the\nREMINDER_RETRY queue. The retry queue does not check\nwhether ReminderJob already sent the mail.", "line": 3 },
+    { "name": "builder", "kind": "name", "value": "backend-engineer", "line": 6 }
+  ],
+  "skip": [ { "name": "explain", "line": 7 } ],
+  "conductor": "tako"
+}

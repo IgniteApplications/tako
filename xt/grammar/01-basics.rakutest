@@ -1,0 +1,35 @@
+# Lesson 1: name, string, number, ws.
+# Run with:  raku -Ilib xt/grammar/01-basics.rakutest
+use Test;
+use Tako::Grammar;
+
+sub accepts($rule, $text) { ok  Tako::Grammar.parse($text, :$rule).defined, "$rule accepts {$text.raku}" }
+sub rejects($rule, $text) { nok Tako::Grammar.parse($text, :$rule).defined, "$rule rejects {$text.raku}" }
+
+subtest 'name' => {
+    accepts 'name', $_ for <qa a1 approve-spec backend-engineer a-b-c>;
+    # a name may begin with a reserved word
+    accepts 'name', $_ for <stage-one runner gateway looping>;
+    rejects 'name', $_ for 'Build', 'a-', '-a', 'a--b', '1a', 'a_b', 'a b', '';
+    # reserved words are not names
+    rejects 'name', $_ for <pipeline start agent skill stage run gate use loop parallel
+                            optional interactive until max when is not skip conductor>;
+}
+
+subtest 'string' => {
+    accepts 'string', $_ for '"make verify"', '""', '"a \"quoted\" word"', '"back\\\\slash"',
+                             "\"line one\n  line two\"", '"# not a comment"', '"escaped\\nbreak"';
+    rejects 'string', $_ for '"unterminated', 'no quotes', '"a"b"', "'single'", '"a\\tb"', '"a\\"';
+}
+
+subtest 'number' => {
+    accepts 'number', $_ for <1 3 10 250>;
+    rejects 'number', $_ for <0 03 -1 1.5 three>, '';
+}
+
+subtest 'ws' => {
+    accepts 'ws', $_ for '', ' ', "\n\t ", '# a comment', "  # one\n  # two\n  ";
+    rejects 'ws', 'x';
+}
+
+done-testing;

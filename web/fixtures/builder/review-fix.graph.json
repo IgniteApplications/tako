@@ -1,0 +1,28 @@
+{
+  "pipeline": "review-fix",
+  "file": ".tako/review-fix.tako",
+  "line": 3,
+  "parameters": [
+    { "name": "task",    "kind": "text", "default": null, "line": 3 },
+    { "name": "context", "kind": "text", "default": "",   "line": 3 }
+  ],
+  "blocks": [
+    {
+      "id": "build", "kind": "stage", "name": "build", "line": 4, "optional": false, "interactive": false,
+      "performer": { "kind": "agent", "name": "backend-engineer" },
+      "inputs": [ { "ref": "task", "result": null, "maybe": false }, { "ref": "context", "result": null, "maybe": false } ],
+      "task": null, "when": null
+    },
+    {
+      "id": "qa", "kind": "stage", "name": "qa", "line": 6, "optional": false, "interactive": false,
+      "performer": { "kind": "agent", "name": "qa-tester" },
+      "inputs": [ { "ref": "build", "result": "diff", "maybe": false }, { "ref": "task", "result": null, "maybe": false } ],
+      "task": null, "when": null
+    },
+    {
+      "id": "approve", "kind": "gate", "name": "approve", "line": 7, "optional": false,
+      "inputs": [ { "ref": "build", "result": "diff", "maybe": false }, { "ref": "qa", "result": null, "maybe": false } ],
+      "message": null, "when": null
+    }
+  ]
+}

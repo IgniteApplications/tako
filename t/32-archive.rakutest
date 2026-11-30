@@ -1,0 +1,378 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::State;
+use Tako::EventLog;
+use Tako::Runner;
+use Tako::Runs;
+use Tako::Server;
+use Tako::Projects;
+
+# History (ADR-018, api.md §17): the fold's `archived`, E31 for runs, E32
+# for pipelines, E1 / E15 / E33 with History, and recovery leaving an
+# archived ready run alone. HOME is always a scratch folder; no Claude is
+# called.
+
+#| Events with seq and time filled in, as the log holds them.
+sub log(**@events --> List) {
+    my $seq = 0;
+    @events.map({ %( seq => ++$seq, time => .<time> // '2026-11-26T14:00:00+01:00', |$_ ) }).List
+}
+my %start = type => 'run-started', pipeline => 'p', parameters => {}, skipped => [], conductor => 'tako';
+sub wt(*%more) { %( type => 'worktree-created', path => '/nowhere', branch => 'tako/x', base => 'abc', |%more ) }
+sub stage-done() {
+    %( type => 'block-started', block => 'work', exec => 1, session => 'S1' ),
+    %( type => 'block-finished', block => 'work', exec => 1 )
+}
+sub archived(@events) { fold({}, @events)<archived> }
+
+# --- The fold (api.md §17.1) ----------------------------------------------------------
+
+subtest 'the example of 17.1: auto, restored, archived by hand' => {
+    my @e = log(%start, wt(), |stage-done(),
+                %( type => 'worktree-committed', commit => 'def', files => [] ),
+                %( type => 'run-finished', time => '2026-11-26T14:02:21+01:00' ),
+                %( type => 'run-restored', time => '2026-11-27T09:10:00+01:00' ),
+                %( type => 'run-archived', time => '2026-11-27T09:30:12+01:00' ));
+    is-deeply archived(@e[^6]), %( at => '2026-11-26T14:02:21+01:00', by => 'auto' ), 'done, no changes: auto';
+    is archived(@e[^7]), Any, 'restored: out of History, and it stays out';
+    is-deeply archived(@e), %( at => '2026-11-27T09:30:12+01:00', by => 'user' ), 'archived by hand';
+    is fold({}, @e)<run>, 'finished', 'neither event changes the state';
+};
+
+subtest 'a ready run with run-archived, run-restored stays ready' => {
+    my @e = log(%( type => 'run-archived' ), %( type => 'run-restored' ));
+    is fold({}, @e[^1])<run>, 'ready', 'archived: ready';
+    is archived(@e[^1])<by>, 'user', 'in History by hand';
+    is fold({}, @e)<run>, 'ready', 'restored: still ready';
+    is archived(@e), Any, 'and out of History';
+    is fold({}, ())<archived>, Any, 'a ready run without events is not in History';
+};
+
+subtest 'rule 2: nothing left to do' => {
+    my @merged = log(%start, wt(), |stage-done(), %( type => 'worktree-committed', commit => 'd', files => ['a'] ),
+                     %( type => 'run-finished' ), %( type => 'worktree-merged', time => '2026-11-26T15:00:00+01:00' ));
+    is-deeply archived(@merged), %( at => '2026-11-26T15:00:00+01:00', by => 'auto' ), 'merged';
+    my @result = @merged[^6];
+    is archived(@result), Any, 'a result to merge: not in History';
+    my @stopped-discarded = log(%start, wt(), %( type => 'run-stopped' ),
+                                %( type => 'worktree-committed', commit => 'd', files => ['a'] ),
+                                %( type => 'worktree-discarded' ));
+    is archived(@stopped-discarded)<by>, 'auto', 'stopped, then discarded';
+    is archived(log(%start, %( type => 'run-stopped' ))), Any, 'stopped in the main tree: Archive takes it';
+    is archived(log(%start, wt(), %( type => 'run-stopped' ),
+                    %( type => 'worktree-committed', commit => 'd', files => [] ))), Any,
+        'stopped with no changes: not by itself';
+    is archived(log(%start, wt(), |stage-done(), %( type => 'run-finished' ))), Any,
+        'finished, end commit not written yet';
+    is-deeply archived(log(%start, %( type => 'run-stopped' ), %( type => 'run-archived', time => 'T' ))),
+        %( at => 'T', by => 'user' ), 'a run-archived after run-stopped counts';
+    my %imported = %start, imported => { session => 'x' };
+    is archived(log(%imported, |stage-done(), %( type => 'run-finished' )))<by>, 'auto', 'an imported run (17.8 #1)';
+};
+
+subtest 'rule 2 is live: a finished chat reopened by E16 leaves History, its next Done brings it back' => {
+    my @e = log(%start, %( type => 'block-started', block => 'work', exec => 1, session => 'S1', turn => 1, mode => 'manual' ),
+                %( type => 'block-finished', block => 'work', exec => 1 ), %( type => 'run-finished' ),
+                %( type => 'block-continued', block => 'work', exec => 1, reason => 'chat', turn => 2 ),
+                %( type => 'block-finished', block => 'work', exec => 1 ),
+                %( type => 'run-finished', time => '2026-11-27T10:00:00+01:00' ));
+    is archived(@e[^4])<by>, 'auto', 'finished in the main tree';
+    is archived(@e[^5]), Any, 'continued: out';
+    is-deeply archived(@e), %( at => '2026-11-27T10:00:00+01:00', by => 'auto' ), 'done again: back';
+};
+
+subtest 'the shared fixtures web/fixtures/history/: every step, with and without the graph' => {
+    my @dirs = $?FILE.IO.parent.parent.add('web/fixtures/history').dir.grep(*.d).sort;
+    is-deeply @dirs».basename.List, <ready-archived-restored ready-renamed reopened-chat restored-then-archived>, 'the three of 17.7 and the renamed ready run of 27.7';
+    for @dirs -> $dir {
+        my %graph = from-json($dir.add('graph.json').slurp);
+        my @events = read-events($dir.add('events.jsonl'));
+        my @steps = from-json($dir.add('archived.json').slurp).list;
+        for @steps -> %step {
+            for %graph, {} -> %g {
+                my %s = fold(%g, @events[^%step<after>]);
+                is-deeply (%s<run>, %s<archived>), (%step<state>, %step<archived>),
+                    "{$dir.basename}, after {%step<after>} events, {%g ?? 'with' !! 'without'} the graph";
+            }
+        }
+        is @steps.tail<after>, @events.elems, "{$dir.basename}: the last step is the whole log";
+    }
+};
+
+subtest 'a choice by hand sticks while the facts change (rule 1)' => {
+    my @e = log(%start, wt(), %( type => 'run-stopped' ),
+                %( type => 'worktree-committed', commit => 'd', files => [] ),
+                %( type => 'run-archived', time => '2026-11-27T09:00:00+01:00' ),
+                %( type => 'worktree-discarded' ), %( type => 'worktree-removed' ));
+    is-deeply archived(@e), %( at => '2026-11-27T09:00:00+01:00', by => 'user' ), 'archived by hand, then E22: still by hand';
+    is archived((|@e, %( seq => 8, time => 'T', type => 'run-restored' ))), Any,
+        'restored: out of History, though nothing is left to do';
+    my @chat = log(%start, %( type => 'block-started', block => 'work', exec => 1, session => 'S1', turn => 1, mode => 'manual' ),
+                   %( type => 'block-finished', block => 'work', exec => 1 ), %( type => 'run-finished' ),
+                   %( type => 'run-restored' ),
+                   %( type => 'block-continued', block => 'work', exec => 1, reason => 'chat', turn => 2 ),
+                   %( type => 'block-finished', block => 'work', exec => 1 ), %( type => 'run-finished' ));
+    is archived(@chat), Any, 'a restored chat, continued and done again: stays out';
+};
+
+subtest 'Runner.start: a ready run whose log holds only these two events starts' => {
+    %*ENV<HOME> = temp-dir('tako-git-home').absolute;
+    my $repo = make-repo();
+    my $r = fake-runner($repo, graph(gate('approve')));
+    $r.archive; $r.archive(:restore);
+    is-deeply types($r), <run-archived run-restored>, 'both written through the runner';
+    is $r.state<run>, 'ready', 'still ready';
+    is $r.start<seq>, 3, 'run-started is seq 3';
+    dies-ok { $r.start }, 'a second start is refused';
+    $r.release;
+};
+
+# --- Over HTTP ------------------------------------------------------------------------
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+my $repo = make-repo();
+my $home = temp-home();
+
+my $gate-text = "start waits \{\n}\n\npipeline waits() \{\n  gate approve \"Ok?\"\n}\n";
+my $chat-text = "start solo \{\n  task \"x\"\n}\n";
+
+#| A run folder with run.tako and, with events, events.jsonl.
+sub make-run(Str $id, Str $text, Str :$at = '2026-11-26T09:00:00+01:00', **@events) {
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir;
+    $dir.add('run.tako').spurt($text);
+    my $seq = 0;
+    $dir.add('events.jsonl').spurt(@events.map({
+        event-line(%( seq => ++$seq, time => $at, |$_ )) ~ "\n"
+    }).join) if @events;
+    $dir
+}
+sub gate-wait() {
+    %( type => 'block-started', block => 'approve', exec => 1 ),
+    %( type => 'block-waiting', block => 'approve', exec => 1, reason => 'gate', choices => [<approve reject>] )
+}
+
+# Before the start: recovery must never take up an archived ready run.
+make-run('r-ready-archived', $gate-text, %( type => 'run-archived' ));
+
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+my $pid = project-id($repo.resolve.Str);
+
+sub http(Str $method, Str $path, :$body --> Hash) {
+    my $b = $body.defined ?? to-json($body, :!pretty) !! '';
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $got = Buf.new;
+    my $closed = Promise.new;
+    $conn.Supply(:bin).tap({ $got.append($_) }, done => { $closed.keep }, quit => { $closed.keep });
+    await $conn.print("$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n"
+                      ~ ($method eq 'POST' ?? "Content-Type: application/json\r\n" !! '')
+                      ~ "Content-Length: {$b.encode.elems}\r\n\r\n$b");
+    await Promise.anyof($closed, Promise.in(20));
+    $conn.close;
+    my ($head, $rest) = $got.decode('utf8').split("\r\n\r\n", 2);
+    %( status => +$head.lines[0].words[1], body => $rest // '', json => (try from-json($rest // '')) )
+}
+sub get(Str $path) { http('GET', "/api/projects/$pid$path") }
+sub post(Str $path, $body = {}) { http('POST', "/api/projects/$pid$path", :$body) }
+sub ids(Str $query = '') { get("/runs$query")<json><runs>.map(*<id>).List }
+
+subtest 'recovery leaves an archived ready run alone' => {
+    my $dir = $repo.add('.tako/runs/r-ready-archived');
+    is $dir.add('events.jsonl').lines.elems, 1, 'no event written';
+    nok $server.driving('r-ready-archived'), 'not driven';
+    my $r = get('/runs/r-ready-archived')<json>;
+    is $r<state>, 'ready', 'E2: still ready';
+    is $r<archived><by>, 'user', 'E2 carries archived';
+};
+
+make-run('r-ready', $gate-text);
+make-run('r-stopped', $gate-text, :at('2026-11-26T10:00:00+01:00'), %start, %( type => 'run-stopped' ));
+make-run('r-chat', $chat-text, :at('2026-11-26T11:00:00+01:00'), %start, |stage-done(), %( type => 'run-finished' ));
+make-run('r-merged', $gate-text, :at('2026-11-26T12:00:00+01:00'), %start, wt(), |stage-done(),
+         %( type => 'worktree-committed', commit => 'd', files => ['a'] ), %( type => 'run-finished' ),
+         %( type => 'worktree-merged' ));
+make-run('r-result', $gate-text, %start, wt(), |stage-done(),
+         %( type => 'worktree-committed', commit => 'd', files => ['a'] ), %( type => 'run-finished' ));
+make-run('r-committing', $gate-text, %start, wt(), |stage-done(), %( type => 'run-stopped' ));
+make-run('r-paused', $gate-text, %start, |gate-wait(), %( type => 'run-paused' ));
+# A run that waits yet is archived: by 17.2 impossible, E33 still never lists it.
+make-run('r-odd', $gate-text, :at('2026-11-25T09:00:00+01:00'), %start, |gate-wait(), %( type => 'run-archived' ));
+
+subtest 'E1: History left out and counted; ?archived=1 lists it' => {
+    my %r = get('/runs')<json>;
+    is-deeply %r<runs>.map(*<id>).sort.List, <r-committing r-paused r-ready r-result r-stopped>, 'not in History';
+    is %r<archived>, 4, 'archived: 4 (merged, chat, two by hand)';
+    nok %r<runs>.grep(*<archived>.defined), 'every row: archived null';
+    my @h = get('/runs?archived=1')<json><runs>.list;
+    is-deeply @h.map(*<id>).List, <r-merged r-chat r-ready-archived r-odd>.List, 'History, archived.at newest first'
+        or diag @h.map({ "{.<id>} {.<archived><at>}" });
+    is @h[0]<archived><by>, 'auto', 'merged: auto';
+};
+
+subtest 'E31 archive: the refusals of 17.2' => {
+    my $r = post('/runs/r-paused/archive');
+    is $r<status>, 409, 'paused: 409';
+    is $r<json><error>, 'Run r-paused is still paused. Stop it first.', 'with its words';
+    $r = post('/runs/r-result/archive');
+    is $r<status>, 409, 'a result to merge: 409';
+    is $r<json><error>, 'Run r-result has a result to merge. Merge or discard it — either sends it to History.', 'merge or discard';
+    is $r<json><result>, True, 'result: true';
+    $r = post('/runs/r-committing/archive');
+    is $r<status>, 409, 'still committing: 409';
+    like $r<json><error>, /'still committing its result'/, 'with its words';
+    $r = post('/runs/r-merged/archive');
+    is $r<status>, 409, 'already in History (auto): 409';
+    is $r<json><error>, 'Run r-merged is already in History.', 'with its words';
+    is post('/runs/nope/archive')<status>, 404, 'no such run: 404';
+    is http('GET', "/api/projects/$pid/runs/r-ready/archive")<status>, 405, 'GET: 405';
+    $r = post('/runs/r-ready/restore');
+    is $r<status>, 409, 'restore a run not in History: 409';
+    is $r<json><error>, 'Run r-ready is not in History.', 'with its words';
+};
+
+subtest 'E31: a stopped run and a ready run go to History; E4 and E16 refuse them' => {
+    my $r = post('/runs/r-stopped/archive');
+    is $r<status>, 200, 'stopped: 200';
+    is $r<json><seq>, 3, 'seq of run-archived';
+    is $repo.add('.tako/runs/r-stopped/events.jsonl').lines.tail.&from-json<type>, 'run-archived',
+        'written after run-stopped';
+    $r = post('/runs/r-ready/archive');
+    is $r<status>, 200, 'ready: 200 (17.8 #2)';
+    is $r<json><seq>, 1, 'its first event';
+    is get('/runs/r-ready')<json><state>, 'ready', 'still ready';
+    $r = post('/runs/r-ready/start');
+    is $r<status>, 409, 'E4: 409';
+    is $r<json><error>, 'Run r-ready is in History. Restore it first.', 'restore first';
+    nok ids().grep(<r-stopped r-ready>.any), 'both left E1';
+    is get('/runs')<json><archived>, 6, 'History: 6';
+
+    # An auto run: restore writes run-restored, archive takes it again.
+    $r = post('/runs/r-chat/restore');
+    is $r<status>, 200, 'restore an auto run: 200';
+    ok ids().grep('r-chat'), 'back in E1';
+    is post('/runs/r-chat/archive')<status>, 200, 'archived by hand';
+    $r = post('/runs/r-chat/blocks/work/chat', { text => 'more' });
+    is $r<status>, 409, 'E16: 409';
+    is $r<json><error>, 'Run r-chat is in History. Restore it first.', 'restore first';
+
+    # Restore, then the ready run starts (its log holds the two events).
+    is post('/runs/r-ready/restore')<status>, 200, 'restore the ready run';
+    $r = post('/runs/r-ready/start');
+    is $r<status>, 200, 'E4 starts it' or diag $r<body>;
+    is $r<json><seq>, 3, 'run-started is seq 3';
+};
+
+subtest 'E33 never lists a run in History' => {
+    my @runs = http('GET', '/api/all-runs')<json><projects>.map(*<runs>.list).flat;
+    ok @runs.first({ .<id> eq 'r-result' && needs-you(.<state>, .<waits>.list, .<worktree>) }),
+        'a result to merge needs you';
+    nok @runs.first(*<id> eq 'r-odd'), 'an archived waiting run is not a row';
+};
+
+# --- E32, E15 (api.md §17.5, §17.6) --------------------------------------------------
+
+my $review = "# review-fix: a builder, then QA on its diff, then you approve.\n\n"
+           ~ "pipeline review-fix(task: text) \{\n  stage build: builder <- task\n  gate approve <- build\n}\n";
+$repo.add('.tako/review-fix.tako').spurt($review);
+sub template-names() { get('/templates')<json><templates>.map(*<name>).List }
+
+subtest 'E32 archive: one rename, .2 when taken; E15 archived' => {
+    ok template-names().grep('review-fix'), 'listed before';
+    my $r = post('/templates/review-fix/archive');
+    is $r<status>, 200, '200' or diag $r<body>;
+    is-deeply $r<json>, { file => '.tako/archive/review-fix.tako', names => ['review-fix'] }, 'file and names';
+    is $repo.add('.tako/archive/review-fix.tako').slurp, $review, 'every byte kept';
+    nok $repo.add('.tako/review-fix.tako').e, 'gone from .tako/';
+    nok template-names().grep('review-fix'), 'left E15 templates';
+
+    $repo.add('.tako/review-fix.tako').spurt($review);
+    $r = post('/templates/review-fix/archive');
+    is $r<json><file>, '.tako/archive/review-fix.2.tako', 'taken: .2';
+    is-deeply get('/templates')<json><archived>,
+        [{ name => 'review-fix', file => '.tako/archive/review-fix.2.tako', purpose => 'a builder, then QA on its diff, then you approve.' },
+         { name => 'review-fix', file => '.tako/archive/review-fix.tako', purpose => 'a builder, then QA on its diff, then you approve.' }],
+        'E15 archived, by name then file';
+
+    $r = post('/templates/bugfix/archive');
+    is $r<status>, 409, 'shipped: 409';
+    is $r<json><error>, 'The template "bugfix" is shipped with Tako and is not a file of this project; only .tako/ files go to History.',
+        'with its words';
+    is post('/templates/nope/archive')<status>, 404, 'unknown: 404';
+
+    $repo.add('.tako/pair.tako').spurt("pipeline one() \{\n  gate a \"x\"\n}\n\npipeline two() \{\n  gate b \"y\"\n}\n");
+    is-deeply post('/templates/two/archive')<json><names>, [<one two>], 'every name of the file';
+};
+
+subtest 'E32 restore' => {
+    my $r = post('/archive/review-fix.2.tako/restore');
+    is $r<status>, 200, '200' or diag $r<body>;
+    is-deeply $r<json>, { file => '.tako/review-fix.tako', names => ['review-fix'] }, 'without its .2';
+    ok template-names().grep('review-fix'), 'back in E15';
+    $r = post('/archive/review-fix.tako/restore');
+    is $r<status>, 409, 'the name is taken: 409';
+    is $r<json><error>, 'There is a .tako/review-fix.tako already. Archive it first, or rename its pipeline in Text.',
+        'with its words';
+    ok $repo.add('.tako/archive/review-fix.tako').e, 'nothing moved';
+    is post('/archive/nope.tako/restore')<status>, 404, 'no such file: 404';
+    is post('/archive/notes.txt/restore')<status>, 404, 'not a .tako file: 404';
+    is post('/archive/..%2Fagents.tako/restore')<status>, 404, 'no path: 404';
+};
+
+subtest 'an archived broken file no longer shadows the shipped template' => {
+    $repo.add('.tako/bugfix.tako').spurt("pipeline bugfix( \{\n");
+    my %t = get('/templates')<json><templates>.first(*<name> eq 'bugfix');
+    is %t<source>, 'repository', 'broken: shadows bugfix';
+    ok %t<problem>, 'with its problem';
+    is post('/templates/bugfix/archive')<status>, 200, 'a broken file goes to History';
+    %t = get('/templates')<json><templates>.first(*<name> eq 'bugfix');
+    is %t<source>, 'shipped', 'the shipped bugfix is back';
+    is %t<problem>, Any, 'without a problem';
+    is post('/archive/bugfix.tako/restore')<status>, 200, 'restored';
+    is get('/templates')<json><templates>.first(*<name> eq 'bugfix')<source>, 'repository', 'shadows again';
+    post('/templates/bugfix/archive');
+};
+
+subtest 'a ready run naming an archived pipeline shows a problem until Restore (17.8 #4)' => {
+    make-run('r-names-review', "start review-fix \{\n  task \"x\"\n}\n");
+    is get('/runs/r-names-review')<json><problems>.elems, 0, 'no problem while the pipeline is there';
+    is post('/templates/review-fix/archive')<status>, 200, 'archive the pipeline';
+    my @p = get('/runs/r-names-review')<json><problems>.list;
+    ok @p, 'a problem' or diag @p;
+    ok post('/runs/r-names-review/start')<status> >= 400, 'E4 refuses it';
+    is post('/runs/r-names-review/archive')<status>, 200, 'it can still be archived';
+    is post('/runs/r-names-review/restore')<status>, 200, 'and restored';
+    my $file = get('/templates')<json><archived>.first(*<name> eq 'review-fix')<file>.IO.basename;
+    is post("/archive/$file/restore")<status>, 200, 'restore the pipeline';
+    is get('/runs/r-names-review')<json><problems>.elems, 0, 'the problem is gone';
+};
+
+subtest 'E32: a .tako/archive that is a link or a file moves nothing' => {
+    $repo.add('.tako/linked.tako').spurt("pipeline linked() \{\n  gate a \"x\"\n}\n");
+    my $real = $repo.add('.tako/archive');
+    $real.rename($repo.add('.tako/archive-real'));
+    LEAVE { $repo.add('.tako/archive').unlink if $repo.add('.tako/archive').l || $repo.add('.tako/archive').f;
+            $repo.add('.tako/archive-real').rename($real) if $repo.add('.tako/archive-real').e;
+            $repo.add('.tako/linked.tako').unlink }
+    if $*DISTRO.is-win { skip 'symlinks need rights on Windows', 3 }
+    else {
+        my $outside = temp-dir('tako-archive-outside');
+        $outside.symlink($repo.add('.tako/archive'));
+        my $r = post('/templates/linked/archive');
+        is $r<status>, 409, 'a link: 409';
+        ok $repo.add('.tako/linked.tako').e && !$outside.dir, 'nothing moved';
+        $outside.add('x.tako').spurt("pipeline x() \{\n  gate a \"x\"\n}\n");
+        is post('/archive/x.tako/restore')<status>, 409, 'restore through a link: 409';
+        $repo.add('.tako/archive').unlink;
+    }
+    $repo.add('.tako/archive').spurt('not a folder');
+    my $r = post('/templates/linked/archive');
+    is $r<status>, 409, 'a file: 409' or diag $r<body>;
+    ok $repo.add('.tako/linked.tako').e, 'nothing moved';
+};
+
+$server.stop;
+done-testing;

@@ -1,0 +1,8 @@
+{"seq":1,"time":"2026-11-26T14:00:02+01:00","type":"run-started","pipeline":"quick","parameters":{"task":"Fix the typo in the install section of README.md.","context":"","builder":"claude","verify":"make verify"},"skipped":[],"conductor":"tako","framework":{"name":"full","prompt_source":"/Users/you/.claude/CLAUDE.md","prompt_file":"framework.md","hash":"sha256:9f2c41d0b7e3a5c8d1f4e6a9b2c5d8e1f3a6b9c2d5e8f1a4b7c0d3e6f9a2b5c8","user_claude_md":false,"user_skills":true,"auto_memory":true}}
+{"seq":2,"time":"2026-11-26T14:00:02+01:00","type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/quick-worktree","branch":"tako/quick-worktree","base":"5e0c41d9b2a7e4c18f3d6a90b1c2d3e4f5a6b7c8","head":"c2a8e7105d3f9b1e6a4c8d2f0b7e5a3c1d9f8e6b","setup":[{"path":".claude","how":"copy"},{"path":"node_modules","how":"clone"}]}
+{"seq":3,"time":"2026-11-26T14:00:09+01:00","type":"block-started","block":"build","exec":1,"performer":"claude","session":"9b0d4c2e-1f3a-4b5c-8d6e-7f8a9b0c1d2e","round":1,"tree":"77e1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9"}
+{"seq":4,"time":"2026-11-26T14:01:40+01:00","type":"block-finished","block":"build","exec":1,"cost":0.21,"duration":91,"files":["README.md"]}
+{"seq":5,"time":"2026-11-26T14:01:40+01:00","type":"block-started","block":"check","exec":1}
+{"seq":6,"time":"2026-11-26T14:02:21+01:00","type":"block-finished","block":"check","exec":1,"verdict":"ok","duration":41,"files":[]}
+{"seq":7,"time":"2026-11-26T14:02:21+01:00","type":"worktree-committed","commit":"a7f93b2e8c1d4f6a0b3e5c7d9f2a4b6c8e0d1f3a","files":["README.md"]}
+{"seq":8,"time":"2026-11-26T14:02:21+01:00","type":"run-finished","duration":139,"cost":0.21}

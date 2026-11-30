@@ -1,0 +1,57 @@
+import type { ReactElement } from 'react';
+import { VIEWS, type View } from './workspace';
+import styles from './App.module.css';
+
+/** Inline 16px icons: nothing is loaded (style.md "Rail"). */
+const ICONS: Record<View, ReactElement> = {
+  runs: (
+    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+      <path d="M2.5 4h11M2.5 8h11M2.5 12h7" />
+    </svg>
+  ),
+  pipelines: (
+    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
+      <rect x="1.5" y="5.5" width="4" height="5" rx="1" />
+      <rect x="10.5" y="5.5" width="4" height="5" rx="1" />
+      <path d="M5.5 8h5" />
+    </svg>
+  ),
+  history: (
+    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+      <circle cx="8" cy="8" r="5.75" />
+      <path d="M8 4.75V8l2.25 1.5" />
+    </svg>
+  ),
+  sessions: (
+    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round">
+      <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" />
+    </svg>
+  ),
+};
+
+const WORDS: Record<View, string> = { runs: 'Runs', pipelines: 'Pipelines', history: 'History', sessions: 'Sessions' };
+export const viewWord = (v: View) => WORDS[v];
+
+/** The thin rail (api.md §18.5, §27.5): Runs, Pipelines, History, Sessions; one view at a time. While another view shows, Runs carries
+ *  `! N`: the runs that need you over all projects. */
+export function Rail({ view, needs, onView }: { view: View; needs: number; onView: (v: View) => void }) {
+  return (
+    <nav className={styles.rail} aria-label="Views">
+      <img className={styles.railLogo} src="/favicon.svg" alt="Tako" width="24" height="24" />
+      {VIEWS.map((v) => (
+        <button
+          key={v}
+          type="button"
+          className={styles.railItem}
+          aria-label={v === 'runs' && view !== 'runs' && needs > 0 ? `${WORDS[v]}, ${needs} waiting for you` : WORDS[v]}
+          title={WORDS[v]}
+          aria-pressed={view === v}
+          onClick={() => onView(v)}
+        >
+          {ICONS[v]}
+          {v === 'runs' && view !== 'runs' && needs > 0 && <span className={styles.railNeeds} aria-hidden="true">! {needs}</span>}
+        </button>
+      ))}
+    </nav>
+  );
+}

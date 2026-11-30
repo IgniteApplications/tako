@@ -1,0 +1,21 @@
+start bugfix {
+  ticket  "TKT-1320: the export drops the last row"
+  context "The CSV export stops one row short."
+  builder backend-engineer
+  skip    explain
+}
+
+# Frozen at start from <tako>/resources/templates/bugfix.tako.
+pipeline bugfix(ticket: text, context: text = "", builder: agent,
+                tester: agent = qa-engineer) {
+
+  loop until qa is clean, max 3 {
+    stage fix:    builder      <- ticket, context, review?, qa?
+    stage review: /code-review <- fix.diff
+    stage qa:     tester       <- fix.diff, ticket, review
+  }
+
+  gate approve <- fix.diff, qa
+
+  optional interactive stage explain: /walkthrough <- fix.diff
+}

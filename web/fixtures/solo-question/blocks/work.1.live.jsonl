@@ -1,0 +1,2 @@
+{"id": 6, "turn": 1, "parts": [{"text": "The login route is in `src/routes/auth.ts`; nothing limits it yet."}, {"tool": "Read", "about": "src/routes/auth.ts"}]}
+{"id": 11, "turn": 1, "parts": [{"text": "Two choices decide the shape of this, so I'll ask first."}, {"tool": "AskUserQuestion", "about": "Where should the login counters live?"}]}

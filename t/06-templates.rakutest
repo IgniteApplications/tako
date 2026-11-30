@@ -1,0 +1,173 @@
+# The templates shipped in resources/templates/ parse cleanly, a run file
+# resolves against them, and a repository's own template wins. The built-in
+# agent `claude` (resources/agents.tako, ADR-009) is known without a file.
+use Test;
+use Tako::Parse;
+use Tako::Runs;
+
+my $shipped = $?FILE.IO.parent.parent.add('resources/templates');
+
+# Every agent and skill the templates name by default, with the verdicts
+# their tests need. Injected, so nothing is read from disk.
+my %known =
+    'qa-engineer'             => <clean blocking>,
+    'code-reviewer'           => <pass blocking>,
+    'business-analyst'        => (),
+    'software-architect'      => (),
+    'product-owner-validator' => (),
+    'test-plan-author'        => (),
+    'constraint-challenger'   => (),
+    'ai-engineer'             => (),
+    '/code-review'            => <pass blocking>,
+    '/walkthrough'            => (),
+    'claude'                  => ();
+
+# Every file in resources/templates/, not a list kept by hand.
+my @names = $shipped.dir(test => *.ends-with('.tako')).map(*.basename.subst(/ '.tako' $ /, '')).sort;
+is @names, <analysis bugfix feature quick solo spec>, 'the six templates are shipped';
+
+my $meta = $?FILE.IO.parent.parent.add('META6.json').slurp;
+for @names -> $name {
+    ok $meta.contains("\"templates/$name.tako\""), "META6.json resources list templates/$name.tako";
+}
+
+for @names -> $name {
+    subtest "template $name", {
+        my $file = $shipped.add("$name.tako");
+        ok $file.f, 'is shipped';
+        my $parsed = parse-file($file, :%known);
+        is $parsed.problems».message.join("\n"), "", 'no problems';
+        my $p = $parsed.pipeline($name);
+        ok $p.defined, "declares pipeline $name";
+        ok $file.slurp.starts-with('#'), 'starts with a comment saying when to use it';
+        for $p.parameters.grep({ .kind eq 'agent' && .default.defined }) -> $param {
+            ok %known{$param.default}:exists, "default {$param.default} of {$param.name} is in the known set";
+        }
+        my $context = $p.parameters.first(*.name eq 'context');
+        ok $context && $context.kind eq 'text' && $context.default eq '', 'has context: text = ""';
+    }
+}
+
+sub temp-dir(Str $name --> IO::Path) {
+    my $dir = $*TMPDIR.add("$name-{$*PID}-{(^1_000_000_000).pick}");
+    $dir.mkdir;
+    $dir
+}
+
+my $repo = temp-dir('tako-templates');
+my $home = temp-dir('tako-templates-home');
+$repo.add('.tako/runs/r1').mkdir;
+$repo.add('.tako/agents.tako').spurt(q:to/END/);
+    agent backend-engineer { }
+    agent qa-engineer { verdict clean | blocking }
+    skill /walkthrough { }
+    END
+$repo.add('.tako/runs/r1/run.tako').spurt(
+    qq:to/END/);
+    start bugfix \{ ticket "x" context "y" builder backend-engineer \}
+    END
+
+subtest 'a run file resolves against the shipped template', {
+    my %run = load-run(:$repo, id => 'r1', :$home);
+    is %run<problems>».<message>.join("\n"), "", 'no problems';
+    is %run<pipeline>.name, 'bugfix', 'pipeline bugfix';
+    ok %run<pipeline>.file.ends-with('resources/templates/bugfix.tako'), 'drawn from the shipped file';
+    ok %run<pipeline>.blocks.first(*.kind eq 'loop').defined, 'with the shipped shape (a loop)';
+}
+
+subtest "~/.tako wins over the shipped template", {
+    $home.add('.tako').mkdir;
+    $home.add('.tako/quick.tako').spurt("pipeline quick(task: text) \{\n  run check: \"true\"\n}\n");
+    my $t = templates(:$repo, :$home).first(*.pipeline.name eq 'quick');
+    is $t.file, ~$home.add('.tako/quick.tako').absolute, 'home file first';
+}
+
+subtest "a repository's .tako/bugfix.tako overrides the shipped one", {
+    $repo.add('.tako/bugfix.tako').spurt(q:to/END/);
+        pipeline bugfix(ticket: text, context: text, builder: agent) {
+          stage fix: builder <- ticket, context
+        }
+        END
+    my %run = load-run(:$repo, id => 'r1', :$home);
+    is %run<problems>».<message>.join("\n"), "", 'no problems';
+    is %run<pipeline>.file, '.tako/bugfix.tako', "drawn from the repository's file";
+    is %run<pipeline>.blocks».name, ['fix'], "with the repository's shape";
+}
+
+subtest 'the built-in agent claude needs no agent file (C10)', {
+    my $bare = temp-dir('tako-claude-bare');
+    my $known := known-contracts(repo => $bare, home => Nil);
+    is $known.problems.elems, 0, 'resources/agents.tako reads cleanly';
+    ok $known<claude>:exists, 'claude is known';
+    is $known<claude>.elems, 0, 'with no verdict values';
+    ok !$bare.add('.claude/agents/claude.md').e, 'without .claude/agents/claude.md';
+    my $parsed = parse-file($shipped.add('solo.tako'), :$known);
+    is $parsed.problems».message.join("\n"), "", 'solo passes check';
+    my $text = parse-text(q:to/END/, :$known);
+        pipeline p(task: text) {
+          loop until work is done, max 2 { stage work: claude <- task }
+        }
+        END
+    is $text.problems».message.join("\n"), '',
+        'claude has no verdict values, so the tested ones are inferred (ADR-010)';
+    run('rm', '-rf', ~$bare);
+}
+
+subtest 'a .claude/agents/claude.md replaces the built-in, as any agent file does', {
+    my $own = temp-dir('tako-claude-own');
+    $own.add('.claude/agents').mkdir;
+    $own.add('.claude/agents/claude.md').spurt("---\nname: claude\n---\nYou are my claude.\n");
+    my $known := known-contracts(repo => $own, home => Nil);
+    ok $known<claude>:exists, 'claude is known';
+    is $known<claude>.elems, 0, 'no verdict values, as for any agent file';
+    is parse-file($shipped.add('solo.tako'), :$known).problems».message.join("\n"), "", 'solo passes check';
+    $own.add('.tako').mkdir;
+    $own.add('.tako/agents.tako').spurt("agent claude \{ verdict done | blocked }\n");
+    my $with := known-contracts(repo => $own, home => Nil);
+    is $with<claude>, <done blocked>, "the repository's .tako/agents.tako contract wins";
+    run('rm', '-rf', ~$own);
+}
+
+subtest 'ready runs resolve without a context', {
+    my $r = temp-dir('tako-templates-ready');
+    $r.add('.tako').mkdir;
+    $r.add('.tako/agents.tako').spurt("agent qa-engineer \{ verdict clean | blocking }\nskill /walkthrough \{ }\n");
+    $r.add('.tako/runs/solo-1').mkdir;
+    $r.add('.tako/runs/solo-1/run.tako').spurt("start solo \{ task \"Fix the typo.\" }\n");
+    $r.add('.tako/runs/quick-1').mkdir;
+    $r.add('.tako/runs/quick-1/run.tako').spurt("start quick \{ task \"Fix the typo.\" builder claude }\n");
+    $r.add('.tako/runs/bugfix-1').mkdir;
+    $r.add('.tako/runs/bugfix-1/run.tako').spurt("start bugfix \{ ticket \"TKT-1\" builder claude skip explain }\n");
+    for <quick-1 bugfix-1> -> $id {
+        my %run = load-run(repo => $r, :$id, home => Nil);
+        is %run<problems>».<message>.join("\n"), "", "$id: no problems";
+    }
+    # templates() names the shipped templates by hand (lib/Tako/Runs.rakumod:44).
+    ok templates(repo => $r, home => Nil).first(*.pipeline.name eq 'solo').defined, 'tako templates lists solo';
+    my %solo = load-run(repo => $r, id => 'solo-1', home => Nil);
+    is %solo<problems>».<message>.join("\n"), "", 'solo-1: no problems';
+    run('rm', '-rf', ~$r);
+}
+
+subtest 'spec runs with claude in every role (ADR-021)', {
+    my $r = temp-dir('tako-templates-spec');
+    $r.add('.tako').mkdir;
+    $r.add('.tako/agents.tako').spurt("skill /walkthrough \{ }\n");
+    $r.add('.tako/runs/spec-1').mkdir;
+    $r.add('.tako/runs/spec-1/run.tako').spurt(q:to/END/);
+        start spec {
+          task "Add a discount field."
+          builder claude  lead claude  architect claude  challenger claude
+          tester claude  reviewer claude  product-owner claude
+        }
+        END
+    my %run = load-run(repo => $r, id => 'spec-1', home => Nil);
+    is %run<problems>».<message>.join("\n"), "", 'no problems';
+    ok %run<pipeline>.file.ends-with('resources/templates/spec.tako'), 'drawn from the shipped file';
+    ok templates(repo => $r, home => Nil).first(*.pipeline.name eq 'spec').defined, 'tako templates lists spec';
+    run('rm', '-rf', ~$r);
+}
+
+$_.IO.d && run('rm', '-rf', ~$_) for $repo, $home;
+
+done-testing;

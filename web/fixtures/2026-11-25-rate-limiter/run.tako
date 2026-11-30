@@ -1,0 +1,3 @@
+start rate-limiter {
+  task "Add a rate limit to the public search endpoint."
+}

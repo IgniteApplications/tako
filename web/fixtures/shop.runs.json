@@ -1,0 +1,107 @@
+{
+  "runs": [
+    {
+      "id": "2026-11-27-fullstack-discount",
+      "pipeline": "fullstack",
+      "state": "finished",
+      "waits": [],
+      "started": "2026-11-27T11:00:02+01:00",
+      "updated": "2026-11-27T11:09:11+01:00",
+      "cost": 0.82,
+      "problems": 0,
+      "imported": null,
+      "worktree": {
+        "branch": "tako/2026-11-27-fullstack-discount",
+        "state": "committed",
+        "files": [
+          "src/order.ts"
+        ]
+      },
+      "worktrees": [
+        {
+          "project": null,
+          "branch": "tako/2026-11-27-fullstack-discount",
+          "state": "committed",
+          "files": [
+            "src/order.ts"
+          ]
+        },
+        {
+          "project": "shop-web",
+          "branch": "tako/2026-11-27-fullstack-discount",
+          "state": "committed",
+          "files": [
+            "src/Cart.tsx"
+          ]
+        }
+      ],
+      "archived": null,
+      "projects": [
+        "-Users-you-dev-shop-web"
+      ]
+    },
+    {
+      "id": "2026-11-27-solo-add-the-discount-field",
+      "pipeline": "solo",
+      "state": "waiting",
+      "waits": [
+        {
+          "block": "work",
+          "reason": "turn",
+          "tool": null
+        }
+      ],
+      "started": "2026-11-27T10:00:02+01:00",
+      "updated": "2026-11-27T10:06:40+01:00",
+      "cost": 0.92,
+      "problems": 0,
+      "imported": null,
+      "worktree": null,
+      "archived": null,
+      "projects": [
+        "-Users-you-dev-shop-web"
+      ]
+    },
+    {
+      "id": "solo-linear-ticket",
+      "pipeline": "solo",
+      "state": "stopped",
+      "waits": [],
+      "started": "2026-11-29T10:02:30+01:00",
+      "updated": "2026-11-29T10:07:02+01:00",
+      "cost": 0.12,
+      "problems": 0,
+      "imported": null,
+      "worktrees": [],
+      "projects": [],
+      "archived": null,
+      "pause": null,
+      "ticket": {
+        "id": "SHOP-42",
+        "url": "https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart",
+        "title": "Add a discount field to the cart",
+        "state": "In Progress"
+      }
+    },
+    {
+      "id": "solo-jira-ticket",
+      "pipeline": "solo",
+      "state": "stopped",
+      "waits": [],
+      "started": "2026-11-29T14:10:00+01:00",
+      "updated": "2026-11-29T14:14:00+01:00",
+      "cost": 0.09,
+      "problems": 0,
+      "imported": null,
+      "worktrees": [],
+      "projects": [],
+      "archived": null,
+      "pause": null,
+      "ticket": {
+        "tracker": "jira",
+        "id": "OPS-7",
+        "url": "https://example-two.atlassian.net/browse/OPS-7"
+      }
+    }
+  ]
+}

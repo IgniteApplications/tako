@@ -1,0 +1,4 @@
+start bugfix {
+  ticket   "TKT-1280: dark mode for the settings page"
+  builder  backend-engineer
+}

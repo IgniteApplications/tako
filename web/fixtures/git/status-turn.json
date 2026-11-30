@@ -1,0 +1,60 @@
+{
+  "ahead": 1,
+  "behind": 0,
+  "branch": "main",
+  "busy_git": null,
+  "detached": false,
+  "fetched_at": null,
+  "files": [
+    {
+      "changing": false,
+      "conflicted": false,
+      "from": "docs/old.md",
+      "index": "renamed",
+      "path": "docs/new.md",
+      "tree": null
+    },
+    {
+      "changing": false,
+      "conflicted": false,
+      "from": null,
+      "index": "modified",
+      "path": "src/app.ts",
+      "tree": "modified"
+    },
+    {
+      "changing": true,
+      "conflicted": false,
+      "from": null,
+      "index": null,
+      "path": "src/cart.ts",
+      "tree": "untracked"
+    }
+  ],
+  "git_action": null,
+  "head": "31c2301",
+  "log": [
+    {
+      "author": "You",
+      "commit": "31c230117e37039234d918bdb5ae6fb6938b39a9",
+      "pushed": false,
+      "short": "31c2301",
+      "subject": "Fix the reminder mail",
+      "time": "2026-11-29T17:55:11+01:00"
+    },
+    {
+      "author": "You",
+      "commit": "5d417532e7b0f16c9d6367798f41f6feb82900b7",
+      "pushed": true,
+      "short": "5d41753",
+      "subject": "Start the shop",
+      "time": "2026-11-29T17:55:10+01:00"
+    }
+  ],
+  "run": "2026-11-29-solo-fix-cart",
+  "run_project": "-Users-you-dev-shop",
+  "truncated": false,
+  "turn_started": "2026-11-29T17:55:13+01:00",
+  "unborn": false,
+  "upstream": "origin/main"
+}

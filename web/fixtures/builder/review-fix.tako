@@ -1,0 +1,8 @@
+# review-fix: a builder, then QA on its diff, then you approve.
+
+pipeline review-fix(task: text, context: text = "") {
+  stage build: backend-engineer <- task, context
+  # QA reads the builder's diff.
+  stage qa: qa-tester <- build.diff, task
+  gate approve <- build.diff, qa
+}

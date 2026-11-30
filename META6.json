@@ -1,0 +1,59 @@
+{
+  "authors": [
+    "Tako maintainers"
+  ],
+  "build-depends": [],
+  "depends": [
+    "JSON::Fast"
+  ],
+  "description": "Define, run and watch pipelines of AI agents",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "name": "Tako",
+  "perl": "6.d",
+  "provides": {
+    "Tako": "lib/Tako.rakumod",
+    "Tako::Actions": "lib/Tako/Actions.rakumod",
+    "Tako::Attention": "lib/Tako/Attention.rakumod",
+    "Tako::Base64": "lib/Tako/Base64.rakumod",
+    "Tako::Builder": "lib/Tako/Builder.rakumod",
+    "Tako::Check": "lib/Tako/Check.rakumod",
+    "Tako::Claude": "lib/Tako/Claude.rakumod",
+    "Tako::Estimate": "lib/Tako/Estimate.rakumod",
+    "Tako::EventLog": "lib/Tako/EventLog.rakumod",
+    "Tako::Framework": "lib/Tako/Framework.rakumod",
+    "Tako::Git": "lib/Tako/Git.rakumod",
+    "Tako::GitPanel": "lib/Tako/GitPanel.rakumod",
+    "Tako::Grammar": "lib/Tako/Grammar.rakumod",
+    "Tako::Graph": "lib/Tako/Graph.rakumod",
+    "Tako::Jira": "lib/Tako/Jira.rakumod",
+    "Tako::Linear": "lib/Tako/Linear.rakumod",
+    "Tako::Parse": "lib/Tako/Parse.rakumod",
+    "Tako::Plan": "lib/Tako/Plan.rakumod",
+    "Tako::Projects": "lib/Tako/Projects.rakumod",
+    "Tako::Readiness": "lib/Tako/Readiness.rakumod",
+    "Tako::Runner": "lib/Tako/Runner.rakumod",
+    "Tako::Runs": "lib/Tako/Runs.rakumod",
+    "Tako::Server": "lib/Tako/Server.rakumod",
+    "Tako::Session": "lib/Tako/Session.rakumod",
+    "Tako::State": "lib/Tako/State.rakumod",
+    "Tako::Ticket": "lib/Tako/Ticket.rakumod",
+    "Tako::Usage": "lib/Tako/Usage.rakumod",
+    "Tako::Worktree": "lib/Tako/Worktree.rakumod"
+  },
+  "resources": [
+    "agents.tako",
+    "templates/analysis.tako",
+    "templates/bugfix.tako",
+    "templates/feature.tako",
+    "templates/quick.tako",
+    "templates/solo.tako",
+    "templates/spec.tako",
+    "frameworks/default/framework.json",
+    "frameworks/pipelines/framework.json",
+    "frameworks/full/framework.json"
+  ],
+  "source-url": "https://github.com/IgniteApplications/tako.git",
+  "tags": [],
+  "test-depends": [],
+  "version": "0.0.1"
+}

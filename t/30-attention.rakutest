@@ -1,0 +1,358 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::State;
+use Tako::EventLog;
+use Tako::Projects;
+use Tako::Runs;
+use Tako::Attention;
+use Tako::Server;
+
+# Status across projects (docs/api.md §15, ADR-016), now read from E33
+# `GET /api/all-runs` (§18, ADR-019), which replaced E29: the needs-you
+# rule, E1 `waits` and order, and the two memos. HOME is always a scratch
+# folder; every repository is a scratch one.
+
+my $web = $?FILE.IO.parent.parent.add('web/fixtures');
+
+# --- The needs-you rule (§15.1) ---------------------------------------------------------
+
+sub w(Str $reason, $tool = Any) { %( block => 'b', :$reason, :$tool ) }
+
+subtest 'needs-you: one rule, every row of §15.1' => {
+    nok needs-you('ready', [], Any), 'ready';
+    nok needs-you('running', [], Any), 'running, no wait';
+    ok  needs-you('waiting', [w('gate'),], Any), 'a gate';
+    ok  needs-you('waiting', [w('question'),], Any), 'a question';
+    ok  needs-you('waiting', [w('tool', 'AskUserQuestion'),], Any), 'a chat asks a question';
+    ok  needs-you('waiting', [w('tool', 'Bash'),], Any), 'a chat asks to run Bash';
+    nok needs-you('waiting', [w('turn'),], Any), 'a chat on "your turn" (15.8, 1)';
+    ok  needs-you('waiting', [w('turn'), w('gate')], Any), '"your turn" and a gate';
+    ok  needs-you('waiting', [w($_),], Any), "a $_ wait (15.8, 2)" for <failure permission loop-limit>;
+    ok  needs-you('running', [w('gate'),], Any), 'running beats waiting, the gate still needs you';
+    nok needs-you('paused', [w('gate'),], Any), 'paused with an open wait (15.8, 3)';
+    sub wt(Str $state, @files = ['README.md']) { %( :$state, files => @files.Array ) }
+    ok  needs-you('finished', [], wt('committed')), 'a result to merge';
+    ok  needs-you('stopped', [], wt('committed')), "a stopped run's result (15.8, 4)";
+    nok needs-you('finished', [], wt('committed', [])), 'an end commit that changes no file: nothing to merge';
+    nok needs-you('finished', [], wt($_)), "a result $_" for <open merged discarded>;
+    nok needs-you('stopped', [], Any), 'stopped';
+}
+
+# --- waits in the fold ---------------------------------------------------------------
+
+sub ev(**@events) { @events.kv.map(-> $i, %e { %( seq => $i + 1, time => "2026-11-27T10:00:0{$i % 10}+01:00", |%e ) }).List }
+my %start = type => 'run-started', pipeline => 'p', parameters => {}, skipped => [], conductor => 'tako';
+
+subtest 'fold: waits are facts, from every block record, in block id order' => {
+    my @e = ev(%start,
+        %( type => 'block-started', block => 'z-gate', exec => 1 ),
+        %( type => 'block-waiting', block => 'z-gate', exec => 1, reason => 'gate', choices => [<approve reject>] ),
+        %( type => 'block-started', block => 'a-chat', exec => 1, turn => 1, mode => 'default' ),
+        %( type => 'block-waiting', block => 'a-chat', exec => 1, reason => 'tool', tool => 'Bash',
+           request => 'r1', input => { command => 'npm test' }, choices => [<allow always deny>] ));
+    my %s = fold({}, @e);
+    is-deeply %s<waits>, [{ block => 'a-chat', reason => 'tool', tool => 'Bash', subagent_type => Any },
+                          { block => 'z-gate', reason => 'gate', tool => Any, subagent_type => Any }], 'tool for a tool wait, else null';
+    is-deeply %s<waiting>, (), '`waiting` still lists graph blocks only';
+    my %g = fold(graph(gate('z-gate')), @e);
+    is-deeply %g<waits>, %s<waits>, 'with a graph: the same waits';
+    is-deeply %g<waiting>, ('z-gate',), 'and `waiting` as before';
+
+    my %answered = fold({}, (|@e, %( seq => 6, time => '2026-11-27T10:01:00+01:00', type => 'human-answered',
+                                       block => 'z-gate', waiting => 3, choice => 'approve' )));
+    is %answered<waits>.elems, 2, 'an answer alone does not close a wait';
+    my %stopped = fold({}, (|@e, %( seq => 6, time => '2026-11-27T10:01:00+01:00', type => 'run-stopped' )));
+    is-deeply %stopped<waits>, [], 'a stopped run waits for nothing';
+    my %paused = fold({}, (|@e, %( seq => 6, time => '2026-11-27T10:01:00+01:00', type => 'run-paused' )));
+    is %paused<waits>.elems, 2, 'a paused run keeps its waits (the rule says paused)';
+}
+
+subtest 'fold without a graph gives E1 and the memo the same facts, after every event of every fixture' => {
+    my $checked = 0;
+    for $web.dir.grep({ .add('graph.json').f && .add('events.jsonl').f }).sort -> $dir {
+        my %graph = from-json($dir.add('graph.json').slurp);
+        my @events = read-events($dir.add('events.jsonl'));
+        my @bad;
+        for 0..@events.elems -> $n {
+            my %with = fold(%graph, @events[^$n]);
+            my %without = fold({}, @events[^$n]);
+            @bad.push: $n unless %with<run> eq %without<run> && %with<waits> eqv %without<waits>
+                && ((%with<worktree> // {})<state> // '') eq ((%without<worktree> // {})<state> // '');
+        }
+        is-deeply @bad, [], "{$dir.basename}: state, waits and result agree";
+        $checked++;
+    }
+    ok $checked >= 5, "$checked fixtures checked";
+}
+
+
+# --- A scenario over HTTP -------------------------------------------------------------------
+
+sub git-init(IO::Path $dir --> IO::Path) {
+    $dir.mkdir;
+    my $p = run 'git', 'init', '-q', :cwd($dir), :out, :err;
+    $p.out.slurp(:close); $p.err.slurp(:close);
+    $dir
+}
+sub real(IO::Path $p --> Str) { $p.resolve.Str }
+
+my $gate-text = "start waits \{\n}\n\npipeline waits() \{\n  gate approve \"Ok?\"\n}\n";
+my $chat-text = "start solo \{\n  task \"x\"\n}\n\npipeline solo(task: text, context: text = \"\") \{\n"
+              ~ "  interactive stage work: claude <- task, context\n}\n";
+
+#| A run folder with `run.tako` and, with events, `events.jsonl` (seq added;
+#| `time` from each event, else `at`).
+sub make-run(IO::Path $repo, Str $id, Str $text, Str :$at = '2026-11-27T09:00:00+01:00', **@events) {
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir(:p);
+    $dir.add('run.tako').spurt($text);
+    my $seq = 0;
+    $dir.add('events.jsonl').spurt(@events.map({
+        event-line(%( seq => ++$seq, time => $at, |$_ )) ~ "\n"
+    }).join) if @events;
+    $dir
+}
+
+sub gate-wait() {
+    %( type => 'block-started', block => 'approve', exec => 1 ),
+    %( type => 'block-waiting', block => 'approve', exec => 1, reason => 'gate', choices => [<approve reject>] )
+}
+sub chat-start() { %( type => 'block-started', block => 'work', exec => 1, turn => 1, mode => 'default', session => 'S1' ) }
+sub turn-wait()  { %( type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1, choices => [<answer accept>] ) }
+sub tool-wait()  {
+    %( type => 'block-waiting', block => 'work', exec => 1, reason => 'tool', tool => 'Bash', request => 'r1',
+       input => { command => 'npm test' }, choices => [<allow always deny>] )
+}
+
+my $home = temp-home();
+$home.add('.claude/projects').mkdir;
+my $parent = temp-dir('tako-attn');
+my $tako   = git-init($parent.add('Tako'));
+my $blog   = git-init($parent.add('blog'));
+my $shop   = git-init($parent.add('shop'));
+$home.add('.tako').mkdir;
+$home.add('.tako/projects.json').spurt(to-json({ projects => [real($blog), real($shop)] }));
+
+fake-calls([]);
+my $server = Tako::Server.new(repo => $tako, port => 0, :$home, claude => fake-command(),
+                              dist => temp-dir('tako-dist'), poll => 0.2).start;
+my $port = $server.port;
+my $memo = $server.attention-memo;
+
+sub http(Str $method, Str $path, Int :$to = $port --> Hash) { http-request($to, $method, $path) }
+sub get(Str $path, Int :$to = $port) { http('GET', $path, :$to) }
+
+# The runs are written after the start: a restart recovers a chat's tool
+# request into "your turn" (runner.md §6), which needs no one.
+my $before = '2026-11-26T15:00:00+01:00';
+make-run($blog, '2026-11-25-bugfix-tkt-1288', $gate-text);                             # ready
+make-run($blog, '2026-11-25-quick-typo', $gate-text, :at($before), %start, %( type => 'run-finished' ));
+make-run($blog, '2026-11-26-bugfix-paused', $gate-text, :at('2026-11-27T11:00:00+01:00'),
+         %start, |gate-wait(), %( type => 'run-paused' ));
+make-run($blog, '2026-11-26-quick-fix-readme', $gate-text, :at($before),
+         %start,
+         %( type => 'worktree-created', path => '/nowhere', branch => 'tako/2026-11-26-quick-fix-readme', base => 'abc' ),
+         |gate-wait(),
+         %( type => 'human-answered', block => 'approve', exec => 1, waiting => 4, choice => 'approve' ),
+         %( type => 'block-finished', block => 'approve', exec => 1, verdict => 'approved' ),
+         %( type => 'worktree-committed', commit => 'def', files => ['README.md'] ),
+         %( type => 'run-finished' ));
+make-run($blog, '2026-11-27-bugfix-tkt-1301', $gate-text, :at('2026-11-27T10:00:00+01:00'), %start, |gate-wait());
+make-run($shop, '2026-11-27-solo-checkout', $chat-text, %start, chat-start(), tool-wait());
+make-run($shop, '2026-11-27-quick-noop', $gate-text, :at('2026-11-27T12:30:00+01:00'),          # an empty result
+         %start,
+         %( type => 'worktree-created', path => '/nowhere', branch => 'tako/2026-11-27-quick-noop', base => 'abc' ),
+         %( type => 'worktree-committed', commit => 'abc2', files => [] ),
+         %( type => 'run-finished' ));
+make-run($shop, '2026-11-27-solo-plan', $chat-text, :at('2026-11-27T12:00:00+01:00'), %start, chat-start(), turn-wait());
+make-run($tako, '2026-11-27-solo-notes', $chat-text, %start, chat-start(), turn-wait());
+make-run($tako, '2026-11-27-solo-later', $chat-text);                                  # ready
+
+#| What needs you, from E33's rows (as the UI derives it, api.md §18.3):
+#| name => [{id, waits, result}] per project with such a run, rows in E33's order.
+sub needs(%a --> Hash) {
+    %( %a<projects>.map(-> %p {
+        my @need = %p<runs>.grep({ needs-you(.<state>, .<waits>.list, .<worktree>) })
+                           .map({ %( id => .<id>, waits => .<waits>, result => has-result(.<worktree>) ) });
+        @need ?? (%p<name> => @need.Array) !! Empty
+    }) )
+}
+sub all-runs(Int :$to = $port) { get('/api/all-runs', :$to)<json> }
+
+subtest 'needs-you from E33: a gate, a result to merge, a chat on a tool wait; "your turn" and an empty result are not' => {
+    is-deeply needs(all-runs()), {
+        blog => [{ id => '2026-11-27-bugfix-tkt-1301', waits => [{ block => 'approve', reason => 'gate', tool => Any, subagent_type => Any },], result => False },
+                 { id => '2026-11-26-quick-fix-readme', waits => [], result => True }],
+        shop => [{ id => '2026-11-27-solo-checkout', waits => [{ block => 'work', reason => 'tool', tool => 'Bash', subagent_type => Any },], result => False },],
+    }, 'Tako, whose only wait is a chat on "your turn", needs nothing; shop\'s empty result is in History';
+    is get('/api/attention')<status>, 404, 'E29 is gone: 404';
+}
+
+subtest 'E1: waits on every row; needs you first, then ready, then the rest' => {
+    my $pid = project-id(real($blog));
+    my @rows = get("/api/projects/$pid/runs")<json><runs>.list;
+    is-deeply @rows.map(*<id>).List,
+        <2026-11-27-bugfix-tkt-1301 2026-11-26-quick-fix-readme 2026-11-25-bugfix-tkt-1288
+         2026-11-26-bugfix-paused>,
+        'needs you (a gate, a result to merge), ready, then the rest (paused) by updated; finished in the main tree is in History';
+    is-deeply @rows.first(*<id> eq '2026-11-27-bugfix-tkt-1301')<waits>,
+        [{ block => 'approve', reason => 'gate', tool => Any, subagent_type => Any },], 'a gate wait';
+    is-deeply @rows.first(*<id> eq '2026-11-26-bugfix-paused')<waits>,
+        [{ block => 'approve', reason => 'gate', tool => Any, subagent_type => Any },], 'a paused run lists its wait';
+    is-deeply @rows.first(*<id> eq '2026-11-25-bugfix-tkt-1288')<waits>, [], 'a ready run: none';
+    is-deeply @rows.first(*<id> eq '2026-11-26-quick-fix-readme')<worktree>,
+        { branch => 'tako/2026-11-26-quick-fix-readme', state => 'committed', files => ['README.md'] },
+        'E1 worktree: branch, state, files';
+
+    my @tako = get('/api/runs')<json><runs>.list;
+    is-deeply @tako.map(*<id>).List, <2026-11-27-solo-later 2026-11-27-solo-notes>,
+        'a chat on "your turn" is no longer first (15.2)';
+    is-deeply @tako[1]<waits>, [{ block => 'work', reason => 'turn', tool => Any, subagent_type => Any },], 'its wait says turn';
+    is-deeply @tako[1]<waiting>, ['work'], '`waiting` stays';
+
+    # E1 and E33 agree: the same rows, in the same order.
+    my %a = all-runs();
+    for $tako, $blog, $shop -> $repo {
+        my $p = project-id(real($repo));
+        my @e1 = get("/api/projects/$p/runs")<json><runs>.map({ (.<id>, .<state>, .<waits>) });
+        my @e33 = %a<projects>.first(*<id> eq $p)<runs>.map({ (.<id>, .<state>, .<waits>) });
+        is-deeply @e33, @e1, "{$repo.basename}: E1 and E33 agree";
+    }
+}
+
+subtest 'memos: a poll where nothing changed reads no log and lists no project' => {
+    all-runs();
+    my ($folds, $listings) = $memo.folds, $memo.listings;
+    all-runs() for ^3;
+    is $memo.folds, $folds, 'no log folded';
+    is $memo.listings, $listings, 'no project list read';
+
+    # One event: that run alone is folded again.
+    my $log = $blog.add('.tako/runs/2026-11-27-bugfix-tkt-1301/events.jsonl');
+    Tako::EventLog.new(path => $log).append(%( type => 'human-answered', block => 'approve', exec => 1, waiting => 3, choice => 'approve' ));
+    Tako::EventLog.new(path => $log).append(%( type => 'block-finished', block => 'approve', exec => 1, verdict => 'approved' ));
+    my %n = needs(all-runs());
+    is $memo.folds, $folds + 1, 'one log folded';
+    is-deeply %n<blog>.map(*<id>).List, ('2026-11-26-quick-fix-readme',), 'the gate is no longer waiting';
+
+    # A run folder gone drops out.
+    my $gone = $blog.add('.tako/runs/2026-11-26-quick-fix-readme');
+    .unlink for $gone.add('events.jsonl'), $gone.add('run.tako');
+    $gone.rmdir;
+    is-deeply needs(all-runs()).keys.List, ('shop',), 'blog needs nothing now';
+    is $memo.listings, $listings, 'still the same project list';
+}
+
+subtest 'memos: the project list follows ~/.claude/projects/, projects.json and E13' => {
+    my $listings = $memo.listings;
+    # A new Claude Code project folder: ~/.claude/projects/ changes.
+    my $new = git-init($parent.add('newone'));
+    make-run($new, '2026-11-27-gate', $gate-text, %start, |gate-wait());
+    my $folder = $home.add(".claude/projects/{project-id(real($new))}");
+    $folder.mkdir;
+    $folder.add('s1.jsonl').spurt(to-json({ type => 'user', cwd => real($new) }, :!pretty) ~ "\n");
+    ok all-runs()<projects>.first(*<name> eq 'newone'), 'a project Claude Code just used shows';
+    is $memo.listings, $listings + 1, 'the list was read again';
+
+    # A session in an existing, empty folder changes no folder: E13 replaces the list.
+    my $quiet = git-init($parent.add('quiet'));
+    make-run($quiet, '2026-11-27-gate', $gate-text, %start, |gate-wait());
+    my $qfolder = $home.add(".claude/projects/{project-id(real($quiet))}");
+    $qfolder.mkdir;
+    all-runs();
+    $qfolder.add('s1.jsonl').spurt(to-json({ type => 'user', cwd => real($quiet) }, :!pretty) ~ "\n");
+    nok all-runs()<projects>.first(*<name> eq 'quiet'), 'not seen while nothing the memo watches changed';
+    my $l = $memo.listings;
+    is get('/api/projects')<status>, 200, 'E13';
+    ok all-runs()<projects>.first(*<name> eq 'quiet'), 'after E13 it shows';
+    is $memo.listings, $l, 'E13 replaced the list; E33 did not read it';
+
+    # ~/.tako/projects.json changes (E14 writes it).
+    my $added = git-init(temp-dir('tako-attn-added').add('added'));
+    make-run($added, '2026-11-27-gate', $gate-text, %start, |gate-wait());
+    my %j = from-json($home.add('.tako/projects.json').slurp);
+    %j<projects>.push: real($added);
+    $home.add('.tako/projects.json').spurt(to-json(%j));
+    ok all-runs()<projects>.first(*<name> eq 'added'), 'a project added to projects.json shows';
+}
+
+subtest 'E33: a project whose only wait is "your turn" is listed, needing nothing; a fresh memo refills' => {
+    is-deeply Tako::Attention.new(serve => Nil, home => temp-home()).all-runs, { projects => [] }, 'no project: empty';
+    my %quiet = Tako::Attention.new(serve => $tako, home => temp-home()).all-runs;
+    is-deeply %quiet<projects>.map(*<name>).List, ('Tako',), 'Tako is listed';
+    is-deeply needs(%quiet), {}, 'and needs nothing';
+    my $again = Tako::Server.new(repo => $tako, port => 0, :$home, claude => fake-command(),
+                                 dist => temp-dir('tako-dist'), poll => 0.2);
+    $again.start;
+    LEAVE $again.stop;
+    ok needs(all-runs(to => $again.port))<newone>, 'a restarted server answers from the files';
+    ok $again.attention-memo.folds > 0, 'its memo was filled on the first call';
+}
+
+subtest 'project list: a read that started earlier never replaces a later one (E13 racing E33)' => {
+    my $m = Tako::Attention.new(serve => Nil, home => temp-home());
+    my ($early, $late) = $m.stamp, $m.stamp;
+    $m.keep-projects([{ id => 'b', name => 'later', path => '/b' },], $late);
+    $m.keep-projects([{ id => 'a', name => 'earlier', path => '/a' },], $early);
+    is-deeply $m.projects.map(*<name>).List, ('later',), 'the later read is kept';
+    is $m.listings, 0, 'and served from the memo';
+}
+
+sub remove-tree(IO::Path $p) { if $p.d && !$p.l { remove-tree($_) for $p.dir; $p.rmdir } else { $p.unlink } }
+sub need-ids(%a) { needs(%a).values.map({ .map(*<id>).Slip }).List }
+sub worktree-end(Str $id, @files) {
+    %( type => 'worktree-created', path => '/nowhere', branch => "tako/$id", base => 'abc' ),
+    %( type => 'worktree-committed', commit => 'def', files => @files.Array ),
+    %( type => 'run-finished' )
+}
+
+subtest 'an end commit that changes no file is no result to merge (E1, E33)' => {
+    my $h = temp-home();
+    my $r = git-init(temp-dir('tako-attn-empty').add('empty'));
+    make-run($r, '2026-11-27-noop', $gate-text, :at('2026-11-27T12:00:00+01:00'), %start, |worktree-end('2026-11-27-noop', []));
+    make-run($r, '2026-11-27-real', $gate-text, :at('2026-11-27T09:00:00+01:00'), %start, |worktree-end('2026-11-27-real', ['a.txt']));
+    my %a = Tako::Attention.new(serve => $r, home => $h).all-runs;
+    is-deeply need-ids(%a), ('2026-11-27-real',), 'E33: only the run that changed a file needs you';
+    ok needs(%a)<empty>[0]<result>, 'its result is true';
+    is-deeply %a<projects>[0]<runs>.map(*<id>).List, ('2026-11-27-real',), 'the empty result is not a row';
+    is %a<projects>[0]<history><runs>, 1, 'it is counted in History';
+    my @rows = list-runs(repo => $r, home => $h);
+    is-deeply @rows.map(*<id>).List, ('2026-11-27-real',), 'E1: the empty result is in History (api.md §17.1)';
+    my @history = list-runs(repo => $r, home => $h, :archived);
+    is-deeply @history.map(*<id>).List, ('2026-11-27-noop',), 'listed with ?archived=1';
+    is-deeply @history[0]<worktree><files>, [], 'it says why: its files are []';
+}
+
+subtest 'E33: a partial or malformed last line is read past, then folded again' => {
+    my $h = temp-home();
+    my $r = git-init(temp-dir('tako-attn-partial').add('partial'));
+    my $log = make-run($r, '2026-11-27-gate', $gate-text, %start, |gate-wait()).add('events.jsonl');
+    my $m = Tako::Attention.new(serve => $r, home => $h);
+    is-deeply need-ids($m.all-runs), ('2026-11-27-gate',), 'the gate waits';
+    my $fh = $log.open(:a); $fh.print('{"seq":4,"time":"2026-11-27T10:00:00+01:00","type":"human-ans'); $fh.close;
+    is-deeply need-ids($m.all-runs), ('2026-11-27-gate',), 'a crash mid-write: still waiting, no error';
+    my $folds = $m.folds;
+    Tako::EventLog.new(path => $log).append(%( type => 'human-answered', block => 'approve', exec => 1,
+                                                waiting => 3, choice => 'approve' ));
+    Tako::EventLog.new(path => $log).append(%( type => 'block-finished', block => 'approve', exec => 1,
+                                                verdict => 'approved' ));
+    is-deeply need-ids($m.all-runs), (), 'the next appends after it are read';
+    is $m.folds, $folds + 1, 'folded again once';
+}
+
+subtest 'E33: projects.json gone: the list is read again' => {
+    my $h = temp-home();
+    $h.add('.tako').mkdir;
+    my $kept = git-init(temp-dir('tako-attn-kept').add('kept'));
+    make-run($kept, '2026-11-27-gate', $gate-text, %start, |gate-wait());
+    $h.add('.tako/projects.json').spurt(to-json({ projects => [real($kept)] }));
+    my $m = Tako::Attention.new(serve => Nil, home => $h);
+    is-deeply $m.all-runs<projects>.map(*<name>).List, ('kept',), 'listed';
+    $h.add('.tako/projects.json').unlink;
+    is-deeply $m.all-runs, { projects => [] }, 'projects.json gone: empty';
+}
+
+$server.stop;
+done-testing;

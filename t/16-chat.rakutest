@@ -1,0 +1,667 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::Base64;
+
+# Chat stages (api.md §10, ADR-011) against the fake's chat scenario.
+
+my %contracts = claude => { verdicts => [<good bad>] };
+my $repo = make-repo();
+
+sub ev(Tako::Runner $r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+sub last-wait(Tako::Runner $r) { ev($r, 'block-waiting').tail }
+sub stdin(IO::Path $log --> List) {
+    my $f = "$log.stdin".IO;
+    $f.e ?? $f.lines.map({ from-json($_) }).List !! ()
+}
+sub arg(@args, Str $flag) { my $i = @args.first($flag, :k); $i.defined ?? @args[$i + 1] !! Nil }
+sub chat-stage(*%more) {
+    stage('work', 'claude', interactive => True, inputs => [input('task'),], |%more)
+}
+sub solo-graph(**@more) {
+    my %g = graph(chat-stage(), |@more);
+    %g<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+    %g
+}
+sub chat-runner(%graph = solo-graph(), *%opts) { fake-runner($repo, %graph, :%contracts, |%opts) }
+sub reset-repo() {
+    run 'git', 'checkout', '-q', '--', '.', :cwd($repo);
+    run 'git', 'clean', '-qfd', '-e', '.tako', :cwd($repo);
+}
+
+subtest 'one turn with a permission prompt, as in api.md §10.5' => {
+    my $log = fake-calls([{ chat => [
+        [{ say => 'Login fails because the token expired.', cost => 0.04 },],
+        [{ tool => 'Bash', input => { command => 'npm test -- login', description => 'Run the login tests' },
+           files => { 'tested.txt' => "yes\n" } },
+         { say => 'Fixed and tested.', cost => 0.1 }],
+        [{ tool => 'Bash', input => { command => 'npm test -- login' } },
+         { tool => 'Bash', input => { command => 'rm -rf build' } },
+         { say => 'Again.' }],
+    ] },]);
+    my $r = chat-runner(solo-graph());
+    $r.start(parameters => { task => 'Why does login fail?' });
+    is $r.run, 'waiting', 'the run waits after turn 1';
+    my %s = ev($r, 'block-started')[0];
+    is-deeply (%s<turn>, %s<mode>, %s<stream>), (1, 'manual', 0), 'block-started: turn 1, mode manual, stream 0';
+    my %w1 = last-wait($r);
+    is-deeply (%w1<reason>, %w1<turn>, %w1<choices>), ('turn', 1, [<answer accept>]), 'turn wait 1';
+    is-approx %w1<cost>, 0.04, 'turn cost';
+    nok %w1<verdicts>:exists, 'no verdicts: nothing tests the block';
+    my @args = fake-args($log)[0].list;
+    ok @args.first('--input-format') && arg(@args, '--input-format') eq 'stream-json', 'stream-json input';
+    is arg(@args, '--permission-prompt-tool'), 'stdio', 'permission prompts over stdio';
+    is arg(@args, '--permission-mode'), 'manual', 'mode manual';
+    is arg(@args, '--session-id'), %s<session>, "Tako's session id";
+    ok @args.first('--include-partial-messages'), 'partial messages';
+    is from-json(arg(@args, '--settings'))<plansDirectory>, $repo.add(".tako/runs/{$r.dir.basename}/plans").absolute,
+        'plans go to the run folder, inside the cwd (V13; ignored by git)';
+    nok from-json(arg(@args, '--settings'))<permissions>, 'no read rule in the main tree';
+    nok @args.first('--json-schema' | '--permission-prompts' | '--max-turns'), 'no schema, no prompts none, no max turns';
+    nok @args.first('--mcp-config'), 'no MCP servers in HOME: no flag';
+    my @in = stdin($log);
+    is @in[0]<type>, 'user', 'the first message is a user line';
+    like @in[0]<message><content>[*-1]<text>, /'Why does login fail?'/, 'with the task';
+
+    my %a = $r.answer(waiting => %w1<seq>, choice => 'answer', text => 'Fix it and run the tests.', mode => 'acceptEdits');
+    is %a<mode>, 'acceptEdits', 'human-answered carries the mode';
+    is $r.run, 'waiting', 'waits for the tool answer';
+    my %c = ev($r, 'block-continued')[0];
+    is-deeply (%c<reason>, %c<turn>, %c<mode>, %c<message>), ('answer', 2, 'acceptEdits', 'Fix it and run the tests.'),
+        'block-continued begins turn 2';
+    is %c<stream>, 4, 'stream: the lines already in the stream file';
+    ok %c<tree>, 'tree before the turn';
+    @in = stdin($log);
+    is-deeply (@in[1]<type>, @in[1]<request><subtype>, @in[1]<request><mode>), ('control_request', 'set_permission_mode', 'acceptEdits'),
+        'the mode change goes before the message';
+    is @in[2]<message><content>[0]<text>, 'Fix it and run the tests.', 'then the message';
+    my %t = last-wait($r);
+    is-deeply (%t<reason>, %t<tool>, %t<input><command>, %t<text>, %t<choices>),
+        ('tool', 'Bash', 'npm test -- login', 'Run the login tests', [<allow always deny>]), 'tool wait';
+    is $r.state<blocks><work><state>, 'waiting', 'the block waits';
+
+    $r.answer(waiting => %t<seq>, choice => 'always');
+    is $r.run, 'waiting', 'turn 2 ends';
+    is ev($r, 'block-continued').tail<reason>, 'always', 'block-continued reason always';
+    is stdin($log).tail<response><response><behavior>, 'allow', 'control_response allow';
+    ok $repo.add('tested.txt').e, 'the allowed tool ran';
+    my %w2 = last-wait($r);
+    is-deeply (%w2<reason>, %w2<turn>), ('turn', 2), 'turn wait 2';
+    is-approx %w2<cost>, 0.1, 'turn 2 cost is the difference of the running totals';
+    like $r.dir.add('blocks/work.1.turn-2.diff').slurp, /'tested.txt'/, 'the turn diff is on disk';
+    isnt %w2<tree>, %c<tree>, 'tree after the turn';
+    is-approx $r.state<cost>, 0.14, 'the run cost sums the turns';
+
+    # Turn 3: the same command is allowed by "always", another one asks.
+    $r.answer(waiting => %w2<seq>, choice => 'answer', text => 'Once more.');
+    is $r.run, 'waiting', 'waits again';
+    my %t3 = last-wait($r);
+    is-deeply (%t3<reason>, %t3<input><command>), ('tool', 'rm -rf build'), 'only the new command asks';
+    $r.answer(waiting => %t3<seq>, choice => 'deny', text => 'Not that.');
+    is $r.run, 'waiting', 'turn 3 ends';
+    my $deny = stdin($log).grep({ .<type> eq 'control_response' }).tail<response><response>;
+    is-deeply ($deny<behavior>, $deny<message>), ('deny', 'Not that.'), 'denied with the user\'s text';
+
+    # Done.
+    my %w3 = last-wait($r);
+    $r.answer(waiting => %w3<seq>, choice => 'accept');
+    is $r.run, 'finished', 'Done finishes the run';
+    my %f = ev($r, 'block-finished')[0];
+    is-deeply %f<files>, ['tested.txt'], 'files of the whole chat';
+    is $r.dir.add('blocks/work.1.output.md').slurp, 'Again.', 'output: the last reply';
+    ok $r.dir.add('blocks/work.1.diff').e, 'diff of the whole execution';
+    nok %f<cost>:exists, 'no cost spent since the last turn';
+    is fake-args($log).elems, 1, 'one process for the whole chat';
+    reset-repo();
+}
+
+subtest 'an image attachment is saved, named in the event, sent as an image block' => {
+    my $log = fake-calls([{ chat => [[{ say => 'Hi.' },], [{ say => 'A cat.' },]] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Hello' });
+    $r.run;
+    my $png = Buf.new(0x89, 0x50, 0x4E, 0x47, 1, 2, 3);
+    my %a = $r.answer(waiting => last-wait($r)<seq>, choice => 'answer', text => 'What is this?',
+                      files => [{ name => 'my shot', type => 'image/png', bytes => $png },
+                                { name => 'notes.txt', type => 'text/plain', bytes => "n\n".encode }]);
+    is-deeply %a<attachments>, ['1-my-shot.png', '2-notes.txt'], 'saved as <n>-<name>, the type in the name';
+    is-deeply $r.dir.add('attachments/1-my-shot.png').slurp(:bin).list, $png.list, 'the bytes are on disk';
+    $r.run;
+    is-deeply ev($r, 'block-continued')[0]<attachments>, ['1-my-shot.png', '2-notes.txt'], 'block-continued names them';
+    nok $r.dir.add('events.jsonl').slurp.contains('iVBOR' | encode-base64($png)), 'no bytes in the log';
+    my @content = stdin($log).grep(*<type> eq 'user').tail<message><content>.list;
+    is-deeply (@content[0]<type>, @content[0]<source><media_type>), ('image', 'image/png'), 'an image block';
+    is decode-base64(@content[0]<source><data>).list, $png.list, 'with the bytes';
+    like @content[1]<text>, /'What is this?' .* 'Attached file: ' .* '2-notes.txt'/, 'other files as a path line';
+    throws-like { $r.answer(waiting => last-wait($r)<seq>, choice => 'accept',
+                            files => [{ name => 'x.png', type => 'image/png', bytes => $png }]) },
+        X::Tako::Invalid, 'attachments only with answer';
+    $r.close-chats;
+}
+
+subtest 'Stop while Claude works, and while it asks for a tool' => {
+    my $log = fake-calls([{ chat => [
+        [{ say => 'Counting…' }, { until-interrupt => True }],
+        [{ tool => 'Bash', input => { command => 'make' } },],
+        [{ say => 'Still here.' }],
+    ] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Count to 1000' });
+    my $p = start { $r.run };
+    for ^500 { last if "$log.stdin".IO.e; sleep 0.02 }
+    sleep 0.3;
+    my %i = $r.interrupt('work');
+    is %i<type>, 'block-interrupted', 'block-interrupted written';
+    is (await $p), 'waiting', 'the turn ends with a wait';
+    my %w = last-wait($r);
+    is %w<reason>, 'turn', 'a turn wait';
+    nok ev($r, 'block-failed'), 'Stop is no failure';
+    nok %w<text>:exists, 'with no failure text';
+    throws-like { $r.interrupt('work') }, X::Tako::Conflict, message => /'not working'/, 'Stop at a turn wait: 409';
+
+    $r.answer(waiting => %w<seq>, choice => 'answer', text => 'Build it.');
+    is $r.run, 'waiting', 'a tool wait';
+    my %t = last-wait($r);
+    is %t<reason>, 'tool', 'reason tool';
+    $r.interrupt('work');
+    is $r.state<blocks><work><state>, 'running', 'Stop on a tool wait: running until the turn ends';
+    is $r.run, 'waiting', 'the turn ends';
+    is last-wait($r)<reason>, 'turn', 'turn wait';
+    my @in = stdin($log);
+    my $deny = @in.first({ .<type> eq 'control_response' });
+    is-deeply ($deny<response><response><behavior>, $deny<response><response><message>),
+        ('deny', 'The user pressed Stop in Tako.'), 'the open request is denied';
+    is @in.grep({ .<type> eq 'control_request' && .<request><subtype> eq 'interrupt' }).elems, 2, 'two interrupts sent';
+    $r.close-chats;
+}
+
+subtest 'Done with a verdict when the pipeline tests the chat' => {
+    fake-calls([{ chat => [[{ say => 'Looks good.' },],] },]);
+    my %g = solo-graph(gate('approve', when => test('work', 'good')));
+    my $r = chat-runner(%g);
+    $r.start(parameters => { task => 'Review' });
+    $r.run;
+    my %w = last-wait($r);
+    is-deeply %w<verdicts>, [<good bad>], 'the turn wait offers the verdicts';
+    throws-like { $r.answer(waiting => %w<seq>, choice => 'accept') }, X::Tako::Invalid,
+        message => /'verdict'/, 'Done without a verdict: refused';
+    throws-like { $r.answer(waiting => %w<seq>, choice => 'accept', verdict => 'meh') }, X::Tako::Invalid,
+        'a verdict not offered: refused';
+    my %a = $r.answer(waiting => %w<seq>, choice => 'accept', verdict => 'good');
+    is %a<verdict>, 'good', 'human-answered carries the verdict';
+    is $r.run, 'waiting', 'the gate after it waits';
+    is ev($r, 'block-finished')[0]<verdict>, 'good', 'block-finished: the user\'s verdict';
+    is last-wait($r)<block>, 'approve', 'the gate ran: its when holds';
+}
+
+subtest 'continue a finished stage as a chat (E16), on a finished run' => {
+    my $log = fake-calls([ok-call('Built.', so => { verdict => 'clean' }, cost => 0.3),
+                          { cost-base => 0.3, chat => [[{ say => 'Renamed.', cost => 0.05 },],] }]);
+    my $r = fake-runner($repo, graph(stage('build', 'builder', task => 'Build.')),
+                        contracts => { builder => { verdicts => [<clean blocking>] } });
+    $r.start;
+    is $r.run, 'finished', 'the run finished';
+    throws-like { $r.continue-chat('nosuch', text => 'x') }, X::Tako::Conflict, 'no such stage: 409';
+    my %c = $r.continue-chat('build', text => 'Also rename it.', mode => 'acceptEdits');
+    is-deeply (%c<reason>, %c<turn>, %c<mode>), ('chat', 2, 'acceptEdits'), 'block-continued reason chat, turn 2';
+    is $r.state<run>, 'running', 'the run is open again';
+    throws-like { $r.continue-chat('build', text => 'again') }, X::Tako::Conflict, 'not done any more: 409';
+    is $r.run, 'waiting', 'the chat turn ends with a wait';
+    my @args = fake-args($log)[1].list;
+    is arg(@args, '--resume'), ev($r, 'block-started')[0]<session>, 'the session is resumed';
+    is arg(@args, '--permission-mode'), 'acceptEdits', 'in the mode asked for';
+    my %w = last-wait($r);
+    is-deeply (%w<turn>, %w<reason>), (2, 'turn'), 'turn wait 2';
+    is-approx %w<cost>, 0.05, 'only the chat turn costs';
+    $r.answer(waiting => %w<seq>, choice => 'accept');
+    is $r.run, 'finished', 'Done finishes the run again';
+    is ev($r, 'run-finished').elems, 2, 'a second run-finished';
+    is ev($r, 'block-finished').tail<exec>, 1, 'the same execution';
+    is $r.dir.add('blocks/build.1.output.md').slurp, 'Renamed.', 'output: the chat\'s last reply';
+    is-approx ev($r, 'run-finished').tail<cost>, 0.35, 'the run cost counts the stage and the chat';
+}
+
+subtest 'Tako restarts in the middle of a chat' => {
+    my $log = fake-calls([
+        { chat => [[{ say => 'Hi.' },], [{ tool => 'Bash', input => { command => 'npm test' } },]] },
+        { cost-base => 0.02, chat => [[{ say => 'Back.' },],] },
+    ]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Hello' });
+    $r.run;
+    $r.answer(waiting => last-wait($r)<seq>, choice => 'answer', text => 'Test it.');
+    is $r.run, 'waiting', 'a tool wait';
+    is last-wait($r)<reason>, 'tool', 'reason tool';
+    # A new Tako on the same folder; the old one's process still runs.
+    $r.release;
+    my $again = Tako::Runner.new(dir => $r.dir, :$repo, graph => solo-graph(), :%contracts,
+                                 claude => fake-command(), home => temp-home(), sleep => -> $ { });
+    my %rec = $again.recover;
+    is-deeply %rec<found>, [{ block => 'work', exec => 1, state => 'waiting' },], 'recovered: the chat waited';
+    my %w = last-wait($again);
+    is-deeply (%w<reason>, %w<turn>), ('turn', 2), 'right after recovered: a turn wait';
+    like %w<text>, /'asked to run `npm test`' .* 'not run'/, 'saying what was lost';
+    is $again.log.events[*-2]<type>, 'recovered', 'recovered comes first';
+    is $again.run, 'waiting', 'nothing runs by itself';
+    is fake-args($log).elems, 1, 'no new process';
+    $again.answer(waiting => %w<seq>, choice => 'answer', text => 'Go on.');
+    is $again.run, 'waiting', 'the next message resumes the chat';
+    is arg(fake-args($log)[1].list, '--resume'), ev($again, 'block-started')[0]<session>, 'with --resume';
+    is last-wait($again)<turn>, 3, 'turn 3 ended';
+    $again.close-chats;
+    $r.close-chats;
+}
+
+subtest 'a lost session is never silent: fresh start, a recap, fresh: true on the wait' => {
+    my $log = fake-calls([
+        { chat => [[{ say => 'The answer is 42.' },],] },
+        { stderr => "No conversation found with session ID: x\n", exit => 1 },
+        { chat => [[{ say => 'Starting over.' },],] },
+    ]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'What is the answer?' });
+    $r.run;
+    $r.close-chats;                 # as the idle timer does
+    $r.answer(waiting => last-wait($r)<seq>, choice => 'answer', text => 'And why?');
+    is $r.run, 'waiting', 'the turn ran';
+    my @args = fake-args($log);
+    ok @args[1].first('--resume'), 'first --resume';
+    is arg(@args[2].list, '--session-id'), ev($r, 'block-started')[0]<session>, 'then fresh, same id';
+    my %lost = ev($r, 'block-continued').first(*<reason> eq 'session-lost');
+    is-deeply (%lost<resumed>, %lost<detail>), (False, 'session lost; started fresh'), 'recorded in the log';
+    my %w = last-wait($r);
+    is-deeply (%w<reason>, %w<turn>, %w<fresh>), ('turn', 2, True), 'the turn wait says fresh';
+    is %w<text>, 'Claude lost the earlier conversation; it starts fresh from here.', 'and why';
+    my @content = stdin($log).grep(*<type> eq 'user').tail<message><content>.list;
+    my $recap = @content[0]<text>;
+    ok $recap.contains('What is the answer?') && $recap.contains('The answer is 42.'), 'a recap: first message and last reply';
+    ok $recap.chars < 4100, 'under 4,000 characters';
+    is @content.tail<text>, 'And why?', "then the user's message";
+    $r.answer(waiting => %w<seq>, choice => 'answer', text => 'Go on.');
+    $r.run;
+    nok last-wait($r)<fresh>:exists, 'the next turn is not fresh';
+    $r.close-chats;
+}
+
+subtest 'a chat process that dies: block-failed, then a turn wait, never a retry' => {
+    my $log = fake-calls([{ chat => [[{ say => 'Hm' }, { die => 3 }],] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Hello' });
+    is $r.run, 'waiting', 'waits';
+    is ev($r, 'block-failed')[0]<class>, 'process-died', 'process-died';
+    my %w = last-wait($r);
+    is %w<reason>, 'turn', 'a turn wait';
+    like %w<text>, /'exit 3'/, 'with the detail';
+    is fake-args($log).elems, 1, 'not retried';
+}
+
+subtest 'under manual every tool step asks: Edit, Write and an MCP tool, each allowed or denied' => {
+    my $log = fake-calls([{ chat => [[
+        { tool => 'Edit', input => { file_path => 'README.md', old_string => 'Hello', new_string => 'Hi' } },
+        { tool => 'Write', input => { file_path => 'new.md', content => 'x' }, files => { 'new.md' => "x\n" } },
+        { tool => 'mcp__projping__ping', input => { text => 'hi' } },
+        { say => 'Done.' }],] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Edit things' });
+    my @seen;
+    for <deny allow allow> -> $choice {
+        $r.run;
+        my %t = last-wait($r);
+        @seen.push: %t<tool>;
+        $r.answer(waiting => %t<seq>, :$choice);
+    }
+    is $r.run, 'waiting', 'the turn ends';
+    is-deeply @seen, [<Edit Write mcp__projping__ping>], 'each tool step asked';
+    is-deeply stdin($log).grep(*<type> eq 'control_response').map(*<response><response><behavior>).List,
+        <deny allow allow>, 'and got the user\'s answer';
+    ok $repo.add('new.md').e, 'the allowed Write ran';
+    is last-wait($r)<reason>, 'turn', 'then your turn';
+    $r.close-chats;
+    reset-repo();
+}
+
+subtest "ExitPlanMode: a plan to approve; allowing it switches to manual" => {
+    my $log = fake-calls([{ chat => [[{ tool => 'ExitPlanMode', input => { plan => '1. Fix it.' } },
+                                      { say => 'Done.' }],] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Plan it' });
+    $r.run;
+    my %t = last-wait($r);
+    is-deeply (%t<tool>, %t<text>, %t<choices>), ('ExitPlanMode', '1. Fix it.', [<allow deny>]),
+        'plan wait: the plan as text, no always';
+    $r.answer(waiting => %t<seq>, choice => 'allow');
+    $r.run;
+    is ev($r, 'block-continued').tail<mode>, 'manual', 'mode manual after the approval';
+    $r.close-chats;
+}
+
+subtest "a chat runs on the user's own model when the stage names none" => {
+    my $home = temp-home();
+    $home.add('.claude').mkdir;
+    $home.add('.claude/settings.json').spurt('{"model": "opus", "theme": "dark"}');
+    my $log = fake-calls([{ chat => [[{ say => 'Hi.' },],] },]);
+    my $r = chat-runner(:$home);
+    $r.start(parameters => { task => 'Hello' });
+    $r.run;
+    is arg(fake-args($log)[0].list, '--model'), 'opus', '--model from ~/.claude/settings.json';
+    $r.close-chats;
+    $log = fake-calls([{ chat => [[{ say => 'Hi.' },],] },]);
+    $r = chat-runner(home => temp-home());
+    $r.start(parameters => { task => 'Hello' });
+    $r.run;
+    is arg(fake-args($log)[0].list, '--model'), 'sonnet', "no setting: Tako's default";
+    $r.close-chats;
+}
+
+subtest "The user's MCP servers: only mcpServers, in a 0600 file, deleted at exit" => {
+    my $home = temp-home();
+    $home.add('.claude.json').spurt(to-json({
+        mcpServers => { alpha => { command => 'a' }, beta => { command => 'b' } },
+        oauthAccount => { secret => 'do-not-copy' }, numStartups => 7,
+        projects => { $repo.absolute => { mcpServers => { gamma => { command => 'g' } }, history => ['x'] } },
+    }));
+    $repo.add('.mcp.json').spurt(to-json({ mcpServers => { beta => { command => 'project-b' } } }));
+    my $log = fake-calls([{ chat => [[{ say => 'Hi.' },],] },]);
+    my $r = chat-runner(:$home);
+    $r.start(parameters => { task => 'Hello' });
+    $r.run;
+    my @args = fake-args($log)[0].list;
+    my $file = arg(@args, '--mcp-config');
+    ok $file, '--mcp-config is passed';
+    nok $file.IO.absolute.starts-with($repo.absolute), 'outside the repository';
+    ok $file.IO.parent.absolute eq $home.add('.tako/tmp').absolute, 'in ~/.tako/tmp/';
+    my %seen = from-json("$log.mcp".IO.lines[0]);
+    is-deeply from-json(%seen<content>), { mcpServers => { alpha => { command => 'a' }, gamma => { command => 'g' } } },
+        'only mcpServers (user and local scope); the project\'s beta wins';
+    is %seen<mode>, '0600', 'mode 0600';
+    nok $r.dir.add('events.jsonl').slurp.contains('alpha'), 'nothing of it in the log';
+    $r.close-chats;
+    nok $file.IO.e, 'deleted when the process ended';
+    $repo.add('.mcp.json').unlink;
+}
+
+subtest 'base64: round trips, padding optional, everything else refused' => {
+    for 0, 1, 2, 3, 4, 5, 6, 7, 1024 * 1024 + 1 -> $n {
+        my $b = buf8.new((^256).roll($n));
+        is-deeply decode-base64(encode-base64($b)).list, $b.list, "$n bytes";
+    }
+    is encode-base64('Man'.encode) ~ encode-base64('Ma'.encode) ~ encode-base64('M'.encode), 'TWFuTWE=TQ==', 'RFC 4648 padding';
+    for 'QQ==', 'QQ=', 'QQ', " Q Q\r\n==\n" -> $t { is decode-base64($t).decode, 'A', "{$t.raku} is A" }
+    is decode-base64('-_8=').list, (0xFB, 0xFF), 'the URL-safe alphabet';
+    for 'QQ=x', 'QUJD=RUY=', 'QQ===', 'Q', 'QUJDR', 'Q!Q=', 'QQ€=', 'é' -> $t {
+        my $r = decode-base64($t);
+        ok $r ~~ Failure, "{$t.raku} is refused";
+        $r.handled = True if $r ~~ Failure;
+    }
+}
+
+subtest "E11's attachments: named by the first chat's block-started, never a stray file" => {
+    my $log = fake-calls([{ chat => [[{ say => 'One.' },],] }, { chat => [[{ say => 'Two.' },],] }]);
+    my %g = graph(chat-stage(), stage('more', 'claude', interactive => True, inputs => [input('task'),]));
+    %g<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+    my $r = chat-runner(%g);
+    save-attachments($r.dir, [{ name => 'shot.png', type => 'image/png', bytes => Buf.new(1, 2) },]);   # as E11 does
+    $r.start(parameters => { task => 'Look' });
+    $r.run;
+    is-deeply ev($r, 'block-started')[0]<attachments>, ['1-shot.png'], 'the first chat names it';
+    # A message's file saved by an E5 that crashed before its event: named by nothing.
+    save-attachments($r.dir, [{ name => 'stray.png', type => 'image/png', bytes => Buf.new(3) },]);
+    $r.answer(waiting => last-wait($r)<seq>, choice => 'accept');
+    $r.run;
+    is ev($r, 'block-started')[1]<block>, 'more', 'the second chat started';
+    is-deeply ev($r, 'block-started')[1]<attachments>, ['1-shot.png'], 'it gets the same list, not the stray file';
+    is stdin($log).grep(*<type> eq 'user').tail<message><content>.grep(*<type> eq 'image').elems, 1, 'one image sent';
+    $r.close-chats;
+}
+
+subtest 'only a working chat turn blocks the other answers of its run (api.md §10.3)' => {
+    my $r = chat-runner(graph(chat-stage(), gate('g'), stage('other', 'claude')));
+    my &add = -> *%e { $r.log.append(%e) };
+    add(type => 'run-started', pipeline => 'test', parameters => {}, skipped => [], conductor => 'tako');
+    add(type => 'block-started', block => 'work', exec => 1, session => 's', turn => 1, mode => 'manual', stream => 0);
+    my %turn = add(type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1, choices => [<answer accept>]);
+    add(type => 'block-started', block => 'g', exec => 1);
+    add(type => 'block-waiting', block => 'g', exec => 1, reason => 'gate', choices => [<approve reject>]);
+    nok $r.refusal('g', 'approve'), 'a chat on "your turn": the gate may be answered';
+    nok $r.refusal('work', 'answer'), 'and the chat may go on';
+    add(type => 'human-answered', block => 'work', exec => 1, waiting => %turn<seq>, choice => 'answer', text => 'Go');
+    add(type => 'block-continued', block => 'work', exec => 1, reason => 'answer', turn => 2, mode => 'manual', stream => 3);
+    is $r.refusal('g', 'approve'), "Wait for Claude's turn in work to end, or press Stop.", 'a working turn: refused';
+    add(type => 'block-waiting', block => 'work', exec => 1, reason => 'tool', request => 'r1', tool => 'Bash',
+        input => { command => 'ls' }, choices => [<allow always deny>]);
+    ok $r.refusal('g', 'approve'), 'a tool wait still works: refused';
+    my %t = add(type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 2, choices => [<answer accept>]);
+    add(type => 'block-started', block => 'other', exec => 1, session => 's2');
+    is $r.refusal('work', 'answer'), 'Wait for block other to finish before you send.',
+        "the chat's next message waits while another block of the run works";
+    nok $r.refusal('work', 'accept'), 'Done does not';
+}
+
+subtest '"always" is the exact command: a longer one asks again' => {
+    my $log = fake-calls([{ chat => [
+        [{ tool => 'Bash', input => { command => 'npm test' } }, { say => 'ok' }],
+        [{ tool => 'Bash', input => { command => 'npm test; rm -rf build' } },
+         { tool => 'Bash', input => { command => 'npm test ' } },
+         { tool => 'Bash', input => { command => 'npm test' } },
+         { tool => 'mcp__srv__write', input => { text => 'x' } },
+         { say => 'done' }],
+    ] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Test' });
+    $r.run;
+    $r.answer(waiting => last-wait($r)<seq>, choice => 'always');
+    $r.run;
+    $r.answer(waiting => last-wait($r)<seq>, choice => 'answer', text => 'Again.');
+    my @asked;
+    loop {
+        $r.run;
+        my %w = last-wait($r);
+        last if %w<reason> eq 'turn';
+        @asked.push: %w<input><command> // %w<tool>;
+        $r.answer(waiting => %w<seq>, choice => 'deny');
+    }
+    is-deeply @asked, ['npm test; rm -rf build', 'npm test ', 'mcp__srv__write'],
+        'chained, padded and MCP calls ask; only the exact command is allowed';
+    $r.close-chats;
+}
+
+subtest 'Stop on a tool request the user already answered: one control_response, theirs' => {
+    my $log = fake-calls([{ chat => [[{ tool => 'Bash', input => { command => 'make' } }, { say => 'Made.' }],] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Build' });
+    $r.run;
+    my %t = last-wait($r);
+    $r.answer(waiting => %t<seq>, choice => 'allow');        # written; the runner has not acted yet
+    $r.interrupt('work');
+    is $r.state<blocks><work><answer><choice>, 'allow', 'the answer stands after Stop';
+    is $r.run, 'waiting', 'the turn ends';
+    my @r = stdin($log).grep({ .<type> eq 'control_response' && .<response><request_id> eq %t<request> });
+    is @r.elems, 1, 'exactly one response to the request';
+    is @r[0]<response><response><behavior>, 'allow', "The user's answer";
+    is last-wait($r)<reason>, 'turn', 'then a turn wait';
+    $r.close-chats;
+}
+
+subtest 'stopping the run while a chat turn works: nothing after run-stopped, no process left' => {
+    for 0.1, 0.3, 0.4 -> $after {       # the race showed at most delays (4 of 5 runs)
+        my $log = fake-calls([{ chat => [[{ say => 'Working…' }, { until-interrupt => True }],] },]);
+        my $r = chat-runner();
+        $r.start(parameters => { task => 'Work' });
+        my $p = start { $r.run };
+        for ^500 { last if "$log.stdin".IO.e; sleep 0.02 }
+        sleep $after;
+        $r.stop;
+        await Promise.anyof($p, Promise.in(20));
+        sleep 0.5;
+        is $r.log.events.tail<type>, 'run-stopped', "Stop after {$after}s: run-stopped is the last event";
+        my $session = ev($r, 'block-started')[0]<session>;
+        nok run('ps', '-A', '-o', 'args=', :out).out.slurp(:close).lines.first({ .contains('fake-claude') && .contains($session) }),
+            'the chat process is gone';
+    }
+}
+
+subtest 'attachment names: odd, long, and only with a chat message' => {
+    my $dir = temp-dir('tako-att');
+    my @n = save-attachments($dir, [{ name => '../../etc/passwd', type => 'text/plain', bytes => 'x'.encode },
+                                    { name => 'a' x 300 ~ '.pdf', type => 'application/pdf', bytes => 'x'.encode },
+                                    { name => '', type => 'image/png', bytes => 'x'.encode }]);
+    is @n[0], '1-..-..-etc-passwd', 'a path becomes one name in the folder';
+    ok @n[1].chars <= 110 && @n[1].ends-with('.pdf'), 'a long name is cut, its extension kept';
+    is @n[2], '3-file.png', 'an empty name';
+    is-deeply $dir.add('attachments').dir.map(*.basename).sort.List, @n.sort.List, 'all inside attachments/';
+
+    fake-calls([ok-call('', so => { question => 'Which file?' }),]);
+    my $r = fake-runner($repo, graph(stage('ask', 'claude')), :%contracts);
+    $r.start;
+    $r.run;
+    my %w = last-wait($r);
+    is %w<reason>, 'question', 'a question wait';
+    throws-like { $r.answer(waiting => %w<seq>, choice => 'answer', text => 'This one',
+                            files => [{ name => 'a.png', type => 'image/png', bytes => Buf.new(1) }]) },
+        X::Tako::Invalid, 'attachments on a question: refused (they would go nowhere)';
+}
+
+subtest 'plans/ is no longer written to .tako/.gitignore' => {
+    my $r2 = make-repo();
+    $r2.add('.tako').mkdir;
+    $r2.add('.tako/.gitignore').spurt("runs/\ntmp/\nplans/\n");
+    ignore-runs($r2);
+    is $r2.add('.tako/.gitignore').slurp, "runs/\ntmp/\n", "the earlier Tako's plans/ line goes";
+}
+
+subtest 'a crash between a message event and its stdin line: recovery waits, the next message resumes' => {
+    my $log = fake-calls([{ chat => [[{ say => 'Hi.' },],] }, { cost-base => 0.01, chat => [[{ say => 'Back.' },],] }]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Hello' });
+    $r.run;
+    my %w = last-wait($r);
+    $r.close-chats;
+    # Written first, then Tako died before the line reached Claude.
+    $r.log.append(%( type => 'human-answered', block => 'work', exec => 1, waiting => %w<seq>, choice => 'answer', text => 'Lost?' ));
+    $r.log.append(%( type => 'block-continued', block => 'work', exec => 1, reason => 'answer', message => 'Lost?',
+                     turn => 2, mode => 'manual', stream => 4 ));
+    $r.release;
+    my $again = Tako::Runner.new(dir => $r.dir, :$repo, graph => solo-graph(), :%contracts,
+                                 claude => fake-command(), home => temp-home(), sleep => -> $ { });
+    is $again.recover<found>[0]<state>, 'running', 'recovered: the chat was working';
+    my %t = last-wait($again);
+    is-deeply (%t<reason>, %t<turn>), ('turn', 2), 'a turn wait, never a resend by itself';
+    like %t<text>, /'turn 2'/, 'saying which turn was cut';
+    is $again.run, 'waiting', 'nothing runs by itself';
+    is fake-args($log).elems, 1, 'no process started';
+    $again.answer(waiting => %t<seq>, choice => 'answer', text => 'Lost?');
+    is $again.run, 'waiting', 'the next message';
+    ok fake-args($log)[1].first('--resume'), 'resumes the session';
+    is last-wait($again)<turn>, 3, 'as turn 3';
+    $again.close-chats;
+}
+
+subtest 'a chat process starts with CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 (api.md §10.1, V18)' => {
+    my $log = fake-calls([{ chat => [[{ say => 'Hi.' },],] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => 'Hello' });
+    is $r.run, 'waiting', 'turn 1 ends';
+    is-deeply from-json("$log.env".IO.lines.tail), { background => '1', path => True }, 'set, PATH kept';
+    $r.close-chats;
+}
+
+subtest 'AskUserQuestion: a tool wait without Always, answered with answers (api.md §10.7, V19)' => {
+    reset-repo();
+    my %ask = questions => [
+        { question => 'Which lanes?', header => 'Lanes', multiSelect => True,
+          options => [{ label => 'Backend' }, { label => 'Frontend' }, { label => 'QA, tests' }] },
+        { question => 'How big?', header => 'Size', multiSelect => False,
+          options => [{ label => 'Small' }, { label => 'Large' }] },
+    ];
+    my $log = fake-calls([{ chat => [
+        [{ tool => 'Write', input => { file_path => 'a.txt' }, files => { 'a.txt' => "a\n" } },
+         { tool => 'AskUserQuestion', input => %ask }, { say => 'Asked.' }],
+        [{ tool => 'AskUserQuestion', input => %ask }, { say => 'Asked again.' }],
+        [{ tool => 'AskUserQuestion', input => %ask }, { say => 'Denied.' }],
+    ] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => '/create-agents' });
+    is $r.run, 'waiting', 'waits on the Write';
+    my %t = last-wait($r);
+    $r.answer(waiting => %t<seq>, choice => 'always');
+    is $r.run, 'waiting', 'then on the question';
+    my %q = last-wait($r);
+    is-deeply (%q<reason>, %q<tool>, %q<choices>, %q<text>),
+        ('tool', 'AskUserQuestion', [<allow deny>], "Which lanes?\nHow big?"),
+        'a tool wait: allow or deny only, the questions as text';
+    is-deeply %q<input>, %ask, 'the questions in input';
+
+    sub refused(&code, $type, Str $why) {
+        my $e = (try { code(); Nil }) // $!;
+        ok $e ~~ $type, "$why: {$e.^name}";
+        $e.message
+    }
+    like refused({ $r.answer(waiting => %q<seq>, choice => 'allow') }, X::Tako::Invalid, 'allow without answers'),
+        /'needs answers'/, 'the message names answers';
+    refused({ $r.answer(waiting => %q<seq>, choice => 'allow', answers => { 'Who?' => 'Me' }) },
+            X::Tako::Invalid, 'an unknown question');
+    refused({ $r.answer(waiting => %q<seq>, choice => 'deny', answers => { 'How big?' => 'Small' }) },
+            X::Tako::Invalid, 'answers with deny');
+    refused({ $r.answer(waiting => %q<seq>, choice => 'always') }, X::Tako::Conflict, 'Always is not offered');
+    is ev($r, 'human-answered').elems, 1, 'nothing written by a refused answer';
+
+    my %sent = 'Which lanes?' => ['Backend', 'Frontend'], 'How big?' => 'Medium, with docs';
+    my %h = $r.answer(waiting => %q<seq>, choice => 'allow', answers => %sent);
+    is-deeply %h<answers>, %sent, 'human-answered carries answers as sent';
+    is $r.run, 'waiting', 'turn 1 ends';
+    my %resp = stdin($log).grep({ .<type> eq 'control_response' }).tail<response><response>;
+    is %resp<behavior>, 'allow', 'allow';
+    is-deeply %resp<updatedInput>, %( |%ask, answers => { 'Which lanes?' => 'Backend, Frontend',
+                                                         'How big?' => 'Medium, with docs' } ),
+        'updatedInput: the input as Claude sent it, plus answers (labels joined by ", ")';
+
+    # Turn 2: the "always" on Write does not allow a question.
+    $r.answer(waiting => last-wait($r)<seq>, choice => 'answer', text => 'Go on.');
+    is $r.run, 'waiting', 'the question waits again';
+    my %q2 = last-wait($r);
+    is %q2<tool>, 'AskUserQuestion', 'asked again, even after an Always';
+    $r.answer(waiting => %q2<seq>, choice => 'allow', answers => { 'Which lanes?' => ['Backend', 'QA, tests'] });
+    $r.run;
+    is-deeply stdin($log).grep({ .<type> eq 'control_response' }).tail<response><response><updatedInput><answers>,
+        { 'Which lanes?' => ['Backend', 'QA, tests'] }, 'a label holding ", ": sent as a list';
+
+    # Turn 3: deny works as for any tool.
+    $r.answer(waiting => last-wait($r)<seq>, choice => 'answer', text => 'Once more.');
+    $r.run;
+    $r.answer(waiting => last-wait($r)<seq>, choice => 'deny', text => 'Decide yourself.');
+    $r.run;
+    my %d = stdin($log).grep({ .<type> eq 'control_response' }).tail<response><response>;
+    is-deeply (%d<behavior>, %d<message>, %d<updatedInput>:exists), ('deny', 'Decide yourself.', False), 'deny';
+    $r.close-chats;
+}
+
+subtest 'Tako restarts while a question waits: a turn wait, the old answers refused' => {
+    reset-repo();
+    my %ask = questions => [{ question => 'Which set?', header => 'Set', multiSelect => False,
+                              options => [{ label => 'Full' }, { label => 'Minimal' }] },];
+    my $log = fake-calls([{ chat => [[{ tool => 'AskUserQuestion', input => %ask },],] },]);
+    my $r = chat-runner();
+    $r.start(parameters => { task => '/create-agents' });
+    is $r.run, 'waiting', 'the question waits';
+    my %q = last-wait($r);
+    $r.release;
+    my $again = Tako::Runner.new(dir => $r.dir, :$repo, graph => solo-graph(), :%contracts,
+                                 claude => fake-command(), home => temp-home(), sleep => -> $ { });
+    $again.recover;
+    my %w = last-wait($again);
+    is %w<reason>, 'turn', 'a turn wait';
+    is %w<text>, 'Tako restarted while Claude asked you: Which set? (Full / Minimal). Answer in your next message.',
+        'the question and its options, to answer in the next message';
+    throws-like { $again.answer(waiting => %q<seq>, choice => 'allow', answers => { 'Which set?' => 'Full' }) },
+        X::Tako::Conflict, 'the question itself is no longer open';
+    throws-like { $again.answer(waiting => %w<seq>, choice => 'answer', text => 'Full.',
+                                answers => { 'Which set?' => 'Full' }) },
+        X::Tako::Invalid, 'answers on the turn wait: refused';
+    is ev($again, 'human-answered').elems, 0, 'nothing written';
+    $again.close-chats;
+    $r.close-chats;
+}
+
+done-testing;

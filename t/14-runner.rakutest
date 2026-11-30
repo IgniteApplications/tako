@@ -1,0 +1,495 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::State;
+
+my %contracts = builder => { verdicts => [<clean blocking>], task => 'Build it.' },
+                reviewer => { verdicts => [<clean blocking>] };
+my $repo = make-repo();
+
+sub arg(@args, Str $flag) { my $i = @args.first($flag, :k); $i.defined ?? @args[$i + 1] !! Nil }
+sub ev(Tako::Runner $r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+sub one-stage(*%opts) {
+    fake-runner($repo, graph(stage('build', 'builder', task => 'Fix the typo.')), :%contracts, |%opts)
+}
+
+subtest 'success with a verdict: output, diff, cost on disk before block-finished' => {
+    my $log = fake-calls([ok-call('Fixed it.', so => { verdict => 'clean' }, cost => 0.25,
+                                  write => { 'new.txt' => "new\n", 'README.md' => "Hello, world\n" }),]);
+    my $r = one-stage();
+    $r.start;
+    is $r.run, 'finished', 'run finished';
+    is-deeply types($r), ('run-started', 'block-started build', 'block-finished build', 'run-finished'),
+        'events in order';
+    my %s = ev($r, 'block-started')[0];
+    my %f = ev($r, 'block-finished')[0];
+    is %f<verdict>, 'clean', 'verdict';
+    is-approx %f<cost>, 0.25, 'cost';
+    is-deeply %f<usage>, { input => 15, output => 3 }, 'usage';
+    is-deeply %f<files>.sort.List, <README.md new.txt>, 'files from the diff';
+    my $blocks = $r.dir.add('blocks');
+    is $blocks.add('build.1.output.md').slurp, 'Fixed it.', 'output.md';
+    like $blocks.add('build.1.diff').slurp, /'+new'/, 'diff has the new file';
+    is $blocks.add('build.1.stream.jsonl').lines.elems, 3, 'stream file has every line';
+    my @args = fake-args($log)[0].list;
+    is arg(@args, '--session-id'), %s<session>, 'Tako chose the session id written in block-started';
+    is arg(@args, '--agent'), 'builder', '--agent';
+    ok from-json(arg(@args, '--agents'))<builder><tools>.grep('StructuredOutput'), 'inline agent with StructuredOutput';
+    my $message = arg(@args, '-p');
+    ok $message.contains('Build it.') && $message.contains('Fix the typo.'), 'contract task and block task';
+    ok $message.contains('clean, blocking'), 'verdict values named';
+    ok %s<tree>, 'tree recorded before the start';
+    is $repo.add('.tako/.gitignore').slurp, "runs/\ntmp/\n", '.tako/ ignores its run folders (R6) and import\'s tmp/';
+    nok %f<files>.grep(*.starts-with('.tako')), 'Tako files are not in the diff';
+    run 'git', 'checkout', '-q', '--', '.', :cwd($repo); $repo.add('new.txt').unlink;
+}
+
+subtest 'missing verdict: continue once with the schema requiring it' => {
+    my $log = fake-calls([ok-call('Done.', so => {}), ok-call('', so => { verdict => 'blocking' }),]);
+    my $r = one-stage();
+    $r.start; $r.run;
+    is-deeply types($r)[1..4], ('block-started build', 'block-failed build', 'block-continued build', 'block-finished build'),
+        'failed, continued, finished';
+    is ev($r, 'block-failed')[0]<class>, 'missing-verdict', 'class';
+    is ev($r, 'block-finished')[0]<verdict>, 'blocking', 'verdict from the second call';
+    is $r.dir.add('blocks/build.1.output.md').slurp, 'Done.', 'output keeps the reply of the call before';
+    my @second = fake-args($log)[1].list;
+    is arg(@second, '--resume'), ev($r, 'block-started')[0]<session>, 'same session, --resume';
+    is-deeply from-json(arg(@second, '--json-schema'))<required>, ['verdict'], 'schema requires the verdict';
+}
+
+subtest 'missing verdict twice: ask the human' => {
+    fake-calls([ok-call('Done.', so => {}),]);
+    my $r = one-stage();
+    $r.start;
+    is $r.run, 'waiting', 'run waits';
+    my %w = ev($r, 'block-waiting')[0];
+    is %w<reason>, 'failure', 'reason failure';
+    is-deeply %w<choices>, [<retry afresh skip>], 'the three choices';
+}
+
+subtest 'turn limit: continue once, then ask; retry continues the session' => {
+    my $turns = { lines => [init-line(), result-line(subtype => 'error_max_turns', :is-error),] };
+    my $log = fake-calls([$turns, $turns, ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage(max-turns => 2);
+    $r.start;
+    is $r.run, 'waiting', 'waits after the second turn limit';
+    is ev($r, 'block-continued')[0]<message>, 'continue', 'first: "continue"';
+    is ev($r, 'block-failed').elems, 2, 'two failures';
+    is arg(fake-args($log)[0].list, '--max-turns'), '2', '--max-turns passed';
+    my %w = ev($r, 'block-waiting')[0];
+    $r.answer(waiting => %w<seq>, choice => 'retry');
+    is $r.run, 'finished', 'retry finishes';
+    is fake-args($log)[2].list.&arg('--resume'), ev($r, 'block-started')[0]<session>, 'retry resumes the session';
+    is ev($r, 'block-started').elems, 1, 'still one execution';
+    throws-like { $r.answer(waiting => %w<seq>, choice => 'retry') }, X::Tako::Conflict,
+        'a second answer to the same wait is refused';
+}
+
+subtest 'afresh: a new session and a new exec number' => {
+    fake-calls([{ lines => [init-line(),], exit => 1 }, { lines => [init-line(),], exit => 1 },
+                ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage();
+    $r.start; $r.run;
+    my %w = ev($r, 'block-waiting')[0];
+    is ev($r, 'block-failed')».<class>.List, <process-died process-died>, 'process died twice';
+    $r.answer(waiting => %w<seq>, choice => 'afresh');
+    is $r.run, 'finished', 'finished';
+    my @starts = ev($r, 'block-started');
+    is @starts».<exec>.List, (1, 2), 'exec 2';
+    isnt @starts[0]<session>, @starts[1]<session>, 'new session';
+}
+
+subtest 'process died: continue the session once' => {
+    my $log = fake-calls([{ lines => [init-line(), text-line('half'),], exit => 1 }, ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage();
+    $r.start;
+    is $r.run, 'finished', 'finished';
+    is ev($r, 'block-failed')[0]<class>, 'process-died', 'class';
+    like ev($r, 'block-failed')[0]<detail>, /'exit 1'/, 'detail names the exit code';
+    ok fake-args($log)[1].list.&arg('--resume'), 'continued with --resume';
+}
+
+subtest 'session id already in use: resume it, no failure' => {
+    my $log = fake-calls([{ stderr => "Error: Session ID x is already in use.\n", exit => 1 },
+                          ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage();
+    $r.start;
+    is $r.run, 'finished', 'finished';
+    nok ev($r, 'block-failed'), 'no block-failed';
+    my @a = fake-args($log).map(*.list);
+    ok @a[0].&arg('--session-id') && @a[1].&arg('--resume'), '--session-id, then --resume';
+}
+
+subtest 'cannot start, then retry: no conversation yet, so a fresh start with the same id' => {
+    my $r = fake-runner($repo, graph(stage('build', 'ghost')), :%contracts);
+    my $log = fake-calls([{ lines => [result-line(subtype => 'error_during_execution', :is-error,
+                              errors => ['No conversation found with session ID: x']),], exit => 1 },
+                          ok-call()]);
+    $r.start;
+    is $r.run, 'waiting', 'waits';
+    is ev($r, 'block-failed')[0]<class>, 'cannot-start', 'cannot-start';
+    like ev($r, 'block-waiting')[0]<text>, /'Agent ghost not found'/, 'the human sees why';
+    nok fake-args($log), 'claude was never called';
+    $repo.add('.claude/agents/ghost.md').spurt("---\ndescription: g\n---\nBoo\n");
+    LEAVE $repo.add('.claude/agents/ghost.md').unlink;
+    $r.answer(waiting => ev($r, 'block-waiting')[0]<seq>, choice => 'retry');
+    is $r.run, 'finished', 'finished';
+    my @a = fake-args($log).map(*.list);
+    my $session = ev($r, 'block-started')[0]<session>;
+    is @a[0].&arg('--resume'), $session, 'first --resume';
+    is @a[1].&arg('--session-id'), $session, 'then fresh with the same id';
+    ok @a[1].&arg('-p').contains('# How to end') && @a[1].&arg('-p').contains('Try again'),
+        'with the full message and the retry note';
+}
+
+subtest 'a question: waiting, the answer continues the session' => {
+    my $log = fake-calls([ok-call(so => { question => 'Only new reminders?' }), ok-call(so => { verdict => 'clean' }),]);
+    my $r = one-stage();
+    $r.start;
+    is $r.run, 'waiting', 'waits';
+    my %w = ev($r, 'block-waiting')[0];
+    is-deeply (%w<reason>, %w<text>, %w<choices>), ('question', 'Only new reminders?', ['answer']), 'question wait';
+    throws-like { $r.answer(waiting => %w<seq>, choice => 'answer') }, X::Tako::Conflict, 'an answer needs text';
+    $r.answer(waiting => %w<seq>, choice => 'answer', text => 'Yes, only new ones.');
+    is $r.run, 'finished', 'finished';
+    my %c = ev($r, 'block-continued')[0];
+    is-deeply (%c<reason>, %c<message>), ('answer', 'Yes, only new ones.'), 'block-continued carries the answer';
+    is fake-args($log)[1].list.&arg('-p'), 'Yes, only new ones.', 'sent as the message';
+}
+
+subtest 'refused permission: waiting; accept finishes with the result' => {
+    fake-calls([{ lines => [init-line(), text-line('Did most.'),
+                            result-line(so => { verdict => 'clean' }, denials => [{ tool_name => 'Bash' },])] },]);
+    my $r = one-stage();
+    $r.start;
+    is $r.run, 'waiting', 'waits';
+    my %w = ev($r, 'block-waiting')[0];
+    is-deeply (%w<reason>, %w<choices>), ('permission', [<retry accept>]), 'permission wait';
+    like %w<text>, /Bash/, 'names the tool';
+    $r.answer(waiting => %w<seq>, choice => 'accept');
+    is $r.run, 'finished', 'accept finishes';
+    is ev($r, 'block-finished')[0]<verdict>, 'clean', 'with the verdict';
+}
+
+subtest 'service trouble: wait and continue' => {
+    my @slept;
+    fake-calls([{ lines => [init-line(), result-line(subtype => 'error_during_execution', :is-error,
+                              errors => ['API Error: 529 overloaded'])] },
+                ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage(sleep => -> $s { @slept.push: $s }, service-pauses => (7, 8, 9));
+    $r.start;
+    is $r.run, 'finished', 'finished';
+    is ev($r, 'block-failed')[0]<class>, 'service', 'class service';
+    is-deeply @slept, [7], 'paused before continuing';
+}
+
+subtest 'usage limit: limit-wait, then continue' => {
+    my $reset = time + 60;
+    my @slept;
+    fake-calls([{ lines => [init-line(), { type => 'rate_limit_event',
+                    rate_limit_info => { status => 'rejected', resetsAt => $reset } }], exit => 1 },
+                ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage(sleep => -> $s { @slept.push: $s });
+    $r.start;
+    is $r.run, 'finished', 'finished';
+    my %l = ev($r, 'limit-wait')[0];
+    is DateTime.new(%l<until>).posix, $reset, 'until the reset time';
+    nok ev($r, 'block-failed'), 'not a failure';
+    is ev($r, 'block-continued')[0]<reason>, 'limit', 'continued';
+    ok 50 < @slept[0] <= 60, 'waited until the reset';
+}
+
+subtest 'usage limit again and again: after three waits the human is asked' => {
+    my @slept;
+    my %limit = lines => [init-line(), { type => 'rate_limit_event',
+                  rate_limit_info => { status => 'rejected', resetsAt => time + 60 } }], exit => 1;
+    fake-calls([%limit, %limit, %limit, %limit, %limit, ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage(sleep => -> $s { @slept.push: $s });
+    $r.start;
+    is $r.run, 'waiting', 'waits for the human';
+    is ev($r, 'limit-wait').elems, 3, 'three limit-waits, no fourth';
+    is @slept.elems, 3, 'slept three times';
+    my %w = ev($r, 'block-waiting')[0];
+    is-deeply (%w<reason>, %w<choices>), ('failure', [<retry afresh skip>]), 'ask the human';
+    like %w<text>, /'4 times in a row'/, 'says why';
+    nok ev($r, 'block-failed'), 'a usage limit is still not a failure';
+    $r.answer(waiting => %w<seq>, choice => 'retry');
+    is $r.run, 'finished', 'retry: the next limit is waited for again, then the run finishes';
+    is ev($r, 'limit-wait').elems, 4, 'a new count after the human answered';
+}
+
+subtest 'usage limit with a reset time already past: ask, never spin' => {
+    my @slept;
+    fake-calls([{ lines => [init-line(), { type => 'rate_limit_event',
+                    rate_limit_info => { status => 'rejected', resetsAt => time - 5 } }], exit => 1 },
+                ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage(sleep => -> $s { @slept.push: $s });
+    $r.start;
+    is $r.run, 'waiting', 'waits for the human at once';
+    nok ev($r, 'limit-wait'), 'no limit-wait for a time already past';
+    nok @slept, 'did not sleep';
+    like ev($r, 'block-waiting')[0]<text>, /'already past'/, 'says why';
+}
+
+subtest 'every stage runs isolated, with the user plugin and a model (ADR-006)' => {
+    my $log = fake-calls([ok-call(so => { verdict => 'clean' }),]);
+    my $home = temp-home();
+    $home.add('.claude/skills/walkthrough').mkdir;
+    my $r = fake-runner($repo, graph(stage('build', 'builder'), stage('review', 'reviewer')),
+                        :%contracts, :$home, model => 'haiku');
+    $r.start;
+    is $r.run, 'finished', 'finished';
+    my @calls = fake-args($log).map(*.list);
+    my $plugin = $home.add('.tako/plugins/tako-user');
+    for @calls -> @args {
+        is arg(@args, '--setting-sources'), 'project,local', 'without user settings';
+        is arg(@args, '--plugin-dir'), ~$plugin, "with Tako's user plugin";
+    }
+    ok $plugin.add('skills/walkthrough').d, "the plugin was made and shows the user's skills";
+    is arg(@calls[0], '--model'), 'sonnet', "builder: its agent file's model";
+    is arg(@calls[1], '--model'), 'haiku', 'reviewer, no model line: the configured default';
+    is fake-runner($repo, graph()).model, 'sonnet', "Tako's default is sonnet";
+}
+
+subtest "Tako's user plugin cannot be made: cannot start, ask the human" => {
+    plan :skip-all('needs a folder this user cannot write to') if $*DISTRO.is-win;
+    my $log = fake-calls([ok-call(so => { verdict => 'clean' }),]);
+    my $home = temp-home();
+    $home.chmod(0o555);
+    my $r = one-stage(:$home);
+    $r.start;
+    my $state = $r.run;
+    $home.chmod(0o755);
+    is $state, 'waiting', 'waits';
+    is ev($r, 'block-failed')[0]<class>, 'cannot-start', 'class cannot-start';
+    like ev($r, 'block-failed')[0]<detail>, /"Tako's user plugin in " .+ ': ' \S/, 'says why, with the reason';
+    nok fake-args($log), 'Claude was not started';
+}
+
+subtest 'one runner per run' => {
+    my $r = fake-runner($repo, graph(gate('g')));
+    $r.start;
+    my $other = Tako::Runner.new(dir => $r.dir, :$repo, graph => graph(gate('g')));
+    is $other.state<run>, 'running', 'reading the state needs no lock';
+    throws-like { $other.run }, X::Tako::Conflict,
+        message => /'Another Tako runner is already running'/, 'a second runner in this process is refused';
+
+    my $code = qq:to/END/;
+        use Tako::Runner; use JSON::Fast;
+        my \$r = Tako::Runner.new(dir => '{$r.dir.absolute}'.IO, repo => '{$repo.absolute}'.IO,
+                                  graph => from-json(q[{to-json(graph(gate('g')), :!pretty)}]));
+        \$r.run;
+        CATCH \{ default \{ note .message; exit 3 \} \}
+        END
+    my $p = run $*EXECUTABLE.absolute, '-I' ~ 'lib'.IO.absolute, '-e', $code, :out, :err;
+    $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    is $p.exitcode, 3, 'a runner in another process is refused';
+    like $err, /'Another Tako runner is already running'/, 'with a plain message';
+    ok $r.dir.add('runner.lock').e, 'the lock is its own file, not events.jsonl';
+
+    $r.release;
+    lives-ok { $other.run }, 'after release, another runner may take the run';
+    $other.release;
+}
+
+subtest 'stop while a stage runs: final, its process ended and not continued' => {
+    my $log = fake-calls([{ lines => [init-line(),], sleep => 60 }, ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage(no-progress => 30);
+    $r.start;
+    my $running = start $r.run;
+    my $stream = $r.dir.add('blocks/build.1.stream.jsonl');
+    for ^600 { last if $stream.e && $stream.lines.elems; sleep 0.1 }
+    my $t = now;
+    my %e = $r.stop;
+    is %e<type>, 'run-stopped', 'stop writes run-stopped';
+    is (await $running), 'stopped', 'the run ends stopped';
+    ok now - $t < 15, 'the stage process was ended, not waited for' unless $*DISTRO.is-win;
+    is fake-args($log).elems, 1, 'the session is not continued';
+    is types($r).tail, 'run-stopped', 'nothing is written after run-stopped';
+    throws-like { $r.stop }, X::Tako::Conflict, message => /'Run is stopped'/, 'stop is final';
+    throws-like { $r.answer(waiting => 1, choice => 'retry') }, X::Tako::Conflict,
+        'no answer after stop';
+
+    my @slept;
+    fake-calls([{ lines => [init-line(), result-line(subtype => 'error_during_execution', :is-error,
+                              errors => ['API Error: 529 overloaded'])] }, ok-call(so => { verdict => 'clean' })]);
+    my $s;
+    $s = one-stage(sleep => -> $ { $s.log.append({ type => 'run-stopped' }) });
+    $s.start;
+    is $s.run, 'stopped', 'stopped during a service pause: not continued after it';
+    is types($s).tail, 'run-stopped', 'nothing after run-stopped';
+}
+
+subtest 'pause and resume' => {
+    fake-calls([ok-call(so => { verdict => 'clean' }),]);
+    my $r = fake-runner($repo, graph(gate('g'), stage('build', 'builder')), :%contracts);
+    throws-like { $r.pause }, X::Tako::Conflict, message => /'Run is ready'/, 'a run not started cannot pause';
+    $r.start;
+    is $r.run, 'waiting', 'the gate waits';
+    is $r.pause<type>, 'run-paused', 'pause writes run-paused';
+    throws-like { $r.pause }, X::Tako::Conflict, 'not twice';
+    $r.answer(waiting => ev($r, 'block-waiting')[0]<seq>, choice => 'approve');
+    is $r.run, 'paused', 'paused: the gate is answered, no new block starts';
+    nok ev($r, 'block-started').grep(*<block> eq 'build'), 'build has not started';
+    is $r.resume<type>, 'run-resumed', 'resume writes run-resumed';
+    is $r.run, 'finished', 'then the run goes on';
+}
+
+subtest 'no progress: the process is ended and continued' => {
+    # 3 seconds, not 1: the second call must print its first line within the
+    # limit too, and starting the fake takes about a second on a loaded machine.
+    fake-calls([{ lines => [init-line(),], sleep => 60 }, ok-call(so => { verdict => 'clean' })]);
+    my $r = one-stage(no-progress => 3);
+    my $t = now;
+    $r.start;
+    is $r.run, 'finished', 'finished';
+    ok now - $t < 20, 'did not wait for the stuck process';
+    is ev($r, 'block-failed')[0]<class>, 'no-progress', 'class no-progress';
+}
+
+subtest 'claude is not installed: cannot start' => {
+    my $r = fake-runner($repo, graph(stage('build', 'builder')), :%contracts,
+                        claude => ('/no/such/claude-binary',));
+    $r.start;
+    is $r.run, 'waiting', 'waits';
+    is ev($r, 'block-failed')[0]<class>, 'cannot-start', 'cannot-start';
+    like ev($r, 'block-waiting')[0]<text>, /^ 'Claude Code is not installed or not on PATH — install it, '
+                                             'or set TAKO_CLAUDE / --claude=<path>'/, 'says what to do';
+}
+
+subtest 'run blocks, when, gates (R1)' => {
+    fake-calls([ok-call(so => { verdict => 'blocking' }),]);
+    my %g = graph(
+        stage('build', 'builder'),
+        run-block('ok', 'echo fine'),
+        run-block('bad', 'exit 3'),
+        run-block('fix', 'echo fixing', when => test('bad', 'failed')),
+        run-block('never', 'echo no', when => test('build', 'clean')),
+        gate('approve', message => 'Ship it?'),
+        run-block('after', 'echo after'),
+    );
+    my $r = fake-runner($repo, %g, :%contracts);
+    $r.start;
+    is $r.run, 'waiting', 'waits at the gate';
+    my %s = $r.state;
+    is-deeply <ok bad fix>.map({ %s<blocks>{$_}<finished><verdict> }).List, <ok failed ok>, 'exit code -> verdict';
+    like $r.dir.add('blocks/ok.1.output.md').slurp, /fine/, 'run output on disk';
+    is %s<blocks><never><state>, 'skipped', 'false when: skipped';
+    is ev($r, 'block-skipped')[0]<reason>, 'when', 'reason when';
+    my %w = ev($r, 'block-waiting')[0];
+    is-deeply (%w<block>, %w<reason>, %w<text>, %w<choices>), ('approve', 'gate', 'Ship it?', [<approve reject>]),
+        'gate waits after block-started';
+    is ev($r, 'block-started').tail<block>, 'approve', 'gate has block-started';
+    $r.answer(waiting => %w<seq>, choice => 'reject', text => 'Not yet.');
+    is $r.run, 'stopped', 'a rejected gate outside a loop stops the run (R1)';
+    is ev($r, 'run-stopped')[0]<reason>, 'gate rejected', 'run-stopped says why';
+    is ev($r, 'block-finished').tail<verdict>, 'rejected', 'verdict rejected';
+    is $r.state<blocks><after><state>, 'pending', 'nothing after it ran';
+}
+
+subtest 'loops: fresh session per round, inputs handed on, loop-limit, rejected gate in a testing loop' => {
+    my $log = fake-calls([ok-call('built', so => { verdict => 'clean' }),
+                          ok-call('needs work', so => { verdict => 'blocking' }),
+                          ok-call('built again', so => { verdict => 'clean' }),
+                          ok-call('still bad', so => { verdict => 'blocking' }),
+                          ok-call('third', so => { verdict => 'clean' }),
+                          ok-call('fine now', so => { verdict => 'clean' })]);
+    my %g = graph(
+        loop-block('loop:1', test('qa', 'clean'), 2,
+            stage('fix', 'builder', inputs => [input('qa', :maybe),]),
+            stage('qa', 'reviewer', inputs => [input('fix', 'diff'), input('fix'),]),
+        ),
+        loop-block('loop:2', test('ok', 'approved'), 3, gate('ok')),
+    );
+    my $r = fake-runner($repo, %g, :%contracts);
+    $r.start;
+    is $r.run, 'waiting', 'waits at the loop limit';
+    my %w = ev($r, 'block-waiting')[0];
+    is-deeply (%w<block>, %w<reason>, %w<choices>), ('loop:1', 'loop-limit', [<another-round accept>]), 'loop-limit';
+    my @starts = ev($r, 'block-started');
+    is @starts.map({ "{.<block>}.{.<exec>}/r{.<round>}" }).List, <fix.1/r1 qa.1/r1 fix.2/r2 qa.2/r2>, 'rounds and execs';
+    is @starts».<session>.unique.elems, 4, 'a fresh session for every execution';
+    is-deeply @starts[0]<inputs>, [], 'round 1: qa? left out';
+    is-deeply @starts[2]<inputs>, ['qa'], 'round 2: qa? handed over';
+    like fake-args($log)[2].list.&arg('-p'), /'needs work'/, 'with its output';
+    like fake-args($log)[1].list.&arg('-p'), /'## fix' \n\n 'built'/, 'qa gets fix output';
+    is ev($r, 'loop-round')[0]<verdict>, 'blocking', 'loop-round names the verdict';
+    $r.answer(waiting => %w<seq>, choice => 'another-round');
+    is $r.run, 'waiting', 'round 3 ran, then the gate waits';
+    is ev($r, 'loop-round').tail<round>, 3, 'round 3 beyond max on request';
+    my %gw = ev($r, 'block-waiting').tail;
+    is %gw<block>, 'ok', 'gate waits';
+    $r.answer(waiting => %gw<seq>, choice => 'reject');
+    is $r.run, 'waiting', 'rejected in a loop testing the gate: another round, not a stop';
+    is ev($r, 'loop-round').tail<block>, 'loop:2', 'loop:2 round';
+    nok ev($r, 'run-stopped'), 'and no run-stopped';
+    $r.answer(waiting => ev($r, 'block-waiting').tail<seq>, choice => 'approve');
+    is $r.run, 'finished', 'approved: finished';
+    is-approx ev($r, 'run-finished')[0]<cost>, 0.6, 'run-finished totals the cost';
+}
+
+subtest 'a test on a skipped block is false, with is and is not (syntax.md §3)' => {
+    fake-calls([ok-call(so => { verdict => 'clean' }),]);
+    my %g = graph(
+        run-block('verify', 'echo ok', optional => True),
+        run-block('fix', 'echo fixing', when => test('verify', 'ok', :not)),
+        run-block('fix2', 'echo fixing', when => test('verify', 'ok')),
+        loop-block('loop:1', test('qa', 'clean'), 2,
+            stage('build', 'builder'),
+            stage('qa', 'reviewer', optional => True)),
+    );
+    my $r = fake-runner($repo, %g, :%contracts);
+    $r.start(skip => <verify qa>);
+    is $r.run, 'waiting', 'stops at the loop limit';
+    my %s = $r.state;
+    is-deeply <fix fix2>.map({ %s<blocks>{$_}<state> }).List, <skipped skipped>,
+        '`when verify is not ok` and `when verify is ok` with verify skipped: neither runs';
+    is %s<blocks><loop:1><wait><reason>, 'loop-limit', '`until qa is clean` with qa skipped repeats to the limit';
+    is ev($r, 'loop-round').elems, 1, 'one extra round (max 2)';
+}
+
+subtest 'switched off and skipped by the human' => {
+    fake-calls([{ lines => [init-line(),], exit => 1 },]);
+    my $r = fake-runner($repo, graph(stage('a', 'builder', optional => True), stage('b', 'builder')), :%contracts);
+    $r.start(skip => ['a']);
+    is-deeply types($r)[0, 1], ('run-started', 'block-skipped a'), 'block-skipped right after run-started';
+    is ev($r, 'block-skipped')[0]<reason>, 'switched off', 'reason';
+    is $r.run, 'waiting', 'b fails twice: waiting';
+    $r.answer(waiting => ev($r, 'block-waiting')[0]<seq>, choice => 'skip');
+    is $r.run, 'finished', 'skip: finished';
+    is $r.state<blocks><b><state>, 'skipped', 'b skipped';
+}
+
+subtest 'the tree from block-started was pruned by git gc: the block still finishes' => {
+    my $repo = make-repo();
+    $repo.add('untracked.txt').spurt("only here\n");    # makes the start tree unique, so prunable
+    my $died = { lines => [init-line(),], exit => 1 };
+    fake-calls([$died, $died, ok-call('Done.', so => { verdict => 'clean' }, write => { 'new.txt' => "new\n" })]);
+    my $r = fake-runner($repo, graph(stage('build', 'builder')), :%contracts);
+    $r.start;
+    is $r.run, 'waiting', 'the stage waits after two failures';
+    my $tree = ev($r, 'block-started')[0]<tree>;
+    run 'git', 'prune', '--expire=now', :cwd($repo);
+    nok run('git', 'cat-file', '-e', $tree, :cwd($repo), :err).exitcode == 0, 'the start tree is gone';
+    $r.answer(waiting => ev($r, 'block-waiting')[0]<seq>, choice => 'retry');
+    is $r.run, 'finished', 'retry finishes the run, no crash';
+    is-deeply ev($r, 'block-finished')[0]<files>, [], 'no files known';
+    like $r.dir.add('blocks/build.1.diff').slurp, /^ 'Diff unavailable' .* $tree/,
+        'the diff file says why there is no diff';
+}
+
+subtest 'no progress in a run command whose child holds the output open' => {
+    my $cmd = $*DISTRO.is-win ?? 'echo a & ping -n 30 127.0.0.1 >nul' !! 'echo a; sleep 30; echo b';
+    my $r = fake-runner($repo, graph(run-block('slow', $cmd)), no-progress => 1);
+    my $t = now;
+    $r.start;
+    is $r.run, 'waiting', 'the block waits for the human';
+    ok now - $t < 15, 'ended after the time limit, not when the child ended';
+    is ev($r, 'block-failed')[0]<class>, 'no-progress', 'class no-progress';
+}
+
+done-testing;

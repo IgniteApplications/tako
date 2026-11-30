@@ -1,0 +1,89 @@
+{
+  "runs": [
+    {
+      "id": "solo-question",
+      "pipeline": "solo",
+      "state": "waiting",
+      "waits": [
+        {
+          "block": "work",
+          "reason": "tool",
+          "tool": "AskUserQuestion"
+        }
+      ],
+      "started": "2026-11-26T10:20:00+01:00",
+      "updated": "2026-11-26T10:20:34+01:00",
+      "cost": 0,
+      "problems": 0,
+      "imported": null,
+      "worktree": null
+    },
+    {
+      "id": "solo-model-switch",
+      "pipeline": "solo",
+      "state": "waiting",
+      "waits": [
+        {
+          "block": "work",
+          "reason": "turn",
+          "tool": null
+        }
+      ],
+      "started": "2026-11-29T08:50:54+01:00",
+      "updated": "2026-11-29T08:50:55+01:00",
+      "cost": 0.01,
+      "problems": 0,
+      "imported": null,
+      "worktree": null
+    },
+    {
+      "id": "bugfix-stage-models",
+      "pipeline": "bugfix",
+      "state": "running",
+      "waits": [],
+      "started": "2026-11-29T08:50:56+01:00",
+      "updated": "2026-11-29T08:50:57+01:00",
+      "cost": 0.84,
+      "problems": 0,
+      "imported": null,
+      "worktrees": [
+        {
+          "project": null,
+          "branch": "tako/bugfix-stage-models",
+          "state": "open"
+        }
+      ]
+    },
+    {
+      "id": "solo-subagents",
+      "pipeline": "solo",
+      "state": "waiting",
+      "waits": [
+        {
+          "block": "work",
+          "reason": "tool",
+          "tool": "Write",
+          "subagent_type": "note-writer"
+        }
+      ],
+      "started": "2026-11-29T10:10:00+01:00",
+      "updated": "2026-11-29T10:10:32+01:00",
+      "cost": 0,
+      "problems": 0,
+      "imported": null,
+      "worktree": null
+    },
+    {
+      "id": "bugfix-subagents",
+      "pipeline": "bugfix",
+      "state": "running",
+      "waits": [],
+      "started": "2026-11-29T10:30:00+01:00",
+      "updated": "2026-11-29T10:34:13+01:00",
+      "cost": 0.61,
+      "problems": 0,
+      "imported": null,
+      "worktree": null
+    }
+  ]
+}

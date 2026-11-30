@@ -1,0 +1,130 @@
+# Lesson 3: pipeline, param, block, stage, gate.
+# Run with:  raku -Ilib xt/grammar/03-pipeline.rakutest
+use Test;
+use Tako::Grammar;
+
+sub accepts($text, $why = $text) { ok  Tako::Grammar.parse($text).defined, "accepts: $why" }
+sub rejects($text, $why = $text) { nok Tako::Grammar.parse($text).defined, "rejects: $why" }
+sub in-pipeline($body) { "pipeline p() \{ $body \}" }
+
+subtest 'empty input and empty pipeline' => {
+    accepts '', 'an empty file';
+    accepts "# only a comment\n", 'a file with only a comment';
+    accepts 'pipeline p() { }';
+    accepts 'pipeline p(){}';
+    rejects 'pipeline p { }', 'parentheses are required';
+    rejects 'pipeline () { }', 'a name is required';
+    rejects 'pipeline p()', 'braces are required';
+    rejects 'pipelinep() { }', 'a keyword and a name need whitespace between them';
+}
+
+subtest 'parameters' => {
+    accepts 'pipeline p(task: text) { }';
+    accepts 'pipeline p(task: text, builder: agent) { }';
+    accepts 'pipeline p(verify: text = "make verify") { }';
+    accepts 'pipeline p(builder: agent = backend-engineer) { }';
+    accepts "pipeline p(\n  task: text ,\n  builder: agent\n) \{ \}", 'parameters over several lines';
+    rejects 'pipeline p(task) { }', 'a kind is required';
+    rejects 'pipeline p(task: number) { }', 'unknown kind';
+    rejects 'pipeline p(task: text,) { }', 'trailing comma';
+    rejects 'pipeline p(task: text builder: agent) { }', 'missing comma';
+
+    my $m = Tako::Grammar.parse('pipeline p(task: text, builder: agent = backend-engineer) { }');
+    my $p = $m<declaration>[0];
+    is ~$p<name>, 'p', 'the pipeline name is captured';
+    is $p<param>.elems, 2, 'two parameters are captured';
+    is ~$p<param>[1]<kind>, 'agent', 'the kind is captured';
+    is ~$p<param>[1]<default>.trim, 'backend-engineer', 'the default is captured';
+}
+
+subtest 'stage' => {
+    accepts in-pipeline($_) for
+        'stage build: backend-engineer',
+        'stage build: builder <- task',
+        'stage review: /code-review <- build.diff',
+        'stage build: builder <- task "Only touch the handler."',
+        'stage build: builder "No inputs, only a task."',
+        'stage accept: po <- build.diff when review is pass',
+        'stage accept: po <- build.diff "Check it." when review is pass',
+        'stage a: x  stage b: y <- a';
+    rejects in-pipeline($_) for
+        'stage build',
+        'stage build:',
+        'stage : builder',
+        'stage build builder',
+        'stage build: builder when a is b <- task',
+        'stage build: builder "task first" <- task',
+        'stage build: /Code-Review',
+        'stagebuild: builder';
+
+    my $m = Tako::Grammar.parse(in-pipeline('stage review: /code-review <- build.diff'));
+    my $s = $m<declaration>[0]<block>[0]<step>;
+    is ~$s<name>, 'review', 'the block name is captured';
+    is ~$s<performer>, '/code-review', 'the performer is captured';
+    ok  $s<performer><skill>, 'a skill performer has <skill>';
+}
+
+subtest 'a performer from another project (syntax.md section 10)' => {
+    ok  Tako::Grammar.parse($_, :rule<agent-ref>).defined, "agent-ref: $_" for 'qa', 'shop-web/frontend-engineer', 'shop/qa';
+    nok Tako::Grammar.parse($_, :rule<agent-ref>).defined, "agent-ref rejects: $_"
+        for 'shop-web / qa', 'shop-web//review', '/review/x', 'Shop/qa', 'shop-web/', '/qa', 'stage/qa', 'shop/stage';
+    accepts in-pipeline($_) for
+        'stage ui: shop-web/frontend-engineer',
+        'stage ui: shop-web/frontend-engineer <- spec, build.diff',
+        'stage ui: shop-web/frontend-engineer <- spec "Build the cart." when spec is ok',
+        'interactive stage ui: shop/qa';
+    rejects in-pipeline($_) for
+        'stage ui: shop-web / qa',
+        'stage ui: shop-web/ qa',
+        'stage ui: shop-web //qa',
+        'stage ui: shop-web//review',
+        'stage ui: /review/x',
+        'stage ui: Shop/qa',
+        'stage ui: shop-web/frontend-engineer/x',
+        'stage ui: shop-web//code-review';
+
+    my $s = Tako::Grammar.parse(in-pipeline('stage ui: shop-web/frontend-engineer <- spec'))<declaration>[0]<block>[0]<step>;
+    is ~$s<performer>, 'shop-web/frontend-engineer', 'the whole performer is captured';
+    nok $s<performer><skill>, 'it is no skill';
+    is ~$s<performer><agent-ref><project>, 'shop-web', 'the project is captured';
+    is ~$s<performer><agent-ref><name>, 'frontend-engineer', 'the agent name is captured';
+    my $plain = Tako::Grammar.parse(in-pipeline('stage b: builder'))<declaration>[0]<block>[0]<step>;
+    nok $plain<performer><agent-ref><project>, 'a plain agent has no project';
+}
+
+subtest 'an agent default from another project' => {
+    accepts 'pipeline p(web: agent = shop-web/frontend-engineer) { }';
+    accepts 'pipeline p(task: text, web: agent = shop-web/frontend-engineer, api: agent = backend-engineer) { }';
+    rejects 'pipeline p(web: agent = shop-web / frontend-engineer) { }', 'no space around the slash';
+    rejects 'pipeline p(web: agent = shop-web//frontend-engineer) { }', 'one slash';
+    rejects 'pipeline p(web: agent = /review/x) { }', 'a skill takes no project';
+    my $p = Tako::Grammar.parse('pipeline p(web: agent = shop-web/frontend-engineer) { }')<declaration>[0];
+    is ~$p<param>[0]<default>.trim, 'shop-web/frontend-engineer', 'the default is captured whole';
+}
+
+subtest 'gate' => {
+    accepts in-pipeline($_) for
+        'gate approve',
+        'gate approve <- spec',
+        'gate approve <- spec "Read the spec before approving."',
+        'gate gated-work <- build.diff, review when gated is failed';
+    rejects in-pipeline($_) for
+        'gate',
+        'gate approve: someone',
+        'gate approve when a is b <- spec';
+}
+
+subtest 'comments and layout' => {
+    accepts q:to/END/, 'a pipeline with comments and blank lines';
+        # the smallest useful pipeline
+        pipeline spec-then-build(task: text) {
+
+          stage spec: business-analyst <- task   # writes the ticket
+          gate  approve-spec <- spec
+
+          stage build: backend-engineer <- spec
+        }
+        END
+}
+
+done-testing;

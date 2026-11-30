@@ -1,0 +1,31 @@
+{
+  "conductor": "tako",
+  "line": 1,
+  "pipeline": "bugfix",
+  "skip": [
+    {
+      "line": 5,
+      "name": "explain"
+    }
+  ],
+  "values": [
+    {
+      "kind": "text",
+      "line": 2,
+      "name": "ticket",
+      "value": "TKT-1310: totals off by a cent"
+    },
+    {
+      "kind": "text",
+      "line": 3,
+      "name": "context",
+      "value": "Order totals round each line, then sum."
+    },
+    {
+      "kind": "name",
+      "line": 4,
+      "name": "builder",
+      "value": "backend-engineer"
+    }
+  ]
+}

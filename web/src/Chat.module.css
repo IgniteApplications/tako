@@ -1,0 +1,550 @@
+/* A stage as a conversation. Who speaks is told by position, a label for screen readers and a left bar
+   for Claude, never by colour alone. Dense and quiet: tool lines are small monospace, turn ends a faint rule. */
+.chat {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.you {
+  align-self: flex-end;
+  max-width: 85%;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--surface-sunk);
+}
+
+.you p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.claude {
+  padding-left: 10px;
+  border-left: 2px solid var(--line-strong);
+}
+
+.draft {
+  border-left-style: dashed;
+}
+
+/* A tool Claude used: one quiet line, the tool's name in the text colour. */
+.tool {
+  padding-left: 12px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.toolName {
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* An open permission prompt: double border, bold, and the question in words. */
+.asking {
+  padding: 8px 10px;
+  border: 3px double var(--need);
+  border-radius: var(--r-card);
+  background: var(--need-bg);
+  color: var(--text);
+}
+
+.ask {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  font-family: var(--font);
+  font-size: 13px;
+}
+
+.askText {
+  margin: 0;
+}
+
+.askChoices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.askChoices button,
+.actions button,
+.continue {
+  padding: 2px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+/* The first choice (Allow) and Send: the primary action, blue. */
+.askChoices button:first-child,
+.send {
+  border-color: var(--accent) !important;
+  background: var(--accent) !important;
+  color: var(--on-accent) !important;
+  font-weight: 600;
+}
+
+.askChoices button:disabled,
+.actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ask input,
+.composer textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  padding: 4px 6px;
+}
+
+.composer textarea:focus {
+  border-color: var(--accent);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.answered {
+  font-family: var(--font);
+}
+
+.turnEnd,
+.note,
+.muted {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Turn ends: a faint rule above, so turns read as blocks. */
+.turnEnd {
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.note {
+  font-style: italic;
+}
+
+/* " for 27s" after "Claude is working…". */
+.since {
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* The "Changes" shown now: pressed, so it reads as chosen without colour (bold, no underline, a filled pill). */
+.link.linkOn {
+  padding: 0 4px;
+  border-radius: var(--r);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* A multi-repo chat's opened diff: its repo above it, badge and name. */
+.changesRepo {
+  margin: 6px 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.problem {
+  margin: 0;
+  color: var(--error);
+}
+
+.sentFiles,
+.attached ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.sentFiles img,
+.attached img {
+  display: block;
+  max-width: 120px;
+  max-height: 90px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+}
+
+.attached li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.attached button {
+  padding: 0 4px;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.continue {
+  align-self: flex-start;
+  margin-top: 12px;
+}
+
+/* The message box stays at the bottom of the panel while the conversation scrolls. */
+.composer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.modes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.modes label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+}
+
+.modes legend {
+  float: left;
+  margin-right: 4px;
+  font-weight: 600;
+}
+
+/* Model and effort for the next message (api.md §24.6): one line, as the mode. */
+.models {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.models label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.models select,
+.models input {
+  font: inherit;
+  font-weight: normal;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+}
+
+.models input[aria-invalid] {
+  border-width: 2px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Markdown: Claude's text and a stage's output. Code blocks scroll sideways instead of wrapping. */
+.md {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md h1, .md h2, .md h3, .md h4 { margin: 12px 0 4px; font-size: 14px; text-transform: none; letter-spacing: 0; color: var(--text); }
+.md p, .md ul, .md ol { margin: 6px 0; }
+.md ul, .md ol { padding-left: 22px; }
+
+.md code {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--surface-sunk);
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
+
+.md pre {
+  overflow-x: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface-sunk);
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.md pre code {
+  padding: 0;
+  background: none;
+}
+
+.md a {
+  color: var(--accent-text);
+}
+
+/* What a Write would put in its file. */
+.preview pre {
+  max-height: 50vh;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--r);
+  background: var(--surface-sunk);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre;
+}
+
+/* Markdown tables: lines between cells, a header row in bold; a wide one scrolls sideways. */
+.md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 6px 0;
+  font-size: 12px;
+}
+
+.md th,
+.md td {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+
+.md th {
+  font-weight: 600;
+  background: var(--surface-sunk);
+}
+
+.md li:has(> input[type='checkbox']) {
+  list-style: none;
+  margin-left: -18px;
+}
+
+/* Claude's questions (api.md §10.7): the double border of an open prompt, a "?" and the words, never colour alone. */
+.question {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-family: var(--font);
+  font-size: 13px;
+  color: var(--text);
+}
+
+.questionTitle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-weight: 600;
+}
+
+.questionTitle span {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--need);
+  color: var(--on-need);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.questionSet {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 6px 10px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+
+.questionSet legend {
+  padding: 0 4px;
+}
+
+.questionHeader {
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.option {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.optionLabel {
+  font-weight: 600;
+}
+
+.optionText {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.otherText,
+.question > input {
+  font: inherit;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  padding: 4px 6px;
+}
+
+.questionDone {
+  font-family: var(--font);
+}
+
+.questionDone ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+}
+
+/* A subagent's card (api.md §25.3): a thin box in the conversation; its status is a sign and a word. */
+.subagent {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-card);
+  font-size: 13px;
+}
+
+.subagent p {
+  margin: 0;
+}
+
+.subHead {
+  overflow-wrap: anywhere;
+}
+
+.subStatus {
+  font-weight: 600;
+}
+
+.subagent[data-status='running'] .subStatus { color: var(--running); }
+.subagent[data-status='asks'] .subStatus { color: var(--waiting); }
+.subagent[data-status='done'] .subStatus { color: var(--done); }
+
+.subTools {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.subPrompt {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--r);
+  background: var(--group);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.subSummary {
+  font-weight: 600;
+}
+
+/* Shown from the canvas: a blue ring for 2 seconds, outside its border so its state still shows. */
+.marked {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* "Attach…" beside a box that takes files: quiet, a link-like button. */
+.attach {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.attach:hover { text-decoration: underline; }
+
+.attach:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r);
+}

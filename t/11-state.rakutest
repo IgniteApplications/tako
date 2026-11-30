@@ -1,0 +1,187 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::State;
+use Tako::EventLog;
+
+sub fixture(Str $name) {
+    my $dir = 'web/fixtures'.IO.add($name);
+    from-json($dir.add('graph.json').slurp), |read-events($dir.add('events.jsonl'))
+}
+sub states(%s, *@ids) { @ids.map({ %s<blocks>{$_}<state> }).List }
+
+subtest 'bugfix fixture: a question, a second loop round, a turn-limit retry, the gate waiting' => {
+    my ($graph, @events) = fixture('bugfix-tkt-1234');
+    my %s = fold($graph, @events);
+    is %s<run>, 'waiting', 'run waits';
+    is-deeply states(%s, <fix review qa loop:1 approve explain>),
+        <done done done done waiting skipped>, 'block states';
+    is-deeply %s<waiting>, ('approve',), 'approve is the block that needs the human';
+    is %s<blocks><approve><wait><seq>, 22, 'the open wait is seq 22';
+    is-deeply %s<blocks><approve><wait><choices>, [<approve reject>], 'with its choices';
+    is %s<blocks><loop:1><round>, 2, 'the loop is in round 2';
+    is %s<blocks><fix><exec>, 2, 'fix ran twice';
+    is %s<blocks><qa><finished><verdict>, 'clean', 'qa ended clean';
+    is-approx %s<cost>, 3.71, 'run cost as in runs.json';
+    is-approx %s<blocks><fix><cost>, 2.06, 'cost per block sums its block-finished events';
+    is %s<updated>, '2026-11-25T09:44:30+01:00', 'updated is the last event time';
+
+    # Every prefix of the log: the state after each event.
+    my @expected =
+        1  => { run => 'running', fix => 'pending' },
+        2  => { explain => 'skipped' },
+        3  => { fix => 'running', 'loop:1' => 'running' },
+        4  => { fix => 'waiting', 'loop:1' => 'waiting', run => 'waiting' },
+        5  => { fix => 'waiting', run => 'waiting' },
+        6  => { fix => 'running', run => 'running' },
+        7  => { fix => 'done', review => 'pending', 'loop:1' => 'pending' },
+        11 => { qa => 'done', 'loop:1' => 'done' },
+        12 => { fix => 'pending', review => 'pending', qa => 'pending', 'loop:1' => 'pending' },
+        14 => { fix => 'running' },
+        20 => { 'loop:1' => 'done', approve => 'pending' },
+        21 => { approve => 'running', run => 'running' },
+        22 => { approve => 'waiting', run => 'waiting' };
+    for @expected -> (:key($n), :value(%want)) {
+        my %p = fold($graph, @events[^$n]);
+        for %want.kv -> $id, $state {
+            is ($id eq 'run' ?? %p<run> !! %p<blocks>{$id}<state>), $state, "after seq $n: $id is $state";
+        }
+    }
+    is fold($graph, @events[^12])<blocks><fix><finished><exec>, 1,
+        'a loop round keeps the last result for the next round';
+    is-deeply fold($graph, @events[^14])<blocks><fix><failures>, ['turn-limit'], 'failures are counted';
+    is-deeply fold($graph, @events[^15])<blocks><fix><failures>, ['turn-limit'],
+        'and kept across an automatic continue';
+}
+
+subtest 'quick fixture: finished' => {
+    my ($graph, @events) = fixture('quick-readme-typo');
+    my %s = fold($graph, @events);
+    is %s<run>, 'finished', 'run finished';
+    is-deeply states(%s, <build check>), <done done>, 'both blocks done';
+    is %s<blocks><check><finished><verdict>, 'ok', 'check ok';
+    is-approx %s<cost>, 0.38, 'cost';
+    is fold($graph, ())<run>, 'ready', 'no events: ready';
+}
+
+my %g = graph(
+    loop-block('loop:1', test('b', 'clean'), 3,
+        stage('a', 'builder'),
+        loop-block('loop:2', test('b', 'clean'), 2, stage('b', 'reviewer')),
+    ),
+    gate('g'),
+);
+sub ev(**@e) { @e.kv.map(-> $i, %e { %(seq => $i + 1, time => '2026-11-25T10:00:00+01:00', |%e) }).List }
+my @start = { type => 'run-started', pipeline => 'test', parameters => {} },;
+
+subtest 'run states' => {
+    is fold(%g, ev(|@start))<run>, 'running', 'started';
+    is fold(%g, ev(|@start, { type => 'run-paused' }))<run>, 'paused', 'paused';
+    is fold(%g, ev(|@start, { type => 'run-paused' }, { type => 'run-resumed' }))<run>, 'running', 'resumed';
+    is fold(%g, ev(|@start, { type => 'run-stopped' }))<run>, 'stopped', 'stopped';
+    is fold(%g, ev(|@start, { type => 'run-paused' }, { type => 'run-stopped' }))<run>, 'stopped',
+        'stopped wins over paused';
+    is fold(%g, ev(|@start, { type => 'run-finished' }))<run>, 'finished', 'finished';
+}
+
+subtest 'block transitions' => {
+    my @e = |@start,
+        { type => 'block-started', block => 'a', exec => 1, session => 's1', tree => 't1' },
+        { type => 'block-failed', block => 'a', exec => 1, class => 'process-died' };
+    my %s = fold(%g, ev(|@e));
+    is %s<blocks><a><state>, 'running', 'block-failed keeps running';
+    is %s<blocks><a><session>, 's1', 'session recorded';
+    is %s<blocks><a><tree>, 't1', 'tree recorded';
+    @e.push: { type => 'block-waiting', block => 'a', exec => 1, reason => 'failure', choices => [<retry afresh skip>] };
+    %s = fold(%g, ev(|@e));
+    is %s<blocks><a><state>, 'waiting', 'waiting';
+    is %s<run>, 'waiting', 'run waits when a block waits and none runs';
+    @e.push: { type => 'human-answered', block => 'a', exec => 1, waiting => 4, choice => 'retry' };
+    %s = fold(%g, ev(|@e));
+    is %s<blocks><a><state>, 'waiting', 'human-answered keeps waiting';
+    is %s<blocks><a><answer><choice>, 'retry', 'the answer is recorded';
+    is-deeply %s<blocks><a><failures>, [], 'an answer clears the failure count';
+    @e.push: { type => 'block-continued', block => 'a', exec => 1, reason => 'retry', message => 'go' };
+    %s = fold(%g, ev(|@e));
+    is %s<blocks><a><state>, 'running', 'continued runs';
+    nok %s<blocks><a><answer>, 'the answer is consumed';
+    @e.push: { type => 'block-skipped', block => 'a', reason => 'human' };
+    is fold(%g, ev(|@e))<blocks><a><state>, 'skipped', 'skipped';
+}
+
+subtest 'loops: rounds reset nested blocks, waiting bubbles up' => {
+    my @e = |@start,
+        { type => 'block-started', block => 'a', exec => 1 },
+        { type => 'block-finished', block => 'a', exec => 1, cost => 1 },
+        { type => 'block-started', block => 'b', exec => 1 },
+        { type => 'block-finished', block => 'b', exec => 1, verdict => 'blocking', cost => 1 },
+        { type => 'loop-round', block => 'loop:2', round => 2, verdict => 'blocking' },
+        { type => 'block-started', block => 'b', exec => 2 },
+        { type => 'block-finished', block => 'b', exec => 2, verdict => 'blocking', cost => 1 },
+        { type => 'block-waiting', block => 'loop:2', reason => 'loop-limit', choices => [<another-round accept>] };
+    my %s = fold(%g, ev(|@e));
+    is-deeply states(%s, <loop:2 loop:1 b>), <waiting waiting done>, 'a waiting loop makes its parent wait';
+    is %s<blocks><loop:2><round>, 2, 'inner loop round 2';
+    @e.push: { type => 'human-answered', block => 'loop:2', waiting => 9, choice => 'accept' },
+             { type => 'block-finished', block => 'loop:2' };
+    %s = fold(%g, ev(|@e));
+    is-deeply states(%s, <loop:2 loop:1>), <done done>, 'accepted at the limit: done';
+    @e.push: { type => 'loop-round', block => 'loop:1', round => 2, verdict => 'blocking' };
+    %s = fold(%g, ev(|@e));
+    is-deeply states(%s, <a b loop:2 loop:1>), <pending pending pending pending>,
+        'an outer round resets every nested block';
+    nok %s<blocks><loop:2><round>.defined, 'and the inner round count';
+    nok %s<blocks><loop:2><finished>.defined, 'and the inner acceptance';
+    is %s<blocks><b><finished><exec>, 2, 'the last result survives the reset';
+    is %s<blocks><b><cost>, 2, 'cost survives the reset';
+}
+
+subtest 'a switched-off block stays skipped in every loop round' => {
+    my @e = |@start,
+        { type => 'block-skipped', block => 'a', reason => 'switched off' },
+        { type => 'block-skipped', block => 'b', reason => 'when' },
+        { type => 'loop-round', block => 'loop:1', round => 2 };
+    my %s = fold(%g, ev(|@e));
+    is %s<blocks><a><state>, 'skipped', 'switched off: still skipped';
+    is %s<blocks><b><state>, 'pending', 'skipped by `when`: tested again';
+}
+
+subtest 'after run-stopped, running and waiting blocks show as stopped' => {
+    my @e = |@start,
+        { type => 'block-started', block => 'a', exec => 1 },
+        { type => 'run-stopped' };
+    my %s = fold(%g, ev(|@e));
+    is %s<blocks><a><state>, 'stopped', 'running -> stopped';
+    is %s<blocks><loop:1><state>, 'stopped', 'its loop too';
+    is %s<blocks><g><state>, 'pending', 'pending stays pending';
+    is-deeply %s<waiting>, (), 'nothing waits';
+    my ($graph, @events) = fixture('bugfix-tkt-1234');
+    %s = fold($graph, (|@events, { seq => 23, type => 'run-stopped', time => '2026-11-25T10:00:00+01:00' }));
+    is-deeply states(%s, <approve fix explain>), <stopped done skipped>, 'bugfix: the waiting gate shows stopped';
+}
+
+subtest 'tests (when, until)' => {
+    my @e = |@start,
+        { type => 'block-started', block => 'b', exec => 1 },
+        { type => 'block-finished', block => 'b', exec => 1, verdict => 'clean' };
+    my %s = fold(%g, ev(|@e));
+    ok  test-holds(%s, test('b', 'clean')), 'b is clean';
+    nok test-holds(%s, test('b', 'clean', :not)), 'b is not clean: false';
+    ok  test-holds(%s, test('b', 'blocking', :not)), 'b is not blocking';
+    nok test-holds(%s, test('a', 'clean')), 'no verdict: false';
+    nok test-holds(%s, test('a', 'clean', :not)), 'no verdict with not: also false';
+    my %r = fold(%g, ev(|@e, { type => 'loop-round', block => 'loop:2', round => 2 },
+                     { type => 'block-skipped', block => 'b', reason => 'when' }));
+    nok test-holds(%r, test('b', 'clean')), 'skipped after an earlier verdict: false';
+    nok test-holds(%r, test('b', 'blocking', :not)), 'and with not';
+}
+
+subtest 'graph helpers' => {
+    my %i = graph-index(%g);
+    is-deeply descendants(%i, 'loop:1').sort.List, <a b loop:2>, 'descendants';
+    is-deeply ancestors(%i, 'b'), <loop:2 loop:1>, 'ancestors, innermost first';
+    nok %i<g><parent>.defined, 'top-level has no parent';
+}
+
+done-testing;

@@ -1,0 +1,493 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Framework;
+use Tako::Claude;
+use Tako::Runner;
+use Tako::Server;
+use Tako::Projects;
+
+# Frameworks (ADR-013, api.md §12, runner.md §7). HOME is always a scratch
+# folder; Claude Code is always the fake.
+
+sub arg(@args, Str $flag) { my $i = @args.first($flag, :k); $i.defined ?? @args[$i + 1] !! Nil }
+sub ev(Tako::Runner $r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+sub real(IO::Path $p --> Str) { $p.resolve.Str }
+
+#| A framework folder in HOME's ~/.tako/frameworks/.
+sub my-framework(IO::Path $home, Str $name, $json, :%files) {
+    my $dir = $home.add(".tako/frameworks/$name");
+    $dir.mkdir;
+    $dir.add('framework.json').spurt($json ~~ Str ?? $json !! to-json($json));
+    $dir.add(.key).spurt(.value) for %files;
+    $dir
+}
+
+sub fields(*%f) {
+    %( prompt => Nil, user_claude_md => False, user_skills => True, auto_memory => True, templates => 'all', |%f )
+}
+
+# --- The loader ---------------------------------------------------------------------
+
+subtest 'sha256-hex' => {
+    is sha256-hex(''.encode), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'empty';
+    is sha256-hex('abc'.encode), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', 'abc';
+    is sha256-hex(('a' x 1000).encode), '41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3',
+        'more than one block';
+    is sha256-hex(('x' x 55).encode).chars, 64, 'the padding edge (55 bytes)';
+}
+
+subtest 'the shipped frameworks (api.md §12.1)' => {
+    my $home = temp-home();
+    my @f = list-frameworks(:$home);
+    is @f».<name>, <default pipelines full>, 'three, in order';
+    is-deeply @f[0], %( name => 'default', source => 'shipped', prompt => Nil, user_claude_md => False,
+                        user_skills => False, auto_memory => False, templates => 'none-but-solo', problem => Nil ),
+        'default: nothing of theirs, only solo';
+    is-deeply @f[1], %( name => 'pipelines', source => 'shipped', prompt => Nil, user_claude_md => False,
+                        user_skills => True, auto_memory => True, templates => 'all', problem => Nil ),
+        'pipelines: templates and skills';
+    is-deeply @f[2], %( name => 'full', source => 'shipped', prompt => $home.add('.claude/CLAUDE.md').absolute,
+                        user_claude_md => False, user_skills => True, auto_memory => True, templates => 'all',
+                        problem => Nil ),
+        'full: ~/.claude/CLAUDE.md as the prompt, the file itself excluded';
+    my $bare = temp-dir('tako-bare-home');
+    is find-framework('full', home => $bare)<problem>,
+        "The prompt file {$bare.add('.claude/CLAUDE.md').absolute} is missing.", 'no CLAUDE.md: full has a problem';
+    nok find-framework('legacy', :$home), 'legacy is never listed';
+}
+
+subtest "The user's frameworks: theirs win, problems named" => {
+    my $home = temp-home();
+    my-framework($home, 'alpha', fields(prompt => 'Primer.md'), files => { 'Primer.md' => "Be brief.\n" });
+    my-framework($home, 'pipelines', fields(user_skills => False));
+    my-framework($home, 'tilde', fields(prompt => '~/.claude/CLAUDE.md'));
+    my-framework($home, 'abs', fields(prompt => $home.add('.claude/CLAUDE.md').absolute));
+    my-framework($home, 'gone', fields(prompt => '~/notes/Primer.md'));
+    my-framework($home, 'dir', fields(prompt => '~/.claude'));
+    my-framework($home, 'broken', '{"prompt": null,');
+    my-framework($home, 'short', { prompt => Nil, user_claude_md => False, user_skills => True, auto_memory => True });
+    my-framework($home, 'kinds', fields(user_skills => 'yes'));
+    my-framework($home, 'tpl', fields(templates => 'some'));
+    my-framework($home, 'prompt-kind', fields(prompt => 42));
+    my-framework($home, 'legacy', fields());
+    my-framework($home, 'Upper', fields());
+    $home.add('.tako/frameworks/empty').mkdir;
+    my %f = list-frameworks(:$home).map({ .<name> => $_ });
+    is list-frameworks(:$home)».<name>.head(4), <default pipelines full Upper>, 'shipped first, then by name';
+    is-deeply (%f<pipelines><source>, %f<pipelines><user_skills>), ('home', False), 'same name: theirs wins';
+    is %f<alpha><prompt>, $home.add('.tako/frameworks/alpha/Primer.md').absolute,
+        'a relative prompt: from the framework folder';
+    nok %f<alpha><problem>.defined, 'usable';
+    is %f<tilde><prompt>, $home.add('.claude/CLAUDE.md').absolute, '~ expanded';
+    nok %f<abs><problem>.defined, 'an absolute prompt';
+    is %f<gone><problem>, "The prompt file {$home.add('notes/Primer.md').absolute} is missing.", 'prompt missing';
+    is %f<dir><problem>, "The prompt file {$home.add('.claude').absolute} is not a file.", 'prompt not a file';
+    like %f<broken><problem>, /'framework.json is not a JSON object.'/, 'bad JSON';
+    is %f<short><problem>, 'framework.json has no "templates".', 'a missing field';
+    is %f<kinds><problem>, '"user_skills" in framework.json must be true or false.', 'a wrong kind';
+    is %f<tpl><problem>, '"templates" in framework.json must be "all", "shipped", "none-but-solo".', 'templates';
+    is %f<prompt-kind><problem>, '"prompt" in framework.json must be a path or null.', 'prompt kind';
+    is %f<legacy><problem>, 'The name "legacy" is reserved for runs from before frameworks.', 'legacy is reserved';
+    like %f<Upper><problem>, /'lower-case letters'/, 'the name rule';
+    like %f<empty><problem>, /'framework.json is missing.'/, 'a folder without framework.json';
+
+    is framework-refusal('alpha', :$home), Nil, 'refusal: none';
+    is framework-refusal('ful', :$home), 'There is no framework "ful".', 'refusal: unknown';
+    is framework-refusal('gone', :$home),
+        "Framework gone cannot be used: The prompt file {$home.add('notes/Primer.md').absolute} is missing.",
+        'refusal: a problem';
+    is framework-refusal('legacy', home => temp-home()), 'There is no framework "legacy".', 'refusal: legacy';
+    ok framework-refusal('legacy', :$home), 'refusal: a legacy folder';
+}
+
+subtest 'offers-template' => {
+    my %all = templates => 'all';
+    my %shipped = templates => 'shipped';
+    my %solo = templates => 'none-but-solo';
+    ok offers-template(%all, 'mine'), 'all: any name';
+    ok offers-template(%shipped, 'bugfix') && !offers-template(%shipped, 'mine'), 'shipped: only shipped names';
+    ok offers-template(%solo, 'solo') && !offers-template(%solo, 'quick'), 'none-but-solo: only solo';
+}
+
+subtest 'freeze-framework and framework-flags (api.md §12.3, runner.md §7)' => {
+    my $home = temp-home().resolve;     # no link on the way: one exclude
+    my $dir = temp-dir('tako-run');
+    my %full = freeze-framework(find-framework('full', :$home), $dir);
+    is-deeply %full, %( name => 'full', prompt_source => $home.add('.claude/CLAUDE.md').absolute,
+                        prompt_file => 'framework.md',
+                        hash => 'sha256:' ~ sha256-hex($home.add('.claude/CLAUDE.md').slurp(:bin)),
+                        user_claude_md => False, user_skills => True, auto_memory => True ),
+        'run-started framework object';
+    is $dir.add('framework.md').slurp, $home.add('.claude/CLAUDE.md').slurp, 'the text copied';
+    my %default = freeze-framework(find-framework('default', :$home), temp-dir('tako-run'));
+    ok %default<prompt_file prompt_source hash>.none.defined, 'no prompt: nulls';
+
+    my $excl = $home.add('.claude/CLAUDE.md').absolute;
+    is-deeply framework-flags(%full, run-dir => $dir, :$home),
+        %( prompt-file => $dir.add('framework.md').absolute, settings => { claudeMdExcludes => [$excl] }, skills => True ),
+        'full';
+    is-deeply framework-flags(%default, run-dir => $dir, :$home),
+        %( prompt-file => Nil, settings => { claudeMdExcludes => [$excl], autoMemoryEnabled => False }, skills => False ),
+        'default';
+    is-deeply framework-flags(Nil, run-dir => $dir, :$home), %( prompt-file => Nil, settings => {}, skills => True ),
+        'absent: legacy';
+}
+
+subtest 'claudeMdExcludes: the path under HOME and, behind a link, the real one' => {
+    my $home = temp-home().resolve;
+    my $dotfiles = temp-dir('tako-dotfiles').resolve;
+    $home.add('.claude').rename($dotfiles.add('claude'));
+    if (try $dotfiles.add('claude').symlink($home.add('.claude'))) && $home.add('.claude').l {
+        is-deeply framework-flags({ user_claude_md => False, auto_memory => True }, run-dir => $home, :$home)<settings>,
+            { claudeMdExcludes => [$home.add('.claude/CLAUDE.md').absolute, $dotfiles.add('claude/CLAUDE.md').absolute] },
+            'a linked ~/.claude: both paths';
+    }
+    else { skip 'no symlinks here' }
+    my $plain = temp-home().resolve;
+    is-deeply framework-flags({ user_claude_md => False, auto_memory => True }, run-dir => $plain, home => $plain)<settings>,
+        { claudeMdExcludes => [$plain.add('.claude/CLAUDE.md').absolute] }, 'no link: one path';
+}
+
+subtest 'cli-args and chat-args: legacy unchanged, framework flags merged' => {
+    my %must = model => 'sonnet', plugin-dir => '/p/tako-user';
+    is-deeply cli-args(message => 'm', session => 'S', mode => 'fresh', schema => '{}', |%must),
+        ('-p', 'm', '--output-format', 'stream-json', '--verbose', '--session-id', 'S', '--json-schema', '{}',
+         '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--setting-sources', 'project,local',
+         '--plugin-dir', '/p/tako-user', '--model', 'sonnet', '--forward-subagent-text'),
+        'legacy: exactly the flags before frameworks';
+    my %framework = prompt-file => '/r/framework.md', settings => { claudeMdExcludes => ['/h/.claude/CLAUDE.md'] },
+                    skills => False;
+    my @a = cli-args(message => 'm', session => 'S', mode => 'resume', schema => '{}', :%framework,
+                     settings => { permissions => { allow => ['Read(//x/**)'] } }, |%must);
+    is arg(@a, '--append-system-prompt-file'), '/r/framework.md', 'the prompt, on resume too';
+    nok @a.first('--plugin-dir'), 'no plugin without user_skills';
+    is-deeply from-json(arg(@a, '--settings')),
+        { claudeMdExcludes => ['/h/.claude/CLAUDE.md'], permissions => { allow => ['Read(//x/**)'] } },
+        'one --settings JSON';
+    is @a.grep('--settings').elems, 1, 'only one';
+
+    my @c = chat-args(session => 'S', how => 'fresh', permission-mode => 'manual', plans-dir => '/r/plans',
+                      :%framework, |%must);
+    is arg(@c, '--append-system-prompt-file'), '/r/framework.md', 'chat: the prompt';
+    nok @c.first('--plugin-dir'), 'chat: no plugin';
+    is-deeply from-json(arg(@c, '--settings')), { plansDirectory => '/r/plans', claudeMdExcludes => ['/h/.claude/CLAUDE.md'] },
+        'chat: merged with plansDirectory';
+    my @l = chat-args(session => 'S', how => 'fresh', permission-mode => 'manual', plans-dir => '/r/plans', |%must);
+    is arg(@l, '--plugin-dir'), '/p/tako-user', 'chat legacy: the plugin';
+    nok @l.first('--append-system-prompt-file'), 'chat legacy: no prompt';
+    is-deeply from-json(arg(@l, '--settings')), { plansDirectory => '/r/plans' }, 'chat legacy: settings as before';
+}
+
+# --- The runner -------------------------------------------------------------------
+
+my $repo = make-repo();
+my %contracts = builder => { task => Str, verdicts => [] };
+sub one-stage(*%opts) {
+    fake-runner($repo, graph(stage('build', 'builder', task => 'Fix the typo.')), :%contracts, |%opts)
+}
+
+subtest 'a run without a framework is legacy: flags as before' => {
+    my $log = fake-calls([ok-call(),]);
+    my $r = one-stage();
+    $r.start;
+    is $r.run, 'finished', 'finished';
+    nok ev($r, 'run-started')[0]<framework>:exists, 'run-started has no framework';
+    nok $r.dir.add('framework.md').e, 'no framework.md';
+    my @a = fake-args($log)[0].list;
+    ok arg(@a, '--plugin-dir'), 'the plugin';
+    nok @a.first('--append-system-prompt-file'), 'no prompt';
+    nok @a.first('--settings'), 'no settings in the main tree';
+}
+
+subtest 'the frozen framework is used on resume, even after the source files change' => {
+    my $home = temp-home();
+    my $fwdir = my-framework($home, 'mine', fields(prompt => 'prompt.md', user_claude_md => True),
+ files => { 'prompt.md' => "Version 1\n" });
+    my $log = fake-calls([ok-call(so => { question => 'Which file?' }), ok-call(),]);
+    my $r = one-stage(:$home);
+    my %e = $r.start(framework => find-framework('mine', :$home));
+    is-deeply %e<framework>, %( name => 'mine', prompt_source => $fwdir.add('prompt.md').absolute,
+                                prompt_file => 'framework.md', hash => 'sha256:' ~ sha256-hex("Version 1\n".encode),
+                                user_claude_md => True, user_skills => True, auto_memory => True ),
+        'run-started carries the frozen framework';
+    is $r.run, 'waiting', 'a question';
+    $fwdir.add('prompt.md').spurt("Version 2\n");
+    $fwdir.add('framework.json').spurt(to-json(fields(prompt => 'other.md', user_skills => False, auto_memory => False)));
+    $fwdir.add('other.md').spurt("Other\n");
+    $r.answer(waiting => ev($r, 'block-waiting')[0]<seq>, choice => 'answer', text => 'README.md');
+    is $r.run, 'finished', 'finished';
+    my @calls = fake-args($log);
+    is +@calls, 2, 'two calls';
+    ok arg(@calls[1].list, '--resume'), 'the second resumes';
+    for @calls.kv -> $i, @a {
+        is arg(@a, '--append-system-prompt-file'), $r.dir.add('framework.md').absolute, "call {$i + 1}: the frozen copy";
+        ok arg(@a, '--plugin-dir'), "call {$i + 1}: user_skills as frozen";
+        nok @a.first('--settings'), "call {$i + 1}: no exclude, no memory key";
+    }
+    is $r.dir.add('framework.md').slurp, "Version 1\n", 'framework.md kept as frozen';
+}
+
+subtest 'default: no plugin, CLAUDE.md excluded, auto memory off' => {
+    my $home = temp-home().resolve;     # no link on the way: one exclude
+    my $log = fake-calls([ok-call(),]);
+    my $r = one-stage(:$home);
+    $r.start(framework => find-framework('default', :$home));
+    is $r.run, 'finished', 'finished';
+    my @a = fake-args($log)[0].list;
+    nok @a.first('--plugin-dir' | '--append-system-prompt-file'), 'no plugin, no prompt';
+    is-deeply from-json(arg(@a, '--settings')),
+        { claudeMdExcludes => [$home.add('.claude/CLAUDE.md').absolute], autoMemoryEnabled => False }, 'settings';
+}
+
+subtest 'framework.md missing: cannot-start, before any process' => {
+    my $home = temp-home();
+    my $log = fake-calls([ok-call(),]);
+    my $r = one-stage(:$home);
+    $r.start(framework => find-framework('full', :$home));
+    $r.dir.add('framework.md').unlink;
+    is $r.run, 'waiting', 'waits';
+    my %f = ev($r, 'block-failed')[0];
+    is-deeply (%f<class>, %f<detail>), ('cannot-start', 'framework.md is missing from the run folder'), 'block-failed';
+    is ev($r, 'block-waiting')[0]<reason>, 'failure', 'the human decides';
+    is +fake-args($log), 0, 'Claude Code never started';
+
+    my $c = fake-runner($repo, graph(stage('work', 'claude', interactive => True)), :$home);
+    $c.start(framework => find-framework('full', :$home));
+    $c.dir.add('framework.md').unlink;
+    $c.run;
+    my %cf = ev($c, 'block-failed')[0];
+    is-deeply (%cf<class>, %cf<detail>), ('cannot-start', 'framework.md is missing from the run folder'), 'a chat too';
+    is +fake-args($log), 0, 'no chat process';
+    $c.close-chats;
+}
+
+subtest 'a chat gets the frozen framework flags' => {
+    my $home = temp-home().resolve;     # no link on the way: one exclude
+    my $log = fake-calls([{ chat => [[{ say => 'Hi.' },],] },]);
+    my $c = fake-runner($repo, graph(stage('work', 'claude', interactive => True)), :$home);
+    $c.start(framework => find-framework('full', :$home));
+    is $c.run, 'waiting', 'a turn wait';
+    my @a = fake-args($log)[0].list;
+    is arg(@a, '--append-system-prompt-file'), $c.dir.add('framework.md').absolute, 'the prompt';
+    ok arg(@a, '--plugin-dir'), 'the plugin';
+    my %s = from-json(arg(@a, '--settings'));
+    is-deeply %s<claudeMdExcludes>, [$home.add('.claude/CLAUDE.md').absolute], 'excluded, in the one settings JSON';
+    ok %s<plansDirectory>, 'next to plansDirectory';
+    $c.close-chats;
+}
+
+subtest 'a prompt that vanished before the start: refused, nothing written' => {
+    my $home = temp-home();
+    my %f = find-framework('full', :$home);
+    $home.add('.claude/CLAUDE.md').unlink;
+    my $r = one-stage(:$home);
+    throws-like { $r.start(framework => %f) }, X::Tako::Invalid, message => /'Framework full cannot be used'/;
+    is +$r.log.events, 0, 'no event';
+}
+
+# --- Over HTTP ---------------------------------------------------------------------
+
+my $home = temp-home();
+my $a = make-repo();
+$a.add('.tako').mkdir;
+$a.add('.tako/mini.tako').spurt(q:to/END/);
+    # mini: just a gate.
+    pipeline waits() {
+      gate approve "Ok?"
+    }
+    END
+my-framework($home, 'gone', fields(prompt => '~/notes/Primer.md'));
+my-framework($home, 'shipped-only', fields(templates => 'shipped'));
+$home.add('.tako/projects.json').spurt(to-json({ projects => [] }));
+fake-calls([ok-call(),]);
+my $server = Tako::Server.new(repo => $a, port => 0, :$home, claude => fake-command(),
+                              dist => temp-dir('tako-dist'), poll => 0.2).start;
+my $port = $server.port;
+my $pa = project-id(real($a));
+
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+sub get(Str $path) { http('GET', $path) }
+sub post(Str $path, $body = {}) { http('POST', $path, :$body) }
+sub run-started(Str $id) {
+    from-json($a.add(".tako/runs/$id/events.jsonl").lines.head)
+}
+
+subtest 'E24 GET /api/frameworks' => {
+    my %r = get('/api/frameworks');
+    is %r<status>, 200, '200';
+    is %r<json><frameworks>».<name>, <default pipelines full gone shipped-only>, 'shipped, then theirs by name';
+    like %r<json><frameworks>.first(*<name> eq 'gone')<problem>, /'is missing.'/, 'a problem is listed';
+    is get('/api/frameworks/x')<status>, 404, 'nothing below it';
+}
+
+subtest 'E13 and E23: the project default' => {
+    is get('/api/projects')<json><projects>.first(*<id> eq $pa)<framework>, 'full', 'unset: full';
+    my %r = post("/api/projects/$pa/framework", { framework => 'pipelines' });
+    is %r<status>, 200, 'E23 200';
+    is-deeply (%r<json><project><id>, %r<json><project><framework>), ($pa, 'pipelines'), 'the project as E13 lists it';
+    is get('/api/projects')<json><projects>.first(*<id> eq $pa)<framework>, 'pipelines', 'E13 shows it';
+    my $j = from-json($home.add('.tako/projects.json').slurp);
+    is-deeply $j, { projects => [], frameworks => { real($a) => 'pipelines' } }, 'stored by real path, list kept';
+    is post("/api/projects/$pa/framework", { framework => 'ful' })<json><error>, 'There is no framework "ful".',
+        'unknown: 400';
+    is post("/api/projects/$pa/framework", { framework => 'legacy' })<status>, 400, 'legacy: 400';
+    like post("/api/projects/$pa/framework", { framework => 'gone' })<json><error>,
+        /^ 'Framework gone cannot be used: The prompt file ' .* ' is missing.' $/, 'a problem: 400';
+    is post("/api/projects/$pa/framework", { framework => 7 })<status>, 400, 'not a text: 400';
+    is get("/api/projects/$pa/framework")<status>, 405, 'POST only';
+
+    my $b = make-repo();
+    is post('/api/projects', { path => $b.absolute })<status>, 200, 'E14 adds a project';
+    is from-json($home.add('.tako/projects.json').slurp)<frameworks>{real($a)}, 'pipelines', 'E14 keeps the map';
+    $home.add('.tako/projects.json').spurt(to-json({ projects => [real($b)], frameworks => { real($a) => 'vanished' } }));
+    is get('/api/projects')<json><projects>.first(*<id> eq $pa)<framework>, 'vanished', 'a vanished name is shown';
+    is post("/api/projects/$pa/runs", { template => 'waits' })<json><error>, 'There is no framework "vanished".',
+        'E11 without framework then: 400';
+    $home.add('.tako/projects.json').spurt(to-json({ projects => [] }));
+}
+
+subtest 'a name with a path in it never reaches outside ~/.tako/frameworks' => {
+    my $outside = $home.add('.tako/x');
+    $outside.mkdir;
+    $outside.add('framework.json').spurt(to-json(fields()));
+    for '../x', '../frameworks/../x', '/' ~ $outside.absolute -> $name {
+        is post("/api/projects/$pa/framework", { framework => $name })<json><error>,
+            "There is no framework \"$name\".", "E23 $name: 400";
+        is post("/api/projects/$pa/runs", { template => 'solo', framework => $name, parameters => { task => 'x' } })<status>,
+            400, "E11 $name: 400";
+    }
+    is get("/api/projects/$pa/templates?framework=..%2Fx")<status>, 400, 'E15 ?framework=../x: 400';
+    nok from-json($home.add('.tako/projects.json').slurp)<frameworks>, 'nothing stored';
+    $outside.add('framework.json').unlink;
+    $outside.rmdir;
+}
+
+subtest 'E14 and E23 at the same time: projects.json loses neither' => {
+    my @repos = (^4).map({ make-repo() });
+    my @answers = await |@repos.map(-> $r { start post('/api/projects', { path => $r.absolute }) }),
+                        |(^4).map(-> $i { start post("/api/projects/$pa/framework",
+                                                     { framework => <default pipelines full default>[$i] }) });
+    is @answers.grep(*<status> == 200).elems, 8, 'all 200';
+    my $j = from-json($home.add('.tako/projects.json').slurp);
+    is $j<projects>.sort.List, @repos.map(&real).sort.List, 'every added project kept';
+    ok $j<frameworks>{real($a)} ∈ <default pipelines full>, 'the framework kept';
+    is post("/api/projects/$pa/framework", { framework => 'pipelines' })<status>, 200, 'E23 after E14';
+    is from-json($home.add('.tako/projects.json').slurp)<projects>.elems, 4, 'E23 keeps a non-empty list';
+    $home.add('.tako/projects.json').spurt(to-json({ projects => [] }));
+}
+
+subtest 'E15 ?framework= filters the templates' => {
+    my sub names($q) { get("/api/projects/$pa/templates$q")<json><templates>».<name>.sort.List }
+    ok names('') ⊇ <waits solo bugfix>, 'no filter, unset project: full, all';
+    my $kept = $home.add('.tako/projects.json').slurp;
+    is post("/api/projects/$pa/framework", { framework => 'default' })<status>, 200, 'project default: default';
+    is names(''), ('solo',), 'no filter follows the project\'s default (api.md §9.2)';
+    $home.add('.tako/projects.json').spurt($kept);
+    is names('?framework=default'), ('solo',), 'default: only solo';
+    is names('?framework=pipelines'), names(''), 'pipelines: all';
+    is names('?framework=shipped-only'), <analysis bugfix feature quick solo spec>, 'shipped: not the repository\'s own';
+    ok names('?framework=pipelines') ∋ 'spec', 'pipelines offers spec (ADR-021)';
+    ok names('?framework=full') ∋ 'spec', 'full offers spec (ADR-021)';
+    is get("/api/projects/$pa/templates?framework=ful")<status>, 400, 'unknown: 400';
+}
+
+subtest 'E11 and E4 take framework' => {
+    is post("/api/projects/$pa/runs", { template => 'waits', framework => 'default' })<json><error>,
+        'Framework default does not offer the template waits.', 'E11: not offered';
+    like post("/api/projects/$pa/runs", { template => 'waits', framework => 'gone' })<json><error>,
+        /^ 'Framework gone cannot be used: The prompt file ' .* 'Primer.md is missing.' $/, 'E11: a problem';
+    is post("/api/projects/$pa/runs", { template => 'waits', framework => 'nope' })<json><error>,
+        'There is no framework "nope".', 'E11: unknown';
+    is ($a.add('.tako/runs').d ?? +$a.add('.tako/runs').dir !! 0), 0, 'nothing written';
+
+    my %r = post("/api/projects/$pa/runs", { template => 'waits', framework => 'full' });
+    is %r<status>, 200, 'E11 with full';
+    my %fw = run-started(%r<json><id>)<framework>;
+    is-deeply (%fw<name>, %fw<prompt_file>, %fw<user_claude_md>), ('full', 'framework.md', False), 'frozen in run-started';
+    is $a.add(".tako/runs/{%r<json><id>}/framework.md").slurp, $home.add('.claude/CLAUDE.md').slurp, 'framework.md';
+
+    my %d = post("/api/projects/$pa/runs", { template => 'waits' });
+    is run-started(%d<json><id>)<framework><name>, 'full', 'E11 without framework: the project default (unset: full)';
+
+    my $dir = $a.add('.tako/runs/by-hand');
+    $dir.mkdir;
+    $dir.add('run.tako').spurt("start waits \{\n}\n");
+    is post("/api/projects/$pa/runs/by-hand/start", { framework => 'nope' })<json><error>,
+        'There is no framework "nope".', 'E4: unknown';
+    is post("/api/projects/$pa/runs/by-hand/start", { framework => 'default' })<status>, 200,
+        'E4: no template check';
+    is run-started('by-hand')<framework><name>, 'default', 'E4: frozen';
+}
+
+$server.stop;
+
+# --- tako run ------------------------------------------------------------------------
+
+subtest 'tako run uses the project default' => {
+    my $root = $*PROGRAM.parent.parent.absolute;
+    my $h = temp-home();
+    my $r = make-repo();
+    $r.add('go.tako').spurt("start waits \{\n}\n\npipeline waits() \{\n  gate approve \"Ok?\"\n}\n");
+    my sub tako() {
+        my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'run', 'go.tako', :cwd($r), :out, :err,
+                    :env(%*ENV, HOME => $h.absolute);
+        %( out => $p.out.slurp(:close), err => $p.err.slurp(:close), exit => $p.exitcode )
+    }
+    my sub last-run() { $r.add('.tako/runs').dir.sort(*.modified).tail }
+    my %o = tako();
+    is %o<exit>, 0, 'runs' or diag %o<err>;
+    is from-json(last-run().add('events.jsonl').lines.head)<framework><name>, 'full', 'unset: full';
+    $h.add('.tako').mkdir;
+    $h.add('.tako/projects.json').spurt(to-json({ projects => [], frameworks => { real($r) => 'default' } }));
+    sleep 1.1;          # a new run folder name needs no new second, but sorting by modified does
+    %o = tako();
+    is from-json(last-run().add('events.jsonl').lines.head)<framework><name>, 'default', 'the stored default';
+    $h.add('.claude/CLAUDE.md').unlink;
+    $h.add('.tako/projects.json').spurt(to-json({ projects => [] }));
+    sleep 1.1;
+    %o = tako();
+    is %o<exit>, 0, 'no CLAUDE.md, unset: runs' or diag %o<err>;
+    is from-json(last-run().add('events.jsonl').lines.head)<framework><name>, 'pipelines', '...as pipelines';
+    $h.add('.tako/projects.json').spurt(to-json({ projects => [], frameworks => { real($r) => 'full' } }));
+    my $before = +$r.add('.tako/runs').dir;
+    %o = tako();
+    is %o<exit>, 1, 'a problem: exit 1';
+    like %o<err>, /'Framework full cannot be used: The prompt file '/, 'says why';
+    is +$r.add('.tako/runs').dir, $before, 'no run folder';
+}
+
+subtest 'no ~/.claude/CLAUDE.md: unset falls back to pipelines, a stored full is refused (api.md §12.2)' => {
+    my $h = temp-dir('tako-bare-home');
+    my $r = make-repo();
+    $r.add('.tako').mkdir;
+    $r.add('.tako/mini.tako').spurt("pipeline waits() \{\n  gate approve \"Ok?\"\n}\n");
+    is project-framework(real($r), home => $h), 'pipelines', 'project-framework: pipelines';
+    fake-calls([{ chat => [[{ say => 'Hi.' },],] },]);
+    my $s = Tako::Server.new(repo => $r, port => 0, home => $h, claude => fake-command(),
+                             dist => temp-dir('tako-dist'), poll => 0.2).start;
+    $port = $s.port;
+    my $p = project-id(real($r));
+    is get('/api/projects')<json><projects>.first(*<id> eq $p)<framework>, 'pipelines', 'E13 shows pipelines';
+    my %ok = post("/api/projects/$p/runs", { template => 'solo', parameters => { task => 'Hi' } });
+    is %ok<status>, 200, 'E11 without framework: 200' or diag %ok<json>;
+    is from-json($r.add(".tako/runs/{%ok<json><id>}/events.jsonl").lines.head)<framework><name>, 'pipelines',
+        'runs as pipelines';
+    my $end = now + 30;
+    sleep 0.2 until now > $end || (get("/api/projects/$p/runs/{%ok<json><id>}")<json><state> // '') eq 'waiting'
+                                  && !$s.driving(%ok<json><id>, $p);
+    $h.add('.tako').mkdir;
+    $h.add('.tako/projects.json').spurt(to-json({ projects => [], frameworks => { real($r) => 'full' } }));
+    is get('/api/projects')<json><projects>.first(*<id> eq $p)<framework>, 'full', 'E13: the stored full';
+    my %no = post("/api/projects/$p/runs", { template => 'waits' });
+    is %no<status>, 400, 'E11 with a stored full: 400';
+    like %no<json><error>, /^ 'Framework full cannot be used: The prompt file ' .* ' is missing.' $/, 'says why';
+    my $dir = $r.add('.tako/runs/by-hand');
+    $dir.mkdir;
+    $dir.add('run.tako').spurt("start waits \{\n}\n");
+    is post("/api/projects/$p/runs/by-hand/start", {})<status>, 400, 'E4 without framework: 400';
+    $s.stop;
+}
+
+done-testing;

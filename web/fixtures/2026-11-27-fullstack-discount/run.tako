@@ -1,0 +1,8 @@
+start fullstack {
+  task "Add a discount field to the order and show it in the cart."
+}
+
+pipeline fullstack(task: text) {
+  stage build: backend-engineer <- task
+  stage ui: shop-web/frontend-engineer <- task, build.diff
+}

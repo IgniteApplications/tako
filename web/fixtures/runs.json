@@ -1,0 +1,161 @@
+{
+  "runs": [
+    {
+      "id": "bugfix-tkt-1234",
+      "pipeline": "bugfix",
+      "state": "waiting",
+      "waits": [
+        {
+          "block": "approve",
+          "reason": "gate",
+          "tool": null
+        }
+      ],
+      "started": "2026-11-25T09:14:02+01:00",
+      "updated": "2026-11-25T09:44:30+01:00",
+      "cost": 3.71,
+      "problems": 0,
+      "imported": null,
+      "worktree": null,
+      "archived": null
+    },
+    {
+      "id": "bugfix-rerun",
+      "pipeline": "bugfix",
+      "state": "waiting",
+      "waits": [
+        {
+          "block": "approve",
+          "reason": "gate",
+          "tool": null
+        }
+      ],
+      "started": "2026-11-29T14:02:00+01:00",
+      "updated": "2026-11-29T15:08:40+01:00",
+      "cost": 4.52,
+      "problems": 0,
+      "imported": null,
+      "worktree": null,
+      "archived": null
+    },
+    {
+      "id": "budget-paused",
+      "pipeline": "bugfix",
+      "state": "paused",
+      "waits": [],
+      "started": "2026-11-28T11:20:04+01:00",
+      "updated": "2026-11-28T11:58:40+01:00",
+      "cost": 1.43,
+      "problems": 0,
+      "imported": null,
+      "worktree": null,
+      "archived": null,
+      "pause": {
+        "reason": "budget",
+        "reached": {
+          "five_hour": 0.72,
+          "seen_at": "2026-11-28T11:58:12+01:00"
+        },
+        "budget": {
+          "five_hour": 0.7
+        },
+        "resumes_at": "2026-11-28T12:51:00+01:00"
+      }
+    },
+    {
+      "id": "solo-chat",
+      "pipeline": "solo",
+      "state": "waiting",
+      "waits": [
+        {
+          "block": "work",
+          "reason": "turn",
+          "tool": null
+        }
+      ],
+      "started": "2026-11-24T11:02:00+01:00",
+      "updated": "2026-11-24T11:04:50+01:00",
+      "cost": 0.16,
+      "problems": 0,
+      "imported": null,
+      "worktree": null,
+      "archived": null
+    },
+    {
+      "id": "bugfix-tkt-1288",
+      "pipeline": "bugfix",
+      "state": "ready",
+      "waits": [],
+      "started": null,
+      "updated": null,
+      "cost": 0,
+      "problems": 0,
+      "imported": null,
+      "worktree": null,
+      "archived": null
+    },
+    {
+      "id": "bugfix-tkt-1300",
+      "pipeline": "bugfix",
+      "state": "ready",
+      "waits": [],
+      "started": null,
+      "updated": null,
+      "cost": 0,
+      "problems": 1,
+      "imported": null,
+      "worktree": null,
+      "archived": null
+    },
+    {
+      "id": "2026-11-25-rate-limiter",
+      "pipeline": "rate-limiter",
+      "state": "ready",
+      "waits": [],
+      "started": null,
+      "updated": null,
+      "cost": 0,
+      "problems": 0,
+      "imported": null,
+      "worktree": null,
+      "archived": null
+    },
+    {
+      "id": "quick-worktree",
+      "pipeline": "quick",
+      "state": "finished",
+      "waits": [],
+      "started": "2026-11-26T14:00:02+01:00",
+      "updated": "2026-11-26T14:02:21+01:00",
+      "cost": 0.21,
+      "problems": 0,
+      "imported": null,
+      "worktree": {
+        "branch": "tako/quick-worktree",
+        "state": "committed",
+        "files": [
+          "README.md"
+        ]
+      },
+      "archived": null
+    },
+    {
+      "id": "2026-11-24-rate-limiter-imported",
+      "pipeline": "rate-limiter",
+      "state": "stopped",
+      "waits": [],
+      "started": "2026-11-24T09:02:11+01:00",
+      "updated": "2026-11-24T09:31:55+01:00",
+      "cost": null,
+      "problems": 0,
+      "imported": {
+        "session": "5d0c2e91-7a4b-4c3e-9f10-2b6a8e4d1c07",
+        "file": "~/.claude/projects/-Users-dev-search-service/5d0c2e91-7a4b-4c3e-9f10-2b6a8e4d1c07.jsonl",
+        "at": "2026-11-25T15:40:00+01:00"
+      },
+      "worktree": null,
+      "archived": null
+    }
+  ],
+  "archived": 5
+}

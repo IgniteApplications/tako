@@ -1,0 +1,12 @@
+diff --git a/README.md b/README.md
+index 3b18e51..9d2c4f7 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,6 @@ shop is the storefront of the demo project.
+ ## Install
+ 
+-Run `npm instal` in the project folder, then `make verfy`.
++Run `npm install` in the project folder, then `make verify`.
+ 
+ Node 22 or later is required.
+ 

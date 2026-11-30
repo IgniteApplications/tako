@@ -1,0 +1,509 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::State;
+use Tako::Usage;
+use Tako::Estimate;
+use Tako::EventLog;
+use Tako::Projects;
+use Tako::Server;
+
+# The usage estimate and the budget (docs/api.md §23, runner.md §14,
+# ADR-023): `~/.tako/usage.jsonl` and its fold, E38, the budget check
+# before a stage, needs-you, E7 with a budget, the resume after the 5-hour
+# reset (a fake timer) and its recovery. HOME is always a scratch folder;
+# Claude is always the fake.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+sub iso(Int $s --> Str) { DateTime.new($s, timezone => $*TZ).Str }
+sub reading(Real $five, Int $resets, Str :$seen = DateTime.now.truncated-to('second').Str --> Str) {
+    to-json({ five_hour => { used => $five, resets_at => iso($resets) },
+              seven_day => { used => 0.5, resets_at => iso($resets + 86400) }, seen_at => $seen }, :!pretty)
+}
+sub ago(Int $s --> Str) { DateTime.now.earlier(seconds => $s).truncated-to('second').Str }
+sub arg(@args, Str $flag) { my $i = @args.first($flag, :k); $i.defined ?? @args[$i + 1] !! Nil }
+sub refresh-call(Real $five, Int $resets) {
+    { lines => [init-line(), rate-limit-line(:$five, five-resets => $resets), text-line('OK'),
+                result-line(cost => 0.002)] }
+}
+
+my %contracts = builder => { verdicts => [<ok bad>] };
+
+# --- usage.jsonl and per_dollar -------------------------------------------------
+
+subtest 'per-dollar: windows by resets_at, the noise filter, the median of the newest 10' => {
+    my sub r(Real $used, Str $resets) { %( at => 'x', five_hour => %( :$used, resets_at => $resets ) ) }
+    my sub c(Real $cost) { %( at => 'x', cost => $cost ) }
+    nok per-dollar(()).defined, 'no lines: unknown (Nil)';
+    my @lines = c(5.0),                                  # before any reading: not counted
+                r(0.40, 'A'), c(0.6), c(0.6), r(0.46, 'A'),   # 0.06 / 1.20 = 0.05
+                r(0.10, 'B'), c(0.5), r(0.12, 'B'),            # $0.50: too little
+                r(0.20, 'C'), c(2.0), r(0.22, 'C'),            # 2%: noise
+                r(0.30, 'D'), c(1.0), r(0.33, 'D');            # 0.03 / 1.00 (0.33 - 0.30 < 0.03 in binary)
+    is-approx per-dollar(@lines), 0.04, 'median of 0.05 and 0.03; B and C left out; cost before the first reading not counted';
+    is-approx per-dollar((r(0.1, 'A'), c(1.0), r(0.14, 'A'), r(0.2, 'B'), c(1.0), r(0.23, 'B'))), 0.035,
+        'two windows, even count: the mean of the middle two';
+    my @many = (^12).map(-> $i { |(r(0.1, "W$i"), c(1.0), r(0.1 + ($i < 2 ?? 0.5 !! 0.04), "W$i")) });
+    is-approx per-dollar(@many), 0.04, 'only the newest 10 windows: the two old big ones fall out';
+    nok per-dollar((r(0.1, 'A'), c(0.4), r(0.2, 'A'))).defined, 'no window kept: Nil';
+}
+
+subtest 'usage.jsonl: every reading and every call\'s own cost, appended' => {
+    my $home = temp-home();
+    my $repo = make-repo();
+    my $resets = time + 3600;
+    fake-calls([{ lines => [init-line(), rate-limit-line(five => 0.40, five-resets => $resets),
+                            result-line(cost => 0.30, so => {})] },
+                { lines => [init-line(), rate-limit-line(five => 0.41, five-resets => $resets),
+                            result-line(cost => 0.45, so => { verdict => 'ok' })] },]);
+    my $r = fake-runner($repo, graph(stage('build', 'builder')), :%contracts, :$home);
+    $r.start;
+    is $r.run, 'finished', 'the run finishes (a missing verdict, then resumed)';
+    my @h = read-history(:$home);
+    is-deeply @h.grep(*<five_hour>).map(*<five_hour><used>).List, (0.40, 0.41), 'two readings';
+    is-deeply @h.grep(*<cost>).map(*<cost>).List, (0.3, 0.15),
+        "each call's own cost: the running total's difference";
+    ok @h.grep(*<five_hour>).all<at>, 'readings carry at';
+    is $r.log.events.first(*<type> eq 'block-finished')<cost>, 0.45, 'block-finished: the execution\'s cost';
+    nok $r.log.events.first({ .<type> ~~ /usage/ }), 'nothing of it in the run log';
+}
+
+# --- The fold: budget and pause ---------------------------------------------------
+
+subtest 'fold: the budget in force, pause, needs-you' => {
+    my %g = graph(stage('a', 'builder'), stage('b', 'builder'));
+    my @e = %( seq => 1, type => 'run-started', pipeline => 'test', budget => { five_hour => 0.7 } ),;
+    is-deeply fold(%g, @e)<budget>, { five_hour => 0.7 }, 'run-started carries it';
+    is fold(%g, @e)<pause>, Any, 'not paused: pause null';
+    @e.push: %( seq => 2, type => 'run-paused', reason => 'budget', budget => { five_hour => 0.7 },
+                reached => { five_hour => 0.72, seen_at => 'T' }, next => 'a', resumes_at => 'R' );
+    my %s = fold(%g, @e);
+    is %s<run>, 'paused', 'the run is paused';
+    is-deeply %s<pause>, { reason => 'budget', reached => { five_hour => 0.72, seen_at => 'T' },
+                           budget => { five_hour => 0.7 }, resumes_at => 'R' }, 'pause from the last run-paused';
+    is %s<pause-seq>, 2, 'and its seq';
+    ok needs-you('paused', [], Any, %s<pause>), 'a budget pause needs you';
+    nok needs-you('paused', [], Any, { reason => 'you' }), 'a pause from E6 does not';
+    nok needs-you('paused', [%( reason => 'gate' ),], Any), 'paused without pause: as before';
+    @e.push: %( seq => 3, type => 'run-resumed', budget => { cost => 9 } );
+    is-deeply fold(%g, @e)<budget>, { cost => 9 }, 'a resume with budget replaces it';
+    @e.push: %( seq => 4, type => 'run-paused' ), %( seq => 5, type => 'run-resumed' );
+    is-deeply fold(%g, @e)<budget>, { cost => 9 }, 'a resume without budget keeps it';
+    @e.push: %( seq => 6, type => 'run-paused' );
+    is-deeply fold(%g, @e)<pause>, { reason => 'you' }, 'a pause from E6: {reason: you}';
+    @e.push: %( seq => 7, type => 'run-resumed', budget => Any );
+    is fold(%g, @e)<budget>, Any, 'budget null: none';
+}
+
+# --- The check in the runner ------------------------------------------------------
+
+#| A runner with two stages, `a` then `b`, and a budget; the fake's calls given.
+sub budget-run(%budget, @calls, IO::Path :$home = temp-home()) {
+    my $log = fake-calls(@calls);
+    my $r = fake-runner(make-repo(), graph(stage('a', 'builder'), stage('b', 'builder')), :%contracts, :$home);
+    $r.start(:%budget);
+    ($r, $log)
+}
+
+subtest 'five_hour: reached after a stage, the next one does not start' => {
+    my $resets = time + 3600;
+    my ($r, $log) = budget-run({ five_hour => 0.7 }, [
+        refresh-call(0.50, $resets),
+        { lines => [init-line(), rate-limit-line(five => 0.72, five-resets => $resets), result-line(so => { verdict => 'ok' })] },
+        ok-call('B', so => { verdict => 'ok' })]);
+    is $r.run, 'paused', 'run: paused';
+    is-deeply types($r), ('run-started', 'block-started a', 'block-finished a', 'run-paused'), 'b never started';
+    my %p = $r.log.events.tail;
+    is-deeply (%p<reason>, %p<budget>, %p<reached><five_hour>, %p<next>), ('budget', { five_hour => 0.7 }, 0.72, 'b'),
+        'run-paused: reason, budget, reached, next';
+    ok %p<reached><seen_at>, 'reached: seen_at';
+    is %p<resumes_at>, DateTime.new($resets, timezone => $*TZ).later(:1minute).Str, 'resumes_at: the reset plus one minute';
+    is-deeply fake-args($log).map({ arg($_, '--model') }).List, ('haiku', 'sonnet'),
+        'no reading before the first stage: one haiku refresh first; none before b (fresh)';
+    my %row = $r.state<pause>;
+    is %row<reason>, 'budget', 'the fold says why';
+    is-deeply $r.reset-due<seq>, %p<seq>, 'reset-due: its seq';
+}
+
+subtest 'the refresh call: a stale reading is refreshed first, a fresh one is not' => {
+    my $home = temp-home();
+    my $resets = time + 3600;
+    $home.add('.tako').mkdir;
+    usage-file($home).spurt(reading(0.9, $resets, seen => ago(1200)));
+    my ($r, $log) = budget-run({ five_hour => 0.7 }, [refresh-call(0.30, $resets), ok-call('A', so => { verdict => 'ok' }),
+                                                       ok-call('B', so => { verdict => 'ok' })], :$home);
+    is $r.run, 'finished', 'a 20-minute-old 90% is refreshed to 30%: the run goes on';
+    is-deeply fake-args($log).map({ arg($_, '--model') }).List, ('haiku', 'sonnet', 'sonnet'),
+        'one haiku call, before a; b checks the fresh reading';
+    is read-history(:$home).grep(*<cost>).head<cost>, 0.002, "the refresh's cost goes to usage.jsonl";
+
+    my $home2 = temp-home();
+    $home2.add('.tako').mkdir;
+    usage-file($home2).spurt(reading(0.75, $resets, seen => ago(60)));
+    my ($r2, $log2) = budget-run({ five_hour => 0.7 }, [ok-call('A', so => { verdict => 'ok' })], home => $home2);
+    is $r2.run, 'paused', 'a fresh 75% pauses before the first stage';
+    is fake-args($log2).elems, 0, 'no call at all';
+
+    my $home3 = temp-home();
+    $home3.add('.tako').mkdir;
+    usage-file($home3).spurt(reading(0.95, time - 60, seen => ago(60)));
+    my ($r3) = budget-run({ five_hour => 0.7 }, [ok-call('A', so => { verdict => 'ok' })], home => $home3);
+    is $r3.run, 'finished', 'a reading whose resets_at has passed does not count';
+
+    my $home4 = temp-home();
+    $home4.add('.tako').mkdir;
+    usage-file($home4).spurt(reading(0.5, $resets, seen => ago(1200)));
+    my ($r4, $log4) = budget-run({ five_hour => 0.7 }, [{ lines => [init-line(), result-line()] },
+                                                        ok-call('A', so => { verdict => 'ok' })], home => $home4);
+    is $r4.run, 'finished', 'a refresh without numbers: the old reading is used';
+}
+
+subtest 'cost: reached by the run\'s cost, never resumes by itself' => {
+    my ($r) = budget-run({ cost => 0.15 }, [ok-call('A', so => { verdict => 'ok' }, cost => 0.2)]);
+    is $r.run, 'paused', 'paused before b';
+    my %p = $r.log.events.tail;
+    is-deeply (%p<reached>, %p<resumes_at>), ({ cost => 0.2 }, Any), 'reached: cost; resumes_at null';
+    nok $r.reset-due.defined, 'nothing to resume by itself';
+    nok $r.window-reset(%p<seq>).defined, 'window-reset writes nothing for it';
+    throws-like { $r.resume }, X::Tako::Conflict, message => /'paused at its budget ($0.20, budget $0.15)'/,
+        'resume without budget: refused, in words';
+    throws-like { $r.resume(budget => { cost => 0.1 }) }, X::Tako::Conflict, message => /'cost $0.20 already'/,
+        'a budget it has reached already: refused';
+    throws-like { $r.resume(budget => { cost => -1 }) }, X::Tako::Invalid, 'a bad budget: invalid';
+    $r.resume(budget => Nil);
+    is $r.log.events.tail<type>, 'run-resumed', 'resume with budget null';
+    ok ($r.log.events.tail<budget>:exists) && !$r.log.events.tail<budget>.defined, 'run-resumed carries budget: null';
+    is $r.run, 'finished', 'b runs, no budget in force';
+}
+
+subtest 'gates, run blocks and answers are not checked' => {
+    my $repo = make-repo();
+    fake-calls([ok-call('A', so => { verdict => 'ok' }, cost => 0.5)]);
+    my $r = fake-runner($repo, graph(stage('a', 'builder'), gate('g'), run-block('c', 'true')), :%contracts);
+    $r.start(budget => { cost => 0.1 });
+    is $r.run, 'waiting', 'the gate opens although the cost is past the budget';
+    $r.answer(waiting => $r.log.events.tail<seq>, choice => 'approve');
+    is $r.run, 'finished', 'the run block runs too';
+    nok $r.log.events.first(*<type> eq 'run-paused'), 'no pause';
+}
+
+subtest 'E7 in the runner: raise a five_hour budget, refused while reached' => {
+    my $resets = time + 3600;
+    my $home = temp-home();
+    my ($r) = budget-run({ five_hour => 0.7 }, [
+        refresh-call(0.50, $resets),
+        { lines => [init-line(), rate-limit-line(five => 0.72, five-resets => $resets), result-line(so => { verdict => 'ok' })] },
+        ok-call('B', so => { verdict => 'ok' })], :$home);
+    is $r.run, 'paused', 'paused at 72%';
+    throws-like { $r.resume }, X::Tako::Conflict,
+        message => 'This run paused at its budget (5-hour window 72%, budget 70%). Raise the budget, or resume without one.',
+        'without budget: 409 words';
+    throws-like { $r.resume(budget => { five_hour => 0.7 }) }, X::Tako::Conflict,
+        message => 'The 5-hour window is at 72% already; a budget of 70% would pause again at once.',
+        'the same budget: would pause again';
+    $r.resume(budget => { five_hour => 0.85 });
+    is-deeply $r.state<budget>, { five_hour => 0.85 }, 'the new budget is in force';
+    is $r.run, 'finished', 'b runs';
+}
+
+subtest 'the reset timer and the user, or Stop: one resume at most' => {
+    my $resets = time + 3600;
+    my @calls = refresh-call(0.50, $resets),
+        { lines => [init-line(), rate-limit-line(five => 0.72, five-resets => $resets), result-line(so => { verdict => 'ok' })] },
+        ok-call('B', so => { verdict => 'ok' });
+    my ($r) = budget-run({ five_hour => 0.7 }, @calls);
+    is $r.run, 'paused', 'paused at its budget';
+    my $seq = $r.reset-due<seq>;
+    $r.resume(budget => Nil);
+    nok $r.window-reset($seq), 'the user first: the timer then writes nothing';
+    is $r.log.events.grep(*<type> eq 'run-resumed').elems, 1, 'one run-resumed';
+
+    my ($t) = budget-run({ five_hour => 0.7 }, @calls);
+    $t.run;
+    ok $t.window-reset($t.reset-due<seq>), 'the timer first';
+    throws-like { $t.resume(budget => Nil) }, X::Tako::Conflict, 'then the user: 409, the run is no longer paused';
+    is $t.log.events.grep(*<type> eq 'run-resumed').elems, 1, 'still one run-resumed';
+
+    my ($s) = budget-run({ five_hour => 0.7 }, @calls);
+    $s.run;
+    my $due = $s.reset-due<seq>;
+    $s.stop;
+    nok $s.window-reset($due), 'Stop while the timer is armed: the timer writes nothing';
+    is $s.state<run>, 'stopped', 'the run stays stopped';
+    nok $s.reset-due, 'nothing is due any more';
+}
+
+subtest 'Claude Code missing at the refresh: the old reading decides (api.md §23.4)' => {
+    my $home = temp-home();
+    $home.add('.tako').mkdir;
+    usage-file($home).spurt(reading(0.9, time + 3600, seen => ago(1200)));
+    my $r = fake-runner(make-repo(), graph(stage('a', 'builder')), :%contracts, :$home,
+                        claude => ('/nonexistent/not-claude',));
+    $r.start(budget => { five_hour => 0.7 });
+    is $r.run, 'paused', 'a stale 90% and a failed refresh: paused before the first stage';
+    is-deeply types($r), ('run-started', 'run-paused'), 'nothing started';
+}
+
+# --- E38 -----------------------------------------------------------------------
+
+my $tako = q:to/END/;
+    pipeline est(task: text, builder: agent = builder) {
+      stage build: builder <- task
+      loop until check is ok, max 3 {
+        stage fix:   reviewer <- build
+        stage check: reviewer <- fix
+      }
+      gate approve <- build
+      run verify: "true"
+      stage extra: builder <- task when check is bad
+      optional stage docs: builder <- task
+    }
+    END
+
+sub runs-log(IO::Path $repo, Str $id, @events is copy) {
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir(:p);
+    $dir.add('run.tako').spurt("start est \{\n  task \"x\"\n}\n");
+    my $seq = 0;
+    @events.push: %( type => 'run-finished' );      # over: never recovered
+    $dir.add('events.jsonl').spurt(@events.map({ event-line(%( seq => ++$seq, time => '2026-11-27T09:00:00+01:00', |$_ )) ~ "\n" }).join);
+}
+sub sample(Str $block, Str $performer, Real $cost, Int $exec = 1) {
+    %( type => 'block-started', block => $block, :$exec, :$performer ),
+    %( type => 'block-finished', block => $block, :$exec, :$cost )
+}
+
+subtest 'estimate-facts: samples, chat turns, rounds; imported and unfinished left out' => {
+    my %f = estimate-facts((
+        %( type => 'run-started', pipeline => 'est' ),
+        |sample('a', 'builder', 1.0),
+        %( type => 'block-started', block => 'c', exec => 1, performer => 'claude', turn => 1 ),
+        %( type => 'block-waiting', block => 'c', exec => 1, reason => 'turn', cost => 0.25 ),
+        %( type => 'block-waiting', block => 'c', exec => 1, reason => 'turn', cost => 0.5 ),
+        %( type => 'block-finished', block => 'c', exec => 1, cost => 0.05 ),
+        %( type => 'block-started', block => 'x', exec => 1, performer => 'builder' ),
+        %( type => 'loop-round', block => 'loop:1', round => 2 ),
+        %( type => 'loop-round', block => 'loop:1', round => 3 )));
+    is-deeply %f<samples>, [{ performer => 'builder', cost => 1.0 }, { performer => 'claude', cost => 0.8 }],
+        'one sample per finished execution, chat turns added; x has no end';
+    is-deeply %f<rounds>, { 'loop:1' => 2 }, 'loop-rounds counted';
+    is %f<pipeline>, 'est', 'the template';
+    is-deeply estimate-facts((%( type => 'run-started', pipeline => 'est', imported => { session => 's' } ), |sample('a', 'b', 1)))<samples>,
+        [], 'an imported run gives no samples';
+}
+
+my $home = temp-home();
+my $repo = make-repo();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/est.tako').spurt($tako);
+my $other = make-repo();
+my $hidden-id = project-id($other.resolve.Str);
+projects-file($home).parent.mkdir;
+projects-file($home).spurt(to-json({ projects => [$other.resolve.Str], hidden => [$hidden-id] }));
+my $timer-calls = Channel.new;
+#| The seconds of the next reset timer armed, or -1 after 10 s without one.
+sub armed(--> Real) { for ^100 { with $timer-calls.poll { return $_ }; sleep 0.1 }; -1 }
+my @fire;
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2,
+                              timer => -> $seconds, &then { @fire.push: &then; $timer-calls.send($seconds); Nil }).start;
+my $port = $server.port;
+my $pid = project-id($repo.resolve.Str);
+
+sub post(Str $path, $body = {}) { http-request($port, 'POST', $path, :$body) }
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub estimate-of(*%body) { post("/api/projects/$pid/estimate", %body) }
+
+subtest 'E38 without history: a guess, window % unknown' => {
+    my $r = estimate-of(template => 'est', parameters => { task => '' });
+    is $r<status>, 200, '200, a blank task is fine' or diag $r<body>;
+    my %j = $r<json>;
+    is-deeply %j<stages>.map({ .<block>, .<performer>, .<from> }).List,
+        (<build builder guess>, <fix reviewer guess>, <check reviewer guess>, <extra builder guess>, <docs builder guess>),
+        'stages in file order; no gate, no run block';
+    is "%j<stages>[0]<low> %j<stages>[0]<high>", '0.5 2', 'no samples at all: $0.50 to $2.00';
+    is %j<basis>, 'guess', 'basis: guess';
+    is-deeply (%j<per_dollar>, %j<five_hour>), (Any, Any), 'per_dollar and five_hour null';
+    is-deeply %j<loops>, [{ block => 'loop:1', low => 1, high => 2, max => 3, runs => 0 },], 'loop: the defaults 1-2';
+    # low: build + docs + fix, check ×1 (extra has `when`) = 4 × 0.5; high: build + extra + docs + (fix + check) × 2.
+    is "%j<cost><low> %j<cost><high>", '2 14', 'cost: lows (no `when`) and highs (loop × 2)';
+    my $s = estimate-of(template => 'est', skipped => ['docs'])<json>;
+    is-deeply $s<stages>.map(*<block>).List, <build fix check extra>, 'skipped: not a stage';
+    is $s<cost><low>, 1.5, 'and costs nothing';
+    my $c = estimate-of(template => 'est', parameters => { builder => 'shop/qa' })<json>;
+    is $c<stages>[0]<performer>, 'shop/qa', 'an agent parameter from the body';
+}
+
+subtest 'E38 with history: project, all, guess; loops from runs; per_dollar' => {
+    # This project: builder 1..5 (median 3, 80th percentile 4); three est runs
+    # with 1, 2 and 3 rounds of the loop.
+    runs-log($repo, 'r1', (%( type => 'run-started', pipeline => 'est' ), |sample('build', 'builder', 1), |sample('build', 'builder', 2, 2),
+                           |sample('fix', 'reviewer', 0.1)));
+    runs-log($repo, 'r2', (%( type => 'run-started', pipeline => 'est' ), |sample('build', 'builder', 3),
+                           |sample('fix', 'reviewer', 0.2), %( type => 'loop-round', block => 'loop:1', round => 2 )));
+    runs-log($repo, 'r3', (%( type => 'run-started', pipeline => 'est' ), |sample('build', 'builder', 4), |sample('build', 'builder', 5, 2),
+                           %( type => 'block-started', block => 'fix', exec => 1, performer => 'reviewer' ),
+                           %( type => 'loop-round', block => 'loop:1', round => 2 ),
+                           %( type => 'loop-round', block => 'loop:1', round => 3 )));
+    # The hidden project: reviewer 0.3, 0.4 and 0.6 (with this project's two: five in all).
+    runs-log($other, 'o1', (%( type => 'run-started', pipeline => 'other' ), |sample('rv', 'reviewer', 0.4),
+                            |sample('rv', 'reviewer', 0.6, 2), |sample('rv', 'reviewer', 0.3, 3)));
+    # usage.jsonl: one window, 6% for $2.00: 0.03 per dollar.
+    history-file($home).spurt(join '', ('{"at":"x","five_hour":{"used":0.40,"resets_at":"W"}}',
+                                        '{"at":"x","cost":2.0}', '{"at":"x","five_hour":{"used":0.46,"resets_at":"W"}}').map(* ~ "\n"));
+    my %j = estimate-of(template => 'est')<json>;
+    my %s = %j<stages>.map({ .<block> => $_ }).Hash;
+    is "%s<build><low> %s<build><high> %s<build><from>", '3 4 project', 'builder: median 3, 80th percentile 4, this project';
+    is-deeply (%s<fix><low>, %s<fix><high>, %s<fix><from>), (0.3, 0.4, 'all'),
+        'reviewer: 2 here (one execution unfinished), 5 in all projects (the hidden one too): median 0.3, 80th percentile 0.4';
+    is %j<basis>, 'history', 'basis: history';
+    is-deeply %j<loops>, [{ block => 'loop:1', low => 2, high => 3, max => 3, runs => 3 },], 'loop: rounds 1, 2, 3 → 2 to 3';
+    is %j<per_dollar>, 0.03, 'per_dollar from usage.jsonl';
+    # low: build 3 + docs 3 + (fix 0.3 + check 0.3) × 2 = 7.2; high: 4 + extra 4 + 4 + 0.8 × 3 = 14.4
+    is-deeply %j<cost>, { low => 7.2, high => 14.4 }, 'cost';
+    is-deeply %j<five_hour>, { low => 0.21, high => 0.44 }, 'five_hour: low rounded down, high up';
+    my $u = estimate-of(template => 'est', parameters => { builder => 'nobody' })<json>;
+    is $u<stages>[0]<from>, 'guess', 'a performer with no samples: every sample (guess)';
+    is $u<basis>, 'partly-guess', 'basis: partly-guess';
+    is "$u<stages>[0]<low> $u<stages>[0]<high>", '0.8 3', 'median and 80th percentile of all 10 samples';
+    my $folds = $server.attention-memo.folds;
+    estimate-of(template => 'est') for ^2;
+    ok $server.attention-memo.folds == $folds, 'E33 memo untouched';
+}
+
+subtest 'E38 errors' => {
+    is estimate-of(template => 'nope')<status>, 400, 'unknown template: 400';
+    like estimate-of(template => 'nope')<json><error>, /'There is no template "nope"'/, 'in words';
+    is post('/api/projects/-nope/estimate', { template => 'est' })<status>, 404, 'unknown project: 404';
+    is get("/api/projects/$pid/estimate")<status>, 405, 'GET: 405';
+    is estimate-of()<status>, 400, 'no template: 400';
+}
+
+# --- Over HTTP: E11 budget, the pause, E1/E33, E7, the reset ----------------------
+
+$repo.add('.tako/two.tako').spurt(q:to/END/);
+    pipeline two(task: text) {
+      stage a: builder <- task
+      stage b: builder <- task
+    }
+    END
+
+sub wait-for(&cond, Int :$tries = 300) { for ^$tries { return True if cond(); sleep 0.1 }; False }
+sub run-state(Str $id) { get("/api/runs/$id")<json><state> }
+sub events-of(Str $id) { read-events($repo.add(".tako/runs/$id/events.jsonl")) }
+sub e1-row(Str $id) { get('/api/runs')<json><runs>.first(*<id> eq $id) }
+
+my $resets = time + 3600;
+my $run-id;
+
+subtest 'E11 with a five_hour budget: paused before b, needs you in E1 and E33' => {
+    is post('/api/runs', { template => 'two', parameters => { task => 'x' }, budget => { five_hour => 2 } })<json><error>,
+        'budget: five_hour is a share of the window between 0 and 1, e.g. 0.7.', 'a bad budget: 400 in words';
+    is post('/api/runs', { template => 'two', parameters => { task => 'x' }, budget => { five => 1 } })<status>, 400, 'unknown key: 400';
+    is post('/api/runs', { template => 'two', parameters => { task => 'x' }, budget => {} })<status>, 400, 'empty: 400';
+    nok $repo.add('.tako/runs').dir.first(*.basename.contains('two')), 'nothing written for a bad budget';
+    fake-calls([refresh-call(0.5, $resets),
+                { lines => [init-line(), rate-limit-line(five => 0.72, five-resets => $resets),
+                            result-line(so => {})] },
+                ok-call('B', so => {})]);
+    my $r = post('/api/runs', { template => 'two', parameters => { task => 'x' }, budget => { five_hour => 0.7 } });
+    is $r<status>, 200, 'E11: 200' or diag $r<body>;
+    $run-id = $r<json><id>;
+    ok wait-for({ run-state($run-id) eq 'paused' }), 'the run pauses';
+    is-deeply events-of($run-id).head<budget>, { five_hour => 0.7 }, 'run-started carries the budget';
+    my %row = e1-row($run-id);
+    is-deeply %row<pause>, { reason => 'budget', reached => { five_hour => 0.72, seen_at => %row<pause><reached><seen_at> },
+                             budget => { five_hour => 0.7 }, resumes_at => DateTime.new($resets, timezone => $*TZ).later(:1minute).Str },
+        'E1 row: pause';
+    is get('/api/runs')<json><runs>[0]<id>, $run-id, 'E1: needs you, so first';
+    my $p = get('/api/all-runs')<json><projects>.first(*<id> eq $pid);
+    is-deeply $p<runs>.first(*<id> eq $run-id)<pause>, %row<pause>, 'E33 row: the same pause';
+    is $p<runs>[0]<id>, $run-id, 'E33: first, needs you';
+    ok armed() > 3600, 'the reset timer is armed for resets_at + 1 min';
+}
+
+subtest 'E7: 409 without budget, 400 bad, then the reset resumes it by itself' => {
+    my $r = post("/api/runs/$run-id/resume", {});
+    is $r<status>, 409, 'resume {}: 409';
+    is $r<json><error>, 'This run paused at its budget (5-hour window 72%, budget 70%). Raise the budget, or resume without one.',
+        'in the contract\'s words';
+    is post("/api/runs/$run-id/resume", { budget => { five_hour => 0.7 } })<status>, 409, 'the same budget: 409';
+    is post("/api/runs/$run-id/resume", { budget => { five_hour => 'x' } })<status>, 400, 'a bad one: 400';
+    # Time passes: the 5-hour window reset, the reading on disk is now old.
+    usage-file($home).spurt(reading(0.72, time - 30));
+    @fire.tail.();
+    ok wait-for({ run-state($run-id) eq 'finished' }), 'the timer resumes it and b runs';
+    my @e = events-of($run-id);
+    my $resumed = @e.first(*<type> eq 'run-resumed');
+    is-deeply ($resumed<reason>, $resumed<budget>:exists), ('window reset', False), 'run-resumed: reason window reset, budget unchanged';
+    ok @e.first({ .<type> eq 'block-finished' && .<block> eq 'b' }), 'b finished';
+}
+
+subtest 'a cost budget: paused, no timer; E7 with a raised budget' => {
+    fake-calls([ok-call('A', so => {}, cost => 0.3), ok-call('B', so => {}, cost => 0.1)]);
+    my $r = post('/api/runs', { template => 'two', parameters => { task => 'y' }, budget => { cost => 0.2 } });
+    my $id = $r<json><id>;
+    ok wait-for({ run-state($id) eq 'paused' }), 'paused at its cost';
+    sleep 0.5;
+    is $timer-calls.poll, Nil, 'no timer: a cost budget never resumes by itself';
+    is e1-row($id)<pause><resumes_at>, Any, 'E1: resumes_at null';
+    is-deeply e1-row($id)<pause><reached>, { cost => 0.3 }, 'reached: cost';
+    is post("/api/runs/$id/resume", { budget => { cost => 1 } })<status>, 200, 'E7 with a raised budget: 200';
+    ok wait-for({ run-state($id) eq 'finished' }), 'b runs';
+    is-deeply events-of($id).first(*<type> eq 'run-resumed')<budget>, { cost => 1 }, 'run-resumed carries it';
+}
+
+subtest 'recovery: a restarted Tako arms the reset again' => {
+    $timer-calls.poll while $timer-calls.poll.defined;
+    my $resets2 = time + 7200;
+    usage-file($home).spurt(reading(0.5, $resets2));
+    fake-calls([{ lines => [init-line(), rate-limit-line(five => 0.8, five-resets => $resets2), result-line(so => {})] },
+                ok-call('B', so => {})]);
+    my $id = post('/api/runs', { template => 'two', parameters => { task => 'z' }, budget => { five_hour => 0.75 } })<json><id>;
+    ok wait-for({ run-state($id) eq 'paused' }), 'paused';
+    ok armed() > 7200, 'armed';
+    $server.stop;
+    @fire = ();
+    my @armed;
+    my $again = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2,
+                                 timer => -> $seconds, &then { @fire.push: &then; @armed.push: $seconds; Nil }).start;
+    LEAVE $again.stop;
+    $port = $again.port;
+    ok wait-for({ @armed.elems > 0 }), 'the new server arms it from the log';
+    ok @armed[0] > 7000, 'for the same resumes_at';
+    is events-of($id).tail<type>, 'recovered', 'recovered written; nothing resumed yet';
+    usage-file($home).spurt(reading(0.8, time - 30));
+    @fire.tail.();
+    ok wait-for({ run-state($id) eq 'finished' }), 'at the reset it resumes and finishes';
+    is events-of($id).first(*<type> eq 'run-resumed')<reason>, 'window reset', 'run-resumed: window reset';
+}
+
+subtest 'recovery: a reset already past resumes at once' => {
+    fake-calls([ok-call('B', so => {})]);
+    my $resets3 = time - 120;
+    my $dir = $repo.add('.tako/runs/2026-11-28-two-past');
+    $dir.mkdir;
+    $dir.add('run.tako').spurt("start two \{\n  task \"p\"\n}\n\npipeline two(task: text) \{\n  stage a: builder <- task\n  stage b: builder <- task\n}\n");
+    my $log = Tako::EventLog.new(path => $dir.add('events.jsonl'));
+    $log.append(%( type => 'run-started', pipeline => 'two', parameters => { task => 'p' }, skipped => [], conductor => 'tako',
+                   budget => { five_hour => 0.7 } ));
+    $log.append(%( type => 'block-started', block => 'a', exec => 1, performer => 'builder', session => 's' ));
+    $log.append(%( type => 'block-finished', block => 'a', exec => 1, cost => 0.1 ));
+    $log.append(%( type => 'run-paused', reason => 'budget', budget => { five_hour => 0.7 },
+                   reached => { five_hour => 0.72, seen_at => iso($resets3 - 600) }, next => 'b',
+                   resumes_at => DateTime.new($resets3, timezone => $*TZ).later(:1minute).Str ));
+    usage-file($home).spurt(reading(0.72, $resets3));
+    @fire = ();
+    my @armed;
+    my $s = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2,
+                             timer => -> $seconds, &then { @armed.push: $seconds; then(); Nil }).start;
+    LEAVE $s.stop;
+    $port = $s.port;
+    ok wait-for({ run-state('2026-11-28-two-past') eq 'finished' }), 'resumed and finished';
+    is @armed.head, 0, 'armed with 0 seconds: the time has passed';
+}
+
+done-testing;

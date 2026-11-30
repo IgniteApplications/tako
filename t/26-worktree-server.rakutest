@@ -1,0 +1,207 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Server;
+use Tako::EventLog;
+use Tako::Projects;
+
+# The worktree endpoints over HTTP (api.md §11): E1/E2 `worktree`, E13
+# `worktrees`, E19 to E22, the main tree's busy rule for E21, and the
+# server's recovery of an open worktree step.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $repo = make-repo();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/templates.tako').spurt(q:to/END/);
+    pipeline mini(task: text) {
+      stage build: builder <- task
+    }
+
+    pipeline waits() {
+      gate approve "Ok?"
+    }
+    END
+my $home = temp-home();
+fake-calls([ok-call('Built.', so => {}, write => { 'out.txt' => "run\n" }),]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+
+sub http(Str $method, Str $path, :$body, Int :$to = $port --> Hash) { http-request($to, $method, $path, :$body) }
+sub get(Str $path, Int :$to = $port) { http('GET', $path, :$to) }
+sub post(Str $path, $body = {}, Int :$to = $port) { http('POST', $path, :$body, :$to) }
+sub git(*@args) {
+    my $p = run 'git', |@args, :cwd($repo), :out, :err;
+    my $o = $p.out.slurp(:close); $p.err.slurp(:close);
+    $o
+}
+
+#| Waits until the run's worktree fold has `state` (and, if given, `removed`).
+sub wait-wt(Str $id, Str $state, Bool :$removed --> Hash) {
+    for ^200 {
+        my $w = get("/api/runs/$id")<json><worktree>;
+        return $w if $w && $w<state> eq $state && (!$removed.defined || $w<removed> == $removed);
+        sleep 0.1;
+    }
+    get("/api/runs/$id")<json><worktree> // {}
+}
+
+sub new-run(Str $task) {
+    my $r = post('/api/runs', { template => 'mini', parameters => { :$task } });
+    is $r<status>, 200, "E11 $task: 200" or diag $r<body>;
+    $r<json><id>
+}
+
+my ($one, $two);
+
+subtest 'a finished run in a worktree: E1, E2, E13, E19, E20' => {
+    $one = new-run('Add out.txt');
+    my $w = wait-wt($one, 'committed');
+    is $w<branch>, "tako/$one", 'E2 worktree: the branch';
+    is-deeply $w<files>, ['out.txt'], '...the files';
+    ok $w<end> && $w<base>, '...base and end';
+    is-deeply ($w<removed>, $w<failed>), (False, Any), '...not removed, not failed';
+    is-deeply get('/api/runs')<json><runs>.first(*<id> eq $one)<worktree>,
+        { branch => "tako/$one", state => 'committed', files => ['out.txt'] }, 'E1 worktree: branch, state and files';
+    is get('/api/projects')<json><projects>[0]<worktrees>, 1, 'E13: worktrees 1';
+    my $d = get("/api/runs/$one/diff");
+    is $d<status>, 200, 'E19: 200';
+    like $d<body>, /'+run'/, '...the whole run\'s diff';
+    my $m = get("/api/runs/$one/merge");
+    is $m<status>, 200, 'E20: 200';
+    is-deeply $m<json>, { into => git('symbolic-ref', '--short', 'HEAD').trim, busy_git => Any, conflicts => [], dirty => [],
+                          run => Any, run_project => Any, applied => False, can => True }, '...can';
+    nok $repo.add('out.txt').e, 'nothing in the main tree yet';
+}
+
+subtest 'E21 refused: dirty file, busy main tree; E22 refused while running' => {
+    $repo.add('out.txt').spurt("mine\n");
+    my $m = get("/api/runs/$one/merge");
+    is-deeply ($m<json><dirty>, $m<json><can>), (['out.txt'], False), 'E20: dirty';
+    my $r = post("/api/runs/$one/merge");
+    is $r<status>, 409, 'E21: 409';
+    is $r<json><dirty>, ['out.txt'], '...naming the file';
+    like $r<json><error>, /'out.txt'/, '...in the text too';
+    $repo.add('out.txt').unlink;
+
+    # A main-tree run whose block works (a run started before worktrees).
+    $repo.add('.tako/runs/old').mkdir;
+    $repo.add('.tako/runs/old/run.tako').spurt("start waits \{\n}\n\npipeline waits() \{\n  gate approve \"Ok?\"\n}\n");
+    $repo.add('.tako/runs/old/events.jsonl').spurt(
+        ({ seq => 1, time => '2026-11-25T09:00:00+01:00', type => 'run-started', pipeline => 'waits',
+           parameters => {}, skipped => [], conductor => 'tako' },
+         { seq => 2, time => '2026-11-25T09:00:00+01:00', type => 'block-started', block => 'approve', exec => 1 })
+        .map({ event-line($_) ~ "\n" }).join);
+    my $c = get("/api/runs/$one/merge")<json>;
+    is $c<run>, 'old', 'E20: run names the busy main-tree run';
+    is $c<run_project>, project-id($repo.resolve.Str), 'E20: run_project, the E13 id of its project';
+    $r = post("/api/runs/$one/merge");
+    is ($r<status>, $r<json><run>, $r<json><run_project>), (409, 'old', project-id($repo.resolve.Str)),
+        'E21: 409 with run and run_project';
+    is $r<json><error>, 'Claude is working in the main folder (chat old). Merge waits until its turn ends.', '...saying why';
+    $repo.add('.tako/runs/old/events.jsonl').spurt(event-line({ seq => 3, time => '2026-11-25T09:00:01+01:00',
+                                                                 type => 'run-stopped' }) ~ "\n", :append);
+
+    $two = new-run('Another change');
+    $r = post("/api/runs/$two/discard");
+    is $r<status>, 409, 'E22 while the run is not finished: 409' if get("/api/runs/$two")<json><state> ne 'finished';
+}
+
+subtest 'E21 merges; E16 is refused after; E22 discards' => {
+    my $head = git('rev-parse', 'HEAD').trim;
+    my $r = post("/api/runs/$one/merge");
+    is $r<status>, 200, 'E21: 200' or diag $r<body>;
+    my $w = wait-wt($one, 'merged', :removed);
+    ok $w<removed>, 'merged and removed';
+    is git('rev-parse', 'HEAD^').trim, $head, 'one commit on the branch';
+    is $repo.add('out.txt').slurp, "run\n", 'the file is in the main tree';
+    nok $w<path>.IO.e, 'the worktree is gone';
+    ok $w<path>.starts-with($home.add('.tako/worktrees').absolute), 'it was in ~/.tako/worktrees/';
+    is get("/api/runs/$one/diff")<status>, 200, 'E19 is kept after the merge';
+    is get("/api/runs/$one/merge")<status>, 409, 'E20 after the merge: 409';
+    my $c = post("/api/runs/$one/blocks/build/chat", { text => 'More.' });
+    is $c<status>, 409, 'E16 after the merge: 409';
+    like $c<json><error>, /'gone: it was merged'/, '...the worktree is gone';
+    my $s = get("/api/runs/$one/events?after={get("/api/runs/$one")<json><events>.tail<seq>}");
+    is $s<status>, 204, 'E3 with nothing new after worktree-removed: 204';
+
+    wait-wt($two, 'committed');
+    $r = post("/api/runs/$two/discard");
+    is $r<status>, 200, 'E22: 200';
+    $w = wait-wt($two, 'discarded', :removed);
+    ok $w<removed>, 'discarded and removed';
+    nok git('branch', '--list', "tako/$two").trim, 'the branch is gone';
+    is post("/api/runs/$two/discard")<status>, 409, 'E22 twice: 409';
+    is get('/api/projects')<json><projects>[0]<worktrees>, 0, 'E13: worktrees 0';
+}
+
+subtest 'E22 with hand edits in the worktree: 409 dirty_worktree, then force' => {
+    my $four = new-run('A fourth change');
+    my $w = wait-wt($four, 'committed');
+    $w<path>.IO.add('notes.md').spurt("by hand\n");
+    my $m = get("/api/runs/$four/merge");
+    is-deeply $m<json><hand_edits>, ['notes.md'], 'E20: hand_edits';
+    my $r = post("/api/runs/$four/discard");
+    is $r<status>, 409, 'E22: 409';
+    is-deeply $r<json><dirty_worktree>, ['notes.md'], '...dirty_worktree names the file';
+    like $r<json><error>, /'lost if you discard'/, '...and says why';
+    ok $w<path>.IO.add('notes.md').e, '...nothing removed';
+    is post("/api/runs/$four/discard", { force => 'yes' })<status>, 400, 'force must be a boolean';
+    is post("/api/runs/$four/discard", { force => True })<status>, 200, 'force: true: 200';
+    ok wait-wt($four, 'discarded', :removed)<removed>, 'discarded and removed';
+    nok $w<path>.IO.e, 'the folder is gone';
+}
+
+subtest 'a restarted server finishes an open worktree step (recovery)' => {
+    my $three = new-run('A third change');
+    wait-wt($three, 'committed');
+    $server.stop;
+    # Tako wrote worktree-discarded and died before removing anything.
+    $repo.add(".tako/runs/$three/events.jsonl").spurt(
+        event-line({ seq => +$repo.add(".tako/runs/$three/events.jsonl").lines + 1,
+                     time => '2026-11-26T10:00:00+01:00', type => 'worktree-discarded' }) ~ "\n", :append);
+    my $again = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+    my $w = get("/api/runs/$three", to => $again.port)<json><worktree>;
+    is-deeply ($w<state>, $w<removed>), ('discarded', True), 'recovery removed it';
+    nok $w<path>.IO.e, 'the folder is gone';
+    $again.stop;
+}
+
+subtest 'serve start: git worktree prune; worktrees and branches without a run are reported, not removed' => {
+    git('worktree', 'add', '-q', '-b', 'tako/ghost', '.tako/worktrees/ghost');
+    git('worktree', 'add', '-q', '-b', 'tako/gone', '.tako/worktrees/gone');
+    my sub rm-tree(IO::Path $p) { if $p.d && !$p.l { rm-tree($_) for $p.dir; $p.rmdir } else { $p.unlink } }
+    rm-tree($repo.add('.tako/worktrees/gone'));               # its folder deleted by hand
+    git('branch', 'tako/lost');
+    # api.md §30.3 pins: of a gone run with a folder (listed), of one with
+    # nothing left (removed), of a run that exists (neither).
+    my $live = $repo.add('.tako/runs').dir.grep(*.d).head.basename;
+    git('update-ref', "refs/tako/$_", 'HEAD^{tree}') for 'ghost/a.1', 'ghost/b.1', 'vanished/a.1', "$live/a.1";
+    git('update-ref', 'refs/tako/solo', 'HEAD^{tree}');      # not under refs/tako/<id>/: no pin of a run
+    ok $repo.add('.git/worktrees/gone').d, 'git still lists the deleted worktree';
+    my $log = temp-dir('tako-log').add('err.txt');
+    my $again = do {
+        my $*ERR = $log.open(:w);
+        LEAVE $*ERR.close;
+        Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start
+    };
+    nok $repo.add('.git/worktrees/gone').e, 'pruned at start';
+    my %o = get('/api/projects', to => $again.port)<json><projects>[0]<orphans>;
+    is-deeply %o, { count => 5, folders => ['.tako/worktrees/ghost'],
+                    branches => ['tako/ghost', 'tako/gone', 'tako/lost'], pins => ['refs/tako/ghost/'] },
+        'E13 orphans: the count and the list, one pins entry per run';
+    my $err = $log.slurp;
+    like $err, /'5 left over without a run, nothing removed: .tako/worktrees/ghost, tako/ghost, tako/gone, tako/lost, refs/tako/ghost/'/,
+        'one log line naming them';
+    like $err, /'removed the pins of 1 run that are gone: vanished'/, 'one log line naming the removed pins';
+    is git('for-each-ref', '--format=%(refname)', 'refs/tako/').lines.sort.List,
+       ("refs/tako/$live/a.1", 'refs/tako/ghost/a.1', 'refs/tako/ghost/b.1', 'refs/tako/solo').sort.List,
+       'only the leftover pins are gone';
+    ok $repo.add('.tako/worktrees/ghost/README.md').e, 'the folder is kept';
+    is git('branch', '--list', 'tako/ghost', 'tako/gone', 'tako/lost').lines.elems, 3, 'the branches are kept';
+    $again.stop;
+}
+
+done-testing;

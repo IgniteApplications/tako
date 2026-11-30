@@ -1,0 +1,5 @@
+{"seq":1,"time":"2026-11-29T14:10:00+01:00","type":"run-started","pipeline":"solo","conductor":"tako","parameters":{"task":"Jira SHOP-42: Add a discount field to the cart. Read the ticket with the Atlassian tools (https://example.atlassian.net/browse/SHOP-42), then plan the change.","context":""},"skipped":[],"ticket":{"tracker":"jira","id":"SHOP-42","url":"https://example.atlassian.net/browse/SHOP-42","title":"Add a discount field to the cart","state":"In Progress"}}
+{"seq":2,"time":"2026-11-29T14:10:01+01:00","type":"block-started","block":"work","exec":1,"performer":"claude","round":1,"turn":1,"mode":"manual","stream":0}
+{"seq":3,"time":"2026-11-29T14:12:40+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":1,"cost":0.09,"duration":159,"choices":["answer","accept"]}
+{"seq":4,"time":"2026-11-29T14:13:05+01:00","type":"run-ticket","ticket":{"tracker":"jira","id":"OPS-7","url":"https://example-two.atlassian.net/browse/OPS-7"}}
+{"seq":5,"time":"2026-11-29T14:14:00+01:00","type":"run-stopped"}

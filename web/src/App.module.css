@@ -1,0 +1,1463 @@
+.app {
+  --rail-w: 40px;
+  --side-w: 264px;
+  --panel-w: 0px;
+  display: grid;
+  grid-template-columns: var(--rail-w) var(--side-w) minmax(0, 1fr);
+  /* The tab strip, then one row exactly as tall as the rest of the window: the conversation scrolls inside, its
+     message box stays in view. */
+  grid-template-rows: 32px minmax(0, 1fr);
+  height: 100vh;
+  /* Every part scrolls inside itself; the page never scrolls sideways, not even to show a focused field
+     (which would cut off the run list's left edge). */
+  overflow: clip;
+}
+
+.withPanel {
+  --panel-w: 380px;
+  grid-template-columns: var(--rail-w) var(--side-w) minmax(0, 1fr) var(--panel-w);
+}
+
+/* Rail and side column run the full height; the tab strip spans the main area and the panel (style.md "Structure"). */
+.rail { grid-column: 1; grid-row: 1 / -1; }
+.side { grid-column: 2; grid-row: 1 / -1; }
+.tabs { grid-column: 3 / -1; grid-row: 1; }
+.main { grid-column: 3; grid-row: 2; }
+.app > [data-panel] { grid-column: 4; grid-row: 2; min-height: 0; }
+
+/* ---- The rail: Runs, Pipelines, History ---- */
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding-top: 6px;
+  border-right: 1px solid var(--line);
+  background: var(--surface-sunk);
+}
+
+.railLogo { display: block; margin: 2px 0 8px; }
+
+.railItem {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.railItem:hover { background: var(--hover); }
+
+.railItem[aria-pressed='true'] {
+  background: var(--sel);
+  color: var(--text);
+}
+
+.railNeeds {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--need-bg);
+  color: var(--waiting);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+/* ---- The tab strip (style.md "Tab strip") ---- */
+
+.tabs {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-sunk);
+  scrollbar-width: thin;
+}
+
+.tab {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px 0 8px;
+  border-radius: 4px 4px 0 0;
+  color: var(--text-muted);
+}
+
+.tab:hover { background: var(--hover); }
+
+.tabActive,
+.tabActive:hover {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.tabOpen {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tabName {
+  display: block;
+  max-width: 220px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tabPreview .tabName { font-style: italic; }
+
+.tab .tabSign {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.tab .tabNeeds {
+  background: var(--need);
+  color: var(--on-need);
+}
+
+.tabClose {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.tabActive .tabClose,
+.tab:hover .tabClose,
+.tab:focus-within .tabClose { opacity: 1; }
+
+.tabClose:hover { background: var(--hover); color: var(--text); }
+
+.nothingOpen {
+  margin: auto;
+  color: var(--text-muted);
+}
+
+/* ---- Project badge (style.md "Project badge") ---- */
+
+.badge {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--badge-5);
+  color: #ffffff;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+  line-height: 1;
+  vertical-align: text-bottom;
+}
+
+.badgeSmall {
+  width: 16px;
+  height: 16px;
+  font-size: 9px;
+}
+
+/* A multi-repo run's other projects, after its name (api.md §19.7). */
+.otherBadges {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+}
+
+.badge[data-badge='1'] { background: var(--badge-1); }
+.badge[data-badge='2'] { background: var(--badge-2); }
+.badge[data-badge='3'] { background: var(--badge-3); }
+.badge[data-badge='4'] { background: var(--badge-4); }
+.badge[data-badge='5'] { background: var(--badge-5); }
+.badge[data-badge='6'] { background: var(--badge-6); }
+
+/* ---- The side column's head and its project groups ---- */
+
+.sideHead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  box-sizing: border-box;
+  padding: 0 8px 0 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-sunk);
+}
+
+.sideHead h2 {
+  flex: 1;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.groupNew {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.groupNew:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.group {
+  padding: 2px 0;
+}
+
+/* Changes (api.md §29.10): the project's git, in its tab. Always shown, muted. */
+.groupChanges {
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.groupChanges:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.groupHead {
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+}
+
+.groupToggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px 0 2px;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.groupToggle:hover { background: var(--hover); }
+
+.chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform 0.1s;
+}
+
+.chevronOpen { transform: rotate(90deg); }
+
+.groupName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.groupCount {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.groupNeeds {
+  margin-left: auto;
+  color: var(--waiting);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* "+" (New run here) shows while the head is hovered or focused. */
+.groupNew { opacity: 0; }
+.groupHead:hover .groupNew,
+.groupHead:focus-within .groupNew { opacity: 1; }
+
+/* ⋯ (the group's menu): shows while the head is hovered or focused, or its menu is open. */
+.groupMenuWrap {
+  position: relative;
+  flex: none;
+}
+
+.groupMore {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.groupMore:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.groupHead:hover .groupMore,
+.groupHead:focus-within .groupMore,
+.groupHeadMenu .groupMore { opacity: 1; }
+
+.groupMenu {
+  position: absolute;
+  top: 26px;
+  right: 0;
+  z-index: 2;
+  width: 220px;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.12);
+}
+
+.groupMenu button {
+  display: block;
+  width: 100%;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.groupMenu button:hover,
+.groupMenu button:focus-visible { background: var(--hover); }
+
+.groupMenuNote {
+  margin: 2px 0 0;
+  padding: 0 8px 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* "Remove from list" refused: the server's words under the head. */
+.groupError {
+  margin: 0;
+  padding: 0 14px 6px 32px;
+  font-size: 12px;
+  color: var(--error);
+}
+
+/* Rows under a group: indented by 12px. */
+.groupBody > ul,
+.groupBody > .pipelines > ul,
+.groupBody > .history ul {
+  padding-left: 18px;
+}
+
+/* A diff to read before approving: the panel takes up to 45% of the width. */
+.withPanel:has([data-diff]) {
+  --panel-w: max(380px, 45vw);
+}
+
+/* ---- The side column: project, New run, the runs, the pipelines, History ---- */
+
+/* The side column: the view's list scrolls; the "recorded runs" note and Claude usage stay at its foot. */
+.side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  background: var(--surface-sunk);
+}
+
+.runs {
+  flex: 1;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 8px;
+}
+
+.runs ul {
+  margin: 0;
+  padding: 0 6px;
+  list-style: none;
+}
+
+/* A row: the status sign at the left, the name, then cost and age at the right; the status words below. */
+.runs li > button {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 4px 8px 4px 30px;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text);
+  line-height: 18px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.runs li > button:hover {
+  background: var(--hover);
+}
+
+.runs li > button[aria-current='true'] {
+  background: var(--sel);
+  font-weight: 600;
+}
+
+/* A run that needs the human: the "!" sign, "waiting for you" as a pill, a thin amber bar at the left. */
+.runs li > button.runWaiting {
+  box-shadow: inset 2px 0 0 var(--need);
+}
+
+.runList li > button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    'name cost age'
+    'meta meta meta';
+  column-gap: 8px;
+  align-items: baseline;
+}
+
+.runList .runName {
+  display: flex;
+  grid-area: name;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.runList .runMeta { grid-area: meta; }
+
+.runCost,
+.runAge {
+  font-size: 12px;
+  font-weight: normal;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.runCost { grid-area: cost; }
+.runAge { grid-area: age; min-width: 2.2em; text-align: right; }
+
+/* The " · " between status, cost and age: in the text, not on screen (the columns part them). */
+.sep {
+  display: none;
+}
+
+/* The status sign: a fixed slot left of the name. Its shape tells the state; colour only repeats it. */
+.runs li > button .sign {
+  position: absolute;
+  top: 5px;
+  left: 8px;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--text-muted);
+}
+
+.sign[data-sign='◐'] { color: var(--running); }
+.sign[data-sign='✓'] { color: var(--done); }
+
+.runs li > button.runWaiting .sign {
+  background: var(--need);
+  color: var(--on-need);
+}
+
+.runs li > button strong.loud .sign {
+  border: 1.5px solid var(--error);
+  color: var(--error);
+}
+
+/* The status words: quiet; "waiting for you" is the one pill, "problem" the one red word. */
+.runs .loud {
+  color: inherit;
+  font-weight: inherit;
+}
+
+.runs strong.loud {
+  color: var(--error);
+  font-weight: 600;
+}
+
+.runs .runWaiting .loud > strong {
+  display: inline-block;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--need-bg);
+  color: var(--waiting);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.loud {
+  font-weight: 700;
+  color: var(--waiting);
+}
+
+.recorded {
+  flex: none;
+  margin: 0;
+  padding: 2px 14px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* ---- Claude usage at the foot of the side column (api.md §20) ---- */
+
+.usage {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 6px;
+  padding: 6px 8px 8px 14px;
+  border-top: 1px solid var(--line);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.usageRows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.usageRow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.usageRow > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usageNone { margin: 0; }
+
+/* A thin bar per window: muted below 80%, amber at 80% and above; the percent is the text beside it. */
+.usageBar {
+  display: block;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--line);
+}
+
+.usageBar > span {
+  display: block;
+  height: 100%;
+  background: var(--edge);
+}
+
+.usageRow[data-high] .usageBar > span { background: var(--need); }
+
+/* The daily budget row's words open its setting: a link at rest, and they wrap rather than lose a fact. */
+.usagePace {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.usagePace:hover { text-decoration-thickness: 2px; }
+
+.usageForm {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.usageForm fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.usageForm legend {
+  padding: 0 0 2px;
+  color: var(--text);
+}
+
+.usageForm label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.usageDays {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.usageRefresh {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.usageRefresh:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.usageRefresh:disabled { cursor: default; }
+
+.spin {
+  display: inline-block;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation: none; opacity: 0.5; }
+}
+
+.usageError {
+  grid-column: 1 / -1;
+  margin: 4px 0 0;
+  color: var(--error);
+  white-space: normal;
+}
+
+/* A run's name in a list: its end cut with an ellipsis when space is short (RunName), never its start. */
+.runId {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runMeta {
+  font-size: 12px;
+  font-weight: normal;
+  line-height: 17px;
+  color: var(--text-muted);
+}
+
+/* ---- The main area and the run header ---- */
+
+.main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.runHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 38px;
+  box-sizing: border-box;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.runState {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+button.runState {
+  padding: 1px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--text);
+  cursor: pointer;
+}
+
+/* A wait that needs you ("! waiting for you · …"): the amber pill. */
+button.runState:has(.loud) {
+  border-color: var(--need);
+  background: var(--need-bg);
+  color: var(--waiting);
+}
+
+button.runState.runReady {
+  border-color: var(--accent);
+  background: transparent;
+  color: var(--accent-text);
+}
+
+.canvas {
+  flex: 1;
+  min-height: 0;
+  /* The canvas runs on under the side panel, so opening the panel never narrows it: the rows keep
+     their wrap and the cards stay where they are; the panel lies over the canvas's right side. */
+  position: relative;
+  z-index: 0;
+  margin-right: calc(-1 * var(--panel-w));
+}
+
+.problems,
+.error {
+  margin: 16px;
+  color: var(--error);
+}
+
+/* Pause or Resume, and Stop, at the right end of the run header. */
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.control {
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.control:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* The second click stops the run for good: heavy border and bold, not only the colour. */
+.control.confirm {
+  border: 2px solid var(--error);
+  color: var(--error);
+  font-weight: 700;
+}
+
+.controlError {
+  font-size: 12px;
+  color: var(--error);
+}
+
+/* An E1 entry the page could not read: named, in place of a row. */
+.unreadable {
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--error);
+}
+
+/* ---- Add project (the head's "+") and New run ---- */
+
+.projects {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 14px;
+}
+
+.addProject input,
+.addProject button {
+  min-width: 0;
+  font: inherit;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  padding: 3px 6px;
+}
+
+.addProject {
+  display: flex;
+  gap: 4px;
+}
+
+.addProject input {
+  flex: 1;
+  font-size: 12px;
+}
+
+.addError {
+  margin: 0;
+  font-size: 12px;
+  color: var(--waiting);
+}
+
+.runs .newRun {
+  flex: none;
+  padding: 2px 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--r);
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.runs .newRun:hover {
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+
+.projectLabel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.projectLabel select {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: normal;
+}
+
+/* The focused stage: the pipeline as a strip of chips above it. State is sign + word; border shape repeats it. */
+.strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.chip {
+  padding: 1px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.chip[aria-pressed='true'] {
+  background: var(--sel);
+  font-weight: 600;
+}
+
+.chip-running { border: 2px solid var(--running); }
+.chip-waiting { border: 3px double var(--need); }
+.chip-waiting[data-wait='turn'] { border-color: var(--line-strong); }
+.chip-done { border-color: var(--line-strong); }
+.chip-skipped { border-style: dotted; opacity: 0.6; }
+.chip-stopped { border-left-width: 4px; border-left-color: var(--text-muted); }
+
+/* A conversation needs room beside the canvas: the panel takes up to 45% of the width, like a diff. */
+.withPanel:has([data-chat]) {
+  --panel-w: max(380px, 45vw);
+}
+
+/* Each part of the run header keeps to one line; when the header is narrow, the parts wrap as a whole. */
+.runHead > * {
+  white-space: nowrap;
+}
+
+/* The run id and where it works stay on one line; the whole text is in the tooltip. */
+/* The run header's project: never cut (api.md §15.5 a). */
+.project {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+/* The run header's run id gives way first: its end is cut with an ellipsis, its start stays. */
+.runIdHead {
+  display: inline-block;
+  min-width: 4ch;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+
+.clip {
+  min-width: 0;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+/* Leftover worktrees of the chosen project (api.md E13): muted, opened on demand. */
+.leftovers {
+  padding-bottom: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.leftovers summary {
+  cursor: pointer;
+}
+
+.leftovers ul {
+  margin: 4px 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+}
+
+.leftovers p {
+  margin: 4px 0 0;
+}
+
+/* New pipeline: at the foot of a project's group, quieter; opens a name field in place. */
+.runs .newPipeline {
+  display: block;
+  width: calc(100% - 36px);
+  margin: 2px 14px 8px 22px;
+  padding: 3px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+}
+
+.newPipelineForm {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 14px 8px 22px;
+}
+
+.newPipelineForm input,
+.newPipelineForm button {
+  min-width: 0;
+  font: inherit;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  padding: 3px 6px;
+}
+
+.nameNote {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Framework readiness of New run's project (api.md §14.4, §18.8): sign + words; what is missing as a short list. */
+.readiness {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0 4px;
+  font-size: 12px;
+}
+
+.readiness p {
+  margin: 0;
+}
+
+.readiness ul {
+  margin: 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+}
+
+.notReady {
+  font-weight: 600;
+}
+
+.readiness button {
+  align-self: flex-start;
+  padding: 2px 10px;
+  font: inherit;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  cursor: pointer;
+}
+
+.readiness button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.readiness details {
+  color: var(--text-muted);
+}
+
+.readiness summary {
+  cursor: pointer;
+}
+
+/* Not framework ready, folded to one line (its summary); open, its lines and button in the normal colour. */
+.readiness details.readyFold {
+  color: var(--text-muted);
+}
+
+.readiness details.readyFold[open] {
+  color: var(--text);
+}
+
+.readyFold[open] > * + * {
+  margin-top: 4px;
+}
+
+.readiness .missing {
+  padding-left: 12px;
+}
+
+/* The project's own pipelines (below the runs): name, purpose, state in words; Run beside a ready one. */
+.pipelines {
+  padding-bottom: 8px;
+}
+
+.history h2 {
+  margin: 0;
+  padding: 4px 14px 2px 26px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.pipelines li {
+  display: flex;
+  align-items: center;
+}
+
+/* The name on its own line, the hint ("✎ nothing reads task", "! problem") below it: Run and Archive never squeeze the name. */
+.runs .pipelines li > .pipelineOpen {
+  flex: 1;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  min-width: 0;
+  padding: 3px 8px;
+}
+
+.pipelineName {
+  flex: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pipelineState {
+  display: block;
+  flex: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: normal;
+  color: var(--text-muted);
+}
+
+.runs .pipelines li > .pipelineRun {
+  flex: none;
+  width: auto;
+  margin-right: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--accent);
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 12px;
+  line-height: 18px;
+  /* "▶ Run" stays on one line at any width: a row, not the column every side-list button is; the name gives way. */
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.pipelineCurrent > button:first-child {
+  background: var(--sel);
+}
+
+/* A row with one action beside it (Archive, Restore), as Run sits in a pipeline row; a refusal wraps under both. */
+.runs li.rowWithAction {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.runs li.rowWithAction > button:first-child {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+
+/* A run's Archive or Restore: over the row's right end (cost and age) while the row is hovered or focused. */
+.runs li.rowWithAction:has(> .rowAction) {
+  position: relative;
+}
+
+.runs .runList li > .rowAction,
+.runs .history li > button + .rowAction {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  opacity: 0;
+  background: var(--surface-sunk);
+}
+
+.runs .runList li:hover > .rowAction,
+.runs .runList li:focus-within > .rowAction,
+.runs .history li:hover > button + .rowAction,
+.runs .history li:focus-within > button + .rowAction {
+  opacity: 1;
+  border-color: var(--line-strong);
+}
+
+/* Archive, Restore: a quiet word at the row's end. */
+.runs li > .rowAction {
+  flex: none;
+  width: auto;
+  margin-right: 2px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.runs li > .rowAction:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.rowError {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0 8px 6px 30px;
+  font-size: 12px;
+  color: var(--error);
+}
+
+/* "N archived · in History" in a Pipelines group: the link opens the History view. */
+.inHistoryNote {
+  margin: 0;
+  padding: 0 14px 6px 26px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.inHistoryNote a {
+  color: var(--accent-text);
+}
+
+.alsoArchived {
+  margin: 0;
+  padding: 2px 14px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* One project's History, in its group of the History view. */
+.history {
+  padding: 0 0 4px;
+}
+
+.historyName {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The open run archived by hand: why nothing can be started or continued, and Restore beside it. */
+.inHistory {
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+/* "g-review moved to History · Undo": quiet, a few seconds, at the top of the run list. */
+.movedNote {
+  margin: 0;
+  padding: 4px 14px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.movedNote button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.movedError {
+  color: var(--error);
+}
+
+/* A run paused at its budget (api.md §23.5), under the run header: a thick amber edge, "!" and bold words, never colour alone. */
+.budgetPause {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  border-left: 4px solid var(--need);
+  background: var(--need-bg);
+  font-size: 13px;
+}
+
+.budgetPause p {
+  margin: 0;
+}
+
+.budgetActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.budgetActions label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.budgetActions input {
+  width: 6em;
+  font: inherit;
+}
+
+/* The run header's model and effort (api.md §24.6): quiet words; a button when a click opens their picker. */
+.runModel {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+button.runModelOpen {
+  padding: 1px 6px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r);
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+button.runModelOpen:hover { color: var(--text); }
+
+/* A name renamed where it shows (api.md §27.3): in a field-like box at rest, in the run header as in the builder's, so it
+   reads as editable before a hover. */
+.nameEdit {
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 1px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: text;
+}
+
+.nameEdit:hover {
+  border-color: var(--accent);
+}
+
+.nameField {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+}
+
+.nameField input {
+  min-width: 16ch;
+  font: inherit;
+  font-weight: 600;
+}
+
+.nameError {
+  font-size: 12px;
+  font-weight: normal;
+  color: var(--error);
+  white-space: normal;
+}
+
+/* The Sessions view's Refresh (api.md §27.5): a quiet button beside New run. */
+.refresh {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* A Runs group's leftover worktrees (api.md §27.5): under its runs, as muted as the rest of the group's foot. */
+.groupBody .leftovers {
+  padding: 2px 8px 4px 14px;
+}
+
+/* ---- Your own order (api.md §33.4): a 2 px drop line where the dragged item lands; the dragged one fades a little ---- */
+
+[data-drop] { position: relative; }
+
+[data-drop]::before {
+  position: absolute;
+  right: 0;
+  left: 0;
+  z-index: 3;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  content: '';
+  pointer-events: none;
+}
+
+[data-drop='before']::before { top: -1px; }
+[data-drop='after']::before { bottom: -1px; }
+
+.tab[data-drop]::before {
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  height: auto;
+}
+
+.tab[data-drop='before']::before { right: auto; left: -1px; }
+/* The first tab: inside the strip, which clips what lies left of it. */
+.tab:first-child[data-drop='before']::before { left: 0; }
+.tab[data-drop='after']::before { right: -1px; left: auto; }
+
+[data-dragging] { opacity: 0.6; }
+
+/* "Moved to 2 of 5" (api.md §33.5): read out, not shown. */
+.said {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

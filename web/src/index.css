@@ -1,0 +1,179 @@
+/* Tako's look: "Quiet IDE" (docs/design/style.md). Every colour on the page is one of these tokens.
+   Light is the default; dark follows the system (prefers-color-scheme). */
+:root {
+  color-scheme: light;
+  /* Surfaces */
+  --surface: #ffffff;        /* main area, panels, the editor */
+  --surface-sunk: #f7f8fa;   /* the side column, code blocks, the agents list */
+  --canvas: #f7f8fa;         /* behind the cards */
+  --raised: #ffffff;         /* cards, buttons, fields */
+  --group: #eef0f4;          /* loop and parallel boxes */
+  --hover: rgba(0, 0, 0, 0.045);
+  --sel: #d4e2ff;            /* the chosen row */
+  /* Lines */
+  --line: #e4e6eb;           /* dividers */
+  --line-strong: #b9bdc9;    /* fields, buttons, pending cards */
+  --edge: #8d93a3;           /* canvas edges */
+  /* Text */
+  --text: #1f2024;
+  --text-muted: #626775;
+  /* Blue: selection and the primary action */
+  --accent: #3574f0;
+  --accent-text: #2a5cc7;
+  --on-accent: #ffffff;
+  /* Status (docs/design/style.md: shape + word first, colour repeats it) */
+  --running: #2a63d4;
+  --need: #e49b1f;           /* amber, only for "needs you": borders and fills */
+  --waiting: #8f5300;        /* amber as text */
+  --need-bg: rgba(240, 167, 50, 0.2);
+  --on-need: #1f2024;
+  --done: #23833c;
+  --error: #c9283b;
+  --error-bg: rgba(201, 40, 59, 0.08);
+  --diff-add: #dcf1e1;
+  --diff-del: #fbe1e3;
+  /* Project badges (style.md "Project badge"): one value per token in both themes, away from the signal hues. */
+  --badge-1: #0e7a72;
+  --badge-2: #7048c0;
+  --badge-3: #a3367c;
+  --badge-4: #5f6b17;
+  --badge-5: #556178;
+  --badge-6: #7a4c44;
+  /* The Text editor's .tako colours (api.md §16.4a). */
+  --code-keyword: #0033b3;
+  --code-name: #00627a;
+  --code-string: #067d17;
+  --code-comment: #6e7380;
+  /* Type, spacing, radii */
+  --font: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --r: 4px;
+  --r-card: 6px;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface: #1e1f22;
+    --surface-sunk: #2b2d30;
+    --canvas: #1e1f22;
+    --raised: #2b2d30;
+    --group: #232427;
+    --hover: rgba(255, 255, 255, 0.05);
+    --sel: #2e436e;
+    --line: #393b40;
+    --line-strong: #4e5157;
+    --edge: #7c8088;
+    --text: #dfe1e5;
+    --text-muted: #9da0a8;
+    --accent: #3574f0;
+    --accent-text: #6c9cf7;
+    --on-accent: #ffffff;
+    --running: #56a8f5;
+    --need: #f0a732;
+    --waiting: #f0a732;
+    --need-bg: rgba(240, 167, 50, 0.16);
+    --on-need: #1e1f22;
+    --done: #5fb865;
+    --error: #f75464;
+    --error-bg: rgba(247, 84, 100, 0.1);
+    --diff-add: #253c2c;
+    --diff-del: #4a2a2e;
+    --code-keyword: #c77dbb;
+    --code-name: #56a8f5;
+    --code-string: #6aab73;
+    --code-comment: #8b8f96;
+    --shadow: none;
+  }
+}
+
+/* .tako colours in the Text editor (classHighlighter's tok-* classes). Weight and slant repeat them without colour. */
+.tok-keyword { color: var(--code-keyword); font-weight: 600; }
+.tok-definition { color: var(--code-name); font-weight: 600; }
+.tok-string { color: var(--code-string); }
+.tok-comment { color: var(--code-comment); font-style: italic; }
+.tok-operator { color: var(--code-keyword); font-weight: 600; }
+
+body {
+  margin: 0;
+  background: var(--surface);
+}
+
+/* Controls: one quiet look. Element-level specificity only (:where), so a module's own class always wins. */
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: var(--text);
+}
+
+button {
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  cursor: pointer;
+}
+
+button:where(:hover:not(:disabled)) {
+  background-color: var(--hover);
+}
+
+button:where(:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+input:where(:not([type='checkbox'], [type='radio'], [type='file'])),
+select,
+textarea {
+  padding: 3px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+}
+
+input:where([type='checkbox'], [type='radio']) {
+  accent-color: var(--accent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+a {
+  color: var(--accent-text);
+}
+
+/* The canvas library's own parts in Tako's colours. */
+.react-flow {
+  --xy-background-color: var(--canvas);
+  --xy-edge-stroke: var(--edge);
+  --xy-edge-stroke-selected: var(--accent);
+  --xy-edge-label-background-color: var(--canvas);
+  --xy-edge-label-color: var(--text-muted);
+  --xy-attribution-background-color: transparent;
+  background: var(--canvas);
+}
+
+.react-flow__attribution a {
+  color: var(--text-muted);
+}
+
+/* A list item being dragged into your own order (api.md §33.4): a grabbing hand everywhere until it drops. */
+html[data-reordering],
+html[data-reordering] * { cursor: grabbing !important; }

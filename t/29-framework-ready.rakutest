@@ -1,0 +1,177 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Readiness;
+use Tako::Server;
+
+# Making a project framework ready (api.md §14, ADR-015). HOME is always a
+# scratch folder with stand-in skill folders (empty: their contents are
+# never read); Claude Code is always the fake.
+
+#| Stand-in skill folders in DIR's .claude/skills/.
+sub skills(IO::Path $dir, *@names) { $dir.add(".claude/skills/$_").mkdir for @names }
+
+subtest 'readiness: agents, skills, framework, templates (api.md §14.2)' => {
+    my $home = temp-home();
+    my $repo = make-repo();                     # builder, reviewer
+    my %r = readiness(:$repo, :$home, framework => 'full');
+    is-deeply %r<agents>, { repository => [<builder reviewer>], home => [] }, 'agents per folder, sorted';
+    is-deeply %r<skills>, [{ name => 'build-prompt', found => Nil }, { name => 'walkthrough', found => Nil },
+                           { name => 'create-agents', found => Nil }], 'the three skills, in order, none found';
+    nok %r<ready>, 'skills missing: not ready';
+
+    skills($home, <build-prompt walkthrough create-agents>);
+    $home.add('.claude/skills/create-agents/SKILL.md').spurt("never read\n");
+    $home.add('.claude/agents').mkdir;
+    $home.add(".claude/agents/$_.md").spurt("---\nname: $_\n---\nx\n") for <qa-engineer builder claude>;
+    skills($repo, 'walkthrough');
+    %r = readiness(:$repo, :$home, framework => 'full');
+    is-deeply %r<skills>».<found>, ('home', 'repository', 'home'), 'the repository wins when both have it';
+    is-deeply %r<agents><home>, [<builder qa-engineer>], 'a name in both is in both; claude never listed';
+    ok %r<ready>, 'agents, skills, full: ready';
+    nok readiness(:$repo, :$home, framework => 'pipelines')<ready>, 'framework not full: not ready';
+    nok readiness(:$repo, :$home)<ready>, 'no framework: not ready';
+
+    my $bare = make-repo();
+    $bare.add(".claude/agents/$_.md").unlink for <builder reviewer>;
+    my %b = readiness(repo => $bare, :$home, framework => 'full');
+    is-deeply %b<agents><repository>, [], 'no repository agents';
+    nok %b<ready>, 'home agents do not count';
+
+    my %t = %r<templates>.map({ .<name> => $_ });
+    is %r<templates>».<name>.head(6), <solo quick bugfix feature spec analysis>, "E15's order";
+    is-deeply %t<solo>, { name => 'solo', source => 'shipped', missing => [] }, 'solo misses nothing';
+    is-deeply %t<bugfix><missing>, [], 'bugfix: tester qa-engineer found in ~; builder has no default';
+    is-deeply %t<feature><missing>».<parameter>.List, <analyst architect reviewer product-owner test-planner>,
+        'feature: the defaults without a file, in parameter order';
+    is-deeply %t<feature><missing>[0], { name => 'business-analyst', parameter => 'analyst' }, 'name and parameter';
+    my @nowhere = readiness(repo => $bare, home => temp-home(), framework => 'full')<templates>.list;
+    is-deeply @nowhere.first(*<name> eq 'bugfix')<missing>, [{ name => 'qa-engineer', parameter => 'tester' },],
+        'found nowhere: missing';
+}
+
+subtest 'readiness: a repository template, re-read when its file changes' => {
+    my $home = temp-home();
+    my $repo = make-repo();
+    $repo.add('.tako').mkdir;
+    $repo.add('.tako/mine.tako').spurt("pipeline mine(task: text, doer: agent = builder) \{\n  stage s: doer <- task\n}\n");
+    my %m = readiness(:$repo, :$home)<templates>.first(*<name> eq 'mine');
+    is-deeply %m, { name => 'mine', source => 'repository', missing => [] }, 'builder is a repository agent';
+    $repo.add('.tako/mine.tako').spurt("pipeline mine(task: text, doer: agent = ghost) \{\n  stage s: doer <- task\n}\n");
+    is-deeply readiness(:$repo, :$home)<templates>.first(*<name> eq 'mine')<missing>,
+        [{ name => 'ghost', parameter => 'doer' },], 'the changed file is read again';
+    $repo.add('.claude/agents/ghost.md').spurt("---\nname: ghost\n---\nx\n");
+    is-deeply readiness(:$repo, :$home)<templates>.first(*<name> eq 'mine')<missing>, [],
+        'a new agent file counts at once';
+}
+
+subtest 'readiness: links, locked folders; one bad project never fails E13' => {
+    plan :skip-all('symlinks and modes are POSIX here') if $*DISTRO.is-win;
+    my $home = temp-home();
+    my $repo = make-repo();
+    my $real = temp-dir('tako-skill');
+    $home.add('.claude/skills').mkdir;
+    $real.symlink($home.add('.claude/skills/build-prompt'));
+    $repo.add('gone').symlink($home.add('.claude/skills/walkthrough'));
+    $home.add('.claude/skills/create-agents').mkdir;
+    $home.add('.claude/skills/create-agents').chmod(0o000);
+    LEAVE $home.add('.claude/skills/create-agents').chmod(0o755);
+    is-deeply readiness(:$repo, :$home)<skills>».<found>.List, ('home', Any, 'home'),
+        'a link to a folder counts, a dangling link does not, a locked folder is never opened';
+
+    $repo.add('.tako').mkdir;
+    $repo.add('.tako').chmod(0o000);
+    LEAVE $repo.add('.tako').chmod(0o755);
+    my %r = (try readiness(:$repo, :$home)) // {};
+    is %r<templates>».<name>.head(6), <solo quick bugfix feature spec analysis>,
+        'an unreadable .tako/: the shipped templates, no exception';
+}
+
+# --- Over HTTP: E13, the action (E11 then E23), E5 answers -------------------------------
+
+my $home = temp-home();
+my $repo = make-repo();
+$repo.add(".claude/agents/$_.md").unlink for <builder reviewer>;
+run 'git', 'commit', '-qam', 'no agents', :cwd($repo), :out, :err;
+my %ask = questions => [{ question => 'Which agent set should I write?', header => 'Agents', multiSelect => False,
+                          options => [{ label => 'Full set', description => 'Eight agents' },
+                                      { label => 'Minimal', description => 'Builder and QA' }] },];
+my $log = fake-calls([{ chat => [
+    [{ tool => 'AskUserQuestion', input => %ask },
+     { tool => 'Write', input => { file_path => '.claude/agents/backend.md' },
+       files => { '.claude/agents/backend.md' => "---\nname: backend\n---\nBuild.\n" } },
+     { say => 'Wrote one agent.' }],
+] },]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+
+sub http(Str $method, Str $path, $body? --> Hash) { http-request($port, $method, $path, :$body) }
+sub events(Str $id) { http('GET', "/api/runs/$id")<json><events>.list }
+sub wait-for(Str $id, &cond) {
+    my $end = now + 60;
+    while now < $end { with events($id).tail { return $_ if cond($_) }; sleep 0.1 }
+    Nil
+}
+sub stdin() { "$log.stdin".IO.e ?? "$log.stdin".IO.lines.map({ try from-json($_) }).grep(*.defined).List !! () }
+
+my $pid = http('GET', '/api/projects')<json><projects>[0]<id>;
+sub project() { http('GET', '/api/projects')<json><projects>.first(*<id> eq $pid) }
+
+subtest 'E13 readiness of a project without agents' => {
+    my %p = project();
+    is %p<framework>, 'full', 'unset: full';
+    my %r = %p<readiness>;
+    nok %r<ready>, 'not ready';
+    is-deeply %r<agents>, { repository => [], home => [] }, 'no agents';
+    is-deeply %r<skills>».<found>.List, (Any, Any, Any), 'no skills: null';
+    ok %r<templates>.first(*<name> eq 'feature')<missing>, 'feature misses its agents';
+    skills($home, <build-prompt walkthrough create-agents>);
+    is-deeply project()<readiness><skills>».<found>.List, <home home home>, 'the next E13 sees the folders';
+    is http('POST', "/api/projects/$pid/framework", { framework => 'pipelines' })<status>, 200, 'set pipelines';
+}
+
+subtest 'the action: E11 solo, full, /create-agents; the question; then E23 (api.md §14.3)' => {
+    my %r = http('POST', "/api/projects/$pid/runs",
+                 { template => 'solo', framework => 'full', parameters => { task => '/create-agents' } });
+    is %r<status>, 200, 'E11 200';
+    my $id = %r<json><id>;
+    is events($id)[0]<framework><name>, 'full', 'frozen full, whatever the project default';
+    my %q = wait-for($id, { .<type> eq 'block-waiting' }) // {};
+    is-deeply (%q<reason>, %q<tool>, %q<choices>), ('tool', 'AskUserQuestion', [<allow deny>]), 'the question waits';
+    my @args = fake-args($log)[0].list;
+    ok @args.first('--plugin-dir'), "full: Tako's skills plugin is loaded";
+    is-deeply stdin()[0]<message><content>, [{ type => 'text', text => '/create-agents' },],
+        'the first message is exactly /create-agents';
+    is-deeply from-json("$log.env".IO.lines[0]), { background => '1', path => True }, 'subagents stay in the turn';
+
+    is http('POST', "/api/runs/$id/answer", { waiting => %q<seq>, choice => 'allow' })<status>, 400,
+        'E5 allow without answers: 400';
+    is http('POST', "/api/runs/$id/answer", { waiting => %q<seq>, choice => 'allow', answers => 'Full set' })<status>,
+        400, 'answers not an object: 400';
+    is http('POST', "/api/runs/$id/answer", { waiting => %q<seq>, choice => 'deny', answers => {} })<status>, 400,
+        'answers with deny: 400';
+    my %a = http('POST', "/api/runs/$id/answer", { waiting => %q<seq>, choice => 'allow',
+                                                   answers => { 'Which agent set should I write?' => 'Full set' } });
+    is %a<status>, 200, 'E5 allow with answers: 200';
+    is-deeply events($id).first(*<type> eq 'human-answered')<answers>,
+        { 'Which agent set should I write?' => 'Full set' }, 'human-answered carries answers';
+    my %w = wait-for($id, { .<type> eq 'block-waiting' && (.<tool> // '') eq 'Write' }) // {};
+    is-deeply stdin().grep(*<type> eq 'control_response')[0]<response><response><updatedInput><answers>,
+        { 'Which agent set should I write?' => 'Full set' }, 'Claude got the answer';
+    is-deeply %w<choices>, [<allow always deny>], 'the .claude/ write asks';
+    is http('POST', "/api/runs/$id/answer", { waiting => %w<seq>, choice => 'always' })<status>, 200, 'Always';
+    my %t = wait-for($id, { .<type> eq 'block-waiting' && .<reason> eq 'turn' }) // {};
+    ok %t, 'your turn';
+    ok $repo.add('.claude/agents/backend.md').e, 'Claude wrote the agent, not the server';
+    is http('POST', "/api/runs/$id/answer", { waiting => %t<seq>, choice => 'accept' })<status>, 200, 'Done';
+    ok wait-for($id, { .<type> eq 'run-finished' }), 'the run finishes';
+
+    is http('POST', "/api/projects/$pid/framework", { framework => 'full' })<status>, 200, 'E23 full';
+    my %p = project();
+    is-deeply %p<readiness><agents><repository>, ['backend'], 'E13 reads the new agent';
+    ok %p<readiness><ready>, 'framework ready';
+}
+
+$server.stop;
+done-testing;

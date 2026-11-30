@@ -1,0 +1,22 @@
+{
+  "pipeline": "solo",
+  "file": "solo.tako",
+  "line": 4,
+  "parameters": [
+    { "name": "task",    "kind": "text", "default": null, "line": 4 },
+    { "name": "context", "kind": "text", "default": "",   "line": 4 }
+  ],
+  "blocks": [
+    {
+      "id": "work", "kind": "stage", "name": "work", "line": 5, "optional": false,
+      "interactive": true,
+      "performer": { "kind": "agent", "name": "claude" },
+      "inputs": [
+        { "ref": "task", "result": null, "maybe": false },
+        { "ref": "context", "result": null, "maybe": false }
+      ],
+      "task": null,
+      "when": null
+    }
+  ]
+}

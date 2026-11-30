@@ -1,0 +1,205 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Session;
+use Tako::Projects;
+use Tako::Server;
+
+# E36 list a project's Claude Code sessions, E37 import one (docs/api.md §22),
+# over real HTTP. HOME is a scratch folder with fake sessions: the fixtures
+# of t/22 (1a2b…: 5 calls, 2b3c…: 2 calls, one without result, 3c4d…: none)
+# and small sessions written here. No test reads the real ~/.claude.
+
+my $root = $*PROGRAM.parent.parent.absolute.IO;
+my $fixtures = $root.add('t/fixtures/sessions');
+my $s1 = '1a2b3c4d-0000-4000-8000-000000000001';
+my $s2 = '2b3c4d5e-0000-4000-8000-000000000002';
+my $s3 = '3c4d5e6f-0000-4000-8000-000000000003';
+
+sub copy-tree(IO::Path $from, IO::Path $to) {
+    if $from.d { $to.mkdir; copy-tree($_, $to.add(.basename)) for $from.dir }
+    else       { $from.copy($to) }
+}
+
+#| The fixtures into `repo`'s session folder, oldest first (s3 last written).
+sub sessions-for(IO::Path $repo, IO::Path $home) {
+    my $project = project-dir(:$repo, :$home);
+    $project.mkdir;
+    for $s1, $s2, $s3 -> $id {
+        copy-tree($fixtures.add($id), $project.add($id)) if $fixtures.add($id).d;
+        $fixtures.add("$id.jsonl").copy($project.add("$id.jsonl"));
+        sleep 0.05;
+    }
+    $project
+}
+
+sub http(Int $port, Str $method, Str $path, $body? --> Hash) { http-request($port, $method, $path, :$body) }
+
+my $home = temp-home();
+my $repo = make-repo();
+$repo.add(".claude/agents/$_.md").spurt("---\nname: $_\n---\nYou help.\n") for <explore plugin-x>;
+sessions-for($repo, $home);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, dist => temp-dir('tako-dist')).start;
+my $port = $server.port;
+my $p = project-id($repo.resolve.Str);
+sub get(Str $path) { http($port, 'GET', $path) }
+sub post(Str $path, $body = {}) { http($port, 'POST', $path, $body) }
+
+subtest 'E36: newest first, with what the dialog shows' => {
+    my %r = get("/api/projects/$p/sessions");
+    is %r<status>, 200, '200';
+    my @s = %r<json><sessions>.list;
+    is @s».<id>, ($s3, $s2, $s1), 'newest (last written) first';
+    is %r<json><total>, 3, 'total';
+    is @s».<short>, <3c4d5e6f 2b3c4d5e 1a2b3c4d>, 'short: the first 8 characters';
+    is @s».<calls>, (0, 2, 5), 'agent calls';
+    is @s[2]<message>, 'Fix the reminder mail that is sent twice.', 'the first user message';
+    is @s[2]<started>, DateTime.new('2026-11-20T09:00:00Z').local.truncated-to('second').Str,
+       'started: the first line with a time, local';
+    ok @s[2]<updated>, 'updated';
+    is-deeply @s».<imported>».List, ((), (), ()), 'nothing imported yet';
+    is-deeply @s[2].keys.sort.List, <calls id imported message short started updated>, 'these fields only';
+}
+
+my %first;
+subtest 'E37: import one session' => {
+    my %r = post("/api/projects/$p/sessions/$s1/import");
+    is %r<status>, 200, '200' or diag %r<json>;
+    %first = %r<json>;
+    my $name = 'fix-the-reminder-mail';
+    is-deeply %first, { template => $name, imported => "2026-11-20-{$name}-imported",
+                        ready => "{Date.today}-$name", calls => 5, parallels => 1, missing => 0 },
+              'template, the imported run, the ready run, counts';
+    ok $repo.add(".tako/$name.tako").f, 'the template is written';
+    is get("/api/runs/{%first<imported>}")<json><state>, 'finished', 'E2: the imported run is finished';
+    is-deeply post("/api/runs/{%first<imported>}/rerun", { block => 'x' }).<status json>:v.List,
+              (409, { error => 'An imported session has no worktree snapshots to go back to.' }),
+              'E54 on the imported run: 409, its own reason';
+    is get("/api/runs/{%first<ready>}")<json><state>, 'ready', 'E2: the ready run is ready';
+    my @s = get("/api/projects/$p/sessions")<json><sessions>.list;
+    is-deeply @s.first(*<id> eq $s1)<imported>.List, (%first<imported>,), 'E36 now names the imported run';
+    is-deeply @s.first(*<id> eq $s2)<imported>.List, (), 'the others stay unimported';
+
+    %r = post("/api/projects/$p/sessions/$s2/import", { name => 'leaks' });
+    is %r<status>, 200, 'with a name: 200';
+    is %r<json><template>, 'leaks', 'the name is used';
+    is %r<json><missing>, 1, 'missing: the call without a result';
+}
+
+subtest 'E37: refusals in plain words, nothing written' => {
+    sub tree() { $repo.add('.tako').dir.map(*.basename).sort.List, runs-dir-list() }
+    sub runs-dir-list() { $repo.add('.tako/runs').dir.map(*.basename).sort.List }
+    my @before = tree();
+
+    my %r = post("/api/projects/$p/sessions/$s1/import");
+    is %r<status>, 409, 'the same name again: 409';
+    like %r<json><error>, /'There is already a template "fix-the-reminder-mail"' .* 'choose another name'/,
+         'says the name is taken';
+    $repo.add('.tako/more.tako').spurt("pipeline quick() \{\n  stage a: reviewer\n}\n");
+    %r = post("/api/projects/$p/sessions/$s1/import", { name => 'quick' });
+    is %r<status>, 409, 'a name declared in another file of .tako/: 409';
+    like %r<json><error>, /'There is already a template "quick"'/, 'names it';
+    $repo.add('.tako/more.tako').unlink;
+
+    $repo.add(".tako/runs/{Date.today}-taken").mkdir;
+    %r = post("/api/projects/$p/sessions/$s1/import", { name => 'taken' });
+    is %r<status>, 409, 'a run folder in the way: 409';
+    is %r<json><error>, "Nothing written: .tako/runs/{Date.today}-taken already exists. Choose another name.",
+       'names the path in the way';
+    $repo.add(".tako/runs/{Date.today}-taken").rmdir;
+
+    %r = post("/api/projects/$p/sessions/no-such-session/import");
+    is %r<status>, 404, 'an unknown session: 404';
+    like %r<json><error>, /'There is no Claude Code session no-such-session for '/, 'says so';
+    %r = post("/api/projects/$p/sessions/{$s1.substr(0, 8)}/import");
+    is %r<status>, 404, 'a short id is not enough: 404';
+    %r = post("/api/projects/$p/sessions/..%2F..%2Fetc%2Fpasswd/import");
+    is %r<status>, 404, 'a path is never read: 404';
+    %r = post("/api/projects/$p/sessions/$s3/import");
+    is %r<status>, 409, 'no agent calls: 409';
+    is %r<json><error>, 'Session 3c4d5e6f has no agent calls; there is nothing to import.', 'says so';
+    %r = post("/api/projects/$p/sessions/$s1/import", { name => 'Bad_Name' });
+    is %r<status>, 400, 'a bad name: 400';
+    like %r<json><error>, /'"Bad_Name" is not a name'/, 'says why';
+    %r = post("/api/projects/$p/sessions/$s1/import", { name => 3 });
+    is %r<status>, 400, 'a name that is not a text: 400';
+    %r = post("/api/projects/$p/sessions/$s1/import", { name => 'agents' });
+    is %r<status>, 400, '"agents": 400';
+    %r = post("/api/projects/nope/sessions/$s1/import");
+    is %r<status>, 404, 'an unknown project: 404';
+    is get("/api/projects/$p/sessions/$s1/import")<status>, 405, 'GET on import: 405';
+    is post("/api/projects/$p/sessions")<status>, 405, 'POST on the list: 405';
+    is tree(), @before, 'nothing written by any refusal';
+}
+
+subtest 'E37 writes what tako import writes' => {
+    my $cli-repo = make-repo();
+    sessions-for($cli-repo, $home);
+    my $proc = run $*EXECUTABLE, "-I{$root.add('lib')}", $root.add('bin/tako'), 'import', $s1, :cwd($cli-repo),
+                   :out, :err, :env(%*ENV, HOME => $home.absolute);
+    $proc.out.slurp(:close);
+    is $proc.err.slurp(:close), '', 'the CLI imports';
+    sub files(IO::Path $r) {
+        sub walk(IO::Path $d) { $d.dir.map({ .d ?? |walk($_) !! $_ }) }
+        walk($r.add('.tako')).map({ .relative($r).subst('\\', '/', :g) => .slurp }).Hash
+    }
+    my %api = files($repo);
+    my %cli = files($cli-repo);
+    my @paths = %cli.keys.sort;
+    is-deeply @paths.grep({ !(%api{$_}:exists) }).List, (), 'every file the CLI writes, E37 wrote';
+    for @paths.grep(*.ends-with('events.jsonl')) -> $log {
+        my @a = %api{$log}.lines.map(&from-json);
+        my @c = %cli{$log}.lines.map(&from-json);
+        is @a[0]<imported><file>, "~/.claude/projects/{project-dir(:$repo, :$home).basename}/$s1.jsonl",
+           'imported.file: the session read, with ~ (the repositories differ, so the folders do)';
+        .<imported><at file>:delete for @a[0], @c[0];
+        is-deeply @a, @c, "$log: the same events (but imported.at and .file)";
+    }
+    for @paths.grep({ !.ends-with('events.jsonl') && $_ ne '.tako/.gitignore' }) -> $path {
+        is %api{$path}, %cli{$path}, "$path: the same";
+    }
+}
+
+$server.stop;
+
+subtest 'E36: the newest 50, all with ?all=1, a long message trimmed' => {
+    my $r = make-repo();
+    my $dir = project-dir(repo => $r, :$home);
+    $dir.mkdir;
+    for 1..55 -> $i {
+        my $text = $i == 55 ?? 'A long first message ' ~ ('word ' x 60) !! "Session $i";
+        $dir.add(sprintf('%08d-0000-4000-8000-000000000000.jsonl', $i)).spurt(
+            to-json({ type => 'user', timestamp => '2026-11-21T09:00:00Z',
+                      message => { role => 'user', content => $text } }, :!pretty) ~ "\n");
+        # Last written decides the order; space them so every file system tells them apart.
+        sleep 0.02 if $i >= 50;
+    }
+    my $s = Tako::Server.new(repo => $r, port => 0, :$home, dist => temp-dir('tako-dist')).start;
+    my $id = project-id($r.resolve.Str);
+    my %l = http($s.port, 'GET', "/api/projects/$id/sessions")<json>;
+    is %l<sessions>.elems, 50, 'at most 50';
+    is %l<total>, 55, 'total says there are more';
+    is %l<sessions>[0]<short>, '00000055', 'the newest first';
+    my $m = %l<sessions>[0]<message>;
+    is $m.chars, 120, 'a long message: 120 characters';
+    ok $m.ends-with('…'), 'ending in …';
+    ok $m.starts-with('A long first message word'), 'its start';
+    is %l<sessions>[0]<calls>, 0, 'no calls';
+    %l = http($s.port, 'GET', "/api/projects/$id/sessions?all=1")<json>;
+    is %l<sessions>.elems, 55, '?all=1: every session';
+    %l = http($s.port, 'GET', "/api/projects/$id/sessions?all=0")<json>;
+    is %l<sessions>.elems, 50, '?all=0: the newest 50';
+    $s.stop;
+}
+
+subtest 'E36: a project without sessions' => {
+    my $r = make-repo();
+    my $s = Tako::Server.new(repo => $r, port => 0, :$home, dist => temp-dir('tako-dist')).start;
+    my %r = http($s.port, 'GET', "/api/projects/{project-id($r.resolve.Str)}/sessions");
+    is %r<status>, 200, '200';
+    is-deeply %r<json>, { sessions => [], total => 0 }, 'an empty list';
+    $s.stop;
+}
+
+done-testing;

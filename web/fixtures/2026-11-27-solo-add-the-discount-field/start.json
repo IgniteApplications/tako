@@ -1,0 +1,9 @@
+{
+  "pipeline": "solo",
+  "line": 1,
+  "values": [
+    { "name": "task", "kind": "text", "value": "Add the discount field to the order API and show it in the cart.", "line": 2 }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

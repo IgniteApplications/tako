@@ -1,0 +1,4 @@
+start bugfix {
+  ticket   "TKT-1295: the export button shows twice"
+  builder  backend-engineer
+}

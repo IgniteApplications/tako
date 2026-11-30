@@ -1,0 +1,769 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::Worktree;
+use Tako::Session;
+use Tako::State;
+
+# A git worktree per pipeline run (runner.md §12, api.md §11, ADR-012), in
+# scratch repositories with a scratch HOME and the fake claude.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+sub git(IO::Path $dir, *@args --> Str) {
+    my $p = run 'git', |@args, :cwd($dir), :out, :err;
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    die "git {@args}: $err" unless $p.exitcode == 0;
+    $out
+}
+
+#| The user's tree as git sees it: status, both diffs, the stash, the index bytes, HEAD.
+sub tree-state(IO::Path $repo --> List) {
+    (git($repo, 'status', '--porcelain', '--untracked-files=all'), git($repo, 'diff'),
+     git($repo, 'diff', '--cached'), git($repo, 'stash', 'list'),
+     $repo.add('.git/index').slurp(:bin).list.join(','), git($repo, 'rev-parse', 'HEAD'))
+}
+
+sub ev(Tako::Runner $r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+
+my %graph = graph(stage('build', 'builder', task => 'Write out.txt.'), run-block('check', 'echo checked'));
+%graph<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+
+sub writes(%files, Str $text = 'Built.') { ok-call($text, so => {}, write => %files) }
+
+sub wt-runner(IO::Path $repo, %g = %graph, *%opts) {
+    fake-runner($repo, %g, :worktrees, |%opts)
+}
+
+sub start-run(Tako::Runner $r, Str $task = "Add out.txt\nwith more lines") {
+    $r.start(parameters => { :$task });
+}
+
+# --- Base, tree and setup ------------------------------------------------------------
+
+subtest 'base holds uncommitted and untracked work; the user\'s tree, index and stash are untouched' => {
+    my $repo = make-repo();
+    $repo.add('notes.txt').spurt("one\n");
+    git($repo, 'add', 'notes.txt'); git($repo, 'commit', '-q', '-m', 'notes');
+    $repo.add('stashed.txt').spurt("s\n"); git($repo, 'add', 'stashed.txt'); git($repo, 'stash', '-q');
+    $repo.add('README.md').spurt("Hello, edited\n");          # unstaged
+    $repo.add('staged.txt').spurt("staged\n"); git($repo, 'add', 'staged.txt');
+    $repo.add('wip.txt').spurt("untracked\n");
+    my $log = fake-calls([writes({ 'out.txt' => "new\n" }),]);
+    my $r = wt-runner($repo);
+    my @before = tree-state($repo);
+    start-run($r);
+    my $id = $r.dir.basename;
+    my %c = ev($r, 'worktree-created').head;
+    is %c<path>, $r.home.add(".tako/worktrees/{path-id($repo)}/$id").absolute,
+        'path: ~/.tako/worktrees/<project-id>/<id>, outside the project';
+    is %c<branch>, "tako/$id", 'branch: tako/<id>';
+    is %c<head>, git($repo, 'rev-parse', 'HEAD').trim, 'head: the commit the base sits on';
+    is git($repo, 'rev-parse', "%c<base>^").trim, %c<head>, 'base is one commit on HEAD';
+    is $r.log.events.map(*<type>).head(2).List, <run-started worktree-created>, 'right after run-started';
+    my $wt = %c<path>.IO;
+    is $wt.add('README.md').slurp, "Hello, edited\n", 'the worktree has the unstaged edit';
+    ok $wt.add('staged.txt').e && $wt.add('wip.txt').e, '...the staged and the untracked file';
+    nok $wt.add('stashed.txt').e, '...not the stash';
+    is $r.repo, $wt, 'the runner works in it';
+
+    is $r.run, 'finished', 'the run finishes';
+    ok $wt.add('out.txt').e, 'the stage wrote in the worktree';
+    nok $repo.add('out.txt').e, '...not in the main tree';
+    is-deeply tree-state($repo).Array, @before, 'status, diffs, stash list, index and HEAD are unchanged';
+    is $repo.add('.tako/.gitignore').slurp, "runs/\ntmp/\n", '.tako/.gitignore needs no worktrees/';
+    nok $repo.add('.tako/worktrees').e, 'nothing in .tako/worktrees/';
+
+    my %k = ev($r, 'worktree-committed').head;
+    is-deeply %k<files>, ['out.txt'], 'worktree-committed: only the run\'s file';
+    is $r.log.events.map(*<type>).tail(2).List, <worktree-committed run-finished>, 'before run-finished';
+    is git($repo, 'rev-parse', "refs/heads/tako/$id").trim, %k<commit>, 'the branch is at the end';
+    is git($repo, 'rev-parse', "%k<commit>^").trim, %c<base>, 'one commit over base';
+    is git($repo, 'log', '-1', '--format=%s', %k<commit>).trim, 'Add out.txt', 'its message: the task\'s first line';
+    is git($wt, 'status', '--porcelain'), '', 'git status in the worktree is clean';
+    like $r.dir.add('result.diff').slurp, /'out.txt'/, 'result.diff';
+    is-deeply $r.state<worktree><state files end>:v.List, ('committed', ['out.txt'], %k<commit>), 'the fold';
+    my @args = fake-args($log).head.list;
+    my %settings = from-json(@args[@args.first('--settings', :k) + 1]);
+    is-deeply %settings<permissions><allow>, ["Read(/{$r.dir.add('attachments').absolute}/**)"],
+        'the stage may read the run\'s attachments in the main tree (V14), read only';
+    is $r.dir.add('blocks/check.1.output.md').slurp.trim, 'checked', 'the run block ran there too';
+}
+
+subtest 'setup: .claude/ (ignored or untracked), .worktreeinclude, node_modules, symlinkDirectories' => {
+    my $repo = make-repo();
+    $repo.add('.gitignore').spurt(".claude/settings.json\n.claude/settings.local.json\n.env\nnode_modules/\nvendor/\n");
+    $repo.add('package.json').spurt('{}');
+    git($repo, 'add', '-A'); git($repo, 'commit', '-q', '-m', 'ignores');
+    $repo.add('.claude/settings.json').spurt(to-json({ worktree => { symlinkDirectories => ['vendor'] } }));
+    $repo.add('.claude/settings.local.json').spurt('{}');
+    $repo.add('.claude/commands').mkdir;
+    $repo.add('.claude/commands/go.md').spurt("untracked, not ignored\n");
+    $repo.add('.worktreeinclude').spurt(".env\n");
+    $repo.add('.env').spurt("SECRET=1\n");
+    $repo.add('node_modules/pkg').mkdir;
+    $repo.add('node_modules/pkg/index.js').spurt("x\n");
+    $repo.add('vendor').mkdir;
+    $repo.add('vendor/lib.txt').spurt("v\n");
+    fake-calls([writes({ 'vendor/new.txt' => "via link\n", 'out.txt' => "o\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    my $wt = $r.repo;
+    is-deeply ev($r, 'worktree-created').head<setup>.sort(*<path>).List,
+        ({ path => '.claude', how => 'copy' }, { path => '.env', how => 'copy' },
+         { path => 'node_modules', how => 'clone' }, { path => 'vendor', how => 'link' }), 'the planned setup';
+    ok $wt.add('.claude/settings.json').f, 'an ignored .claude/settings.json is copied';
+    ok $wt.add('.claude/commands/go.md').f, 'an untracked one comes with the base';
+    nok $wt.add('.claude/settings.local.json').e, 'settings.local.json is not copied';
+    is $wt.add('.env').slurp, "SECRET=1\n", '.worktreeinclude: .env copied';
+    ok $wt.add('node_modules/pkg/index.js').f && !$wt.add('node_modules').l, 'node_modules cloned';
+    ok $wt.add('vendor').l, 'vendor linked';
+    is $r.run, 'finished', 'the run finishes';
+    ok $repo.add('vendor/new.txt').e, 'a write through the link lands in the main tree';
+    is-deeply ev($r, 'worktree-committed').head<files>, ['out.txt'], 'linked and copied paths are in no diff';
+    is-deeply $r.log.events.first(*<type> eq 'block-finished')<files>, ['out.txt'], '...not in the stage\'s either';
+}
+
+subtest 'a failed setup: the block fails with cannot-start and retry makes the tree again' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "o\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    my $id = $r.dir.basename;
+    my $path = $r.repo;
+    git($repo, 'worktree', 'remove', '--force', $path.absolute);
+    git($repo, 'branch', '-D', "tako/$id");
+    $path.spurt('a file in the way');
+    is $r.run, 'waiting', 'the run waits';
+    my %f = ev($r, 'block-failed').head;
+    is %f<class>, 'cannot-start', 'cannot-start';
+    like %f<detail>, /'git worktree add'/, 'git\'s message as detail';
+    $path.unlink;
+    my %w = $r.state<blocks><build><wait>;
+    $r.answer(waiting => %w<seq>, choice => 'retry');
+    is $r.run, 'finished', 'retry makes the tree again and the run finishes';
+    ok $r.repo.add('out.txt').e, 'in the worktree';
+}
+
+subtest 'setup never follows a link and never copies .tako/ or .claude/worktrees/' => {
+    my $repo = make-repo();
+    $repo.add('.gitignore').spurt(".claude/*\n!.claude/agents/\n");
+    $repo.add('docs').mkdir;
+    $repo.add('docs/a.md').spurt("a\n");
+    git($repo, 'add', '-A'); git($repo, 'commit', '-q', '-m', 'ignores');
+    $repo.add('.claude/settings.json').spurt('{}');
+    $repo.absolute.IO.symlink($repo.add('.claude/up'));              # a loop
+    $repo.add('docs').absolute.IO.symlink($repo.add('.claude/docs')); # into the repo
+    $repo.add('.claude/worktrees/old').mkdir;
+    $repo.add('.claude/worktrees/old/f.txt').spurt("Claude Code's own worktree\n");
+    $repo.add('.worktreeinclude').spurt(".tako/worktrees/\n.tako/runs/\n.claude/worktrees/\n");
+    fake-calls([writes({ 'out.txt' => "o\n" }), writes({ 'out.txt' => "o\n" })]);
+    my $first = wt-runner($repo);
+    start-run($first);                                               # .tako/worktrees/ now exists
+    my $r = wt-runner($repo);
+    start-run($r);
+    is-deeply ev($r, 'worktree-created').head<setup>.List, ({ path => '.claude', how => 'copy' },),
+        '.worktreeinclude naming .tako/ or .claude/worktrees/ plans nothing';
+    my $wt = $r.repo;
+    is $wt.add('.claude/up').resolve, $wt.resolve, 'a link to the repository points to the worktree';
+    is $wt.add('.claude/docs/a.md').slurp, "a\n", '...a link into it, into the worktree';
+    is $wt.add('.claude/docs').resolve, $wt.add('docs').resolve, '...the worktree\'s copy, not the user\'s';
+    nok $wt.add('.claude/worktrees').e, '.claude/worktrees/ is not copied';
+    nok $wt.add('.tako/worktrees').e, 'nor .tako/worktrees/';
+    is $r.run, 'finished', 'the run finishes';
+}
+
+#| The processes whose command line holds `mark`: a `run` command's shell
+#| and the subshells it forks carry the whole command.
+sub alive-with(Str $mark --> List) {
+    my $ps = run 'ps', '-ww', '-A', '-o', 'pid=,args=', :out, :err;
+    my $out = $ps.out.slurp(:close);       # first: a full pipe would block ps
+    $ps.err.slurp(:close);
+    $out.lines.grep(*.contains($mark)).List
+}
+
+#| Waits (a loaded machine is slow) until `text` is in the block's output.
+sub output-has(Tako::Runner $r, Str $text --> Bool) {
+    my $out = $r.dir.add('blocks/slow.1.output.md');
+    my $end = now + 120;
+    until $out.e && $out.slurp.contains($text) { return False if now > $end; sleep 0.05 }
+    True
+}
+
+subtest 'Stop ends a run command and its children before the end commit' => {
+    plan :skip-all('POSIX shell and ps') if $*DISTRO.is-win;
+    my $mark = "tako-mark-{(^1_000_000_000).pick}";
+    my $repo = make-repo();
+    my %g = graph(run-block('slow', ": $mark; echo started; (echo child; sleep 3; echo late > late.txt) & sleep 300"));
+    my $r = wt-runner($repo, %g);
+    start-run($r);
+    my $done = start { $r.run };
+    ok output-has($r, 'started') && output-has($r, 'child'), 'the shell and its child run';
+    my $t = now;
+    $r.stop;
+    ok now - $t < 60, 'stop returns without waiting for the command';
+    is-deeply alive-with($mark), (), 'the shell and its child are gone when Stop returns';
+    ok ev($r, 'worktree-committed'), 'the end commit is made';
+    await Promise.anyof($done, Promise.in(60));
+    is $done.status, Kept, 'the run returns: the shell is gone';
+    nok $r.repo.add('late.txt').e, 'nothing changes the tree after the end';
+    is-deeply ev($r, 'worktree-committed').head<files>, [], 'the end holds no file of it';
+}
+
+subtest 'Stop ends the children a command starts while Stop lists them' => {
+    plan :skip-all('POSIX shell and ps') if $*DISTRO.is-win;
+    my $mark = "tako-mark-{(^1_000_000_000).pick}";
+    my $repo = make-repo();
+    # A new child every 20 ms: one started between listing the tree and
+    # signalling it escaped (it was never listed) and wrote after the end.
+    my %g = graph(run-block('slow', ": $mark; echo started; "
+                                    ~ "while :; do (sleep 2; echo late >> late.txt) & sleep 0.02; done"));
+    my $r = wt-runner($repo, %g);
+    start-run($r);
+    my $done = start { $r.run };
+    ok output-has($r, 'started'), 'the command runs';
+    $r.stop;
+    is-deeply alive-with($mark), (), 'no child of the command is left when Stop returns';
+    await Promise.anyof($done, Promise.in(60));
+    is $done.status, Kept, 'the run returns';
+    is-deeply ev($r, 'worktree-committed').head<files>, [], 'the end holds no file of it';
+}
+
+# --- Several at once ---------------------------------------------------------------------
+
+subtest 'two pipeline runs at once in one repo, and a chat in the main tree' => {
+    my $repo = make-repo();
+    fake-calls([{ lines => [init-line(), text-line('ok'), result-line(so => {})], sleep => 1,
+                  write => { 'mine.txt' => "run\n" } },]);
+    my $a = wt-runner($repo);
+    my $b = wt-runner($repo);
+    start-run($a, 'First');
+    start-run($b, 'Second');
+    my @done = await start { $a.run }, start { $b.run };
+    is-deeply @done, ['finished', 'finished'], 'both finish';
+    isnt $a.repo, $b.repo, 'each in its own worktree';
+    is-deeply ev($a, 'worktree-committed').head<files>, ['mine.txt'], 'run one: its own diff';
+    is-deeply ev($b, 'worktree-committed').head<files>, ['mine.txt'], 'run two: its own diff';
+    nok $repo.add('mine.txt').e, 'the main tree is untouched';
+
+    fake-calls([{ chat => [[{ say => 'hi', write => { 'chat.txt' => "c\n" } },],] },]);
+    my %solo = graph(stage('work', 'claude', interactive => True));
+    my $c = wt-runner($repo, %solo);
+    $c.start;
+    is $c.run, 'waiting', 'a chat on its turn wait';
+    nok ev($c, 'worktree-created'), 'a single chat gets no worktree';
+    is $c.repo, $repo, 'it works in the main tree';
+    ok $repo.add('chat.txt').e, 'its edit is in the main tree';
+    $c.close-chats;
+}
+
+subtest 'a chat stage of a pipeline in a worktree: plans in its tree, the read rule, plans kept on discard' => {
+    my $repo = make-repo();
+    my $log = fake-calls([{ chat => [[{ say => 'hi' },],] },]);
+    my %g = graph(stage('ask', 'claude', interactive => True), gate('ok'));
+    my $r = wt-runner($repo, %g);
+    $r.start;
+    is $r.run, 'waiting', 'the chat waits';
+    my $id = $r.dir.basename;
+    my @args = fake-args($log).head.list;
+    my %settings = from-json(@args[@args.first('--settings', :k) + 1]);
+    is %settings<plansDirectory>, $r.repo.add(".tako/runs/$id/plans").absolute,
+        'plansDirectory inside the worktree, the cwd (V13)';
+    is-deeply %settings<permissions><allow>, ["Read(/{$r.dir.add('attachments').absolute}/**)"],
+        'the read rule (V14)';
+    $r.repo.add(".tako/runs/$id/plans").mkdir;
+    $r.repo.add(".tako/runs/$id/plans/plan-a.md").spurt("# Plan\n");
+    is git($r.repo, 'status', '--porcelain'), '', 'the plans are ignored in the worktree';
+    $r.stop;
+    ok ev($r, 'worktree-committed'), 'stop: the end commit after the processes are gone';
+    $r.discard;
+    is $r.dir.add('plans/plan-a.md').slurp, "# Plan\n", 'the plan is copied to the run folder before removal';
+    nok $r.repo.e, 'the worktree is gone';
+}
+
+subtest 'a stage continued as a chat (E16) commits again at its Done, again on base' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "o\n" }),
+                { chat => [[{ say => 'More.', write => { 'more.txt' => "m\n" } },],] }]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    is $r.run, 'finished', 'finished';
+    $r.continue-chat('build', text => 'Add more.');
+    is $r.state<worktree><state>, 'open', 'E16 opens the worktree again';
+    is $r.run, 'waiting', 'the chat turn ends';
+    $r.answer(waiting => $r.state<blocks><build><wait><seq>, choice => 'accept');
+    is $r.run, 'finished', 'Done finishes the run again';
+    my @k = ev($r, 'worktree-committed');
+    is @k.elems, 2, 'a second worktree-committed';
+    is-deeply @k.tail<files>.sort.List, <more.txt out.txt>, 'holding the stage\'s and the chat\'s files';
+    is git($repo, 'rev-parse', "{@k.tail<commit>}^").trim, ev($r, 'worktree-created').head<base>, 'one commit on base';
+    is $r.state<worktree><state>, 'committed', 'the fold: committed';
+}
+
+# --- Merge and discard -----------------------------------------------------------------
+
+subtest 'a clean merge: one commit, the user\'s unrelated dirty files kept' => {
+    my $repo = make-repo();
+    $repo.add('notes.txt').spurt("one\n"); git($repo, 'add', 'notes.txt'); git($repo, 'commit', '-q', '-m', 'notes');
+    $repo.add('notes.txt').spurt("one, edited\n");            # dirty, unrelated
+    fake-calls([writes({ 'out.txt' => "new\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    is $r.run, 'finished', 'finished';
+    $repo.add('scratch.txt').spurt("mine\n");                  # untracked, unrelated
+    $repo.add('staged.txt').spurt("s\n"); git($repo, 'add', 'staged.txt');
+    my $head = git($repo, 'rev-parse', 'HEAD').trim;
+    my %m = $r.merge-check;
+    ok %m<can>, 'E20: can';
+    is-deeply (%m<conflicts>, %m<dirty>, %m<applied>), ([], [], False), '...no conflict, nothing dirty';
+    my $branch = git($repo, 'symbolic-ref', '--short', 'HEAD').trim;
+    is %m<into>, $branch, '...into the checked-out branch';
+    my %e = $r.merge;
+    is %e<type>, 'worktree-merged', 'worktree-merged';
+    is-deeply (%e<into>, %e<onto>), ($branch, $head), '...into, onto';
+    is git($repo, 'rev-parse', 'HEAD').trim, %e<commit>, 'the branch moved to its commit';
+    is git($repo, 'rev-parse', 'HEAD^').trim, $head, 'one commit on the old HEAD';
+    is git($repo, 'show', '--name-only', '--format=', 'HEAD').trim, 'out.txt', 'holding only the run\'s file';
+    is git($repo, 'log', '-1', '--format=%B', 'HEAD').trim, "Add out.txt\n\nTako run {$r.dir.basename}", 'its message';
+    is $repo.add('out.txt').slurp, "new\n", 'the file is in the main tree';
+    is $repo.add('notes.txt').slurp, "one, edited\n", 'the unrelated edit is kept';
+    is git($repo, 'status', '--porcelain', '--untracked-files=all').lines.grep(!*.contains('.tako/')).sort.List,
+        (' M notes.txt', '?? scratch.txt', 'A  staged.txt'), 'staged, unstaged and untracked work stay as they were';
+    is ev($r, 'worktree-removed').elems, 1, 'worktree-removed';
+    nok $r.repo.e, 'the worktree is gone';
+    nok git($repo, 'branch', '--list', "tako/{$r.dir.basename}").trim, 'the branch is gone';
+    is-deeply $r.state<worktree><state removed>:v.List, ('merged', True), 'the fold: merged, removed';
+    throws-like { $r.continue-chat('build', text => 'more') }, X::Tako::Conflict,
+        message => /'not done' | 'gone'/, 'E16 is refused after the merge';
+}
+
+subtest 'a dirty overlapping file: 409 naming it; a conflict: the files and the cherry-pick line' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n", 'README.md' => "Hello from the run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    $repo.add('out.txt').spurt("mine\n");
+    my %m = $r.merge-check;
+    is-deeply (%m<dirty>, %m<can>), (['out.txt'], False), 'E20: dirty';
+    throws-like { $r.merge }, X::Tako::Conflict,
+        message => /'uncommitted changes' .* 'out.txt'/, 'E21: 409 naming the file';
+    is (try { $r.merge; {} } // $!.extra)<dirty>, ['out.txt'], '...with dirty in the body';
+    nok ev($r, 'worktree-merged'), 'nothing written';
+    $repo.add('out.txt').unlink;
+
+    $repo.add('README.md').spurt("Hello from the user\n");
+    git($repo, 'commit', '-q', '-am', 'The user edits the README');
+    %m = $r.merge-check;
+    is-deeply (%m<conflicts>, %m<can>), (['README.md'], False), 'E20: conflicts';
+    my $e = (try { $r.merge; Nil } // $!);
+    like $e.message, /'conflicts with' .* 'README.md' .* "git cherry-pick tako/{$r.dir.basename}"/,
+        'E21: the files and the cherry-pick line';
+    is-deeply $e.extra<conflicts>, ['README.md'], '...conflicts in the body';
+    is git($repo, 'status', '--porcelain').lines.grep(!*.contains('.tako/')).elems, 0, 'nothing changed in the main tree';
+}
+
+subtest 'a staged-only file with spaces and unicode is dirty' => {
+    my $repo = make-repo();
+    $repo.add('a b ü.txt').spurt("1\n");
+    git($repo, 'add', '-A'); git($repo, 'commit', '-q', '-m', 'unicode');
+    fake-calls([writes({ 'a b ü.txt' => "run\n", 'other.txt' => "o\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    $repo.add('a b ü.txt').spurt("2\n"); git($repo, 'add', 'a b ü.txt');
+    is-deeply $r.merge-check<dirty>, ['a b ü.txt'], 'staged, not modified since: dirty';
+}
+
+subtest 'busy_git: no merge while the user\'s tree is mid merge, rebase, cherry-pick, revert or bisect' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "o\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    is $r.merge-check<busy_git>, Any, 'a calm tree: busy_git null';
+    my $main = git($repo, 'symbolic-ref', '--short', 'HEAD').trim;
+    git($repo, 'checkout', '-q', '-b', 'side'); $repo.add('README.md').spurt("side\n"); git($repo, 'commit', '-q', '-am', 's');
+    git($repo, 'checkout', '-q', $main); $repo.add('README.md').spurt("main\n"); git($repo, 'commit', '-q', '-am', 'm');
+    $repo.add('README.md').spurt("main 2\n"); git($repo, 'commit', '-q', '-am', 'm2');
+    my sub try-git(*@args) { (run 'git', |@args, :cwd($repo), :out, :err).exitcode }
+    for (merge => (<merge side>, <merge --abort>), rebase => (<rebase side>, <rebase --abort>),
+         cherry-pick => (<cherry-pick side>, <cherry-pick --abort>), revert => (<revert --no-edit HEAD~1>, <revert --abort>),
+         bisect => (<bisect start>, <bisect reset>)) -> $case {
+        my ($op, ($start, $abort)) = $case.kv;
+        try-git(|$start);
+        my @before = tree-state($repo);
+        my %m = $r.merge-check;
+        is-deeply (%m<busy_git>, %m<can>), ($op, False), "$op: E20 busy_git, can false";
+        my $e = (try { $r.merge; Nil } // $!);
+        like $e.message, /"middle of a git $op"/, "$op: E21 409 naming it";
+        is $e.extra<busy_git>, $op, '...busy_git in the body';
+        is-deeply tree-state($repo).Array, @before, '...status, diffs, stash, index and HEAD unchanged';
+        nok ev($r, 'worktree-merged'), '...nothing written';
+        try-git(|$abort);
+    }
+    ok $r.merge-check<can>, 'all over: it can be merged';
+}
+
+subtest 'discard removes the worktree and the branch, keeps the end in the log' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    throws-like { $r.discard }, X::Tako::Conflict, message => /'still running'/, 'not while it runs';
+    $r.run;
+    my $end = $r.state<worktree><end>;
+    my %e = $r.discard;
+    is %e<type>, 'worktree-discarded', 'worktree-discarded';
+    is $r.log.events.map(*<type>).tail(2).List, <worktree-discarded worktree-removed>, 'then worktree-removed';
+    nok $r.repo.e, 'the folder is gone';
+    nok git($repo, 'branch', '--list', "tako/{$r.dir.basename}").trim, 'the branch is gone';
+    is ev($r, 'worktree-committed').head<commit>, $end, 'the end commit stays in the log';
+    is $r.state<worktree><state>, 'discarded', 'the fold: discarded';
+    throws-like { $r.merge-check }, X::Tako::Conflict, 'E20 after discard: 409';
+}
+
+# --- Recovery ------------------------------------------------------------------------------
+
+#| A finished run in a worktree, its log, and a fresh runner on a copy of
+#| the log cut after event `keep` (what was on disk at a crash).
+sub finished-run(IO::Path $repo) {
+    state $n = 0;
+    fake-calls([writes({ "out-{++$n}.txt" => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    $r
+}
+sub again(Tako::Runner $r) {
+    $r.release;
+    Tako::Runner.new(dir => $r.dir, project => $r.project, graph => $r.graph, :worktrees,
+                     claude => fake-command(), sleep => -> $ { }, home => temp-home())
+}
+
+subtest 'crash between worktree-created and git worktree add: made again before the next block' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    git($repo, 'worktree', 'remove', '--force', $r.repo.absolute);
+    git($repo, 'branch', '-D', "tako/{$r.dir.basename}");
+    my $n = again($r);
+    $n.recover;
+    is $n.run, 'finished', 'the run finishes';
+    ok $n.repo.add('out.txt').e, 'in a worktree made again';
+}
+
+subtest 'crash between worktree-committed and update-ref: the branch is moved again' => {
+    my $repo = make-repo();
+    my $r = finished-run($repo);
+    my $w = $r.state<worktree>;
+    git($repo, 'update-ref', "refs/heads/$w<branch>", $w<base>);
+    my @written = again($r).recover-worktree;
+    nok @written, 'no event';
+    is git($repo, 'rev-parse', "refs/heads/$w<branch>").trim, $w<end>, 'the branch is at the end';
+}
+
+subtest 'crash after run-stopped, before worktree-committed: the end is made' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo, graph(stage('build', 'builder'), gate('ok')));
+    start-run($r);
+    is $r.run, 'waiting', 'waits at the gate';
+    $r.log.append({ type => 'run-stopped' });       # the crash: Tako wrote run-stopped and died
+    my @written = again($r).recover-worktree;
+    is @written.map(*<type>).List, ('worktree-committed',), 'worktree-committed';
+    is-deeply @written.head<files>, ['out.txt'], 'with the run\'s files';
+    is fold(%(), $r.log.events)<worktree><state>, 'committed', 'the fold: committed';
+}
+
+subtest 'crash after worktree-merged: cleaned up if merged, else worktree-failed' => {
+    my $repo = make-repo();
+    my $r = finished-run($repo);
+    $r.merge;
+    my @lines = $r.log.path.lines;
+    $r.log.path.spurt(@lines.head(*-1).join("\n") ~ "\n");      # worktree-removed was never written
+    git($repo, 'worktree', 'add', '-q', $r.repo.absolute, '-b', "tako/{$r.dir.basename}", 'HEAD');
+    my @written = again($r).recover-worktree;
+    is @written.map(*<type>).List, ('worktree-removed',), 'the merge was in: clean-up, worktree-removed';
+    nok $r.repo.e, 'the worktree is gone';
+
+    my $r2 = finished-run($repo);
+    my %m = $r2.merge-check;
+    my $c = merge-commit($repo, %m<tree>, %m<head>, 'never merged');
+    $r2.log.append({ type => 'worktree-merged', into => %m<into>, onto => %m<head>, commit => $c });
+    my $n = again($r2);
+    @written = $n.recover-worktree;
+    is @written.map(*<type>).List, ('worktree-failed',), 'not in: worktree-failed';
+    is-deeply (@written.head<step>, @written.head<detail>),
+        ('merge', 'Tako stopped during the merge; nothing was merged.'), '...merge, the text';
+    is $n.state<worktree><state>, 'committed', 'the fold: committed again';
+    ok $n.merge-check<can>, 'it can be merged now';
+    ok $n.merge<commit>, 'and is';
+    is $n.state<worktree><state>, 'merged', 'merged';
+}
+
+subtest 'crash after worktree-discarded or a failed removal: clean-up again' => {
+    my $repo = make-repo();
+    for 'worktree-discarded', 'worktree-failed' -> $type {
+        my $r = finished-run($repo);
+        $r.log.append({ :$type, |(step => 'remove', detail => 'busy' if $type eq 'worktree-failed') });
+        my @written = again($r).recover-worktree;
+        is @written.map(*<type>).List, ('worktree-removed',), "$type: worktree-removed";
+        nok $r.repo.e, '...the worktree is gone';
+    }
+}
+
+# --- Old runs and the rest -------------------------------------------------------------------
+
+subtest 'an old run without a worktree works in the main tree as before' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my %g = graph(stage('build', 'builder'), gate('ok'), stage('more', 'builder'));
+    my $old = fake-runner($repo, %g);              # started before 2026-11-26: no worktree
+    $old.start;
+    is $old.run, 'waiting', 'it waits at the gate';
+    nok ev($old, 'worktree-created'), 'no worktree-created';
+    my $r = again($old);                           # today's Tako takes it up
+    my %w = $r.state<blocks><ok><wait>;
+    $r.answer(waiting => %w<seq>, choice => 'approve');
+    is $r.run, 'finished', 'it finishes';
+    nok ev($r, 'worktree-created'), 'still no worktree';
+    is $r.repo, $repo, 'the main tree';
+    ok $repo.add('out.txt').e, 'its work is there';
+    nok $r.state<worktree>.defined, 'the fold: no worktree';
+    throws-like { $r.merge-check }, X::Tako::Conflict, 'E20: 409';
+}
+
+subtest '.tako/.gitignore and session folders' => {
+    my $repo = temp-dir('tako-ign');
+    $repo.add('.tako').mkdir;
+    $repo.add('.tako/.gitignore').spurt("runs/\ntmp/\nworktrees/\n");
+    $repo.add('.tako/worktrees/old-run').mkdir;
+    ignore-runs($repo);
+    is $repo.add('.tako/.gitignore').slurp, "runs/\ntmp/\nworktrees/\n",
+        "an earlier Tako's worktrees/ stays while a run made before has its worktree there";
+    $repo.add('.tako/worktrees/old-run').rmdir;
+    ignore-runs($repo);
+    is $repo.add('.tako/.gitignore').slurp, "runs/\ntmp/\n", '...then it goes';
+    $repo.add('.tako/.gitignore').spurt("runs/\n# mine");
+    ignore-runs($repo);
+    is $repo.add('.tako/.gitignore').slurp, "runs/\n# mine", 'a human\'s file is kept as it is';
+
+    my $home = temp-home();
+    my $main = project-dir(repo => $repo, :$home);
+    $repo.add('.git').mkdir;
+    my $wt-dir = path-id(worktrees-home($repo, :$home)) ~ '-r2';
+    for $main, $main.parent.add("{$main.basename}--tako-worktrees-r1"), $main.parent.add($wt-dir),
+        $main.parent.add("{$main.basename}--claude-worktrees-x"), $main.parent.add("{$main.basename}-other") -> $d {
+        $d.mkdir;
+        $d.add("{$d.basename.chars}.jsonl").spurt("\n");
+    }
+    is session-files(repo => $repo, :$home).elems, 4,
+        'tako sessions reads the worktree folders too: ~/.tako/worktrees/<project-id>/<id>, old in-repo ones, Claude Code\'s';
+}
+
+# --- Hand edits, force, the new place -----------------------------------------------------
+
+subtest 'a hand edit in the worktree after the run reaches the branch on Merge' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    my $old-end = $r.state<worktree><end>;
+    $r.repo.add('out.txt').spurt("run, fixed by the user\n");      # The user edits in their IDE
+    $r.repo.add('hand.txt').spurt("new by hand\n");
+    my $head = git($repo, 'rev-parse', 'HEAD').trim;
+    my %e = $r.merge;
+    is %e<type>, 'worktree-merged', 'merged';
+    my @k = ev($r, 'worktree-committed');
+    is @k.elems, 2, 'a second worktree-committed';
+    is @k.tail<reason>, 'hand edits', '...with reason "hand edits"';
+    is-deeply @k.tail<files>.sort.List, <hand.txt out.txt>, '...holding the run\'s and the hand-edited files';
+    isnt @k.tail<commit>, $old-end, '...a new end';
+    is git($repo, 'rev-parse', "{@k.tail<commit>}^").trim, ev($r, 'worktree-created').head<base>, '...on base';
+    is $r.log.events.map(*<type>).tail(3).List, <worktree-committed worktree-merged worktree-removed>,
+        'then merged and removed';
+    is $repo.add('out.txt').slurp, "run, fixed by the user\n", 'the hand edit is on the user\'s branch';
+    ok $repo.add('hand.txt').e, '...and the new file';
+    is git($repo, 'rev-parse', 'HEAD^').trim, $head, 'as one commit';
+    like $r.dir.add('result.diff').slurp, /'hand.txt'/, 'result.diff is the new end\'s';
+}
+
+subtest 'E20 judges the same end as E21: hand_edits, and applied only when they are in too' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    nok $r.merge-check<hand_edits>:exists, 'no hand edits: no hand_edits field';
+    $repo.add('out.txt').spurt("run\n"); git($repo, 'add', '-A'); git($repo, 'commit', '-q', '-m', 'The user took it');
+    ok $r.merge-check<applied>, 'the run\'s change is in their branch: applied';
+    $r.repo.add('hand.txt').spurt("by hand\n");
+    my $n = $r.log.events.elems;
+    my %m = $r.merge-check;
+    is-deeply %m<hand_edits>, ['hand.txt'], 'E20: hand_edits names the file';
+    is-deeply (%m<applied>, %m<can>), (False, True), '...the hand edit is not in their branch: not applied, can merge';
+    is $r.log.events.elems, $n, '...nothing written';
+    $repo.add('hand.txt').spurt("mine\n");
+    %m = $r.merge-check;
+    is-deeply (%m<dirty>, %m<can>), (['hand.txt'], False), 'E20: a dirty file only the hand edit touches';
+    throws-like { $r.merge }, X::Tako::Conflict, message => /'hand.txt'/, 'E21 agrees: 409';
+    $repo.add('hand.txt').unlink;
+    ok $r.merge-check<can>, 'clean again: can';
+    ok $r.merge<commit>, 'E21 merges';
+    is $repo.add('hand.txt').slurp, "by hand\n", 'the hand edit is in their branch';
+}
+
+subtest 'a refused merge with hand edits writes nothing' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    $r.repo.add('README.md').spurt("hand\n");
+    $repo.add('README.md').spurt("The user\n"); git($repo, 'commit', '-q', '-am', 'The user');
+    my $n = $r.log.events.elems;
+    throws-like { $r.merge }, X::Tako::Conflict, message => /'conflicts with' .* 'README.md'/,
+        'the hand edit conflicts: 409';
+    is $r.log.events.elems, $n, 'no event written';
+    is $r.repo.add('README.md').slurp, "hand\n", 'the hand edit is still in the worktree';
+}
+
+subtest 'a merge that fails after the hand-edits commit ends in worktree-failed' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    $r.repo.add('hand.txt').spurt("by hand\n");
+    my $lock = $repo.add('.git/index.lock');
+    $lock.spurt('');                                    # git merge cannot take the index
+    my $head = git($repo, 'rev-parse', 'HEAD').trim;
+    $r.merge;
+    $lock.unlink;
+    is $r.log.events.map(*<type>).tail(3).List, <worktree-committed worktree-merged worktree-failed>,
+        'hand edits committed, merged written, then worktree-failed';
+    my %f = ev($r, 'worktree-failed').head;
+    is %f<step>, 'merge', '...step merge';
+    like %f<detail>, /'index.lock'/, '...git\'s message';
+    is git($repo, 'rev-parse', 'HEAD').trim, $head, 'The user\'s branch did not move';
+    is $r.state<worktree><state>, 'committed', 'the fold: committed again';
+    ok $r.repo.add('hand.txt').e, 'the worktree keeps the hand edit';
+    is ev($r, 'worktree-committed').tail<files>.sort.List, <hand.txt out.txt>, 'which is in the new end';
+    ok $r.merge<commit>, 'a second merge works';
+    ok $repo.add('hand.txt').e, 'and brings it';
+}
+
+subtest 'Discard and Clean up: 409 with dirty_worktree, force removes' => {
+    my $repo = make-repo();
+    for <discard clean-up> -> $how {
+        fake-calls([writes({ "out-$how.txt" => "run\n" }),]);
+        my $r = wt-runner($repo);
+        start-run($r);
+        $r.run;
+        if $how eq 'clean-up' {          # the change is already in main: the UI's Clean up, E22 too
+            $repo.add("out-$how.txt").spurt("run\n"); git($repo, 'add', '-A'); git($repo, 'commit', '-q', '-m', 'by hand');
+            ok $r.merge-check<applied>, 'applied';
+        }
+        $r.repo.add('notes.md').spurt("mine\n");
+        $r.repo.add('README.md').spurt("edited by hand\n");
+        my $n = $r.log.events.elems;
+        my $e = (try { $r.discard; Nil } // $!);
+        ok $e ~~ X::Tako::Conflict, "$how with hand edits: 409";
+        like $e.message, /'lost if you discard'/, '...saying they would be lost';
+        is-deeply $e.extra<dirty_worktree>.sort.List, <README.md notes.md>, '...dirty_worktree lists them';
+        is $r.log.events.elems, $n, '...nothing written';
+        ok $r.repo.add('notes.md').e, '...the worktree stays';
+        my %d = $r.discard(:force);
+        is %d<type>, 'worktree-discarded', "$how with force: discarded";
+        is ev($r, 'worktree-removed').elems, 1, '...and removed';
+        nok $r.repo.e, '...the folder is gone';
+    }
+}
+
+subtest 'a clean merge removes the worktree without --force; links are unlinked, not followed' => {
+    my $repo = make-repo();
+    $repo.add('.gitignore').spurt("vendor/\n"); git($repo, 'add', '-A'); git($repo, 'commit', '-q', '-m', 'i');
+    $repo.add('.claude/settings.local.json').spurt(to-json({ worktree => { symlinkDirectories => ['vendor'] } }));
+    $repo.add('vendor').mkdir; $repo.add('vendor/lib.txt').spurt("v\n");
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    ok $r.repo.add('vendor').l, 'vendor is linked';
+    $r.merge;
+    is ev($r, 'worktree-committed').elems, 1, 'a link is no hand edit';
+    nok $r.repo.e, 'the worktree is gone';
+    ok $repo.add('vendor/lib.txt').e, 'the linked folder in the main tree is untouched';
+}
+
+subtest 'an old run with its worktree in .tako/worktrees/ still merges' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }),]);
+    my $r = wt-runner($repo);
+    start-run($r);
+    $r.run;
+    my $id = $r.dir.basename;
+    my $old = $repo.add(".tako/worktrees/$id");
+    $old.parent.mkdir;
+    git($repo, 'worktree', 'move', $r.repo.absolute, $old.absolute);
+    # A run made before: its worktree-created names the folder inside the project.
+    my @lines = $r.log.path.lines.map({
+        my %e = from-json($_);
+        %e<path> = $old.absolute if %e<type> eq 'worktree-created';
+        to-json(%e, :!pretty)
+    });
+    $r.log.path.spurt(@lines.join("\n") ~ "\n");
+    my $n = again($r);
+    is $n.repo, $old, 'the path is read from worktree-created';
+    ignore-runs($repo);
+    like $repo.add('.tako/.gitignore').slurp, /'runs/'/, 'ignore file still fine';
+    ok $n.merge-check<can>, 'E20: can';
+    ok $n.merge<commit>, 'E21 merges';
+    is $repo.add('out.txt').slurp, "run\n", 'the result is in the main tree';
+    nok $old.e, 'the old folder is removed';
+}
+
+subtest 'setup_notes: node_modules on another volume is not cloned, the rest still is' => {
+    my $repo = make-repo();
+    $repo.add('.gitignore').spurt("node_modules/\n.env\n");
+    $repo.add('package.json').spurt('{}');
+    git($repo, 'add', '-A'); git($repo, 'commit', '-q', '-m', 'p');
+    $repo.add('node_modules/x').mkdir;
+    $repo.add('.worktreeinclude').spurt(".env\n");
+    $repo.add('.env').spurt("A=1\n");
+    my $home = temp-home();
+    my @notes;
+    my @plan = plan-setup($repo, wt-parent => worktrees-home($repo, :$home), :@notes,
+                          device => -> $p { $p.absolute.starts-with($home.absolute) ?? 2 !! 1 });
+    is-deeply @plan.List, ({ path => '.env', how => 'copy' },), 'node_modules left out, .env still copied';
+    is-deeply @notes, ['node_modules not cloned: other volume'], 'the note';
+    @notes = ();
+    @plan = plan-setup($repo, wt-parent => worktrees-home($repo, :$home), :@notes, device => -> $ { 1 });
+    ok @plan.first(*<how> eq 'clone'), 'one volume: cloned';
+    nok @notes, '...no note';
+}
+
+subtest 'orphans and worktree count look in ~/.tako/worktrees/<project-id>/' => {
+    my $repo = make-repo();
+    my $home = temp-home();
+    $repo.add('.tako/runs/alive').mkdir;
+    worktrees-home($repo, :$home).add('alive').mkdir;
+    worktrees-home($repo, :$home).add('ghost').mkdir;
+    is worktree-count($repo, :$home), 2, 'worktree-count: 2';
+    is-deeply orphans($repo, :$home)<folders>, ["~/.tako/worktrees/{path-id($repo)}/ghost"], 'orphans: the folder without a run';
+}
+
+subtest 'wants-worktree' => {
+    nok wants-worktree(graph(stage('work', 'claude', interactive => True))), 'a single chat: main tree';
+    ok wants-worktree(graph(stage('work', 'claude'))), 'a single unattended stage: worktree';
+    ok wants-worktree(graph(stage('work', 'claude', interactive => True), gate('ok'))), 'a chat and more: worktree';
+}
+
+done-testing;

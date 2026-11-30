@@ -1,0 +1,65 @@
+# spec: spec-driven development. The spec is a file, specs/FEATURE.md, that
+# you approve; the architect and the constraint challenger attack the plan
+# side by side; the lead splits it into tasks; build, review and QA loop
+# until clean; the product owner checks the result against the spec file.
+# Merge from the result: the spec lands in the same commit as the code.
+
+pipeline spec(task: text, context: text = "", feature: text = "",
+              builder:       agent,
+              lead:          agent = ai-engineer,
+              architect:     agent = software-architect,
+              challenger:    agent = constraint-challenger,
+              tester:        agent = qa-engineer,
+              reviewer:      agent = code-reviewer,
+              product-owner: agent = product-owner-validator) {
+
+  loop until approve-spec is approved, max 3 {
+    stage spec: lead <- task, context, feature, approve-spec?
+      "Write the spec for the task as the file specs/FEATURE.md, where FEATURE
+       is the input feature; if it is empty, choose a short lower-case name.
+       Exactly these parts: '# ' and a title; 'Goal: ' and one sentence;
+       '## In'; '## Out'; '## Acceptance criteria', numbered, at most six,
+       each checkable by reading or running the code; '## Applies', the
+       docs and files it must respect. If the file exists, update it. If
+       approve-spec holds text, it is the human's feedback: meet it.
+       Change no other file. Reply with the path on the first line, then
+       the file's text."
+    gate approve-spec <- spec "Approve the spec, or reject and say what to change."
+  }
+
+  parallel {
+    stage architecture: architect <- spec, context
+      "Plan how this spec fits the codebase: the contract for any seam it
+       crosses, and what it must not break. Say whether it fits, fits with
+       conditions, or conflicts."
+    stage constraints: challenger <- spec, context
+      "List the limits a design for this spec would be built around, each
+       a law of the problem, a platform property, or just today's code
+       (file:line)."
+  }
+  gate approve-plan <- architecture, constraints
+    "The architect sees a conflict. Approve to build anyway; reject to stop."
+    when architecture is conflicts
+
+  stage tasks: lead <- spec, architecture, constraints
+    "Split the spec into an ordered list of small tasks for one builder,
+     each naming its files and the criterion it serves. Change no file."
+
+  loop until verify is pass, max 2 {
+    loop until qa is clean, max 3 {
+      stage build: builder <- spec, architecture, tasks, context, review?, qa?, verify?
+        "Do the tasks in order. The spec file is the contract: do not edit
+         it. Findings from review, qa or verify come first."
+      optional stage review: reviewer <- build.diff, spec
+      stage qa: tester <- build.diff, spec, review?
+    }
+    run changes: "git status --short && git diff HEAD"
+    stage verify: product-owner <- spec, changes
+      "Check the result against the spec file named on the first line of
+       spec, criterion by criterion: met or not, and where. Read the files;
+       changes lists them all. pass only if every criterion is met and
+       nothing outside 'In' was built."
+  }
+
+  optional interactive stage explain: /walkthrough <- changes
+}

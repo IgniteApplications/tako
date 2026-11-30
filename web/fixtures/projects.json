@@ -1,0 +1,460 @@
+{
+ "projects": [
+  {
+   "id": "-Users-you-dev-Tako",
+   "name": "Tako",
+   "label": "Tako",
+   "path": "/Users/you/dev/Tako",
+   "handle": "tako",
+   "source": "serve",
+   "used": "2026-11-26T09:12:40+01:00",
+   "worktrees": 2,
+   "orphans": {
+    "count": 2,
+    "folders": [
+     "~/.tako/worktrees/-Users-you-dev-Tako/2026-11-20-quick-old-typo"
+    ],
+    "branches": [
+     "tako/2026-11-20-quick-old-typo"
+    ]
+   },
+   "framework": "pipelines",
+   "readiness": {
+    "ready": false,
+    "agents": {
+     "repository": [
+      "backend-engineer",
+      "code-reviewer",
+      "constraint-challenger",
+      "qa-engineer",
+      "react-engineer",
+      "software-architect"
+     ],
+     "home": []
+    },
+    "skills": [
+     {
+      "name": "build-prompt",
+      "found": "home"
+     },
+     {
+      "name": "walkthrough",
+      "found": "home"
+     },
+     {
+      "name": "create-agents",
+      "found": "home"
+     }
+    ],
+    "templates": [
+     {
+      "name": "rate-limiter",
+      "source": "repository",
+      "missing": []
+     },
+     {
+      "name": "analysis",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "ai-engineer",
+        "parameter": "summarizer"
+       }
+      ]
+     },
+     {
+      "name": "bugfix",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "feature",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "business-analyst",
+        "parameter": "analyst"
+       }
+      ]
+     },
+     {
+      "name": "quick",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "solo",
+      "source": "shipped",
+      "missing": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "-Users-you-dev-shop",
+   "name": "shop",
+   "label": "shop",
+   "path": "/Users/you/dev/shop",
+   "handle": "shop",
+   "source": "claude",
+   "used": "2026-11-24T17:03:11+01:00",
+   "worktrees": 0,
+   "orphans": {
+    "count": 0,
+    "folders": [],
+    "branches": []
+   },
+   "framework": "full",
+   "readiness": {
+    "ready": false,
+    "agents": {
+     "repository": [],
+     "home": [
+      "code-reviewer",
+      "qa-engineer"
+     ]
+    },
+    "skills": [
+     {
+      "name": "build-prompt",
+      "found": "home"
+     },
+     {
+      "name": "walkthrough",
+      "found": null
+     },
+     {
+      "name": "create-agents",
+      "found": "home"
+     }
+    ],
+    "templates": [
+     {
+      "name": "analysis",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "software-architect",
+        "parameter": "architect"
+       },
+       {
+        "name": "constraint-challenger",
+        "parameter": "challenger"
+       },
+       {
+        "name": "ai-engineer",
+        "parameter": "summarizer"
+       }
+      ]
+     },
+     {
+      "name": "bugfix",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "feature",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "business-analyst",
+        "parameter": "analyst"
+       },
+       {
+        "name": "software-architect",
+        "parameter": "architect"
+       }
+      ]
+     },
+     {
+      "name": "quick",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "solo",
+      "source": "shipped",
+      "missing": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "-Users-you-dev-shop-web",
+   "name": "shop-web",
+   "label": "shop-web",
+   "path": "/Users/you/dev/shop-web",
+   "handle": "shop-web",
+   "source": "added",
+   "used": "2026-11-27T09:40:00+01:00",
+   "worktrees": 0,
+   "orphans": {
+    "count": 0,
+    "folders": [],
+    "branches": []
+   },
+   "framework": "full",
+   "readiness": {
+    "ready": false,
+    "agents": {
+     "repository": [],
+     "home": [
+      "code-reviewer",
+      "qa-engineer"
+     ]
+    },
+    "skills": [
+     {
+      "name": "build-prompt",
+      "found": "home"
+     },
+     {
+      "name": "walkthrough",
+      "found": null
+     },
+     {
+      "name": "create-agents",
+      "found": "home"
+     }
+    ],
+    "templates": [
+     {
+      "name": "analysis",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "software-architect",
+        "parameter": "architect"
+       },
+       {
+        "name": "constraint-challenger",
+        "parameter": "challenger"
+       },
+       {
+        "name": "ai-engineer",
+        "parameter": "summarizer"
+       }
+      ]
+     },
+     {
+      "name": "bugfix",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "feature",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "business-analyst",
+        "parameter": "analyst"
+       },
+       {
+        "name": "software-architect",
+        "parameter": "architect"
+       }
+      ]
+     },
+     {
+      "name": "quick",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "solo",
+      "source": "shipped",
+      "missing": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "-Users-you-dev-notes",
+   "name": "notes",
+   "label": "notes",
+   "path": "/Users/you/dev/notes",
+   "handle": "notes",
+   "source": "added",
+   "used": "2026-11-26T10:20:34+01:00",
+   "worktrees": 0,
+   "orphans": {
+    "count": 0,
+    "folders": [],
+    "branches": []
+   },
+   "framework": "full",
+   "readiness": {
+    "ready": true,
+    "agents": {
+     "repository": [
+      "backend-engineer",
+      "frontend-engineer",
+      "product-owner-validator",
+      "qa-engineer"
+     ],
+     "home": [
+      "code-reviewer",
+      "qa-engineer"
+     ]
+    },
+    "skills": [
+     {
+      "name": "build-prompt",
+      "found": "home"
+     },
+     {
+      "name": "walkthrough",
+      "found": "home"
+     },
+     {
+      "name": "create-agents",
+      "found": "repository"
+     }
+    ],
+    "templates": [
+     {
+      "name": "analysis",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "software-architect",
+        "parameter": "architect"
+       },
+       {
+        "name": "constraint-challenger",
+        "parameter": "challenger"
+       },
+       {
+        "name": "ai-engineer",
+        "parameter": "summarizer"
+       }
+      ]
+     },
+     {
+      "name": "bugfix",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "feature",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "business-analyst",
+        "parameter": "analyst"
+       },
+       {
+        "name": "software-architect",
+        "parameter": "architect"
+       }
+      ]
+     },
+     {
+      "name": "quick",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "solo",
+      "source": "shipped",
+      "missing": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "-Users-you-dev-blog",
+   "name": "blog",
+   "label": "blog",
+   "path": "/Users/you/dev/blog",
+   "handle": "blog",
+   "source": "added",
+   "used": null,
+   "worktrees": 0,
+   "orphans": {
+    "count": 0,
+    "folders": [],
+    "branches": []
+   },
+   "framework": "full",
+   "readiness": {
+    "ready": true,
+    "agents": {
+     "repository": [
+      "backend-engineer",
+      "frontend-engineer",
+      "product-owner-validator",
+      "qa-engineer"
+     ],
+     "home": [
+      "code-reviewer",
+      "qa-engineer"
+     ]
+    },
+    "skills": [
+     {
+      "name": "build-prompt",
+      "found": "home"
+     },
+     {
+      "name": "walkthrough",
+      "found": "home"
+     },
+     {
+      "name": "create-agents",
+      "found": "repository"
+     }
+    ],
+    "templates": [
+     {
+      "name": "analysis",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "software-architect",
+        "parameter": "architect"
+       },
+       {
+        "name": "constraint-challenger",
+        "parameter": "challenger"
+       },
+       {
+        "name": "ai-engineer",
+        "parameter": "summarizer"
+       }
+      ]
+     },
+     {
+      "name": "bugfix",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "feature",
+      "source": "shipped",
+      "missing": [
+       {
+        "name": "business-analyst",
+        "parameter": "analyst"
+       },
+       {
+        "name": "software-architect",
+        "parameter": "architect"
+       }
+      ]
+     },
+     {
+      "name": "quick",
+      "source": "shipped",
+      "missing": []
+     },
+     {
+      "name": "solo",
+      "source": "shipped",
+      "missing": []
+     }
+    ]
+   }
+  }
+ ]
+}

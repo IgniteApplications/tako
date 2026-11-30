@@ -1,0 +1,33 @@
+[
+  {
+    "after": 0,
+    "state": "ready",
+    "archived": null
+  },
+  {
+    "after": 1,
+    "state": "ready",
+    "archived": null
+  },
+  {
+    "after": 2,
+    "state": "ready",
+    "archived": {
+      "at": "2026-11-29T09:12:30+01:00",
+      "by": "user"
+    }
+  },
+  {
+    "after": 3,
+    "state": "ready",
+    "archived": {
+      "at": "2026-11-29T09:12:30+01:00",
+      "by": "user"
+    }
+  },
+  {
+    "after": 4,
+    "state": "ready",
+    "archived": null
+  }
+]

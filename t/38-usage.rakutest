@@ -1,0 +1,168 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::Usage;
+use Tako::Server;
+
+# Claude usage (api.md §20, docs/decisions/notes/usage-probe.md): every
+# stream's `rate_limit_event` carries both windows; the newest reading goes
+# to ~/.tako/usage.json; E33 serves it as `usage`; E35 refreshes it with one
+# call. HOME is always a scratch folder; Claude is always the fake.
+
+sub iso(Int $s --> Str) { DateTime.new($s, timezone => $*TZ).Str }
+sub arg(@args, Str $flag) { my $i = @args.first($flag, :k); $i.defined ?? @args[$i + 1] !! Nil }
+
+subtest 'usage-of: the probe line read; anything else Nil' => {
+    my $probe = from-json(q:to/END/);
+        {"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1795899600,"rateLimitType":"seven_day","utilization":0.76,"overageStatus":"allowed","overageResetsAt":1796083200,"isUsingOverage":false,"surpassedThreshold":0.75,"unifiedWindows":{"five_hour":{"utilization":0.44,"resetsAt":1795866600,"status":"allowed"},"seven_day":{"utilization":0.76,"resetsAt":1795899600,"status":"allowed_warning","surpassedThreshold":0.75}},"overageEnabled":true}}
+        END
+    is-deeply usage-of($probe, seen => '2026-11-28T10:41:00+01:00'),
+        { five_hour => { used => 0.44, resets_at => iso(1795866600) },
+          seven_day => { used => 0.76, resets_at => iso(1795899600) },
+          seen_at => '2026-11-28T10:41:00+01:00' },
+        'both windows: used 0..1, resets_at ISO with the local offset, seen_at';
+    nok usage-of({ type => 'rate_limit_event', rate_limit_info => { status => 'rejected', resetsAt => 1 } }).defined,
+        'no unifiedWindows: Nil';
+    nok usage-of({ type => 'result' }).defined, 'another line: Nil';
+    nok usage-of('not json').defined, 'not an object: Nil';
+    my %one = usage-of({ type => 'rate_limit_event',
+                         rate_limit_info => { unifiedWindows => { five_hour => { utilization => 0.1 } } } });
+    is-deeply (%one<five_hour>, %one<seven_day>), ({ used => 0.1, resets_at => Str }, Any),
+        'one window: the other null; no reset time: null';
+}
+
+subtest 'a stage records the newest reading in ~/.tako/usage.json' => {
+    my $repo = make-repo();
+    fake-calls([{ lines => [init-line(), rate-limit-line(five => 0.2), text-line('ok'),
+                            rate-limit-line(five => 0.43, week => 0.7), result-line()] },]);
+    my $r = fake-runner($repo, graph(stage('build', 'builder', task => 'Fix it.')));
+    $r.start;
+    is $r.run, 'finished', 'the run finishes';
+    my $file = $r.home.add('.tako/usage.json');
+    ok $file.f, 'usage.json written';
+    my %u = from-json($file.slurp);
+    is-deeply (%u<five_hour><used>, %u<seven_day><used>), (0.43, 0.7), 'the last reading wins';
+    is %u<five_hour><resets_at>, iso(1795866600), 'resets_at';
+    ok DateTime.new(%u<seen_at>) > DateTime.now.earlier(:1minute), 'seen_at is now';
+    nok $r.home.add('.tako').dir.first(*.basename.ends-with('.tmp')), 'no temp file left';
+    nok $r.log.events.first({ .<type> ~~ /usage|rate/ }),
+        'no run event: account state stays out of the log';
+}
+
+subtest 'a chat records it too' => {
+    my $repo = make-repo();
+    fake-calls([{ chat => [[{ line => rate-limit-line(five => 0.51, week => 0.8) }, { say => 'Hi.' }],] },]);
+    my %g = graph(stage('work', 'claude', interactive => True, inputs => [input('task'),]));
+    %g<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+    my $r = fake-runner($repo, %g, contracts => { claude => { verdicts => [<good bad>] } });
+    $r.start(parameters => { task => 'Hello' });
+    is $r.run, 'waiting', 'the chat waits for your turn';
+    my %u = from-json($r.home.add('.tako/usage.json').slurp);
+    is-deeply (%u<five_hour><used>, %u<seven_day><used>), (0.51, 0.8), 'usage.json from the chat';
+    $r.close-chats;
+}
+
+# --- The server: E33 `usage`, E35 ------------------------------------------------
+
+sub http(Str $method, Str $path, Int :$to! --> Hash) { http-request($to, $method, $path) }
+
+sub serve(IO::Path $home, :@claude = fake-command() --> Tako::Server) {
+    Tako::Server.new(repo => temp-dir('tako-usage-repo'), port => 0, :$home, :@claude,
+                     dist => temp-dir('tako-dist'), poll => 0.2).start
+}
+
+subtest 'E33: usage null without a file, the file once there, read only when it changes' => {
+    my $home = temp-home();
+    my $s = serve($home);
+    LEAVE $s.stop;
+    my %a = http('GET', '/api/all-runs', to => $s.port)<json>;
+    ok (%a<usage>:exists) && !%a<usage>.defined, 'no usage.json: "usage": null';
+    is-deeply %a<projects>, [], 'projects as before';
+
+    record-usage(rate-limit-line(five => 0.43, week => 0.76), :$home);
+    my $u = http('GET', '/api/all-runs', to => $s.port)<json><usage>;
+    is-deeply ($u<five_hour>, $u<seven_day>),
+        ({ used => 0.43, resets_at => iso(1795866600) }, { used => 0.76, resets_at => iso(1795899600) }),
+        'E33 usage: five_hour and seven_day, each {used, resets_at}';
+    ok $u<seen_at>, 'and seen_at';
+
+    my $memo = $s.attention-memo;
+    my $reads = $memo.usage-reads;
+    http('GET', '/api/all-runs', to => $s.port) for ^3;
+    is $memo.usage-reads, $reads, 'unchanged file: not read again';
+    sleep 0.05;
+    record-usage(rate-limit-line(five => 0.9), :$home);
+    is http('GET', '/api/all-runs', to => $s.port)<json><usage><five_hour><used>, 0.9, 'a new reading shows at once';
+    is $memo.usage-reads, $reads + 1, 'read once more';
+
+    usage-file($home).spurt('{ broken');
+    my $r = http('GET', '/api/all-runs', to => $s.port);
+    is-deeply ($r<status>, $r<json><usage>), (200, Any), 'an unreadable usage.json: null, not an error';
+}
+
+subtest 'E35: /usage without usage_report falls back to one haiku call without tools or session' => {
+    my $home = temp-home();
+    my $log = fake-calls([{ lines => [init-line(), rate-limit-line(five => 0.12, week => 0.34),
+                                      text-line('OK'), result-line(cost => 0.0016)] },]);
+    my $s = serve($home);
+    LEAVE $s.stop;
+    my $r = http('POST', '/api/usage/refresh', to => $s.port);
+    is $r<status>, 200, '200';
+    is-deeply ($r<json><usage><five_hour><used>, $r<json><usage><seven_day><used>), (0.12, 0.34),
+        'returns the new usage';
+    is-deeply from-json(usage-file($home).slurp), $r<json><usage>.grep(*.key ne 'pace').Hash, 'and wrote it to usage.json';
+    ok $r<json><refreshed>, 'refreshed: true';
+    is fake-args("$log.usage".IO).elems, 1, '/usage was asked first';
+    is-deeply http('GET', '/api/all-runs', to => $s.port)<json><usage>, $r<json><usage>, 'E33 shows it';
+
+    my @args = fake-args($log)[0].list;
+    is arg(@args, '--model'), 'haiku', 'the cheapest model';
+    is arg(@args, '--tools'), '', 'no tools';
+    ok @args.first('--no-session-persistence'), 'no session kept';
+    is arg(@args, '--setting-sources'), 'project,local', "without the user's settings";
+    nok @args.first('--session-id' | '--resume'), 'no session id';
+    is from-json("$log.env".IO.lines.tail)<background>, '1', "Tako's Claude environment";
+    my $tmp = $home.add('.tako/tmp/usage');
+    ok $tmp.d, 'run in ~/.tako/tmp/usage';
+    is-deeply $tmp.dir.List, (), 'its stream file removed';
+
+    is http('GET', '/api/usage/refresh', to => $s.port)<status>, 405, 'GET: 405';
+    is http('POST', '/api/usage', to => $s.port)<status>, 404, '/api/usage: 404';
+}
+
+subtest 'E35: 409 while a refresh runs; free again after' => {
+    my $home = temp-home();
+    my $log = fake-calls([{ lines => [init-line(), rate-limit-line(), result-line()], sleep => 2 },]);
+    my $s = serve($home);
+    LEAVE $s.stop;
+    my $first = start http('POST', '/api/usage/refresh', to => $s.port);
+    sleep 0.1 until fake-args($log).elems || $first;
+    my $second = http('POST', '/api/usage/refresh', to => $s.port);
+    is $second<status>, 409, 'a second refresh: 409';
+    like $second<json><error>, /'already running'/, 'in plain words';
+    is (await $first)<status>, 200, 'the first one ends with 200';
+    is http('POST', '/api/usage/refresh', to => $s.port)<status>, 200, 'then a refresh works again';
+    is fake-args($log).elems, 2, 'two calls, not three';
+}
+
+subtest 'E35: Claude Code missing, or no reading: a plain-words 500, the file untouched' => {
+    my $home = temp-home();
+    my $s = serve($home, claude => ($home.add('no-such-claude').absolute,));
+    LEAVE $s.stop;
+    my $r = http('POST', '/api/usage/refresh', to => $s.port);
+    is $r<status>, 500, 'missing: 500';
+    like $r<json><error>, /'Claude Code not found'/, 'says Claude Code was not found';
+    nok usage-file($home).e, 'no usage.json';
+
+    fake-calls([{ lines => [init-line(), result-line()] },]);
+    my $s2 = serve($home);
+    LEAVE $s2.stop;
+    my $r2 = http('POST', '/api/usage/refresh', to => $s2.port);
+    is $r2<status>, 500, 'a call without a rate_limit_event: 500';
+    like $r2<json><error>, /'without usage numbers'/, 'in plain words';
+    nok usage-file($home).e, 'still no usage.json';
+}
+
+done-testing;

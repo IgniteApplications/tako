@@ -1,0 +1,273 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Server;
+use Tako::Projects;
+
+# ADR-020 phase 1 (api.md §19.1-19.7): a Just Claude chat that also works
+# in a second repository. E13 `handle`, E11 `projects` and its refusals,
+# the frozen `run-started.projects` and `append.md`, `--add-dir` and the
+# inline `<handle>-<name>` agents on every launch and `--resume`, both
+# main trees held while a turn works, E1 and E33 rows. The fake claude
+# plays Claude Code; every repository is a scratch one.
+
+sub git-init(IO::Path $dir) {
+    $dir.mkdir;
+    my $p = run 'git', 'init', '-q', :cwd($dir), :out, :err;
+    $p.out.slurp(:close); $p.err.slurp(:close);
+    $dir
+}
+
+# The home project (served), the second repository (added), and two
+# folders that clash on every handle (added): /…/c1/a/frontend, /…/c2/a/frontend.
+my $repo = make-repo();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/templates.tako').spurt(q:to/END/);
+    pipeline review(task: text) {
+      stage build: builder <- task
+    }
+    END
+my $web = make-repo();
+$web.add('.claude/agents/frontend-engineer.md').spurt(q:to/END/);
+    ---
+    name: frontend-engineer
+    description: Builds the UI
+    model: opus
+    ---
+    You build the UI.
+    END
+$web.add('CLAUDE.md').spurt("# Web rules\n");
+my $clash = temp-dir('tako-clash');
+my @clashing = git-init($clash.add('c1/a/frontend')), git-init($clash.add('c2/a/frontend'));
+
+my $home = temp-home();
+$home.add('.tako').mkdir;
+$home.add('.tako/projects.json').spurt(to-json({ projects => [$web.resolve.Str, |@clashing».resolve».Str] }));
+
+my $log = fake-calls([
+    { chat => [[{ say => 'Turn one.', cost => 0.02 },
+                { write => { 'home.txt' => "home\n", $web.resolve.add('src/Cart.tsx').Str => "cart\n" } }],
+               [{ say => 'Working…' }, { until-interrupt => True }]] },
+    { chat => [[{ say => 'Web busy…' }, { until-interrupt => True }],] },
+    { chat => [[{ say => 'Resumed.', cost => 0.01 },],], cost-base => 0.05 },
+]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+
+# --- HTTP -------------------------------------------------------------------------
+
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+sub get(Str $path) { http('GET', $path) }
+
+sub post(Str $path, $body = {}) { http('POST', $path, :$body) }
+
+sub events(Str $pid, Str $id) { get("/api/projects/$pid/runs/$id")<json><events>.list }
+
+sub wait-until(Str $pid, Str $id, Str $reason, Real :$seconds = 90) {
+    my $end = now + $seconds;
+    while now < $end {
+        my $last = events($pid, $id).tail;
+        return $last if $last && $last<type> eq 'block-waiting' && $last<reason> eq $reason;
+        sleep 0.1;
+    }
+    diag "no $reason wait in $id: {events($pid, $id).tail.raku}";
+    Nil
+}
+
+sub within(&cond, Real :$seconds = 60) {
+    my $end = now + $seconds;
+    loop { my $v = cond(); return $v if $v || now > $end; sleep 0.05 }
+}
+
+#| The user lines the fake's chat processes got on stdin.
+sub stdin-lines(--> List) {
+    my $f = "$log.stdin".IO;
+    $f.e ?? $f.lines.map({ try from-json($_) }).grep({ .defined && .<type> eq 'user' }).List !! ()
+}
+
+#| Waits until a turn the server accepted reached the fake: N user lines.
+sub reached(Int $n) { within({ stdin-lines() >= $n }) }
+
+sub flag(@args, Str $flag) { with @args.first($flag, :k) { @args[$_ + 1] } else { Nil } }
+sub flags(@args, Str $flag) { @args.grep($flag, :k).map({ @args[$_ + 1] }).List }
+
+# --- Tests -----------------------------------------------------------------------------
+
+my @projects = get('/api/projects')<json><projects>.list;
+my %home-p = @projects.first(*<path> eq $repo.resolve.Str);
+my %web-p  = @projects.first(*<path> eq $web.resolve.Str);
+my @clash-p = @projects.grep({ .<path> eq any(@clashing».resolve».Str) });
+my $handle = %web-p<handle>;
+my $runs = $repo.resolve.add('.tako/runs');
+sub run-count { $runs.d ?? $runs.dir.elems !! 0 }
+
+subtest 'E13: handle (api.md §19.1)' => {
+    is %web-p<handle>, $web.basename.lc, 'the folder name in .tako form';
+    is %home-p<handle>, $repo.basename.lc, 'the home project has one too';
+    is @clash-p.elems, 2, 'both clashing folders are listed';
+    ok @clash-p.all<handle> === Any, 'parent folder in front still clashes: null';
+    my %h = project-handles((
+        { id => 'a', name => 'Tako', path => '/x/Tako' },
+        { id => 'b', name => 'frontend', path => '/a/frontend' },
+        { id => 'c', name => 'frontend', path => '/b/frontend' },
+        { id => 'd', name => 'blog_server', path => '/d/blog_server' },
+        { id => 'e', name => '9lives', path => '/e/9lives' },
+        { id => 'f', name => 'Stage', path => '/f/Stage' },
+        { id => 'g', name => 'Turn_2', path => '/g/Turn_2' },
+    ));
+    is-deeply %h.sort.map({ .key => .value<handle> }).List,
+              (a => 'tako', b => 'a-frontend', c => 'b-frontend', d => 'blog-server', e => Any, f => Any, g => Any),
+              'form, clash by parent folder, a digit first, a reserved word and a turn file name give none';
+    like %h<g><why>, /'turn-2'/, "turn-2 would be a turn's diff file: no handle, and why";
+}
+
+subtest 'E11 refusals: nothing written (api.md §19.3)' => {
+    my $before = run-count();
+    my &refused = -> %body, $message, $what {
+        my $r = post('/api/runs', { template => 'solo', parameters => { task => 'Add a field.' }, |%body });
+        is $r<status>, 400, "$what: 400";
+        is $r<json><error>, $message, "$what: the words";
+    };
+    my $r = post('/api/runs', { template => 'review', parameters => { task => 'Add a field.' },
+                                projects => [%web-p<id>] });
+    is $r<status>, 400, 'a template with a worktree: 400';
+    is $r<json><error>, 'Only Just Claude can work in a second repository for now; template review works in a worktree.',
+       'a template with a worktree: the words';
+    refused({ projects => 'x' }, 'projects must be a list of project ids, like ["-Users-you-dev-shop-web"].', 'not a list');
+    refused({ projects => ['-nowhere'] }, '"-nowhere" is no project Tako knows — add it (New run → Add project…) first.',
+            'an unknown project');
+    refused({ projects => [%web-p<id>, %web-p<id>] }, "{%web-p<name>} is named twice in projects.", 'the same project twice');
+    refused({ projects => [%home-p<id>] }, "{%home-p<name>} is this run's own project; projects names only the other ones.",
+            'the home project');
+    refused({ projects => [@clash-p[0]<id>] },
+            "frontend has no handle Tako can use: two projects are called frontend ({@clashing».resolve».Str.sort.join(', ')}).",
+            'a project without a handle');
+    is run-count(), $before, 'no run folder was made';
+}
+
+my $id;
+my %wait;
+subtest 'E11 with projects: frozen, then the first launch (api.md §19.2-19.4)' => {
+    my $r = post('/api/runs', { template => 'solo', parameters => { task => 'Add the discount field.' },
+                                projects => [%web-p<id>] });
+    is $r<status>, 200, 'E11: 200' or diag $r<json>;
+    $id = $r<json><id>;
+    %wait = wait-until(%home-p<id>, $id, 'turn');
+    my %started = events(%home-p<id>, $id).first(*<type> eq 'run-started');
+    is-deeply %started<projects>, { $handle => $web.resolve.Str }, 'run-started.projects: handle -> path';
+    is %started<append_file>, 'append.md', 'run-started.append_file';
+    my $dir = $runs.add($id);
+    my $append = $dir.add('append.md').slurp;
+    my $line = "You work in the repository $handle at {$web.resolve.Str}. Your cwd is another repository: "
+             ~ "use absolute paths under {$web.resolve.Str}, and run commands as `cd {$web.resolve.Str} && …`. "
+             ~ "Read {$web.resolve.add('CLAUDE.md').Str} first.";
+    ok $append.starts-with($dir.add('framework.md').slurp.trim-trailing), 'append.md: the framework prompt first';
+    ok $append.ends-with("\n\n$line\n"), "append.md: then the project's section, naming its CLAUDE.md";
+
+    my @args = fake-args($log)[0].list;
+    is flag(@args, '--session-id'), events(%home-p<id>, $id).first(*<type> eq 'block-started')<session>, 'a fresh launch';
+    is-deeply flags(@args, '--add-dir'), ($web.resolve.Str,), '--add-dir the second main tree';
+    is-deeply flags(@args, '--append-system-prompt-file'), ($dir.add('append.md').absolute,),
+              'append.md replaces framework.md, once';
+    my %agents = from-json(flag(@args, '--agents') // '{}');
+    is-deeply %agents.keys.sort.List, ("{$handle}-builder", "{$handle}-frontend-engineer", "{$handle}-reviewer"),
+              'its agents inline as <handle>-<name>, no plain names';
+    my %fe = %agents{"{$handle}-frontend-engineer"};
+    is %fe<prompt>, "$line\n\nYou build the UI.\n", 'each prompt opened with the line';
+    is-deeply (%fe<description>, %fe<model>), ('Builds the UI', 'opus'), 'description and model from its file';
+    is-deeply %agents{"{$handle}-builder"}<tools>, [<Read Edit Write Bash>], 'tools as its file lists them';
+    is flags(@args, '--agents').elems, 1, 'one --agents flag';
+}
+
+subtest 'A turn records a diff per tree (api.md §19.6)' => {
+    my @e = events(%home-p<id>, $id);
+    my %started = @e.first(*<type> eq 'block-started');
+    ok %started<trees>{$handle}, 'block-started.trees: the second tree';
+    ok %wait<trees>{$handle} && %wait<trees>{$handle} ne %started<trees>{$handle}, 'block-waiting.trees: changed';
+    my $turn = get("/api/runs/$id/blocks/work/1/diff?turn=1&project=$handle");
+    is $turn<status>, 200, 'E10 ?turn&project: 200';
+    ok $turn<body>.contains('src/Cart.tsx') && !$turn<body>.contains('home.txt'), 'the second tree only';
+    my $home-turn = get("/api/runs/$id/blocks/work/1/diff?turn=1");
+    ok $home-turn<body>.contains('home.txt') && !$home-turn<body>.contains('Cart.tsx'), 'without project: home only';
+    is get("/api/runs/$id/blocks/work/1/diff?turn=1&project=nope")<status>, 404, 'an unknown handle: 404';
+}
+
+subtest 'E1 and E33 rows carry the other projects (api.md §19.7)' => {
+    my $row = get("/api/projects/{%home-p<id>}/runs")<json><runs>.first(*<id> eq $id);
+    is-deeply $row<projects>, [%web-p<id>], 'E1: projects';
+    my @all = get('/api/all-runs')<json><projects>.list;
+    is-deeply @all.first(*<id> eq %home-p<id>)<runs>.first(*<id> eq $id)<projects>, [%web-p<id>], 'E33: projects';
+    ok !@all.grep(*<id> eq %web-p<id>).map({ |.<runs>.list }).first(*<id> eq $id), 'listed under its home project only';
+}
+
+subtest 'A working turn holds both main trees (api.md §19.5)' => {
+    my $r = post("/api/runs/$id/answer", { waiting => %wait<seq>, choice => 'answer', text => 'Now the cart.' });
+    is $r<status>, 200, 'E5: turn 2 works';
+    ok reached(2), 'the message reached the process';
+    my $other = post("/api/projects/{%web-p<id>}/runs", { template => 'solo', parameters => { task => 'Fix the CSS.' } });
+    is $other<status>, 409, 'E11 Just Claude in the second repository: 409';
+    is $other<json><error>, "Claude is working in {%web-p<name>}'s main tree ($id). Wait for its turn to end, or press Stop.",
+       'the §19.3 words, naming the chat';
+    is $other<json><run>, $id, 'and its run';
+    is $other<json><run_project>, %home-p<id>, "run_project: the chat's own project, not the busy tree's";
+    is post("/api/runs/$id/blocks/work/interrupt")<status>, 200, 'Stop';
+    %wait = wait-until(%home-p<id>, $id, 'turn');
+
+    my $busy = post("/api/projects/{%web-p<id>}/runs", { template => 'solo', parameters => { task => 'Fix the CSS.' } });
+    is $busy<status>, 200, 'on "your turn" the chat holds nothing: a chat in the second repository starts';
+    my $web-run = $busy<json><id>;
+    ok reached(3), 'it works';
+    is-deeply get("/api/projects/{%web-p<id>}/runs")<json><runs>.first(*<id> eq $web-run)<projects>, [],
+              'E1: [] for a run in one repository';
+    $r = post("/api/runs/$id/answer", { waiting => %wait<seq>, choice => 'answer', text => 'Go on.' });
+    is $r<status>, 409, 'E5 while the second tree is busy: 409';
+    is $r<json><error>, "Claude is working in {%web-p<name>}'s main tree ($web-run). Wait for its turn to end, or press Stop.",
+       'the words name the second repository and its run';
+    my $again = post('/api/runs', { template => 'solo', parameters => { task => 'Another.' }, projects => [%web-p<id>] });
+    is $again<status>, 409, 'E11 naming a busy project: 409';
+    is $again<json><run>, $web-run, 'naming the run that works there';
+    is $again<json><run_project>, %web-p<id>, '...and its project';
+    is post("/api/projects/{%web-p<id>}/runs/$web-run/blocks/work/interrupt")<status>, 200, 'Stop the other chat';
+    wait-until(%web-p<id>, $web-run, 'turn');
+}
+
+subtest 'E16 resumes with --add-dir and the agents again (V22)' => {
+    my $r = post("/api/runs/$id/answer", { waiting => %wait<seq>, choice => 'accept' });
+    is $r<status>, 200, 'Done';
+    ok within({ events(%home-p<id>, $id).first(*<type> eq 'run-finished') }), 'the run finished';
+    my %f = events(%home-p<id>, $id).first(*<type> eq 'block-finished');
+    # The web run of the lock test wrote that tree's .tako/.gitignore meanwhile: it counts too.
+    is-deeply %f<project_files>.keys.List, ($handle,), 'block-finished.project_files: per handle';
+    ok 'src/Cart.tsx' ∈ %f<project_files>{$handle}.list, 'with the file the chat wrote there';
+    ok 'src/Cart.tsx' ∉ %f<files>.list, 'files: the home tree only';
+    my $done = get("/api/runs/$id/blocks/work/1/diff?project=$handle");
+    ok $done<status> == 200 && $done<body>.contains('src/Cart.tsx'), "E10 ?project: the execution's diff of that tree";
+    $r = post("/api/runs/$id/blocks/work/chat", { text => 'One more thing.' });
+    is $r<status>, 200, 'E16: 200' or diag $r<json>;
+    wait-until(%home-p<id>, $id, 'turn');
+    my @args = fake-args($log).first({ '--resume' ∈ .list }).list;
+    ok flag(@args, '--resume'), 'a --resume launch';
+    is-deeply flags(@args, '--add-dir'), ($web.resolve.Str,), '--add-dir given again';
+    is-deeply flags(@args, '--append-system-prompt-file'), ($runs.add("$id/append.md").absolute,), 'append.md again';
+    ok from-json(flag(@args, '--agents') // '{}'){"{$handle}-frontend-engineer"}, 'the inline agents again';
+}
+
+subtest 'After a Tako restart, the next turn resumes with --add-dir and the agents again' => {
+    $server.stop;
+    $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+    $port = $server.port;
+    my $launches = fake-args($log).elems;
+    my $w = events(%home-p<id>, $id).grep({ .<type> eq 'block-waiting' && .<reason> eq 'turn' }).tail;
+    my $r = post("/api/runs/$id/answer", { waiting => $w<seq>, choice => 'answer', text => 'After the restart.' });
+    is $r<status>, 200, 'E5 on the new server: 200' or diag $r<json>;
+    ok within({ fake-args($log).elems > $launches }), 'a new launch';
+    my @args = fake-args($log).tail.list;
+    ok flag(@args, '--resume'), 'a --resume launch';
+    is-deeply flags(@args, '--add-dir'), ($web.resolve.Str,), '--add-dir from the frozen run-started';
+    ok from-json(flag(@args, '--agents') // '{}'){"{$handle}-frontend-engineer"}, 'the inline agents';
+    wait-until(%home-p<id>, $id, 'turn');
+}
+
+$server.stop;
+done-testing;

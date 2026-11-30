@@ -1,0 +1,7 @@
+start solo {
+  task "Explain how the run list is ordered."
+}
+
+pipeline solo(task: text, context: text = "") {
+  interactive stage work: claude <- task, context
+}

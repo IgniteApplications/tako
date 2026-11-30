@@ -1,0 +1,8 @@
+# quick: a small, clear task. One builder makes the change, then the
+# project's verify command runs. No gates, no review.
+
+pipeline quick(task: text, context: text = "", builder: agent,
+               verify: text = "make verify") {
+  stage build: builder <- task, context
+  run   check: verify
+}

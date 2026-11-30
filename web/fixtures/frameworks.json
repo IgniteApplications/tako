@@ -1,0 +1,44 @@
+{
+ "frameworks": [
+  {
+   "name": "default",
+   "source": "shipped",
+   "prompt": null,
+   "user_claude_md": false,
+   "user_skills": false,
+   "auto_memory": false,
+   "templates": "none-but-solo",
+   "problem": null
+  },
+  {
+   "name": "pipelines",
+   "source": "shipped",
+   "prompt": null,
+   "user_claude_md": false,
+   "user_skills": true,
+   "auto_memory": true,
+   "templates": "all",
+   "problem": null
+  },
+  {
+   "name": "full",
+   "source": "shipped",
+   "prompt": "/Users/you/.claude/CLAUDE.md",
+   "user_claude_md": false,
+   "user_skills": true,
+   "auto_memory": true,
+   "templates": "all",
+   "problem": null
+  },
+  {
+   "name": "team",
+   "source": "home",
+   "prompt": "/Users/you/notes/system-prompt/Primer.md",
+   "user_claude_md": false,
+   "user_skills": true,
+   "auto_memory": true,
+   "templates": "all",
+   "problem": "The prompt file /Users/you/notes/system-prompt/Primer.md is missing."
+  }
+ ]
+}

@@ -1,0 +1,190 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::EventLog;
+
+# Recovery (docs/runner.md §6): kill the runner after every event of a full
+# run, restart, and check that recover + run end in the same place.
+
+my %contracts = builder => { verdicts => [<clean blocking>] };
+my %g = graph(stage('build', 'builder'), run-block('check', 'echo ok'), gate('approve'));
+my $repo = make-repo();
+my $ok = ok-call('Built.', so => { verdict => 'clean' });
+
+sub ev(Tako::Runner $r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+sub drive(Tako::Runner $r) {
+    my $state = $r.run;
+    for ^3 {
+        last unless $state eq 'waiting';
+        my %s = $r.state;
+        my %w = %s<blocks>{%s<waiting>.head}<wait>;
+        $r.answer(waiting => %w<seq>, choice => %w<reason> eq 'gate' ?? 'approve' !! 'retry');
+        $state = $r.run;
+    }
+    $state
+}
+
+# The full run, uninterrupted.
+fake-calls([$ok,]);
+my $full = fake-runner($repo, %g, :%contracts);
+$full.start;
+is drive($full), 'finished', 'the full run finishes';
+my @lines = $full.log.path.lines;
+is @lines.elems, 10, 'ten events';
+
+for 1 ..^ @lines.elems -> $k {
+    for False, True -> $torn {
+        my $what = "crash after seq $k" ~ ($torn ?? ", with seq {$k + 1} half written" !! '');
+        subtest $what => {
+            my $log = fake-calls([$ok,]);
+            my $r = fake-runner($repo, %g, :%contracts);
+            # What was on disk at the crash: the first k events (and part of
+            # the next), and every block file the full run wrote.
+            my $text = @lines[^$k].join("\n") ~ "\n";
+            $text ~= @lines[$k].substr(0, @lines[$k].chars div 2) if $torn;
+            $r.log.path.spurt($text);
+            for $full.dir.add('blocks').dir -> $f { $f.copy($r.dir.add("blocks/{$f.basename}")) }
+
+            my %before = $r.state;
+            my %rec = $r.recover;
+            ok %rec<type> eq 'recovered', 'recovered is written';
+            is drive($r), 'finished', 'the run finishes';
+            my @events = $r.log.events;
+            is-deeply @events».<seq>.List, (1 .. @events.elems).List, 'seq stays gapless';
+            is ev($r, 'recovered').elems, 1, 'one recovered event';
+            is ev($r, 'run-finished').elems, 1, 'one run-finished';
+            for <build check approve> -> $b {
+                is $r.state<blocks>{$b}<state>, 'done', "$b done";
+            }
+            my @running = %before<blocks>.grep(*.value<state> eq 'running')».key;
+            is-deeply %rec<found>.grep(*<state> eq 'running')».<block>.sort.List, @running.sort.List,
+                'recovered names the blocks that were running';
+            if 'build' ∈ @running {
+                is ev($r, 'block-failed').head<class>, 'process-died', 'the running stage counts as process died';
+                ok fake-args($log).head.list.first('--resume'), 'its session is continued, not restarted';
+                is ev($r, 'block-started').grep(*<block> eq 'build').elems, 1, 'no second execution';
+            }
+            if 'check' ∈ @running {
+                is ev($r, 'block-failed').head<class>, 'process-died', 'a running command: process died';
+            }
+        }
+    }
+}
+
+subtest 'a finished or stopped run is left alone' => {
+    is $full.recover, Hash, 'finished: nothing written';
+    is ev($full, 'recovered').elems, 0, 'no recovered event';
+}
+
+subtest 'crash between a rejected gate and run-stopped: the run still stops (R1)' => {
+    my $r = fake-runner($repo, graph(gate('g'), run-block('after', 'echo after')));
+    $r.start;
+    is $r.run, 'waiting', 'the gate waits';
+    my %w = ev($r, 'block-waiting')[0];
+    $r.answer(waiting => %w<seq>, choice => 'reject');
+    # What the runner wrote before it was killed: the gate's result, no run-stopped.
+    $r.log.append({ type => 'block-finished', block => 'g', exec => 1, verdict => 'rejected', files => [] });
+    $r.recover;
+    is $r.run, 'stopped', 'stopped, not carried on';
+    is ev($r, 'run-stopped')[0]<reason>, 'gate rejected', 'run-stopped says why';
+    nok ev($r, 'block-started').grep(*<block> eq 'after'), 'the block after the gate never ran';
+}
+
+subtest "processes cannot be listed (Windows): process unknown, the human decides" => {
+    my $r = fake-runner($repo, graph(stage('build', 'builder')), :%contracts);
+    my $log = fake-calls([$ok,]);
+    $r.start;
+    $r.log.append({ type => 'block-started', block => 'build', exec => 1, performer => 'builder',
+                    session => 'S-1', inputs => [] });
+    my %rec = do {
+        temp %*ENV<PATH> = $r.dir.absolute;    # no `ps`: as on Windows, nothing can be listed
+        $r.recover
+    };
+    is-deeply %rec<found>, [{ block => 'build', exec => 1, state => 'running', process => 'unknown' },],
+        'recovered: process unknown';
+    like %rec<action>, /'cannot be checked wait for the human'/, 'the action says so';
+    is-deeply types($r).tail(3).List, ('recovered', 'block-failed build', 'block-waiting build'),
+        'then process-died and a wait, right after recovered';
+    my %w = ev($r, 'block-waiting')[0];
+    is-deeply (%w<reason>, %w<choices>), ('failure', [<retry afresh skip>]), 'ask the human';
+    like %w<text>, /'S-1' .* 'may still be running'/, 'names the session that may still run';
+    is $r.run, 'waiting', 'nothing is resumed blindly';
+    nok fake-args($log), 'no Claude call';
+    $r.answer(waiting => %w<seq>, choice => 'retry');
+    is $r.run, 'finished', 'retry continues the session';
+    is fake-args($log)[0].list.first('--resume'), '--resume', 'by its id';
+}
+
+subtest 'a real kill: recovered is written, then the orphan is ended, the session continued' => {
+    plan :skip-all('needs ps and kill') if $*DISTRO.is-win;
+    my $r = fake-runner($repo, graph(stage('build', 'builder')), :%contracts);
+    my $log = fake-calls([{ lines => [init-line(),], sleep => 120, on-term => $r.log.path.absolute }, $ok]);
+    $r.start;
+    $r.release;     # the runner in the child process takes the run
+    my $script = qq:to/END/;
+        use lib '{'t/lib'.IO.absolute}';
+        use TakoTest; use Tako::Runner; use JSON::Fast;
+        my \$r = Tako::Runner.new(dir => '{$r.dir.absolute}'.IO, repo => '{$repo.absolute}'.IO,
+            graph => from-json(q[{to-json(graph(stage('build', 'builder')), :!pretty)}]),
+            contracts => from-json(q[{to-json(%contracts, :!pretty)}]), claude => fake-command());
+        \$r.run;
+        END
+    my $runner = Proc::Async.new($*EXECUTABLE.absolute, '-I' ~ 'lib'.IO.absolute, '-e', $script);
+    my $done = $runner.start;
+    # Kill only once the fake has written its stream line and gone to sleep:
+    # killed earlier, the fake's own write into the dead runner's pipe ends
+    # it (SIGPIPE), and the orphan this test needs is gone. Under load that
+    # window was wide enough to fail one run in six.
+    my $session;
+    my $stream = $r.dir.add('blocks/build.1.stream.jsonl');
+    for ^1200 {
+        sleep 0.1;
+        $session = ev($r, 'block-started').head<session>;
+        last if $session && $stream.e && $stream.lines.elems;
+    }
+    ok $session, 'the stage started';
+    $runner.kill(SIGKILL);
+    my $ended = await $done;
+    my $alive = run('ps', '-A', '-o', 'args=', :out).out.slurp(:close).lines.grep(*.contains($session));
+    ok $ended.signal && $alive, 'its Claude process outlived the runner';
+
+    # The human's own `claude --resume <id>` in a terminal: same session, not Tako's call.
+    my $decoy-dir = temp-dir('tako-decoy');
+    $decoy-dir.add('s.json').spurt('{"calls":[{"sleep":60}]}');
+    my $decoy = Proc::Async.new(|fake-command(), '--resume', $session);
+    my $decoy-done = $decoy.start(ENV => %(|%*ENV, TAKO_FAKE_SCENARIO => $decoy-dir.add('s.json').absolute,
+                                              TAKO_FAKE_LOG => $decoy-dir.add('args').absolute));
+    sleep 0.1 until $decoy-dir.add('args').e;
+
+    my %rec = $r.recover;   # takes the lock: a killed runner holds none
+    is-deeply %rec<found>, [{ block => 'build', exec => 1, state => 'running', process => 'alive' },],
+        'recovered: build was running, its process alive';
+    ok "$log.term".IO.slurp.contains('"type":"recovered"'),
+        'write first: recovered was on disk when the process was ended';
+    nok $decoy-done, "the human's own claude --resume on the same session is left alone";
+    $decoy.kill(SIGKILL); (try await $decoy-done).so;
+    is $r.run, 'finished', 'the run finishes';
+    is fake-args($log)[1].list.first('--resume'), '--resume', 'by continuing the session';
+    like ev($r, 'block-continued').head<message>, /'interrupted'/, 'telling the agent it was interrupted';
+}
+
+subtest 'crash while a chat worked: a turn wait after recovered, never resumed by itself' => {
+    my $log = fake-calls([$ok,]);
+    my %g = graph(stage('talk', '/walkthrough', interactive => True));
+    my $r = fake-runner($repo, %g, :%contracts);
+    $r.start;
+    $r.log.append({ type => 'block-started', block => 'talk', exec => 1, performer => '/walkthrough',
+                    session => 'S-2', inputs => [], turn => 1, mode => 'manual', stream => 0 });
+    $r.recover;
+    my @e = $r.log.events;
+    is-deeply @e[*-2, *-1].map(*<type>).List, <recovered block-waiting>, 'recovered, then the wait';
+    is-deeply (@e[*-1]<reason>, @e[*-1]<turn>), ('turn', 1), 'a turn wait';
+    like @e[*-1]<text>, /'Tako restarted while Claude was working on turn 1'/, 'saying what happened';
+    is $r.run, 'waiting', 'nothing runs by itself';
+    nok ev($r, 'block-continued'), 'not continued';
+    nok fake-args($log), 'claude was never called';
+}
+
+done-testing;

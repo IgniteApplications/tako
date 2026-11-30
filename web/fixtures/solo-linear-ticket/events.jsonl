@@ -1,0 +1,8 @@
+{"seq":1,"time":"2026-11-29T10:02:30+01:00","type":"run-started","pipeline":"solo","conductor":"tako","parameters":{"task":"Linear SHOP-42: Add a discount field to the cart. Read the ticket with the Linear tools (https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart), then plan the change.","context":""},"skipped":[],"ticket":{"id":"SHOP-42","url":"https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart","title":"Add a discount field to the cart","state":"Todo"}}
+{"seq":2,"time":"2026-11-29T10:02:31+01:00","type":"block-started","block":"work","exec":1,"performer":"claude","round":1,"turn":1,"mode":"manual","stream":0}
+{"seq":3,"time":"2026-11-29T10:05:12+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":1,"cost":0.12,"duration":161,"choices":["answer","accept"]}
+{"seq":4,"time":"2026-11-29T10:06:00+01:00","type":"run-ticket","ticket":null}
+{"seq":5,"time":"2026-11-29T10:06:20+01:00","type":"run-ticket","ticket":{"id":"SHOP-42","url":"https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart","title":"Add a discount field to the cart","state":"In Progress"}}
+{"seq":6,"time":"2026-11-29T10:07:02+01:00","type":"run-stopped"}
+{"seq":7,"time":"2026-11-29T11:02:11+01:00","type":"run-renamed","name":"Discount field, second try"}
+{"seq":8,"time":"2026-11-29T11:04:40+01:00","type":"run-renamed","name":null}

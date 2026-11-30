@@ -1,0 +1,104 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::State;
+use Tako::Plan;
+use Tako::EventLog;
+
+sub ev(**@e) { @e.kv.map(-> $i, %e { %(seq => $i + 1, time => '2026-11-25T10:00:00+01:00', |%e) }).List }
+sub act(%g, **@e) { next-action(%g, fold(%g, ev(|@e))) }
+my %started = type => 'run-started', pipeline => 'test', parameters => {};
+
+my %g = graph(
+    stage('a', 'builder'),
+    loop-block('loop:1', test('b', 'clean'), 2, stage('b', 'reviewer')),
+    run-block('r', 'true', when => test('b', 'clean', :not)),
+    gate('g'),
+);
+
+is act(%g)<do>, 'none', 'a ready run does nothing';
+is-deeply act(%g, %started), { do => 'start', block => 'a' }, 'the first block starts';
+is act(%g, %started, { type => 'block-started', block => 'a', exec => 1 })<do>, 'interrupted',
+    'a running block with no process of ours is interrupted';
+
+my @a = %started, { type => 'block-started', block => 'a', exec => 1 },
+        { type => 'block-waiting', block => 'a', exec => 1, reason => 'question', choices => ['answer'] };
+is act(%g, |@a)<do>, 'wait', 'a waiting block stops the run';
+my %ans = act(%g, |@a, { type => 'human-answered', block => 'a', exec => 1, waiting => 3, choice => 'answer', text => 'x' });
+is %ans<do>, 'answer', 'an answered wait is acted on';
+is %ans<answer><text>, 'x', 'with the answer';
+is %ans<wait><reason>, 'question', 'and the wait';
+
+my @done-a = %started, { type => 'block-started', block => 'a', exec => 1 },
+             { type => 'block-finished', block => 'a', exec => 1 };
+is-deeply act(%g, |@done-a), { do => 'start', block => 'b' }, 'into the loop';
+my @b1 = |@done-a, { type => 'block-started', block => 'b', exec => 1 },
+         { type => 'block-finished', block => 'b', exec => 1, verdict => 'blocking' };
+is-deeply act(%g, |@b1), { do => 'loop-round', block => 'loop:1', round => 2, verdict => 'blocking' },
+    'until fails with rounds left: another round';
+my @b2 = |@b1, { type => 'loop-round', block => 'loop:1', round => 2, verdict => 'blocking' };
+is-deeply act(%g, |@b2), { do => 'start', block => 'b' }, 'round 2 starts b again';
+my @b2done = |@b2, { type => 'block-started', block => 'b', exec => 2 },
+             { type => 'block-finished', block => 'b', exec => 2, verdict => 'blocking' };
+is-deeply act(%g, |@b2done), { do => 'loop-limit', block => 'loop:1', round => 2 }, 'at max: loop-limit';
+my @lw = |@b2done, { type => 'block-waiting', block => 'loop:1', reason => 'loop-limit', choices => [<another-round accept>] };
+is act(%g, |@lw)<do>, 'wait', 'the loop waits';
+my @acc = |@lw, { type => 'human-answered', block => 'loop:1', waiting => 10, choice => 'accept' },
+          { type => 'block-finished', block => 'loop:1' };
+is-deeply act(%g, |@acc), { do => 'start', block => 'r' }, 'accepted: on to the next block (b is not clean, so r runs)';
+
+my @clean = |@done-a, { type => 'block-started', block => 'b', exec => 1 },
+            { type => 'block-finished', block => 'b', exec => 1, verdict => 'clean' };
+is-deeply act(%g, |@clean), { do => 'skip', block => 'r', reason => 'when' }, 'a false when: skip';
+my @gate = |@clean, { type => 'block-skipped', block => 'r', reason => 'when' };
+is-deeply act(%g, |@gate), { do => 'start', block => 'g' }, 'then the gate';
+my @end = |@gate, { type => 'block-started', block => 'g', exec => 1 },
+          { type => 'block-finished', block => 'g', exec => 1, verdict => 'approved' };
+is act(%g, |@end)<do>, 'finish', 'all done: finish';
+my @rejected = |@gate, { type => 'block-started', block => 'g', exec => 1 },
+               { type => 'block-finished', block => 'g', exec => 1, verdict => 'rejected' };
+is-deeply act(%g, |@rejected), { do => 'stop', block => 'g', reason => 'gate rejected' },
+    'R1: a rejected gate stops the run, from the log alone (a crash before run-stopped)';
+my %gl = graph(loop-block('loop:1', test('g', 'approved'), 3, gate('g')), stage('a', 'builder'));
+is act(%gl, %started, { type => 'block-started', block => 'g', exec => 1 },
+       { type => 'block-finished', block => 'g', exec => 1, verdict => 'rejected' })<do>, 'loop-round',
+    'R1: rejected in a loop that tests the gate: another round, no stop';
+is act(%g, |@end, { type => 'run-finished' })<do>, 'none', 'finished: nothing';
+is act(%g, %started, { type => 'run-paused' })<do>, 'wait', 'paused: nothing starts';
+is act(%g, %started, { type => 'run-paused' }, { type => 'run-resumed' })<do>, 'start', 'resumed: go on';
+is act(%g, %started, { type => 'run-stopped' })<do>, 'none', 'stopped: nothing';
+
+my %sw = graph(stage('a', 'builder', optional => True), gate('g'));
+is-deeply act(%sw, %started, { type => 'block-skipped', block => 'a', reason => 'switched off' }),
+    { do => 'start', block => 'g' }, 'a switched-off block is passed over';
+
+my %par = graph({ id => 'parallel:1', kind => 'parallel', name => Nil, optional => False,
+                  children => [stage('p', 'reviewer'), stage('q', 'reviewer')] });
+is-deeply act(%par, %started), { do => 'start', block => 'p' }, 'parallel: children in order (sequential in this slice)';
+
+# The fixture: the bugfix run waits at its gate; the explain stage is skipped.
+my $dir = 'web/fixtures/bugfix-tkt-1234'.IO;
+my %bug = from-json($dir.add('graph.json').slurp);
+my @events = read-events($dir.add('events.jsonl'));
+is next-action(%bug, fold(%bug, @events))<do>, 'wait', 'bugfix fixture: waits for approve';
+is next-action(%bug, fold(%bug, @events[^11]))<do>, 'loop-round', 'bugfix after qa blocking: a loop round';
+
+subtest 'a chat on "your turn" before a waiting gate (E16): the gate\'s answer goes on, nothing starts' => {
+    my %c = graph(stage('build', 'builder'), gate('approve'), stage('after', 'builder'));
+    my @e = %started,
+        { type => 'block-started', block => 'build', exec => 1, session => 's' },
+        { type => 'block-finished', block => 'build', exec => 1 },
+        { type => 'block-started', block => 'approve', exec => 1 },
+        { type => 'block-waiting', block => 'approve', exec => 1, reason => 'gate', choices => [<approve reject>] },
+        { type => 'block-continued', block => 'build', exec => 1, reason => 'chat', turn => 2, mode => 'manual' },
+        { type => 'block-waiting', block => 'build', exec => 1, reason => 'turn', turn => 2, choices => [<answer accept>] };
+    is-deeply act(%c, |@e), { do => 'wait', block => 'build' }, 'nothing answered: wait';
+    my %a = act(%c, |@e, { type => 'human-answered', block => 'approve', exec => 1, waiting => 5, choice => 'approve' });
+    is-deeply (%a<do>, %a<block>), ('answer', 'approve'), "the gate's answer is acted on";
+    is-deeply act(%c, |@e, { type => 'human-answered', block => 'approve', exec => 1, waiting => 5, choice => 'approve' },
+                  { type => 'block-finished', block => 'approve', exec => 1, verdict => 'approved' }),
+        { do => 'wait', block => 'build' }, 'then the chat waits; the next stage does not start';
+}
+
+done-testing;

@@ -1,0 +1,9 @@
+{
+  "pipeline": "solo",
+  "line": 1,
+  "values": [
+    { "name": "task", "kind": "text", "value": "Why does login fail? See the screenshot.", "line": 2 }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

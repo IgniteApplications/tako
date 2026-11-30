@@ -1,0 +1,64 @@
+{
+  "pipeline": "rate-limiter",
+  "file": ".tako/rate-limiter.tako",
+  "line": 2,
+  "parameters": [
+    { "name": "task",    "kind": "text", "default": null, "line": 2 },
+    { "name": "context", "kind": "text", "default": "",   "line": 2 }
+  ],
+  "blocks": [
+    {
+      "id": "plan-the-limit", "kind": "stage", "name": "plan-the-limit", "line": 3, "optional": false,
+      "interactive": false,
+      "performer": { "kind": "agent", "name": "software-architect" },
+      "inputs": [
+        { "ref": "task",    "result": null, "maybe": false },
+        { "ref": "context", "result": null, "maybe": false }
+      ],
+      "task": null,
+      "when": null
+    },
+    {
+      "id": "parallel:1", "kind": "parallel", "name": null, "line": 4, "optional": false,
+      "children": [
+        {
+          "id": "review-token-bucket", "kind": "stage", "name": "review-token-bucket", "line": 5, "optional": false,
+          "interactive": false,
+          "performer": { "kind": "agent", "name": "constraint-challenger" },
+          "inputs": [
+            { "ref": "task",           "result": null, "maybe": false },
+            { "ref": "context",        "result": null, "maybe": false },
+            { "ref": "plan-the-limit", "result": null, "maybe": false }
+          ],
+          "task": null,
+          "when": null
+        },
+        {
+          "id": "sketch-limit-message", "kind": "stage", "name": "sketch-limit-message", "line": 6, "optional": false,
+          "interactive": false,
+          "performer": { "kind": "agent", "name": "react-engineer" },
+          "inputs": [
+            { "ref": "task",           "result": null, "maybe": false },
+            { "ref": "context",        "result": null, "maybe": false },
+            { "ref": "plan-the-limit", "result": null, "maybe": false }
+          ],
+          "task": null,
+          "when": null
+        }
+      ]
+    },
+    {
+      "id": "write-limit-tests", "kind": "stage", "name": "write-limit-tests", "line": 8, "optional": false,
+      "interactive": false,
+      "performer": { "kind": "agent", "name": "backend-qa" },
+      "inputs": [
+        { "ref": "task",                 "result": null, "maybe": false },
+        { "ref": "context",              "result": null, "maybe": false },
+        { "ref": "review-token-bucket",  "result": null, "maybe": false },
+        { "ref": "sketch-limit-message", "result": null, "maybe": false }
+      ],
+      "task": null,
+      "when": null
+    }
+  ]
+}

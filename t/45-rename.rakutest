@@ -1,0 +1,360 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::State;
+use Tako::EventLog;
+use Tako::Runner;
+use Tako::Builder;
+use Tako::Server;
+use Tako::Framework;
+
+# Rename a run, rename a pipeline (docs/api.md §27, ADR-027): the
+# `run-renamed` event and its fold, the one "not a start" list (tested on
+# web/fixtures/not-a-start.json, which web/src/fold.ts `movesRun` tests
+# too), E42 and E43. HOME is always a scratch folder; every repository is
+# a scratch one; Claude is always the fake.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $web = $?FILE.IO.parent.parent.add('web/fixtures');
+
+sub log(**@e) { @e.kv.map(-> $i, %e { %( seq => $i + 1, time => "2026-11-29T11:00:{($i + 10).fmt('%02d')}+01:00", |%e ) }).List }
+
+# --- The one list (api.md §27.1) -------------------------------------------------------
+
+subtest 'the "not a start" list: one on the Raku side, the same as the shared fixture' => {
+    my %f = from-json($web.add('not-a-start.json').slurp);
+    is-deeply @NOT-A-START.List, %f<types>.List, '@NOT-A-START is web/fixtures/not-a-start.json';
+    nok moves-run(%( type => $_ )), "$_ starts nothing" for %f<types>.list;
+    ok moves-run(%( type => $_ )), "$_ starts the run" for <run-started run-ticket recovered block-started>;
+    for %f<types>.list -> $type {
+        is fold({}, log(%( :$type ), %( :$type )))<run>, 'ready', "a log of only $type: ready";
+    }
+};
+
+# --- The fold (api.md §27.1) -----------------------------------------------------------
+
+subtest 'fold: the last run-renamed wins, null goes back to the default, no state change' => {
+    is fold({}, ())<name>, Any, 'no event: no name';
+    my @e = log(%( type => 'run-renamed', name => 'First' ), %( type => 'run-renamed', name => 'Second' ));
+    is fold({}, @e)<name>, 'Second', 'the last name';
+    is fold({}, (|@e, %( seq => 3, time => '2026-11-29T12:00:00+01:00', type => 'run-renamed', name => Any )))<name>, Any,
+        'null: back to the default';
+    my @run = log(%( type => 'run-started', pipeline => 'quick', parameters => {} ),
+                  %( type => 'block-started', block => 'b', exec => 1 ),
+                  %( type => 'run-renamed', name => 'Mine' ));
+    my %s = fold({ blocks => [{ id => 'b', kind => 'stage' },] }, @run);
+    is-deeply (%s<run>, %s<name>, %s<blocks><b><state>), ('running', 'Mine', 'running'), 'a running run stays running';
+    is %s<updated>, @run[1]<time>, 'it does not set updated (a rename is not activity)';
+    my @stopped = (|@run[^2], %( seq => 3, time => 'T', type => 'run-stopped' ), %( seq => 4, time => 'T2', type => 'run-renamed', name => 'X' ));
+    is fold({}, @stopped)<run>, 'stopped', 'a stopped run stays stopped';
+};
+
+# --- E42 and recovery (api.md §27.2) ----------------------------------------------------
+
+my $repo = make-repo();
+my $home = temp-home();
+fake-calls([{ chat => [] },]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub post(Str $path, $body = {}) { http-request($port, 'POST', $path, :$body) }
+sub events(Str $id) { read-events($repo.add(".tako/runs/$id/events.jsonl")) }
+
+sub ready-run(Str $id --> IO::Path) {
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir;
+    $dir.add('run.tako').spurt("start solo \{\n  task \"Fix the login.\"\n}\n");
+    $dir
+}
+
+my $ready = '2026-11-29-solo-ready';
+ready-run($ready);
+
+subtest 'E42 on a ready run: written, still ready, in E1 and E33' => {
+    my $r = post("/api/runs/$ready/rename", { name => '  Discount field, second try  ' });
+    is-deeply ($r<status>, $r<json>), (200, { seq => 1 }), '200 {"seq": 1}';
+    my @e = events($ready);
+    is-deeply (@e.elems, @e[0]<type>, @e[0]<name>), (1, 'run-renamed', 'Discount field, second try'), 'one run-renamed, trimmed';
+    is get("/api/runs/$ready")<json><state>, 'ready', 'E2: still ready';
+    my $row = get('/api/runs')<json><runs>.first(*<id> eq $ready);
+    is-deeply ($row<state>, $row<name>), ('ready', 'Discount field, second try'), 'E1 row: ready, with its name';
+    my $all = get('/api/all-runs')<json><projects>.map(*<runs>.list).flat.first(*<id> eq $ready);
+    is-deeply ($all<state>, $all<name>), ('ready', 'Discount field, second try'), 'E33 row: ready, with its name';
+
+    $r = post("/api/runs/$ready/rename", { name => 'Discount field, second try' });
+    is-deeply ($r<status>, $r<json>), (200, { seq => Any }), 'the same name: 200 {"seq": null}';
+    is events($ready).elems, 1, '...nothing written';
+};
+
+subtest 'E42: the rule for a name' => {
+    my $n = events($ready).elems;
+    my $long = 'é' x 80;
+    my $combining = "e\x[301]" x 80;                      # 80 graphemes, 160 code points
+    is post("/api/runs/$ready/rename", { name => $combining })<status>, 200, '80 graphemes: 200';
+    is post("/api/runs/$ready/rename", { name => $long ~ 'x' })<json><error>, "A run's name is one line of at most 80 characters.",
+        '81 characters: 400 with the message';
+    is post("/api/runs/$ready/rename", %( name => $_ ))<status>, 400, "a control character: 400 ({.raku})"
+        for "two\nlines", "a\ttab", "nul\x0", "line\x[2028]sep";
+    is post("/api/runs/$ready/rename", { name => 7 })<status>, 400, 'a number: 400';
+    is post("/api/runs/$ready/rename", {})<status>, 400, 'no name field: 400';
+    is post("/api/runs/$ready/rename", 'not json')<status>, 400, 'not JSON: 400';
+    is events($ready).elems, $n + 1, 'only the valid one was written';
+    is get("/api/runs/$ready/rename")<status>, 405, 'GET: 405';
+    is post('/api/runs/2026-11-29-nope/rename', { name => 'x' })<status>, 404, 'no such run: 404';
+
+    my $r = post("/api/runs/$ready/rename", { name => '   ' });
+    is-deeply ($r<status>, events($ready).tail<type name>:v.List), (200, ('run-renamed', Any)), 'blank: back to the default, name null';
+    is post("/api/runs/$ready/rename", { name => Any })<json><seq>, Any, 'null when there is none: nothing written';
+    is post("/api/runs/$ready/rename", { name => '' })<json><seq>, Any, 'empty when there is none: nothing written';
+};
+
+subtest 'E42: 409 while another process holds runner.lock, nothing written' => {
+    my $id = '2026-11-29-solo-held';
+    my $dir = ready-run($id);
+    my $code = qq:to/END/;
+        my \$fh = '{$dir.add('runner.lock').absolute}'.IO.open(:a);
+        \$fh.lock(:non-blocking);
+        say 'locked';
+        \$*IN.get;
+        END
+    my $p = Proc::Async.new($*EXECUTABLE.absolute, '-e', $code, :w);
+    my $locked = Promise.new;
+    $p.stdout.lines.tap({ $locked.keep if $_ eq 'locked' });
+    my $done = $p.start;
+    await Promise.anyof($locked, Promise.in(60));
+    ok $locked, 'the other process holds the lock';
+    my $r = post("/api/runs/$id/rename", { name => 'Mine' });
+    is-deeply ($r<status>, $r<json><error>),
+        (409, "Run $id is conducted by another Tako process. Rename it there, or when it has ended."), '409 with the message';
+    nok $dir.add('events.jsonl').e, 'nothing written';
+    $p.close-stdin;
+    await $done;
+    is post("/api/runs/$id/rename", { name => 'Mine' })<status>, 200, 'once it ends: 200';
+};
+
+subtest 'E42 on a live run goes through its runner; on a stopped one too; History rows carry name' => {
+    my $r = post('/api/runs', { template => 'solo', parameters => { task => 'Explain the run list.' } });
+    is $r<status>, 200, 'a solo chat started' or diag $r<json>;
+    my $id = $r<json><id>;
+    my $end = now + 90;
+    sleep 0.1 until now > $end || ((events($id).tail // {})<reason> // '') eq 'turn' && !$server.driving($id);
+    $r = post("/api/runs/$id/rename", { name => 'Run list question' });
+    is $r<status>, 200, 'a waiting chat: 200';
+    is events($id).first(*<seq> == $r<json><seq>)<type>, 'run-renamed', 'its seq is the run-renamed';
+    is get("/api/runs/$id")<json><state>, 'waiting', 'still waiting';
+    is post("/api/runs/$id/stop")<status>, 200, 'stopped';
+    $r = post("/api/runs/$id/rename", { name => 'Run list, stopped' });
+    is-deeply ($r<status>, events($id).tail<type name>:v.List), (200, ('run-renamed', 'Run list, stopped')),
+        'a stopped run: written after run-stopped';
+    is post("/api/runs/$id/archive")<status>, 200, 'put in History';
+    my $row = get('/api/runs?archived=1')<json><runs>.first(*<id> eq $id);
+    is $row<name>, 'Run list, stopped', 'E1 ?archived=1 row: name';
+    is post("/api/runs/$id/rename", { name => 'In History' })<status>, 200, 'a run in History: 200';
+    is get('/api/runs?archived=1')<json><runs>.first(*<id> eq $id)<name>, 'In History', '...and the row follows';
+    nok get('/api/runs')<json><runs>.first(*<id> eq $id).defined, 'renaming does not take it out of History';
+};
+
+$server.stop;
+
+subtest 'a renamed ready run is not recovered on a restart, and E4 still starts it' => {
+    my $id = '2026-11-29-solo-renamed';
+    my $dir = ready-run($id);
+    Tako::EventLog.new(path => $dir.add('events.jsonl')).append(%( type => 'run-renamed', name => 'Later' ));
+    my $before = $dir.add('events.jsonl').slurp;
+    my $again = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+    LEAVE $again.stop;
+    is $dir.add('events.jsonl').slurp, $before, 'the restart wrote nothing to its log (no recovered, no run-started)';
+    my $r = http-request($again.port, 'GET', "/api/runs/$id");
+    is $r<json><state>, 'ready', 'E2: ready';
+    $r = http-request($again.port, 'POST', "/api/runs/$id/start", body => {});
+    is $r<status>, 200, 'E4 starts it' or diag $r<json>;
+    is-deeply read-events($dir.add('events.jsonl')).map(*<type>).head(2).List, <run-renamed run-started>,
+        'run-started follows the run-renamed';
+    is http-request($again.port, 'GET', '/api/runs')<json><runs>.first(*<id> eq $id)<name>, 'Later', 'the name stays';
+    http-request($again.port, 'POST', "/api/runs/$id/stop");
+};
+
+subtest 'a rename is not activity: updated, E1 and E33 order, History order and auto-archive stay' => {
+    my $r2 = make-repo();
+    my $h2 = temp-home();
+    sub old-run(Str $id, Str $time, Str $end) {
+        my $dir = $r2.add(".tako/runs/$id");
+        $dir.mkdir;
+        $dir.add('run.tako').spurt("start solo \{\n  task \"Fix.\"\n}\n");
+        $dir.add('events.jsonl').spurt: (
+            %( seq => 1, time => "2026-11-20T{$time}+01:00", type => 'run-started', pipeline => 'solo',
+               parameters => {}, skipped => [], conductor => 'tako' ),
+            %( seq => 2, time => "2026-11-20T{$time}+01:00", type => $end ),
+        ).map({ to-json($_, :!pretty) ~ "\n" }).join;
+    }
+    old-run('2026-11-20-solo-old',  '10:00:00', 'run-stopped');    # stopped in the main tree: listed
+    old-run('2026-11-20-solo-new',  '11:00:00', 'run-stopped');
+    old-run('2026-11-20-solo-done-old', '10:00:00', 'run-finished'); # finished in the main tree: History (auto)
+    old-run('2026-11-20-solo-done-new', '11:00:00', 'run-finished');
+    my $s = Tako::Server.new(repo => $r2, port => 0, home => $h2, claude => fake-command(), poll => 0.2).start;
+    LEAVE $s.stop;
+    my $p = $s.port;
+    sub ids(Str $path) { http-request($p, 'GET', $path)<json><runs>.map(*<id>).grep(*.starts-with('2026-11-20')).List }
+    sub all-rows() { http-request($p, 'GET', '/api/all-runs')<json><projects>.map(*<runs>.list).flat.List }
+    my $list = ids('/api/runs');
+    my $history = ids('/api/runs?archived=1');
+    my $all = all-rows().map(*<id>).List;                  # fills the E33 memo before the renames
+    is-deeply $list, <2026-11-20-solo-new 2026-11-20-solo-old>, 'E1 before: newest first';
+    is-deeply $history, <2026-11-20-solo-done-new 2026-11-20-solo-done-old>, 'History before: newest first';
+    for <2026-11-20-solo-old 2026-11-20-solo-done-old> -> $id {
+        is http-request($p, 'POST', "/api/runs/$id/rename", body => { name => 'Renamed now' })<status>, 200, "renamed $id";
+    }
+    is-deeply ids('/api/runs'), $list, 'E1 after: the same order';
+    my $row = http-request($p, 'GET', '/api/runs')<json><runs>.first(*<id> eq '2026-11-20-solo-old');
+    is-deeply ($row<name>, $row<updated>), ('Renamed now', '2026-11-20T10:00:00+01:00'), 'E1 row: the name, updated as before';
+    is-deeply all-rows().map(*<id>).List, $all, 'E33 after (memo folded again): the same order';
+    is all-rows().first(*<id> eq '2026-11-20-solo-old')<updated>, '2026-11-20T10:00:00+01:00', 'E33 row: updated as before';
+    is-deeply ids('/api/runs?archived=1'), $history, 'History after: the same order';
+    my $h = http-request($p, 'GET', '/api/runs?archived=1')<json><runs>.first(*<id> eq '2026-11-20-solo-done-old');
+    is-deeply ($h<name>, $h<archived>), ('Renamed now', %( at => '2026-11-20T10:00:00+01:00', by => 'auto' )),
+        'auto-archive: at stays (a rename does not postpone it)';
+};
+
+# --- E43 (api.md §27.4) ----------------------------------------------------------------
+
+subtest 'renamed-template-text: the name and the purpose, every other byte as it was' => {
+    my $text = "# a header comment about review-fix\n\n# review-fix: Review, then fix.\n# Second line names review-fix.\npipeline review-fix(task: text) \{\n  stage review: reviewer <- task \"Review review-fix.\"\n}\n\npipeline other(task: text) \{\n  use rf: review-fix <- task\n}\n";
+    is renamed-template-text($text, 'review-fix', 'build-and-check'),
+       "# a header comment about review-fix\n\n# build-and-check: Review, then fix.\n# Second line names review-fix.\npipeline build-and-check(task: text) \{\n  stage review: reviewer <- task \"Review review-fix.\"\n}\n\npipeline other(task: text) \{\n  use rf: review-fix <- task\n}\n",
+       'only the declaration and the first purpose line change';
+    is renamed-template-text("#| review-fix: Docs.\r\npipeline review-fix() \{\r\n  gate ok \"Ok?\"\r\n}\r\n", 'review-fix', 'x'),
+       "#| x: Docs.\r\npipeline x() \{\r\n  gate ok \"Ok?\"\r\n}\r\n", 'CRLF stays CRLF; #| purpose';
+    is renamed-template-text("# x: Docs.\r\n\npipeline x() \{\r\n  gate ok \"Ok?\"\n}\r\n", 'x', 'yy'),
+       "# yy: Docs.\r\n\npipeline yy() \{\r\n  gate ok \"Ok?\"\n}\r\n", 'mixed line ends stay as they were';
+    nok renamed-template-text("pipeline a() \{\n  gate ok \"Ok?\"\n}\n", 'b', 'c').defined, 'no such pipeline: Nil';
+    is copied-template-text($text, 'review-fix', 'copy').lines.head, '# copy: Review, then fix.', 'E26 from still renames the purpose';
+};
+
+my $tako = make-repo();
+my $thome = temp-home();
+$tako.add('.tako').mkdir;
+my $RF = "# review-fix: Review, then fix.\n\npipeline review-fix(task: text, context: text = \"\") \{\n  # keep this comment\n  stage review: reviewer <- task \"Review it.\"\n}\n";
+$tako.add('.tako/review-fix.tako').spurt($RF);
+$tako.add('.tako/feature-x.tako').spurt("pipeline feature-x(task: text) \{\n  loop until check is clean, max 2 \{\n    use rf: review-fix <- task\n    stage check: reviewer <- task \"Check.\"\n  }\n}\n");
+$tako.add('.tako/many.tako').spurt("pipeline alpha() \{\n  gate a \"A?\"\n}\n\npipeline beta() \{\n  gate b \"B?\"\n}\n");
+$tako.add('.tako/target.tako').spurt("pipeline elsewhere() \{\n  gate e \"E?\"\n}\n");
+$tako.add('.tako/broken.tako').spurt("pipeline broken( \{\n");
+$thome.add('.tako').mkdir;
+$thome.add('.tako/homely.tako').spurt("pipeline homely() \{\n  gate h \"H?\"\n}\n");
+for <2026-11-29-review-fix-login 2026-11-29-solo-other> -> $id {
+    $tako.add(".tako/runs/$id").mkdir;
+    $tako.add(".tako/runs/$id/run.tako").spurt("start {$id.contains('review-fix') ?? 'review-fix' !! 'solo'} \{\n  task \"Fix.\"\n}\n");
+}
+# A started run of review-fix: frozen, never listed.
+$tako.add('.tako/runs/2026-11-29-review-fix-started').mkdir;
+$tako.add('.tako/runs/2026-11-29-review-fix-started/run.tako').spurt("start review-fix \{\n  task \"Fix.\"\n}\n");
+Tako::EventLog.new(path => $tako.add('.tako/runs/2026-11-29-review-fix-started/events.jsonl'))
+    .append(%( type => 'run-started', pipeline => 'review-fix', parameters => {} ));
+# A renamed ready run of review-fix: still ready, so listed.
+$tako.add('.tako/runs/2026-11-29-review-fix-named').mkdir;
+$tako.add('.tako/runs/2026-11-29-review-fix-named/run.tako').spurt("start review-fix \{\n  task \"Fix.\"\n}\n");
+Tako::EventLog.new(path => $tako.add('.tako/runs/2026-11-29-review-fix-named/events.jsonl'))
+    .append(%( type => 'run-renamed', name => 'Login' ));
+
+my $ts = Tako::Server.new(repo => $tako, port => 0, home => $thome, claude => fake-command(), poll => 0.2).start;
+my $tp = $ts.port;
+my $pid;
+sub tget(Str $path) { http-request($tp, 'GET', $path) }
+sub tpost(Str $path, $body = {}) { http-request($tp, 'POST', $path, :$body) }
+sub version(Str $name) { tget("/api/projects/$pid/templates/$name")<json><version> }
+$pid = tget('/api/projects')<json><projects>[0]<id>;
+my $base = "/api/projects/$pid/templates";
+
+subtest 'E43: refusals, nothing written' => {
+    my $v = version('review-fix');
+    is tpost("$base/nope/rename", { version => $v, name => 'x' })<status>, 404, 'unknown template: 404';
+    is tpost("$base/Bad_Name/rename", { version => $v, name => 'x' })<status>, 404, 'not a name in the path: 404';
+    is tpost("$base/review-fix/rename", { name => 'x' })<status>, 400, 'no version: 400';
+    is tpost("$base/review-fix/rename", { version => $v })<status>, 400, 'no name: 400';
+    is tpost("$base/review-fix/rename", { version => $v, name => 'Not_A_Name' })<status>, 400, 'not a name: 400';
+    is tpost("$base/review-fix/rename", { version => $v, name => 'agents' })<status>, 400, 'agents: 400';
+    my $r = tpost("$base/bugfix/rename", { version => $v, name => 'my-bugfix' });
+    is-deeply ($r<status>, $r<json><error>),
+        (409, 'The template "bugfix" is shipped with Tako. Copy it under the new name: New pipeline from it.'), 'shipped: 409';
+    is tpost("$base/homely/rename", { version => version('homely'), name => 'x' })<status>, 409, 'home: 409';
+    $r = tpost("$base/broken/rename", { version => $v, name => 'fixed' });
+    is $r<status>, 409, 'does not parse: 409';
+    like $r<json><error>, /'fix the text first'/, '...fix the text first';
+    $r = tpost("$base/review-fix/rename", { version => $v, name => 'quick' });
+    is-deeply ($r<status>, $r<json><error>), (409, 'There is already a template "quick" (shipped). Pick another name.'),
+        'a name another source lists: 409';
+    is tpost("$base/review-fix/rename", { version => $v, name => 'alpha' })<status>, 409, 'a name of this project: 409';
+    $r = tpost("$base/review-fix/rename", { version => 'sha256:0000', name => 'build-and-check' });
+    is-deeply ($r<status>, $r<json><error>, $r<json><text>), (409, 'The file changed on disk; nothing was renamed.', $RF),
+        'an old version: 409 with the file now';
+    $r = tpost("$base/review-fix/rename", { version => $v, name => 'target' });
+    is $r<status>, 409, 'a file .tako/target.tako exists (it holds another pipeline): 409';
+    like $r<json><error>, /'.tako/target.tako'/, '...naming the file';
+    is $tako.add('.tako/target.tako').slurp, "pipeline elsewhere() \{\n  gate e \"E?\"\n}\n", '...which is untouched';
+    is $tako.add('.tako/review-fix.tako').slurp, $RF, 'review-fix.tako is untouched';
+    nok $tako.add('.tako/tmp').e, 'no tmp folder left';
+    $r = tpost("$base/review-fix/rename", { version => $v, name => 'review-fix' });
+    is-deeply ($r<status>, $r<json><name>, $r<json><version>), (200, 'review-fix', $v), 'the same name: 200, nothing written';
+};
+
+subtest 'E43: the line, the purpose and the file; references listed in still_named' => {
+    my $r = tpost("$base/review-fix/rename", { version => version('review-fix'), name => 'build-and-check' });
+    is $r<status>, 200, '200' or diag $r<json>;
+    my %j = $r<json>;
+    is-deeply (%j<name>, %j<file>, %j<source>, %j<editable>), ('build-and-check', '.tako/build-and-check.tako', 'repository', True),
+        'name, file, source, editable as E27';
+    is %j<text>, $RF.subst('review-fix', 'build-and-check', :g), 'the purpose and the declaration renamed, the rest as it was';
+    is %j<version>, version('build-and-check'), "version is the new file's";
+    ok %j<graph>, 'graph';
+    is-deeply %j<still_named>, { runs => ['2026-11-29-review-fix-login', '2026-11-29-review-fix-named'], templates => ['feature-x'] },
+        'still_named: the ready runs (a renamed one too, never a started one) and the template that uses it';
+    nok $tako.add('.tako/review-fix.tako').e, 'the old file is gone';
+    nok $tako.add('.tako/tmp').e, 'no tmp folder left';
+    is tget("$base/review-fix")<status>, 404, 'E27 on the old name: 404';
+    my @names = tget($base)<json><templates>.map(*<name>);
+    ok 'build-and-check' ∈ @names && 'review-fix' ∉ @names, 'E15 lists the new name, not the old';
+    my $ready = tget("/api/runs/2026-11-29-review-fix-login")<json>;
+    ok $ready<problems>.first(*<check> eq 'C12'), 'the ready run that names the old name shows C12' or diag $ready<problems>;
+};
+
+subtest 'E43: a file holding several pipelines keeps its name; only the line changes' => {
+    my $r = tpost("$base/beta/rename", { version => version('beta'), name => 'gamma' });
+    is-deeply ($r<status>, $r<json><file>), (200, '.tako/many.tako'), '200, the same file';
+    is $tako.add('.tako/many.tako').slurp, "pipeline alpha() \{\n  gate a \"A?\"\n}\n\npipeline gamma() \{\n  gate b \"B?\"\n}\n",
+        'alpha untouched, beta now gamma';
+    is-deeply $r<json><still_named>, { runs => [], templates => [] }, 'nothing names beta';
+};
+
+subtest 'E43 after a crash: a tmp file left over is never listed and does not block the next rename' => {
+    $tako.add('.tako/tmp').mkdir;
+    $tako.add('.tako/tmp/delta.tako').spurt("pipeline delta() \{\n  gate d \"D?\"\n}\n");
+    nok tget($base)<json><templates>.first(*<name> eq 'delta'), 'the left-over tmp file is not a template';
+    my $r = tpost("$base/gamma/rename", { version => version('gamma'), name => 'delta' });
+    is-deeply ($r<status>, $r<json><name>), (200, 'delta'), '200';
+    like $tako.add('.tako/many.tako').slurp, /'pipeline delta() {' \s* 'gate b'/, 'the rename, not the left-over text';
+    nok $tako.add('.tako/tmp').e, 'no tmp folder left';
+};
+
+subtest 'write-renamed: a file changed since the hash, or a target that appeared, writes nothing' => {
+    my $from = $tako.add('.tako/alone.tako');
+    $from.spurt("pipeline alone() \{\n  gate a \"A?\"\n}\n");
+    my $to = $tako.add('.tako/lonely.tako');
+    nok write-renamed($tako, 'lonely', $from, $to, 'new text', 'sha256:0000'), 'changed: False';
+    nok $to.e, '...no target';
+    my $v = 'sha256:' ~ sha256-hex($from.slurp(:bin));
+    $to.spurt('there');
+    nok write-renamed($tako, 'lonely', $from, $to, 'new text', $v), 'the target appeared: False';
+    is $to.slurp, 'there', '...the target untouched';
+    ok $from.e, '...the old file kept';
+    nok $tako.add('.tako/tmp').e, 'no tmp folder left';
+    $to.unlink;
+    ok write-renamed($tako, 'lonely', $from, $to, 'new text', $v), 'otherwise True';
+    is-deeply ($to.slurp, $from.e), ('new text', False), 'written, the old file removed';
+};
+
+$ts.stop;
+
+done-testing;

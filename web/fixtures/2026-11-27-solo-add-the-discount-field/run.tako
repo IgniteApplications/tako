@@ -1,0 +1,7 @@
+start solo {
+  task "Add the discount field to the order API and show it in the cart."
+}
+
+pipeline solo(task: text, context: text = "") {
+  interactive stage work: claude <- task, context
+}

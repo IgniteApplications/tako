@@ -1,0 +1,22 @@
+{"seq":1,"time":"2026-11-25T09:14:02+01:00","type":"run-started","pipeline":"bugfix","parameters":{"ticket":"TKT-1234: reminder mail sent twice","context":"Reminders go out from the nightly ReminderJob and from the\nREMINDER_RETRY queue. The retry queue does not check\nwhether ReminderJob already sent the mail.","builder":"backend-engineer"},"skipped":["explain"],"conductor":"tako"}
+{"seq":2,"time":"2026-11-25T09:14:02+01:00","type":"block-skipped","block":"explain","reason":"switched off"}
+{"seq":3,"time":"2026-11-25T09:14:02+01:00","type":"block-started","block":"fix","exec":1,"performer":"backend-engineer","session":"f8f116e9-d78d-4745-b3cb-181d967977bb","inputs":["ticket","context"],"round":1}
+{"seq":4,"time":"2026-11-25T09:16:40+01:00","type":"block-waiting","block":"fix","exec":1,"reason":"question","text":"Should the reminder also go out for notes without a REMINDER_AT time?","choices":["answer"]}
+{"seq":5,"time":"2026-11-25T09:18:05+01:00","type":"human-answered","block":"fix","exec":1,"waiting":4,"choice":"answer","text":"No. Only notes that have a REMINDER_AT time."}
+{"seq":6,"time":"2026-11-25T09:18:05+01:00","type":"block-continued","block":"fix","exec":1,"reason":"answer","message":"No. Only notes that have a REMINDER_AT time."}
+{"seq":7,"time":"2026-11-25T09:21:31+01:00","type":"block-finished","block":"fix","exec":1,"usage":{"input":48210,"output":4120},"cost":1.12,"duration":449,"files":["src/main/kotlin/reminder/ReminderJob.kt","src/test/kotlin/reminder/ReminderJobTest.kt"]}
+{"seq":8,"time":"2026-11-25T09:21:31+01:00","type":"block-started","block":"review","exec":1,"performer":"/code-review","session":"6e696f32-ea73-40b5-a056-60eb78a7a83c","inputs":["fix.diff"],"round":1}
+{"seq":9,"time":"2026-11-25T09:23:10+01:00","type":"block-finished","block":"review","exec":1,"verdict":"pass","usage":{"input":15340,"output":1210},"cost":0.31,"duration":99,"files":[]}
+{"seq":10,"time":"2026-11-25T09:23:10+01:00","type":"block-started","block":"qa","exec":1,"performer":"qa-engineer","session":"181c3ead-7b53-4444-b033-cc40306071db","inputs":["fix.diff","ticket","review"],"round":1}
+{"seq":11,"time":"2026-11-25T09:28:52+01:00","type":"block-finished","block":"qa","exec":1,"verdict":"blocking","usage":{"input":27880,"output":2630},"cost":0.58,"duration":342,"files":["src/test/kotlin/reminder/ReminderSentOnceIT.kt"]}
+{"seq":12,"time":"2026-11-25T09:28:52+01:00","type":"loop-round","block":"loop:1","round":2,"verdict":"blocking"}
+{"seq":13,"time":"2026-11-25T09:28:52+01:00","type":"block-started","block":"fix","exec":2,"performer":"backend-engineer","session":"d1f29797-f4a3-47cc-b5a1-e6e3288d122c","inputs":["ticket","context","review","qa"],"round":2}
+{"seq":14,"time":"2026-11-25T09:36:02+01:00","type":"block-failed","block":"fix","exec":2,"class":"turn-limit","detail":"error_max_turns"}
+{"seq":15,"time":"2026-11-25T09:36:02+01:00","type":"block-continued","block":"fix","exec":2,"reason":"turn-limit","message":"continue"}
+{"seq":16,"time":"2026-11-25T09:38:47+01:00","type":"block-finished","block":"fix","exec":2,"usage":{"input":39770,"output":3380},"cost":0.94,"duration":595,"files":["src/main/kotlin/reminder/ReminderJob.kt"]}
+{"seq":17,"time":"2026-11-25T09:38:47+01:00","type":"block-started","block":"review","exec":2,"performer":"/code-review","session":"91e98b3f-9474-41c5-a53f-567be3e9d6b2","inputs":["fix.diff"],"round":2}
+{"seq":18,"time":"2026-11-25T09:40:15+01:00","type":"block-finished","block":"review","exec":2,"verdict":"pass","usage":{"input":14020,"output":980},"cost":0.27,"duration":88,"files":[]}
+{"seq":19,"time":"2026-11-25T09:40:15+01:00","type":"block-started","block":"qa","exec":2,"performer":"qa-engineer","session":"1fe5e8c3-9cde-4a45-a187-f7e0593e17ba","inputs":["fix.diff","ticket","review"],"round":2}
+{"seq":20,"time":"2026-11-25T09:44:30+01:00","type":"block-finished","block":"qa","exec":2,"verdict":"clean","usage":{"input":24510,"output":2050},"cost":0.49,"duration":255,"files":[]}
+{"seq":21,"time":"2026-11-25T09:44:30+01:00","type":"block-started","block":"approve","exec":1,"inputs":["fix.diff","qa"]}
+{"seq":22,"time":"2026-11-25T09:44:30+01:00","type":"block-waiting","block":"approve","exec":1,"reason":"gate","choices":["approve","reject"]}

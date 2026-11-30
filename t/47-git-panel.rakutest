@@ -1,0 +1,490 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Git;
+use Tako::GitPanel;
+use Tako::Server;
+use Tako::EventLog;
+use Tako::Projects;
+use Tako::Usage;
+
+# The Changes panel (api.md §29, ADR-029): E46 to E53 on scratch
+# repositories only (a bare remote and clones in the temp folder), a
+# scratch HOME and git config, never a real repository or credential.
+# Claude is always the fake.
+
+my $WIN = $*DISTRO.is-win;
+my $git-home = temp-dir('tako-git-home');
+$git-home.add('.gitconfig').spurt("[user]\n\tname = Tako Test\n\temail = test\@example.invalid\n"
+                                  ~ "[init]\n\tdefaultBranch = main\n");
+%*ENV<HOME> = $git-home.absolute;
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+%*ENV<GIT_CONFIG_GLOBAL> = $git-home.add('.gitconfig').absolute;
+%*ENV{$_}:delete for <GIT_SSH_COMMAND GIT_SSH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE>;
+
+#| A git command in a scratch folder; its output, or it dies.
+sub sh(IO::Path $dir, *@args --> Str) {
+    my $p = run 'git', |@args, :cwd($dir), :out, :err;
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    die "git {@args.join(' ')}: $err" unless $p.exitcode == 0;
+    $out
+}
+
+sub commit-file(IO::Path $dir, Str $file, Str $text, Str $message) {
+    $dir.add($file).spurt($text);
+    sh($dir, 'add', '-A', '--', $file);
+    sh($dir, 'commit', '-q', '-m', $message);
+}
+
+#| A bare remote, `work` with one pushed commit (and the agent files of
+#| make-repo), and `other`, a second clone that moves the remote.
+sub scratch(--> Hash) {
+    my $root = temp-dir('tako-git-panel');
+    sh($root, 'init', '-q', '--bare', 'remote.git');
+    sh($root, 'clone', '-q', 'remote.git', 'work');
+    my $work = $root.add('work');
+    $work.add('.git/info/exclude').spurt(".tako/\n", :append);
+    $work.add('.claude/agents').mkdir;
+    $work.add('.claude/agents/builder.md').spurt("---\nname: builder\ndescription: Builds\n---\nBuild.\n");
+    $work.add('a.txt').spurt("a\n");
+    $work.add('README.md').spurt("first\n");
+    sh($work, 'add', '-A');
+    sh($work, 'commit', '-q', '-m', 'start');
+    sh($work, 'push', '-q', '-u', 'origin', 'main');
+    sh($root, 'clone', '-q', 'remote.git', 'other');
+    %( :$root, :$work, other => $root.add('other') )
+}
+
+sub run-tako(IO::Path $dir, Str $id, @events) {
+    $dir.add(".tako/runs/$id").mkdir;
+    $dir.add(".tako/runs/$id/run.tako").spurt("start waits \{\n}\n\npipeline waits() \{\n  gate approve \"Ok?\"\n}\n");
+    $dir.add(".tako/runs/$id/events.jsonl").spurt(@events.map({ event-line($_) ~ "\n" }).join);
+}
+
+# --- Reading git (pure) ---------------------------------------------------------
+
+subtest 'parse-status: branch lines, a partly staged file, a rename, untracked, a conflict' => {
+    my $out = ("# branch.oid 1234567890abcdef", "# branch.head main", "# branch.upstream origin/main",
+               "# branch.ab +1 -2",
+               "1 MM N... 100644 100644 100644 aaa bbb README.md",
+               "2 R. N... 100644 100644 100644 aaa aaa R100 docs/new name.md", "docs/old.md",
+               "u UU N... 100644 100644 100644 100644 a b c both.txt",
+               "? new file.txt", "").join("\0");
+    my %s = parse-status($out);
+    is-deeply %s<oid branch detached upstream ahead behind>,
+        ('1234567890abcdef', 'main', False, 'origin/main', 1, 2), 'branch, upstream, ahead, behind';
+    is-deeply %s<files>[0], { path => 'README.md', index => 'modified', tree => 'modified', from => Str,
+                              conflicted => False }, 'partly staged: index and tree both set';
+    is-deeply %s<files>[1]<path index tree from>, ('docs/new name.md', 'renamed', Str, 'docs/old.md'),
+        'a rename with a space: the old path is the next NUL field';
+    is-deeply %s<files>[2]<path conflicted>, ('both.txt', True), 'an unmerged entry is conflicted';
+    is-deeply %s<files>[3]<path index tree>, ('new file.txt', Str, 'untracked'), 'untracked';
+    is %s<files>.elems, 4, 'four files';
+    my %u = parse-status("# branch.oid (initial)\0# branch.head main\0");
+    is-deeply %u<oid branch upstream ahead>, (Str, 'main', Str, Int), 'unborn: no oid, no upstream';
+    my %d = parse-status("# branch.oid abc\0# branch.head (detached)\0");
+    is-deeply %d<branch detached>, (Str, True), 'detached: branch null';
+}
+
+subtest 'parse-log, turn-start, cut-diff, login-failed, tail-bytes' => {
+    my @l = parse-log("h1\0s1\0Ann\0" ~ "2026-11-29T08:40:00+01:00\0Fix it\0h2\0s2\0Bob\0" ~ "2026-11-28T08:00:00+01:00\0\0");
+    is-deeply @l.map(*<commit short author subject>.List).List, (('h1', 's1', 'Ann', 'Fix it'), ('h2', 's2', 'Bob', '')),
+        'two commits, an empty subject kept';
+    is parse-log('').elems, 0, 'no commits';
+    my @e = { type => 'run-started', time => 't0' }, { type => 'block-started', time => 't1' },
+            { type => 'block-continued', reason => 'allow', time => 't2' },
+            { type => 'block-continued', reason => 'chat', time => 't3' },
+            { type => 'block-continued', reason => 'deny', time => 't4' };
+    is turn-start(@e), 't3', 'the last block-started or block-continued with answer/chat';
+    is turn-start(@e.head(3)), 't1', 'a tool answer does not start a turn';
+    nok turn-start([{ type => 'run-started', time => 't0' },]).defined, 'none: Nil';
+    my $d = "diff --git a/x b/x\n+" ~ ('x' x 30) ~ "\ndiff --git a/y b/y\n+" ~ ('y' x 30) ~ "\n";
+    is-deeply cut-diff($d, 1000), ($d, False), 'short: whole';
+    my ($cut, $was) = cut-diff($d, 60);
+    ok $was && $cut.starts-with('diff --git a/x') && !$cut.contains('a/y'), 'long: whole files dropped from the end';
+    ok login-failed("fatal: could not read Username for 'https://github.com': terminal prompts disabled"), 'https prompt';
+    ok login-failed('git@github.com: Permission denied (publickey).'), 'ssh key';
+    nok login-failed('fatal: Not possible to fast-forward, aborting.'), 'another refusal';
+    is tail-bytes('abcdef', 3), 'def', 'the last bytes';
+}
+
+# --- git-call (§29.2) -----------------------------------------------------------------
+
+subtest 'git-call: GIT_OPTIONAL_LOCKS=0 always, stdin closed, a timeout' => {
+    my $dir = make-repo();
+    my %e = git-call($dir, '-c', 'alias.e=!env', 'e');
+    like %e<out>, /^^ 'GIT_OPTIONAL_LOCKS=0' $$/, 'every call: GIT_OPTIONAL_LOCKS=0';
+    my $t = now;
+    my %c = git-call($dir, '-c', 'alias.c=!cat', 'c', :timeout(30));
+    ok %c<exit> == 0 && %c<out> eq '' && now - $t < 20, 'stdin is closed: cat ends at once';
+    $t = now;
+    my %s = git-call($dir, '-c', 'alias.s=!sleep 30', 's', :timeout(1));
+    ok %s<timed-out>, 'timed-out';
+    ok now - $t < 15, 'ended long before 30 s';
+    nok git-call($dir, 'status')<timed-out>, 'a call in time is not timed-out';
+}
+
+subtest 'git-call :detach: no controlling terminal, a new process group, killed as a group' => {
+    plan :skip-all('POSIX sessions only') if $WIN;
+    my $dir = make-repo();
+    my $alias = q[alias.g=!perl -e 'print getpgrp(0)'];
+    my $own = git-call($dir, '-c', $alias, 'g')<out>.trim;
+    my $detached = git-call($dir, '-c', $alias, 'g', :detach)<out>.trim;
+    ok $own && $detached && $own ne $detached, "detached runs in its own session and group ($own vs $detached)";
+    my %t = git-call($dir, '-c', q[alias.t=!sh -c 'exec </dev/tty; echo got-tty'], 't', :detach, :timeout(20));
+    nok %t<out>.contains('got-tty'), 'no terminal to open: /dev/tty fails';
+    my $t = now;
+    my %s = git-call($dir, '-c', q[alias.s=!sh -c 'sleep 30; sleep 30'], 's', :detach, :timeout(1));
+    ok %s<timed-out> && now - $t < 15, 'the whole group is stopped on timeout';
+    # A hook's child that ignores SIGTERM and lets go of the output: git ends
+    # on SIGTERM, the child still gets SIGKILL.
+    %s = git-call($dir, '-c', q[alias.k=!sh -c '(trap "" TERM; sleep 3; touch survived) >/dev/null 2>&1 & sleep 30'],
+                  'k', :detach, :timeout(1));
+    sleep 4;
+    ok %s<timed-out> && !$dir.add('survived').e, "a child that ignores SIGTERM is killed too";
+    # The wrapper is found in absolute PATH folders only: never a `perl` in the repository.
+    $dir.add('perl').spurt("#!/bin/sh\ntouch hijacked\nexec \"\$@\"\n");
+    $dir.add('perl').chmod(0o755);
+    my $p = run $*EXECUTABLE, '-I.', '-e', 'use Tako::Git; git-call(@*ARGS[0].IO, "status", :detach)', $dir.absolute,
+                :cwd($*CWD), :env(%( |%*ENV, PATH => ".:{%*ENV<PATH>}" ));
+    nok $dir.add('hijacked').e, 'a relative PATH folder is skipped';
+    # git itself too, detached or not.
+    $dir.add('git').spurt("#!/bin/sh\ntouch git-hijacked\n");
+    $dir.add('git').chmod(0o755);
+    run $*EXECUTABLE, '-I.', '-e', 'use Tako::Git; my $d = @*ARGS[0].IO; git-call($d, "status"); git-call($d, "status", :detach)',
+        $dir.absolute, :cwd($*CWD), :env(%( |%*ENV, PATH => ".:{%*ENV<PATH>}" ));
+    nok $dir.add('git-hijacked').e, 'git from a relative PATH folder never runs';
+    ok git-bin().IO.is-absolute, 'git is started by its absolute path';
+}
+
+subtest 'panel-env: prompts off, literal pathspecs, BatchMode only without a user ssh command' => {
+    my $dir = make-repo();
+    my %e = panel-env($dir);
+    is-deeply %e<GIT_TERMINAL_PROMPT GCM_INTERACTIVE GIT_LITERAL_PATHSPECS>, ('0', 'never', '1'), 'prompts off, literal paths';
+    is %e<GIT_SSH_COMMAND>, 'ssh -o BatchMode=yes', 'ssh BatchMode when nothing is set';
+    sh($dir, 'config', 'core.sshCommand', 'ssh -i key');
+    nok panel-env($dir)<GIT_SSH_COMMAND>:exists, 'core.sshCommand set: left alone';
+    sh($dir, 'config', '--unset', 'core.sshCommand');
+    temp %*ENV<GIT_SSH_COMMAND> = 'my-ssh';
+    nok panel-env($dir)<GIT_SSH_COMMAND>:exists, 'GIT_SSH_COMMAND set: left alone';
+}
+
+subtest 'a remote name from the config is never an option to push or fetch' => {
+    my $dir = make-repo();
+    my %env = panel-env($dir);
+    my $branch = sh($dir, 'branch', '--show-current').trim;
+    sh($dir, 'config', "branch.$branch.remote", '--receive-pack=touch pwned;false');
+    sh($dir, 'config', "branch.$branch.merge", "refs/heads/$branch");
+    for &push-upstream, &fetch-upstream -> &action {
+        my $e = (try { action($dir, %env, git-status($dir, %env)) }) // $!;
+        ok $e ~~ X::Tako::Git && $e.body<output>.contains("'--receive-pack="), "{&action.name}: read as a remote name";
+    }
+    nok $dir.add('pwned').e, 'nothing ran';
+}
+
+subtest 'git-status: changing files, unborn branch, not a repository' => {
+    my $dir = make-repo();
+    my %env = panel-env($dir);
+    $dir.add('early.txt').spurt("e\n");
+    sleep 1.1;
+    my $turn = DateTime.now.truncated-to('second').Str;
+    $dir.add('late.txt').spurt("l\n");
+    my %s = git-status($dir, %env, turn-started => $turn);
+    is-deeply %s<files>.map({ .<path> => .<changing> }).Hash, { 'early.txt' => False, 'late.txt' => True },
+        'modified at or after the turn start: changing';
+    nok git-status($dir, %env)<files>.first(*<changing>), 'no turn: nothing changing';
+
+    my $new = temp-dir('tako-unborn');
+    sh($new, 'init', '-q');
+    $new.add('x.txt').spurt("x\n");
+    my %u = git-status($new, %env);
+    is-deeply %u<unborn head branch log>, (True, Str, 'main', []), 'unborn: head null, no log';
+    stage-files($new, %env, %u, ['x.txt'], :staged);
+    %u = git-status($new, %env);
+    is %u<files>[0]<index>, 'added', 'staged on an unborn branch';
+    stage-files($new, %env, %u, ['x.txt'], :!staged);
+    %u = git-status($new, %env);
+    is-deeply %u<files>[0]<index tree>, (Str, 'untracked'), 'unstaged on an unborn branch (rm --cached)';
+    stage-files($new, %env, %u, ['x.txt'], :staged);
+    commit-staged($new, %env, git-status($new, %env), "First\n", home => temp-home());
+    is git-status($new, %env)<log>[0]<subject>, 'First', 'a first commit on an unborn branch';
+
+    $dir.add('big.txt').spurt((1..50).join("\n") ~ "\n");
+    sh($dir, 'add', '--', 'big.txt');
+    sh($dir, 'commit', '-q', '-m', 'big');
+    sh($dir, 'config', 'status.renames', 'copies');
+    $dir.add('big.txt').spurt("0\n", :append);
+    $dir.add('copy.txt').spurt((1..50).join("\n") ~ "\n");
+    sh($dir, 'add', '--', 'big.txt', 'copy.txt');
+    %s = git-status($dir, %env);
+    is-deeply %s<files>.first(*<path> eq 'copy.txt')<index from>, ('added', 'big.txt'), 'a copy (status.renames=copies)';
+    stage-files($dir, %env, %s, ['copy.txt'], :!staged);
+    is sh($dir, 'diff', '--cached', '--name-only').trim, 'big.txt', "unstaging a copy leaves its source's staged change";
+    sh($dir, 'config', '--unset', 'status.renames');
+
+    my $plain = temp-dir('tako-not-git');
+    throws-like { git-status($plain, %env) }, X::Tako::Git, message => /'is not a git repository any more'/,
+        'not a repository: 409';
+}
+
+# --- The server ----------------------------------------------------------------------
+
+my %s = scratch();
+my $work = %s<work>;
+my $other = %s<other>;
+$work.add('.tako').mkdir;
+$work.add('.tako/templates.tako').spurt("pipeline mini(task: text) \{\n  stage build: builder <- task\n}\n");
+my $home = temp-home();
+fake-calls([ok-call('Built.', so => {}, write => { 'out.txt' => "run\n" }),]);
+my $server = Tako::Server.new(repo => $work, port => 0, :$home, claude => fake-command(),
+                              dist => temp-dir('tako-dist'), poll => 0.2).start;
+END { $server.stop if $server }
+my $port = $server.port;
+my $pid = project-id($work.resolve.Str);
+my $api = "/api/projects/$pid/git";
+
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub post(Str $path, $body = {}) { http-request($port, 'POST', $path, :$body) }
+sub file(%b, Str $path) { %b<files>.first(*<path> eq $path) }
+
+subtest 'E46: a clean clone' => {
+    my $r = get($api);
+    is $r<status>, 200, '200';
+    my %b = $r<json>;
+    is-deeply %b<branch detached unborn upstream ahead behind>, ('main', False, False, 'origin/main', 0, 0),
+        'branch and upstream, level';
+    is-deeply %b<files truncated busy_git git_action run run_project turn_started>, ([], False, Any, Any, Any, Any, Any),
+        'nothing changed, nothing running';
+    is %b<log>[0]<subject author pushed>, ('start', 'Tako Test', True), 'the log: subject, author, pushed';
+    is %b<head>, %b<log>[0]<short>, 'head: the short id';
+    is get("$api?log=0")<status>, 400, 'log=0: 400';
+    is get("/api/projects/-nope/git")<status>, 404, 'no project: 404';
+}
+
+subtest 'E46, E47: partly staged, renamed, untracked' => {
+    $work.add('README.md').spurt("first\nsecond\n");
+    sh($work, 'add', 'README.md');
+    $work.add('README.md').spurt("first\nsecond\nthird\n");
+    sh($work, 'mv', 'a.txt', 'b.txt');
+    $work.add('new file.txt').spurt("hello\n");
+    my %b = get($api)<json>;
+    is-deeply file(%b, 'README.md')<index tree>, <modified modified>, 'partly staged';
+    is-deeply file(%b, 'b.txt')<index from>, <renamed a.txt>, 'renamed from a.txt';
+    is-deeply file(%b, 'new file.txt')<index tree>, (Any, 'untracked'), 'untracked';
+
+    my $d = get("$api/diff?path=README.md&staged=1");
+    is $d<headers><content-type>, 'text/plain; charset=utf-8', 'E47: text/plain';
+    ok $d<body>.contains('+second') && !$d<body>.contains('+third'), 'E47 staged: the index only';
+    ok get("$api/diff?path=README.md")<body>.contains('+third'), 'E47 not staged: the working file';
+    ok get("$api/diff?path=new%20file.txt")<body>.contains('+hello'), 'E47 untracked: against /dev/null';
+    ok get("$api/diff?path=b.txt&staged=1")<body>.contains('rename from a.txt'), 'E47 rename: both paths';
+    my $bad = get("$api/diff?path=nope.txt");
+    is ($bad<status>, $bad<json><error>), (400, 'nope.txt is not among the changed files. Refresh the list.'),
+        'E47: a path E46 does not list: 400';
+    is get("$api/diff?path=*.txt")<status>, 400, 'E47: a glob is not a name';
+}
+
+subtest 'E48: stage and unstage whole files' => {
+    my $r = post("$api/stage", { paths => ['new file.txt'], staged => True });
+    is $r<status>, 200, 'stage: 200';
+    is file($r<json>, 'new file.txt')<index>, 'added', '...the fresh E46 body';
+    $r = post("$api/stage", { paths => ['README.md', 'b.txt'], staged => False });
+    diag $r<body> unless $r<status> == 200;
+    is-deeply file($r<json>, 'README.md')<index tree>, (Any, 'modified'), 'unstage: back to not staged';
+    ok file($r<json>, 'a.txt') && file($r<json>, 'b.txt'), 'a rename unstaged with its old path';
+    is post("$api/stage", { paths => ['../etc/passwd'], staged => True })<status>, 400, 'a path not listed: 400';
+    is post("$api/stage", { paths => 'README.md', staged => True })<status>, 400, 'paths not a list: 400';
+    is post("$api/stage", { paths => ['README.md'] })<status>, 400, 'staged missing: 400';
+    $r = post("$api/stage", { paths => ['README.md', 'b.txt', 'a.txt'], staged => True });
+    is-deeply file($r<json>, 'README.md')<index tree>, ('modified', Any), 'stage: the whole file';
+}
+
+subtest 'E49: commit what is staged' => {
+    is post("$api/commit", { message => "  \n " })<json><error>, 'Write a commit message first.', 'empty message: 400';
+    is post("$api/commit", { message => 'x' x 65537 })<status>, 400, 'too long: 400';
+    my $r = post("$api/commit", { message => "Add the new file\n\nAnd more." });
+    is $r<status>, 200, '200' or diag $r<body>;
+    is-deeply $r<json><log>[0]<subject pushed>, ('Add the new file', False), 'the new commit, not pushed';
+    is-deeply ($r<json><ahead>, $r<json><files>), (1, []), 'ahead 1, nothing left';
+    is sh($work, 'log', '-1', '--format=%B').trim, "Add the new file\n\nAnd more.", 'the whole message';
+    is-deeply $home.add('.tako/tmp/git').dir.List, (), 'the message file is gone';
+    $r = post("$api/commit", { message => 'Again' });
+    is ($r<status>, $r<json><error>), (409, 'Nothing is staged. Tick the files to commit.'), 'nothing staged: 409';
+}
+
+subtest 'E52 push, E50 fetch, E51 pull' => {
+    my $r = post("$api/push");
+    is $r<status>, 200, 'push: 200' or diag $r<body>;
+    is-deeply ($r<json><ahead>, $r<json><log>[0]<pushed>), (0, True), 'level, pushed';
+    is post("$api/push")<json><error>, 'Nothing to push: main is level with origin/main.', 'again: nothing to push';
+
+    sh($other, 'pull', '-q');
+    commit-file($other, 'other.txt', "o\n", 'From the other clone');
+    sh($other, 'push', '-q');
+    $r = post("$api/fetch");
+    is $r<status>, 200, 'fetch: 200';
+    is $r<json><behind>, 1, 'behind 1 after the fetch';
+    ok $r<json><fetched_at>, 'fetched_at set';
+    $r = post("$api/pull");
+    is $r<status>, 200, 'pull: 200' or diag $r<body>;
+    is-deeply ($r<json><behind>, $r<json><log>[0]<subject>), (0, 'From the other clone'), 'fast-forwarded';
+    ok $work.add('other.txt').f, 'the file is there';
+}
+
+subtest 'diverged: pull refuses, push is refused by the remote' => {
+    commit-file($other, 'other.txt', "o2\n", 'Other again');
+    sh($other, 'push', '-q');
+    commit-file($work, 'mine.txt', "m\n", 'Mine');
+    my $r = post("$api/pull");
+    is ($r<status>, $r<json><diverged>), (409, True), 'pull: 409 diverged';
+    like $r<json><error>, /'have both moved (1 ahead, 1 behind)' .* 'Ask Claude'/, '...in words';
+    $r = post("$api/push");
+    is $r<status>, 409, 'push: 409';
+    like $r<json><error>, /'origin refused the push' .* 'Pull first.'/, '...Pull first';
+    ok $r<json><output>.contains('rejected'), "...git's words in output";
+    sh($work, 'pull', '-q', '--no-rebase', '--no-edit');     # the test settles it in the scratch clone
+    is post("$api/push")<status>, 200, 'after a merge: pushed';
+}
+
+subtest 'E52 without an upstream: -u with one remote, 409 with two' => {
+    sh($work, 'checkout', '-q', '-b', 'feature');
+    commit-file($work, 'f.txt', "f\n", 'Feature');
+    is get($api)<json><upstream>, Any, 'no upstream';
+    my $r = post("$api/push");
+    is $r<status>, 200, 'push: 200' or diag $r<body>;
+    is-deeply $r<json><upstream ahead>, ('origin/feature', 0), 'the upstream is set (-u)';
+    sh($work, 'remote', 'add', 'mirror', %s<root>.add('remote.git').absolute);
+    sh($work, 'checkout', '-q', '-b', 'feature2');
+    $r = post("$api/push");
+    is ($r<status>, $r<json><command>), (409, 'git push -u <remote> feature2'), 'two remotes: 409 naming the command';
+    sh($work, 'remote', 'remove', 'mirror');
+    sh($work, 'checkout', '-q', 'main');
+}
+
+subtest 'a login that needs a prompt fails fast with the hint' => {
+    plan :skip-all('the fake ssh is a shell script') if $WIN;
+    my $ssh = temp-dir('tako-fake-ssh').add('ssh');
+    $ssh.spurt("#!/bin/sh\necho 'git\@example.invalid: Permission denied (publickey).' >&2\nexit 255\n");
+    $ssh.chmod(0o755);
+    my $url = sh($work, 'remote', 'get-url', 'origin').trim;
+    sh($work, 'remote', 'set-url', 'origin', 'ssh://git@example.invalid/x.git');
+    LEAVE sh($work, 'remote', 'set-url', 'origin', $url);
+    temp %*ENV<GIT_SSH_COMMAND> = $ssh.absolute;
+    my $r = post("$api/fetch");
+    is $r<status>, 409, '409';
+    is $r<json><error>, 'git fetch could not log in to origin. Push from a terminal once, or load your key into ssh-agent (ssh-add).',
+        'the hint';
+    ok $r<json><output>.contains('Permission denied (publickey)'), "git's words";
+    is-deeply ($r<json><exit>, $r<json><timed_out>), (128, False), 'exit and timed_out';
+}
+
+subtest 'a failing hook: 409 with its words; the panel flag; a slow commit outside the lock' => {
+    plan :skip-all('shell hooks') if $WIN;
+    # A finished worktree run, to try E21 while the panel commits.
+    my $c = post('/api/runs', { template => 'mini', parameters => { task => 'Add out.txt' } });
+    my $id = $c<json><id>;
+    for ^200 { last if (get("/api/runs/$id")<json><worktree> // {})<state> eq 'committed'; sleep 0.1 }
+
+    my $hook = $work.add('.git/hooks/pre-commit');
+    $hook.spurt("#!/bin/sh\necho 'src/app.ts:3:7 x is unused' >&2\nexit 1\n");
+    $hook.chmod(0o755);
+    $work.add('h.txt').spurt("h\n");
+    post("$api/stage", { paths => ['h.txt'], staged => True });
+    my $r = post("$api/commit", { message => 'Hooked' });
+    is $r<status>, 409, 'hook fails: 409';
+    is $r<json><error>, 'git commit failed (exit 1). The pre-commit hook said:', 'names the hook';
+    ok $r<json><output>.contains('x is unused'), "the hook's words (its stderr)";
+
+    $hook.spurt("#!/bin/sh\nsleep 30\n");
+    temp %Tako::GitPanel::TIMEOUT<commit> = 3;
+    my $t = now;
+    my $slow = start post("$api/commit", { message => 'Slow' });
+    sleep 0.8;
+    is get($api)<json><git_action>, 'commit', 'E46 while it runs: git_action commit';
+    my $f = post("$api/fetch");
+    is ($f<status>, $f<json><git_action>), (409, 'commit'), 'another panel action: 409 git_action';
+    my $m = post("/api/runs/$id/merge");
+    is ($m<status>, $m<json><git_action>), (409, 'commit'), 'E21 while the panel commits: 409 git_action';
+    my $l = now;
+    is post('/api/runs/no-such-run/stop')<status>, 404, 'a locked command answers';
+    ok now - $l < 2, '...at once: the commit holds no server lock';
+    $r = await $slow;
+    is-deeply ($r<status>, $r<json><timed_out>), (409, True), 'timed out: 409';
+    like $r<json><error>, /'took longer than 3 s'/, '...in words';
+    ok now - $t < 20, 'stopped long before the hook ends';
+    $hook.unlink;
+    is get($api)<json><git_action>, Any, 'the flag is given back';
+    is post("$api/commit", { message => 'No hook' })<status>, 200, 'commit without the hook: 200';
+}
+
+subtest 'a Claude turn in the main tree: changing files wait, Pull waits, Commit works' => {
+    $work.add('early.txt').spurt("e\n");
+    sleep 1.1;
+    my $time = DateTime.now.truncated-to('second').Str;
+    run-tako($work, 'old', ({ seq => 1, time => $time, type => 'run-started', pipeline => 'waits',
+                              parameters => {}, skipped => [], conductor => 'tako' },
+                            { seq => 2, time => $time, type => 'block-started', block => 'approve', exec => 1 }));
+    $work.add('late.txt').spurt("l\n");
+    my %b = get($api)<json>;
+    is-deeply %b<run run_project turn_started>, ('old', $pid, $time), 'run, run_project, turn_started';
+    is-deeply (file(%b, 'early.txt')<changing>, file(%b, 'late.txt')<changing>), (False, True), 'changing';
+    my $r = post("$api/stage", { paths => ['early.txt', 'late.txt'], staged => True });
+    is-deeply ($r<status>, $r<json><changing>, $r<json><run>), (409, ['late.txt'], 'old'), 'stage a changing file: 409';
+    is $r<json><error>, 'Claude is changing late.txt. Tick it when its turn ends.', '...in words';
+    is file(get($api)<json>, 'early.txt')<index>, Any, 'nothing staged';
+    $r = post("$api/stage", { paths => ['early.txt'], staged => True });
+    is file($r<json>, 'early.txt')<index>, 'added', 'a file not changing: staged';
+    is post("$api/commit", { message => 'Early' })<status>, 200, 'commit during a turn: 200';
+    $r = post("$api/pull");
+    is ($r<status>, $r<json><run>, $r<json><run_project>), (409, 'old', $pid), 'pull during a turn: 409';
+    is $r<json><error>, 'Claude is working in the main folder (chat old). Pull waits until its turn ends.', '...in words';
+    $work.add('.tako/runs/old/events.jsonl').spurt(
+        event-line({ seq => 3, time => $time, type => 'run-renamed', name => 'Fix the cart' }) ~ "\n", :append);
+    is post("$api/pull")<json><error>, 'Claude is working in the main folder (chat Fix the cart). Pull waits until its turn ends.',
+        "...by the chat's shown name";
+    is post("$api/stage", { paths => ['late.txt'], staged => False })<status>, 200, 'unstaging is always allowed';
+    $work.add('.tako/runs/old/events.jsonl').spurt(
+        event-line({ seq => 4, time => $time, type => 'run-stopped' }) ~ "\n", :append);
+    %b = get($api)<json>;
+    is-deeply (%b<run>, %b<turn_started>, file(%b, 'late.txt')<changing>), (Any, Any, False), 'turn over: nothing changing';
+}
+
+subtest 'E53: a draft from the staged diff, cost recorded' => {
+    my $r = post("$api/draft");
+    is ($r<status>, $r<json><error>), (409, 'Nothing is staged. Tick the files first.'), 'nothing staged: 409';
+    post("$api/stage", { paths => ['late.txt'], staged => True });
+    my $log = fake-calls([{ stdin => True, lines => [init-line(), text-line('x'),
+                                                    result-line(text => "Add late.txt\n\nFor the test.", cost => 0.0041)] },]);
+    $r = post("$api/draft");
+    is $r<status>, 200, '200' or diag $r<body>;
+    is-deeply $r<json>, { message => "Add late.txt\n\nFor the test.", cost => 0.0041, cut => False }, 'message, cost, cut';
+    my @args = fake-args($log)[0].list;
+    ok @args[1].starts-with('Write a git commit message'), 'the prompt';
+    ok (@args.join(' ') ~~ / '--model haiku' .* '--no-session-persistence' .* '--strict-mcp-config' /), "E35's isolation";
+    my $in = "$log.stdin".IO.slurp;
+    ok $in.contains('The staged diff:') && $in.contains('+l') && $in.contains('Early'), 'stat, diff and subjects on stdin';
+    ok read-history(:$home).first({ ($_<cost> // 0) == 0.0041 }), 'the cost in usage.jsonl';
+    is-deeply $home.add('.tako/tmp/draft').dir.List, (), 'the stream file is gone';
+    is sh($work, 'diff', '--cached', '--name-only').trim, 'late.txt', 'nothing written in the repository';
+    fake-calls([{ lines => [init-line(), result-line(is-error => True, text => '')], stderr => "boom\n", exit => 1 },]);
+    $r = post("$api/draft");
+    is ($r<status>, $r<json><error>), (500, 'Claude Code gave no message (boom).'), 'no message: 500';
+}
+
+subtest 'busy git and a detached HEAD refuse the writers' => {
+    my $head = sh($work, 'rev-parse', 'HEAD').trim;
+    sh($work, 'checkout', '-q', '--detach');
+    my $r = post("$api/commit", { message => 'x' });
+    is $r<status>, 409, 'detached: 409';
+    like $r<json><error>, /'HEAD is detached'/, '...in words';
+    is get($api)<json><detached>, True, 'E46 detached';
+    sh($work, 'checkout', '-q', 'main');
+    $work.add('.git/MERGE_HEAD').spurt("$head\n");
+    $r = post("$api/stage", { paths => ['late.txt'], staged => False });
+    is ($r<status>, $r<json><busy_git>), (409, 'merge'), 'mid-merge: 409 busy_git';
+    $work.add('.git/MERGE_HEAD').unlink;
+}
+
+done-testing;

@@ -1,0 +1,320 @@
+/* The Changes tab of a project (api.md §29.10), in the Quiet style (docs/design/style.md). */
+.panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  overflow: auto;
+  font-size: 13px;
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 38px;
+  box-sizing: border-box;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.branch {
+  font-weight: 600;
+}
+
+.headActions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.button {
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.primary:hover:not(:disabled) {
+  background: var(--accent);
+}
+
+.muted {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* Screen readers only: "1 ahead, 2 behind origin/main" beside the arrows. */
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* A background fetch that failed: one line, muted, no box. */
+.quiet {
+  margin: 4px 14px 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.working {
+  margin: 8px 14px 0;
+  padding: 4px 8px;
+  border-left: 2px solid var(--running);
+  background: var(--surface-sunk);
+  font-size: 12px;
+}
+
+.working a {
+  color: var(--accent-text);
+}
+
+.workingSign {
+  color: var(--running);
+}
+
+.body {
+  display: grid;
+  grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+  gap: 16px;
+  padding: 12px 14px;
+  align-items: start;
+}
+
+@media (max-width: 760px) {
+  .body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.left {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.right {
+  min-width: 0;
+}
+
+.right > div + div {
+  margin-top: 12px;
+}
+
+.files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  padding: 3px 4px;
+  border-radius: var(--r);
+}
+
+.file:hover {
+  background: var(--hover);
+}
+
+.fileChosen,
+.fileChosen:hover {
+  background: var(--sel);
+}
+
+.file input {
+  margin: 0;
+}
+
+.path {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+/* "Claude is changing this": the running sign and words, muted (it is not a link). */
+.changing {
+  flex-basis: 100%;
+  padding-left: 22px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* Why Commit is off. */
+.why {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: right;
+}
+
+.commit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.commit textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+
+.commitBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.commitBar button[type='submit'] {
+  margin-left: auto;
+}
+
+.replace {
+  margin: 0;
+  font-size: 12px;
+}
+
+.title {
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.log {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.log li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 0;
+}
+
+.short {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.subject {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log .muted {
+  flex: none;
+}
+
+.unpushed {
+  flex: none;
+  font-weight: 600;
+}
+
+.refusal {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 0;
+}
+
+.head ~ .refusal {
+  margin: 6px 14px 0;
+}
+
+.refused {
+  margin: 0;
+  color: var(--error);
+  font-size: 12px;
+}
+
+.output {
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface-sunk);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.panel > .refused,
+.panel > .muted {
+  margin: 6px 14px 0;
+}
+
+.ask {
+  margin: 0;
+}
+
+.refusal .refusal {
+  margin: 0;
+}
+
+/* "All" over the file list, its box in line with the files' boxes. */
+.all {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.all input {
+  margin: 0;
+}

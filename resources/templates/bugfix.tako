@@ -1,0 +1,16 @@
+# bugfix: a bug from a ticket. The builder fixes it, an independent review
+# and QA check the diff until QA is clean, then you approve.
+
+pipeline bugfix(ticket: text, context: text = "", builder: agent,
+                tester: agent = qa-engineer) {
+
+  loop until qa is clean, max 3 {
+    stage fix:    builder      <- ticket, context, review?, qa?
+    stage review: /code-review <- fix.diff
+    stage qa:     tester       <- fix.diff, ticket, review
+  }
+
+  gate approve <- fix.diff, qa
+
+  optional interactive stage explain: /walkthrough <- fix.diff
+}

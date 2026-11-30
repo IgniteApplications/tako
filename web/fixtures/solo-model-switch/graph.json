@@ -1,0 +1,48 @@
+{
+  "blocks": [
+    {
+      "id": "work",
+      "inputs": [
+        {
+          "maybe": false,
+          "ref": "task",
+          "result": null
+        },
+        {
+          "maybe": false,
+          "ref": "context",
+          "result": null
+        }
+      ],
+      "interactive": true,
+      "kind": "stage",
+      "line": 7,
+      "name": "work",
+      "optional": false,
+      "performer": {
+        "kind": "agent",
+        "name": "claude",
+        "project": null
+      },
+      "task": null,
+      "when": null
+    }
+  ],
+  "file": ".tako/runs/solo-model-switch/run.tako",
+  "line": 6,
+  "parameters": [
+    {
+      "default": null,
+      "kind": "text",
+      "line": 6,
+      "name": "task"
+    },
+    {
+      "default": "",
+      "kind": "text",
+      "line": 6,
+      "name": "context"
+    }
+  ],
+  "pipeline": "solo"
+}

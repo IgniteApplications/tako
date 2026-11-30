@@ -1,0 +1,572 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Builder;
+use Tako::Parse;
+use Tako::Server;
+use Tako::Projects;
+
+# Builder v2 (ADR-022, api.md §21, syntax.md §9): move, duplicate,
+# wrap-loop, set-loop, unwrap; after/before naming a loop or parallel;
+# connect feedback; remove a container. Moves and wraps refuse, never carry.
+# HOME is always a scratch folder; no Claude is called.
+
+my $root = $?FILE.IO.parent.parent;
+
+sub ops-text(Str $text, Str $p, **@ops) {
+    my %r = apply-ops($text, $p, @ops);
+    %r<error> // %r<text>
+}
+sub refused(Str $text, Str $p, **@ops) { apply-ops($text, $p, @ops)<error> }
+
+sub order(Str $text, Str $p) {
+    my sub walk(@b) { @b.map({ .<children> ?? "{.<id>}[{walk(.<children>.list).join(' ')}]" !! .<id> }) }
+    walk(parse-text($text, known => %()).pipeline($p).data<blocks>.list).join(' ')
+}
+sub problems(Str $text) { parse-text($text, known => %()).problems.grep(*.check eq any <parse C2 C3 C4 C7 C8 C9>).List }
+
+#| A graph without lines, inputs sorted, to compare graphs.
+sub shape($x) {
+    given $x {
+        when Associative {
+            %( $x.pairs.grep(*.key ne 'line').map({ .key => (.key eq 'inputs' ?? .value.sort(*<ref>).map(&shape).Array !! shape(.value)) }) )
+        }
+        when Positional { [ $x.map(&shape) ] }
+        default         { $x }
+    }
+}
+sub graph-of(Str $text, Str $p) { shape(parse-text($text, known => %()).pipeline($p).data<blocks>) }
+
+# api.md §21.4
+my $rf = q:to/END/;
+pipeline review-fix(task: text, context: text = "") {
+  stage build: raku-engineer <- task, context
+  stage qa: backend-qa <- build.diff, task
+  stage review: /code-review <- build.diff
+  gate approve <- build.diff, qa
+}
+END
+
+my $looped = q:to/END/;
+pipeline review-fix(task: text, context: text = "") {
+  loop until qa is pass, max 3 {
+    stage build: raku-engineer <- task, context, qa?
+    stage qa: backend-qa <- build.diff, task
+  }
+  stage review: /code-review <- build.diff
+  gate approve <- build.diff, qa
+}
+END
+
+subtest 'api.md §21.4: one example per op' => {
+    is ops-text($rf, 'review-fix',
+                { op => 'wrap-loop', blocks => ['build', 'qa'], until => { block => 'qa', value => 'pass' }, max => 3 },
+                { op => 'connect', from => 'qa', to => 'build', feedback => True }),
+        $looped, 'wrap-loop, then connect feedback: the text of §21.4';
+    is ops-text($rf, 'review-fix', { op => 'move', block => 'review', before => 'qa' }),
+        $rf.subst("  stage qa: backend-qa <- build.diff, task\n  stage review: /code-review <- build.diff\n",
+                  "  stage review: /code-review <- build.diff\n  stage qa: backend-qa <- build.diff, task\n"),
+        'move: review on the line above qa';
+    is ops-text($rf, 'review-fix', { op => 'duplicate', block => 'qa', name => 'qa-2' }),
+        $rf.subst("task\n  stage review", "task\n  stage qa-2: backend-qa <- build.diff, task\n  stage review"),
+        'duplicate: below qa, same agent and inputs';
+    is ops-text($looped, 'review-fix', { op => 'set-loop', block => 'loop:1', max => 5 }),
+        $looped.subst('max 3', 'max 5'), 'set-loop: max';
+    is ops-text($looped, 'review-fix', { op => 'unwrap', block => 'loop:1' }), $rf,
+        'unwrap: build and qa back at the top level, qa? removed from build';
+    is ops-text($looped, 'review-fix', { op => 'add-stage', name => 'plan', agent => 'claude', inputs => ['task'], before => 'loop:1' }),
+        $looped.subst("  loop until", "  stage plan: claude <- task\n  loop until"), 'add-stage before a loop: above it, outside';
+    my $par = $rf.subst("  stage qa: backend-qa <- build.diff, task\n  stage review: /code-review <- build.diff\n",
+                        "  parallel \{\n    stage qa: backend-qa <- build.diff, task\n    stage review: /code-review <- build.diff\n  }\n");
+    is ops-text($par, 'review-fix', { op => 'remove', block => 'parallel:1' }),
+        "pipeline review-fix(task: text, context: text = \"\") \{\n  stage build: raku-engineer <- task, context\n  gate approve <- build.diff\n}\n",
+        'remove a container: the parallel, qa and review gone; qa gone from approve';
+}
+
+# --- after/before a container (api.md §21.1) -------------------------------------------
+
+my $leading = q:to/END/;
+pipeline lead(task: text) {
+  # the loop comes first
+  loop until check is ok, max 2 {
+    stage work: builder <- task, check?
+    stage check: tester <- work
+  }
+  stage after: writer <- work
+}
+END
+
+subtest 'a drop before a loop that starts the pipeline lands outside it' => {
+    is ops-text($leading, 'lead', { op => 'add-stage', name => 'plan', agent => 'planner', inputs => ['task'], before => 'loop:1' }),
+        $leading.subst("  # the loop", "  stage plan: planner <- task\n  # the loop"),
+        'add-stage before loop:1: above the loop and its comment, at its level';
+    is ops-text($leading, 'lead', { op => 'add-gate', name => 'ok', after => 'loop:1' }),
+        $leading.subst("  }\n", "  }\n  gate ok\n"), 'add-gate after loop:1: below its "}"';
+    is ops-text($leading, 'lead', { op => 'add-gate', name => 'first', before => 'work' }),
+        $leading.subst("    stage work", "    gate first\n    stage work"), 'before its first block: inside, as before';
+    is ops-text($leading.subst("stage after: writer <- work", "stage spare: writer <- task"), 'lead',
+                { op => 'move', block => 'spare', before => 'loop:1' }),
+        "pipeline lead(task: text) \{\n  stage spare: writer <- task\n  # the loop comes first\n  loop until check is ok, max 2 \{\n"
+        ~ "    stage work: builder <- task, check?\n    stage check: tester <- work\n  }\n}\n",
+        'move before loop:1: outside, above its comment';
+}
+
+# --- move (api.md §21.2, §21.3) --------------------------------------------------------
+
+my $three = q:to/END/;
+pipeline m(task: text) {
+  # the round
+  loop until qa is pass, max 3 {
+    # builds it
+    stage build: builder <- task, qa?  # build end
+    stage lint: linter <- build.diff
+    stage qa: tester <- build.diff
+  }  # round end
+  stage docs: writer <- task
+}
+END
+
+subtest 'move: out of a loop, into a loop, there and back' => {
+    my $out = ops-text($three, 'm', { op => 'move', block => 'lint', after => 'loop:1' });
+    is $out, $three.subst("    stage lint: linter <- build.diff\n", '').subst("  }  # round end\n", "  }  # round end\n  stage lint: linter <- build.diff\n"),
+        'out of the loop: below its "}", one level out';
+    is ops-text($out, 'm', { op => 'move', block => 'lint', after => 'build' }), $three, 'and back in: the same bytes';
+    my $in = ops-text($three, 'm', { op => 'move', block => 'docs', before => 'qa' });
+    is $in, $three.subst("  stage docs: writer <- task\n", '').subst("    stage qa:", "    stage docs: writer <- task\n    stage qa:"),
+        'into the loop: two spaces deeper';
+    is ops-text($in, 'm', { op => 'move', block => 'docs' }), $three, 'neither after nor before: the end of the pipeline';
+    is ops-text($three, 'm', { op => 'move', block => 'loop:1', after => 'docs' }),
+        "pipeline m(task: text) \{\n  stage docs: writer <- task\n  # the round\n  loop until qa is pass, max 3 \{\n    # builds it\n"
+        ~ "    stage build: builder <- task, qa?  # build end\n    stage lint: linter <- build.diff\n    stage qa: tester <- build.diff\n"
+        ~ "  }  # round end\n}\n",
+        'a whole loop moves with its comments, inside and around';
+    is ops-text($three, 'm', { op => 'move', block => 'docs', after => 'docs' }), $three, 'after itself: nothing changes';
+    is ops-text($three, 'm', { op => 'move', block => 'lint', after => 'build' }), $three, 'to where it is: nothing changes';
+}
+
+subtest 'move: a block keeps its comments and is re-indented, texts never' => {
+    my $t = qq:to/END/;
+    pipeline r(task: text) \{
+      loop until b is ok, max 2 \{
+        stage b: x <- task
+      }
+      # about a
+      stage a: w <- task "Fix the handler.
+            Keep the scheduler.
+              - indented"  # a end
+    }
+    END
+    my $r = ops-text($t, 'r', { op => 'move', block => 'a', before => 'b' });
+    is $r, qq:to/END/, 'its comment lines re-indented with it; continuation lines of a text untouched';
+        pipeline r(task: text) \{
+          loop until b is ok, max 2 \{
+            # about a
+            stage a: w <- task "Fix the handler.
+                Keep the scheduler.
+                  - indented"  # a end
+            stage b: x <- task
+          }
+        }
+        END
+    is parse-text($r, known => %()).pipeline('r').blocks[0].children[0].task, "Fix the handler.\nKeep the scheduler.\n  - indented",
+        'the text keeps its value';
+    is ops-text($r, 'r', { op => 'move', block => 'a', after => 'loop:1' }), $t, 'and back: the same bytes';
+}
+
+subtest 'move refuses, never carries (api.md §21.3)' => {
+    is refused($rf, 'review-fix', { op => 'move', block => 'qa', before => 'build' }),
+        'Op 1: "qa" gets "build", so it must stay after "build".', 'C2, earlier';
+    is refused($rf, 'review-fix', { op => 'move', block => 'qa', after => 'approve' }),
+        'Op 1: "approve" gets "qa", so "qa" must stay before "approve".', 'C2, later';
+    is refused($looped, 'review-fix', { op => 'move', block => 'build', before => 'loop:1' }),
+        'Op 1: "build" gets "qa?" as feedback in the loop — it must stay in the loop with "qa".', 'C4';
+    is refused($looped, 'review-fix', { op => 'move', block => 'qa', after => 'approve' }),
+        'Op 1: the loop "until qa is pass" (line 2) tests "qa" — it must stay inside the loop.', 'C7';
+    my $par = q:to/END/;
+    pipeline p(task: text) {
+      parallel {
+        stage build: builder <- task
+        stage docs: writer <- task
+      }
+      stage qa: tester <- build.diff
+      interactive stage talk: helper <- task
+    }
+    END
+    is refused($par, 'p', { op => 'move', block => 'qa', after => 'docs' }),
+        'Op 1: "qa" gets "build" — they cannot run side by side in a parallel.', 'C8';
+    is refused($par, 'p', { op => 'move', block => 'talk', after => 'build' }),
+        'Op 1: "talk" is a chat — a chat cannot run in a parallel.', 'C9';
+    is refused($looped, 'review-fix', { op => 'move', block => 'loop:1', after => 'qa' }),
+        'Op 1: the loop "until qa is pass" (line 2) cannot move into itself.', 'into itself';
+    is refused($leading.subst("    stage work: builder <- task, check?\n", ''), 'lead', { op => 'move', block => 'check', after => 'after' }),
+        'Op 1: the loop "until check is ok" (line 3) tests "check" — it must stay inside the loop.',
+        'the only block of a loop it tests';
+    is refused("pipeline p(t: text) \{\n  parallel \{\n    stage a: x <- t\n  }\n  stage b: y <- t\n}\n", 'p',
+               { op => 'move', block => 'a', after => 'b' }),
+        'Op 1: "a" is the only block in the parallel on line 2 — unwrap the parallel instead.', 'the only block of a parallel';
+    is refused($rf, 'review-fix', { op => 'move', block => 'qa', after => 'build', before => 'review' }),
+        'Op 1: give "after" or "before", not both.', 'both places';
+    is refused($rf, 'review-fix', { op => 'move', block => 'nope' }), 'Op 1: there is no block "nope".', 'an unknown block';
+    is refused($rf, 'review-fix', { op => 'move', block => 'qa', after => 'build' }, { op => 'move', block => 'qa', before => 'build' }),
+        'Op 2: "qa" gets "build", so it must stay after "build".', 'the index of the refused op';
+    my $bad = $rf.subst('stage build: raku-engineer <- task, context', 'stage build: raku-engineer <- task, context, review');
+    is order(ops-text($bad, 'review-fix', { op => 'move', block => 'approve', before => 'review' }), 'review-fix'),
+        'build qa approve review', 'a problem the text already had does not refuse';
+}
+
+subtest 'move into an optional loop: the takers outside get "?" (C3)' => {
+    my $t = q:to/END/;
+    pipeline o(task: text) {
+      stage a: x <- task
+      optional loop until b is ok, max 2 {
+        stage b: y <- task
+      }
+      stage c: z <- a
+    }
+    END
+    my $r = ops-text($t, 'o', { op => 'move', block => 'a', before => 'b' });
+    is $r, $t.subst("  stage a: x <- task\n", '').subst("    stage b:", "    stage a: x <- task\n    stage b:").subst('z <- a', 'z <- a?'),
+        'a moved in, c takes "a?"';
+    nok problems($r), 'no order problem';
+    is ops-text($r, 'o', { op => 'move', block => 'a', before => 'loop:1' }),
+        $t.subst('z <- a', 'z <- a?'), 'moved out again: the spare "?" stays';
+}
+
+# --- duplicate -------------------------------------------------------------------------
+
+subtest 'duplicate' => {
+    my $t = q:to/END/;
+    pipeline d(task: text) {
+      stage build: builder <- task
+      loop until qa is pass, max 3 {
+        # checks it
+        optional interactive stage qa: tester <- build.diff, qa? "Check it,
+          twice." when build is ok  # qa end
+      }
+      run make: "make test"
+    }
+    END
+    my $once = ops-text($t, 'd', { op => 'duplicate', block => 'qa', name => 'qa-2' });
+    is $once, $t.subst("# qa end\n", "# qa end\n    optional interactive stage qa-2: tester <- build.diff, qa? \"Check it,\n      twice.\" when build is ok\n"),
+        'right after it, in its loop: agent, inputs, text, optional, interactive, when; its comments not copied';
+    my $twice = ops-text($once, 'd', { op => 'duplicate', block => 'qa-2', name => 'qa-3' });
+    ok $twice.contains("twice.\" when build is ok\n    optional interactive stage qa-3: tester <- build.diff, qa? \"Check it,\n      twice.\" when build is ok\n  }"),
+        'duplicated twice: qa-2 to qa-3, after qa-2';
+    is order($twice, 'd'), 'build loop:1[qa qa-2 qa-3] make', 'in order';
+    is ops-text($t, 'd', { op => 'duplicate', block => 'make', name => 'make-2' }),
+        $t.subst("\"make test\"\n", "\"make test\"\n  run make-2: \"make test\"\n"), 'a run';
+    is ops-text($t, 'd', { op => 'duplicate', block => 'build', name => 'build-2' }, { op => 'remove', block => 'build-2' }), $t,
+        'duplicate then remove: the same bytes';
+    is refused($t, 'd', { op => 'duplicate', block => 'loop:1', name => 'x' }),
+        'Op 1: the loop "until qa is pass" (line 3) — duplicate the blocks inside it.', 'a container: refused';
+    is refused($t, 'd', { op => 'duplicate', block => 'qa', name => 'build' }),
+        'Op 1: the name "build" is already used — pick another.', 'a used name';
+    is refused($t, 'd', { op => 'duplicate', block => 'qa' }), 'Op 1: "name" must be a text.', 'no name';
+}
+
+# --- wrap-loop -------------------------------------------------------------------------
+
+subtest 'wrap-loop' => {
+    my $t = q:to/END/;
+    pipeline w(task: text) {
+      # makes it
+      stage build: builder <- task  # build end
+      stage docs: writer <- task
+      # checks it
+      stage qa: tester <- build.diff
+      gate approve <- qa
+    }
+    END
+    is ops-text($t, 'w', { op => 'wrap-loop', blocks => ['qa', 'build'], until => { block => 'qa', not => True, value => 'failed' }, max => 2 }),
+        q:to/END/, 'gathered at the first, in file order, each with its comments; the blocks between after the loop';
+        pipeline w(task: text) {
+          loop until qa is not failed, max 2 {
+            # makes it
+            stage build: builder <- task  # build end
+            # checks it
+            stage qa: tester <- build.diff
+          }
+          stage docs: writer <- task
+          gate approve <- qa
+        }
+        END
+    my $one = ops-text($t, 'w', { op => 'wrap-loop', blocks => ['approve'], until => { block => 'approve', value => 'approved' }, max => 1 });
+    ok $one.contains("  loop until approve is approved, max 1 \{\n    gate approve <- qa\n  }\n}"), 'one block';
+    is ops-text($one, 'w', { op => 'unwrap', block => 'loop:1' }), $t, 'wrap then unwrap, no feedback: the same bytes';
+    nok refused($t.subst('stage docs: writer <- task', 'stage docs: writer <- task, build'), 'w',
+                { op => 'wrap-loop', blocks => ['build', 'qa'], until => { block => 'qa', value => 'pass' }, max => 3 }),
+        'a block between that takes a wrapped one: fine';
+    is refused($t.subst('stage qa: tester <- build.diff', 'stage qa: tester <- build.diff, docs'), 'w',
+               { op => 'wrap-loop', blocks => ['build', 'qa'], until => { block => 'qa', value => 'pass' }, max => 3 }),
+        'Op 1: "qa" gets "docs", which stands between — move "docs" first.', 'C2 gather: wrapping would break an input';
+    my $nested = "pipeline n(t: text) \{\n  loop until fix is ok, max 2 \{\n    stage fix: b <- t\n  }\n  stage qa: q <- t\n}\n";
+    is refused($nested, 'n', { op => 'wrap-loop', blocks => ['qa', 'fix'], until => { block => 'qa', value => 'pass' }, max => 3 }),
+        'Op 1: "qa" and "fix" are not at one level — pick blocks of the same loop, parallel or the pipeline itself.', 'not at one level';
+    is ops-text($nested, 'n', { op => 'wrap-loop', blocks => ['loop:1', 'qa'], until => { block => 'fix', value => 'ok' }, max => 2 }),
+        "pipeline n(t: text) \{\n  loop until fix is ok, max 2 \{\n    loop until fix is ok, max 2 \{\n      stage fix: b <- t\n    }\n"
+        ~ "    stage qa: q <- t\n  }\n}\n", 'a loop and a block: the loop re-indented whole';
+    my %ok = until => { block => 'qa', value => 'pass' }, max => 3;
+    is refused($t, 'w', { op => 'wrap-loop', blocks => ['build', 'qa'], until => { block => 'approve', value => 'approved' }, max => 3 }),
+        'Op 1: the loop must test a block inside it — "approve" is not.', 'until outside (C7)';
+    for 0, -1, '3', 2.5, True -> $max {
+        is refused($t, 'w', { op => 'wrap-loop', blocks => ['qa'], until => %ok<until>, :$max }),
+            'Op 1: "max" must be a whole number from 1.', "max {$max.raku}";
+    }
+    is refused($t, 'w', { op => 'wrap-loop', blocks => ['qa'], until => { block => 'qa' }, max => 3 }),
+        'Op 1: "value" must be a verdict, like "pass".', 'no value';
+    is refused($t, 'w', { op => 'wrap-loop', blocks => ['qa'], until => { block => 'qa', value => 'Not A Name' }, max => 3 }),
+        'Op 1: "value" must be a verdict, like "pass".', 'a value that is not a name';
+    is refused($t, 'w', { op => 'wrap-loop', blocks => ['qa'], max => 3 }),
+        'Op 1: "until" must be like {"block": "qa", "value": "pass"}.', 'no until';
+    is refused($t, 'w', { op => 'wrap-loop', blocks => [], |%ok }),
+        'Op 1: "blocks" must be a list of one or more blocks, like ["build", "qa"].', 'no blocks';
+    is refused($t, 'w', { op => 'wrap-loop', blocks => ['qa', 'qa'], |%ok }), 'Op 1: "qa" is named twice.', 'a block twice';
+}
+
+# --- set-loop --------------------------------------------------------------------------
+
+subtest 'set-loop' => {
+    my $t = "pipeline s(t: text) \{\n  loop   until qa is pass ,  max 3 \{  # keep\n    stage fix: b <- t\n    stage qa: q <- fix\n  }\n"
+          ~ "  parallel \{\n    stage x: y <- t\n  }\n}\n";
+    is ops-text($t, 's', { op => 'set-loop', block => 'loop:1', until => { block => 'fix', not => True, value => 'stuck' } }),
+        $t.subst('qa is pass', 'fix is not stuck'), 'until: only the test is spliced, the hand-written header and its comment stay';
+    is ops-text($t, 's', { op => 'set-loop', block => 'loop:1', max => 10, until => { block => 'qa', value => 'clean' } }),
+        $t.subst('qa is pass', 'qa is clean').subst('max 3', 'max 10'), 'both';
+    is refused($t, 's', { op => 'set-loop', block => 'loop:1' }), 'Op 1: give "until" or "max", or both.', 'neither';
+    is refused($t, 's', { op => 'set-loop', block => 'parallel:1', max => 2 }),
+        'Op 1: the parallel on line 6 — only a loop has a test.', 'a parallel';
+    is refused($t, 's', { op => 'set-loop', block => 'fix', max => 2 }), 'Op 1: "fix" is a stage — only a loop has a test.', 'a stage';
+    is refused($t, 's', { op => 'set-loop', block => 'loop:1', until => { block => 'x', value => 'ok' } }),
+        'Op 1: the loop must test a block inside it — "x" is not.', 'a block outside (C7)';
+    is refused($t, 's', { op => 'set-loop', block => 'loop:1', max => 0 }), 'Op 1: "max" must be a whole number from 1.', 'max 0';
+}
+
+# --- unwrap ----------------------------------------------------------------------------
+
+subtest 'unwrap' => {
+    my $t = q:to/END/;
+    pipeline u(task: text) {
+      # the round
+      loop until qa is pass, max 3 {  # header note
+        # builds it
+        stage build: builder <- task, qa?
+        stage qa: tester <- build.diff
+      }  # close note
+      stage docs: writer <- qa
+    }
+    END
+    is ops-text($t, 'u', { op => 'unwrap', block => 'loop:1' }), q:to/END/, 'a loop with feedback: "qa?" removed; comments kept in place';
+        pipeline u(task: text) {
+          # the round
+          # header note
+          # builds it
+          stage build: builder <- task
+          stage qa: tester <- build.diff
+          # close note
+          stage docs: writer <- qa
+        }
+        END
+    my $outer = q:to/END/;
+    pipeline v(task: text) {
+      loop until qa is pass, max 3 {
+        loop until fix is ok, max 2 {
+          stage fix: b <- task, qa?, fix-check?
+          stage fix-check: c <- fix
+        }
+        stage qa: q <- fix
+      }
+    }
+    END
+    is ops-text($outer, 'v', { op => 'unwrap', block => 'loop:2' }),
+        "pipeline v(task: text) \{\n  loop until qa is pass, max 3 \{\n    stage fix: b <- task, qa?, fix-check?\n    stage fix-check: c <- fix\n"
+        ~ "    stage qa: q <- fix\n  }\n}\n", 'the inner loop: every "?" stays, the outer loop still has a next round';
+    is ops-text("pipeline v(task: text) \{\n  stage pre: p <- task\n  loop until fix is ok, max 2 \{\n    stage fix: b <- task, check?\n    stage check: c <- fix\n  }\n}\n",
+                'v', { op => 'unwrap', block => 'loop:1' }),
+        "pipeline v(task: text) \{\n  stage pre: p <- task\n  stage fix: b <- task\n  stage check: c <- fix\n}\n", 'no outer loop: the "?" goes';
+    is ops-text($outer, 'v', { op => 'unwrap', block => 'loop:1' }),
+        "pipeline v(task: text) \{\n  loop until fix is ok, max 2 \{\n    stage fix: b <- task, fix-check?\n    stage fix-check: c <- fix\n"
+        ~ "  }\n  stage qa: q <- fix\n}\n", 'the outer loop: nested blocks one level out';
+    my $par = "pipeline p(t: text) \{\n  parallel \{\n    stage a: x <- t\n    stage b: y <- t\n  }\n  stage c: z <- a, b\n}\n";
+    is ops-text($par, 'p', { op => 'unwrap', block => 'parallel:1' }),
+        "pipeline p(t: text) \{\n  stage a: x <- t\n  stage b: y <- t\n  stage c: z <- a, b\n}\n", 'a parallel';
+    my $in-par = "pipeline p(t: text) \{\n  parallel \{\n    loop until b is ok, max 2 \{\n      stage a: x <- t\n      stage b: y <- a\n    }\n"
+               ~ "    stage c: z <- t\n  }\n}\n";
+    is refused($in-par, 'p', { op => 'unwrap', block => 'loop:1' }),
+        'Op 1: "b" gets "a" — they cannot run side by side in a parallel.', 'a loop in a parallel whose blocks would run side by side';
+    is refused($par, 'p', { op => 'unwrap', block => 'c' }), 'Op 1: "c" is a stage — only a loop or parallel can be unwrapped.', 'a stage';
+    is ops-text("pipeline o(t: text) \{\n  loop until a is ok, max 2 \{ stage a: x <- t }\n}\n", 'o', { op => 'unwrap', block => 'loop:1' }),
+        "pipeline o(t: text) \{\n  stage a: x <- t\n}\n", 'a loop on one line';
+}
+
+# --- remove a container ------------------------------------------------------------------
+
+subtest 'remove: a container, the last block of one' => {
+    my $t = q:to/END/;
+    pipeline r(task: text) {
+      # the round
+      loop until qa is pass, max 3 {
+        # inner
+        stage qa: tester <- task
+      }  # end
+      stage docs: writer <- qa, task
+    }
+    END
+    my $gone = "pipeline r(task: text) \{\n  stage docs: writer <- task\n}\n";
+    is ops-text($t, 'r', { op => 'remove', block => 'qa' }), $gone, 'the last block of a loop: the loop and its comments go';
+    is ops-text($t, 'r', { op => 'remove', block => 'loop:1' }), $gone, 'the loop itself: the same';
+    my $deep = "pipeline r(t: text) \{\n  loop until a is ok, max 2 \{\n    parallel \{\n      stage a: x <- t\n    }\n  }\n  stage b: y <- t\n}\n";
+    is ops-text($deep, 'r', { op => 'remove', block => 'a' }), "pipeline r(t: text) \{\n  stage b: y <- t\n}\n",
+        'the last block of the last block: both containers go';
+}
+
+# --- connect feedback ------------------------------------------------------------------
+
+subtest 'connect feedback' => {
+    my $t = "pipeline f(t: text) \{\n  loop until qa is pass, max 3 \{\n    stage build: b <- t\n    stage qa: q <- build\n  }\n  stage docs: w <- qa\n}\n";
+    is ops-text($t, 'f', { op => 'connect', from => 'qa', to => 'build', feedback => True }),
+        $t.subst('b <- t', 'b <- t, qa?'), 'writes "qa?"; nothing moves';
+    is ops-text($t, 'f', { op => 'connect', from => 'qa.verdict', to => 'build', feedback => True }),
+        $t.subst('b <- t', 'b <- t, qa.verdict?'), 'with a result';
+    my $fed = $t.subst('b <- t', 'b <- t, qa?');
+    is ops-text($fed, 'f', { op => 'connect', from => 'qa', to => 'build', feedback => True }), $fed, 'already there: nothing changes';
+    is refused($t, 'f', { op => 'connect', from => 'build', to => 'qa', feedback => True }),
+        'Op 1: feedback needs "build" and "qa" in one loop, "build" after "qa".', 'from earlier';
+    is refused($t, 'f', { op => 'connect', from => 'docs', to => 'build', feedback => True }),
+        'Op 1: feedback needs "docs" and "build" in one loop, "docs" after "build".', 'outside the loop';
+    is refused($t, 'f', { op => 'connect', from => 't', to => 'build', feedback => True }),
+        'Op 1: feedback needs "t" and "build" in one loop, "t" after "build".', 'a parameter';
+    is refused($t, 'f', { op => 'connect', from => 'qa', to => 'build', feedback => 'yes' }),
+        'Op 1: "feedback" must be true or false.', 'not a boolean';
+}
+
+# --- Fields that still refuse container ids ------------------------------------------------
+
+subtest 'ids only where §21.1 accepts them' => {
+    for <set-agent rename set-text> -> $op {
+        like refused($looped, 'review-fix', { :$op, block => 'loop:1', agent => 'x', name => 'x', text => 'x' }),
+            / '— only a stage, gate, run or use can be named here.' $ /, "$op";
+    }
+    like refused($looped, 'review-fix', { op => 'connect', from => 'qa', to => 'loop:1' }),
+        / 'only a stage, gate, run or use' /, 'connect to a loop';
+}
+
+# --- The shipped templates round-trip ---------------------------------------------------
+
+subtest 'bugfix and feature: unwrap and wrap again, there and back' => {
+    my $bugfix = $root.add('resources/templates/bugfix.tako').slurp;
+    my $back = ops-text($bugfix, 'bugfix', { op => 'unwrap', block => 'loop:1' },
+        { op => 'wrap-loop', blocks => ['fix', 'review', 'qa'], until => { block => 'qa', value => 'clean' }, max => 3 },
+        { op => 'connect', from => 'review', to => 'fix', feedback => True },
+        { op => 'connect', from => 'qa', to => 'fix', feedback => True });
+    is $back, $bugfix.subst('stage fix:    builder      <- ticket, context, review?, qa?', 'stage fix: builder <- ticket, context, review?, qa?'),
+        'bugfix: unwrap, wrap, feedback: the same bytes but the re-written fix line';
+    is-deeply graph-of($back, 'bugfix'), graph-of($bugfix, 'bugfix'), 'and the same graph';
+    is ops-text($bugfix, 'bugfix', { op => 'wrap-loop', blocks => ['approve'], until => { block => 'approve', value => 'approved' }, max => 2 },
+                                   { op => 'unwrap', block => 'loop:2' }), $bugfix, 'bugfix: wrap the gate and unwrap: the same bytes';
+    is ops-text($bugfix, 'bugfix', { op => 'duplicate', block => 'review', name => 'review-2' }, { op => 'remove', block => 'review-2' }),
+        $bugfix, 'bugfix: duplicate and remove: the same bytes';
+    is refused($bugfix, 'bugfix', { op => 'move', block => 'qa', before => 'review' }),
+        'Op 1: "qa" gets "review", so it must stay after "review".', 'bugfix: a move that breaks an input is refused';
+
+    my $feature = $root.add('resources/templates/feature.tako').slurp;
+    $back = ops-text($feature, 'feature', { op => 'unwrap', block => 'loop:2' },
+        { op => 'wrap-loop', blocks => ['build', 'qa'], until => { block => 'qa', value => 'clean' }, max => 3 },
+        { op => 'connect', from => 'qa', to => 'build', feedback => True });
+    is $back, $feature, 'feature: unwrap the inner loop (its "?" stay: the outer loop has a next round), wrap again: the same bytes';
+    is-deeply graph-of($back, 'feature'), graph-of($feature, 'feature'), 'and the same graph';
+    is refused($feature, 'feature', { op => 'move', block => 'loop:2', after => 'review' }),
+        'Op 1: "review" gets "build", so "build" must stay before "review".', 'feature: the inner loop cannot pass review';
+    is refused($feature, 'feature', { op => 'move', block => 'qa', after => 'review' }),
+        'Op 1: the loop "until qa is clean" (line 19) tests "qa" — it must stay inside the loop.', 'feature: qa stays in its loop';
+    is ops-text($feature, 'feature', { op => 'move', block => 'test-plan', before => 'explain' },
+                                     { op => 'move', block => 'explain', before => 'test-plan' }), $feature,
+        'feature: swap the last two and back: the same bytes';
+    nok problems($back), 'no order problems';
+}
+
+subtest 'every shipped template: each op on each block keeps the file whole (api.md §21.9)' => {
+    my @bad;
+    my $checked = 0;
+    for $root.add('resources/templates').dir.grep(*.extension eq 'tako').sort -> $f {
+        my $text = $f.slurp;
+        for parse-text($text, known => %()).pipelines -> $p {
+            my $name = $p.name;
+            my sub flat(@b) { @b.map({ |($_, |flat((.<children> // []).list)) }) }
+            my @all = flat($p.data<blocks>.list).grep({ !.<id>.contains('/') });
+            my %before = @all.map({ .<id> => $_ });
+            my sub keep(%b) { %b<task message performer optional interactive when>.List }
+            for @all.kv -> $i, %b {
+                my $id = %b<id>;
+                # One step earlier and later, as the toolbar does: refused, or whole and reversible.
+                for (@all[$i - 1] if $i > 0), (@all[$i + 1] if $i < @all.end) -> %o {
+                    my $side = %o === @all[$i - 1] ?? 'before' !! 'after';
+                    my %r = apply-ops($text, $name, [{ op => 'move', block => $id, $side => %o<id> },]);
+                    next if %r<error>;
+                    my %now = flat(parse-text(%r<text>, known => %()).pipeline($name).data<blocks>.list).map({ .<id> => $_ });
+                    for %before.keys.grep({ !/^ [loop|parallel] ':'/ }) -> $k {
+                        @bad.push: "{$f.basename} move $id $side {%o<id>}: $k changed"
+                            unless keep(%now{$k}) eqv keep(%before{$k});
+                    }
+                    $checked++;
+                }
+                next if $id ~~ /^ [loop|parallel] ':' /;
+                my $dup = ops-text($text, $name, { op => 'duplicate', block => $id, name => "{$id}-copy" }, { op => 'remove', block => "{$id}-copy" });
+                @bad.push: "{$f.basename} duplicate and remove $id" unless $dup eq $text;
+                my $w = ops-text($text, $name, { op => 'wrap-loop', blocks => [$id], until => { block => $id, value => 'ok' }, max => 2 });
+                my %l = flat(parse-text($w, known => %()).pipeline($name).data<blocks>.list)
+                        .first({ .<id>.starts-with('loop:') && .<children>.elems == 1 && .<children>[0]<id> eq $id }) // {};
+                my $loop = %l<id>;
+                @bad.push: "{$f.basename} wrap and unwrap $id" unless $loop && ops-text($w, $name, { op => 'unwrap', block => $loop }) eq $text;
+                $checked += 2;
+            }
+        }
+    }
+    is-deeply @bad, [], 'texts, agents, optional, interactive and when unchanged; duplicate+remove and wrap+unwrap give the same bytes';
+    ok $checked > 50, "$checked edits checked";
+}
+
+subtest 'CRLF: a move keeps the value of a text with continuation lines, and comes back as LF' => {
+    my $t = "pipeline c(t: text) \{\r\n  stage a: w <- t \"one\r\n    two\"\r\n  loop until b is ok, max 2 \{\r\n    stage b: v <- t\r\n  }\r\n}\r\n";
+    my $r = ops-text($t, 'c', { op => 'move', block => 'a', before => 'b' });
+    nok $r.contains("\r"), 'LF only';
+    is parse-text($r, known => %()).pipeline('c').blocks[0].children[0].task, "one\ntwo", 'the text keeps its value inside the loop';
+    is ops-text($r, 'c', { op => 'move', block => 'a', before => 'loop:1' }), $t.subst("\r\n", "\n", :g), 'and back: the LF bytes';
+}
+
+# --- Over HTTP: E28 with the new ops ------------------------------------------------------
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+my $repo = make-repo();
+my $home = temp-home();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/review-fix.tako').spurt($rf);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+my $pid = project-id($repo.resolve.Str);
+
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+
+subtest 'E28: wrap-loop and connect feedback written; a refused move writes nothing' => {
+    my $path = "/api/projects/$pid/templates/review-fix";
+    my $v = http('GET', $path)<json><version>;
+    my $r = http('POST', "$path/edit", body => { version => $v, ops => [
+        { op => 'move', block => 'qa', before => 'build' },] });
+    is-deeply ($r<status>, $r<json>), (400, %( error => 'Op 1: "qa" gets "build", so it must stay after "build".', op => 1 )),
+        '400 names the pair';
+    is $repo.add('.tako/review-fix.tako').slurp, $rf, 'nothing written';
+    $r = http('POST', "$path/edit", body => { version => $v, ops => [
+        { op => 'wrap-loop', blocks => ['build', 'qa'], until => { block => 'qa', value => 'pass' }, max => 3 },
+        { op => 'connect', from => 'qa', to => 'build', feedback => True }] });
+    is $r<status>, 200, '200' or diag $r<json>;
+    is $repo.add('.tako/review-fix.tako').slurp, $looped, 'written: the text of §21.4';
+    is $r<json><graph><blocks>[0]<id>, 'loop:1', 'the graph has the loop';
+    $r = http('POST', "$path/edit", body => { version => $r<json><version>, ops => [
+        { op => 'unwrap', block => 'loop:1' }, { op => 'move', block => 'review', before => 'qa' }] });
+    is $r<status>, 200, 'unwrap, then a move naming the text the unwrap left' or diag $r<json>;
+    is order($repo.add('.tako/review-fix.tako').slurp, 'review-fix'), 'build review qa approve', 'in order';
+}
+
+$server.stop;
+done-testing;

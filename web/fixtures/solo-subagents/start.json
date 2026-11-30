@@ -1,0 +1,9 @@
+{
+  "pipeline": "solo",
+  "line": 1,
+  "values": [
+    { "name": "task", "kind": "text", "value": "Use the repo agents: check the docs links and write the release note.", "line": 2 }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

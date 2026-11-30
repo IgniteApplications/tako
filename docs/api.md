@@ -1,0 +1,5836 @@
+# Tako API (version 1)
+
+Status: designed 2026-11-25 ([ADR-004](decisions/ADR-004-local-http-api-with-sse.md)),
+extended 2026-11-26 with projects, new runs and live text (section 9,
+[ADR-009](decisions/ADR-009-start-from-tako.md)), and with chat stages
+(section 10, [ADR-011](decisions/ADR-011-chat-stage.md)), and with a
+git worktree per pipeline run (section 11, [ADR-012](decisions/ADR-012-worktree-per-run.md)),
+and with selectable frameworks (section 12, [ADR-013](decisions/ADR-013-frameworks.md)),
+and with the pipeline builder (section 13, [ADR-014](decisions/ADR-014-pipeline-builder.md)),
+and with "Make framework ready" (section 14, [ADR-015](decisions/ADR-015-framework-ready.md), proposed),
+and, accepted 2026-11-27, with run status and waits across projects (section 15, [ADR-016](decisions/ADR-016-status-across-projects.md)),
+and, accepted 2026-11-27, with editing texts in the builder (section 16, [ADR-017](decisions/ADR-017-builder-text-editing.md)),
+and, accepted 2026-11-27, with History: archive and restore runs and pipelines (section 17, [ADR-018](decisions/ADR-018-archive-to-history.md)),
+and, accepted 2026-11-27, with one list for all projects and runs as tabs (section 18, [ADR-019](decisions/ADR-019-all-projects-one-list-runs-as-tabs.md)),
+and, accepted 2026-11-27, with multi-repo runs (section 19, [ADR-020](decisions/ADR-020-multi-repo-runs.md)),
+and, approved 2026-11-28, with importing a Claude Code session from the UI (section 22),
+and, accepted 2026-11-28, with a usage estimate and an optional budget per run (section 23, [ADR-023](decisions/ADR-023-usage-estimate-and-budget.md)),
+and, accepted 2026-11-29, with subagents as cards (section 25, [ADR-025](decisions/ADR-025-subagent-cards.md)) and a run from a Linear ticket (section 26, [ADR-026](decisions/ADR-026-linear-ticket.md)),
+and, accepted 2026-11-29, with renaming runs and pipelines (section 27, [ADR-027](decisions/ADR-027-rename-runs-and-pipelines.md)),
+and, accepted 2026-11-29, with a run from a Jira ticket (section 28, [ADR-028](decisions/ADR-028-jira-ticket.md)),
+and, accepted 2026-11-29, with a git panel for a project's main folder (section 29, [ADR-029](decisions/ADR-029-git-panel.md)),
+and, accepted 2026-11-29, with running a run again from a stage (section 30, [ADR-030](decisions/ADR-030-run-again-from-a-stage.md)).
+The only seam between the Raku backend and the React frontend in `web/`.
+Covers the prototype only: list projects, list runs, show a run, follow it
+live, start it, start a new one, answer a waiting block, pause, resume,
+stop, read a block's output, diff and live text, chat with a stage, merge
+or discard a run's result, pick a framework, build a template on the canvas,
+make a project framework ready.
+
+Out for now: editing a run's pipeline, loops and parallel in the builder, the AI-conducted mode, permissions of
+unattended stages, removing a project; in a chat: rewind, @-mentions,
+a UI per slash command.
+
+## 1. Basics
+
+| Rule | Value |
+|---|---|
+| Address | `http://127.0.0.1:8256` (configurable). Never another interface |
+| Server | Plain Raku: `IO::Socket::Async` for HTTP, `IO::Path.watch` on `events.jsonl` for new lines. No Cro ([ADR-004](decisions/ADR-004-local-http-api-with-sse.md)) |
+| Projects | One server serves many projects (git repositories), section 9. Every run endpoint lives under `/api/projects/{p}`; `/api/runs…` in E1 to E10 below stands for `/api/projects/{p}/runs…` |
+| Format | JSON, UTF-8. Times as in the event log (ISO 8601 with offset) |
+| Run id | The run's folder name in `<project>/.tako/runs/`; unique within its project. `/build-prompt` creates the folder with `run.tako` in it ([ADR-007](decisions/ADR-007-one-folder-per-run.md)), E11 does it from the UI |
+| Frontend | The server also serves the built `web/dist` at `/`. In development, Vite proxies `/api` to the server |
+| Host check | Requests whose `Host` is not `127.0.0.1:PORT` or `localhost:PORT` get `403` (DNS rebinding) |
+| POST | Must send `Content-Type: application/json`. No CORS headers are ever sent, so other sites cannot post. Files travel as base64 inside the JSON (section 10.2): a cross-site form can post `multipart/form-data` without a preflight, JSON it cannot |
+| Body size | At most 32 MiB (32 × 1024 × 1024 bytes) per request, else `413` |
+| Errors | `400` bad body, `403` host, `404` unknown project or run, `409` not allowed in the run's current state, `413` body too large. Body: `{"error": "text for a human"}` |
+
+**The log decides.** A POST writes one event, then acts (runner.md §1). Its
+response only names that event's `seq`. The UI changes state when the event
+arrives on the stream, never from the POST response.
+
+## 2. Endpoints
+
+| # | Method and path | Does |
+|---|---|---|
+| E1 | `GET /api/runs` | List all runs, newest first |
+| E2 | `GET /api/runs/{id}` | One run: stage graph, start values, problems, all events |
+| E3 | `GET /api/runs/{id}/events` | Live events (SSE), section 3 |
+| E4 | `POST /api/runs/{id}/start` | Start a `ready` run |
+| E5 | `POST /api/runs/{id}/answer` | Answer a waiting block |
+| E6 | `POST /api/runs/{id}/pause` | Pause the run |
+| E7 | `POST /api/runs/{id}/resume` | Resume a paused run |
+| E8 | `POST /api/runs/{id}/stop` | Stop the run for good |
+| E9 | `GET /api/runs/{id}/blocks/{block}/{exec}/output` | One execution's output |
+| E10 | `GET /api/runs/{id}/blocks/{block}/{exec}/diff` | One execution's diff |
+| E11 | `POST /api/projects/{p}/runs` | Create a run and start it (section 9) |
+| E12 | `GET /api/runs/{id}/blocks/{block}/{exec}/live` | One execution's live text (SSE, section 9) |
+| E13 | `GET /api/projects` | List the projects: without temp-folder, gone and removed ones; `label` tells same names apart (section 9.1) |
+| E14 | `POST /api/projects` | Add a project by path |
+| E15 | `GET /api/projects/{p}/templates` | The project's templates and agents |
+| E16 | `POST /api/runs/{id}/blocks/{block}/chat` | Continue a finished stage as a chat (section 10) |
+| E17 | `POST /api/runs/{id}/blocks/{block}/interrupt` | Stop Claude's current turn in a chat (section 10) |
+| E18 | `GET /api/runs/{id}/attachments/{name}` | One attachment, as stored (section 10) |
+| E19 | `GET /api/runs/{id}/diff` | The whole run's diff, base → end (section 11) |
+| E20 | `GET /api/runs/{id}/merge` | Can the result be merged now? (section 11) |
+| E21 | `POST /api/runs/{id}/merge` | Merge the result into the user's current branch (section 11) |
+| E22 | `POST /api/runs/{id}/discard` | Throw the result and its worktree away (section 11) |
+| E23 | `POST /api/projects/{p}/framework` | Set the project's default framework (section 12) |
+| E24 | `GET /api/frameworks` | List the frameworks (section 12) |
+| E25 | `GET /api/projects/{p}/agents` | The agents with their details (section 13) |
+| E26 | `POST /api/projects/{p}/templates` | Create a template (section 13) |
+| E27 | `GET /api/projects/{p}/templates/{name}` | One template: text, version, graph, problems (section 13) |
+| E28 | `POST /api/projects/{p}/templates/{name}/edit` | Apply graph edits to a template (section 13) |
+| E29 | ~~`GET /api/attention`~~ | **Removed 2026-11-27, replaced by E33** (section 18.12 #1). Was: runs waiting for the user, in every project (section 15) |
+| E30 | `POST /api/projects/{p}/templates/{name}/text` | Save a template's whole text (section 16) |
+| E31 | `POST /api/runs/{id}/archive`, `…/restore` | Put a run in History, or take it back (section 17) |
+| E32 | `POST /api/projects/{p}/templates/{name}/archive`, `POST /api/projects/{p}/archive/{file}/restore` | Move a pipeline's file to `.tako/archive/`, or back (section 17) |
+| E33 | `GET /api/all-runs` | Every project's live runs, for the one left list (section 18) |
+| E34 | `POST /api/projects/{p}/hide` | "Remove from list": leave the project out of E13 and E33 (section 9.1) |
+| E35 | `POST /api/usage/refresh` | One minimal Claude call to refresh E33's `usage` (section 20) |
+| E36 | `GET /api/projects/{p}/sessions` | The project's Claude Code sessions, newest first, for "Import a Claude Code session…" (section 22) |
+| E37 | `POST /api/projects/{p}/sessions/{id}/import` | Import one session as `tako import` does: a finished run, a template, a ready run (section 22) |
+| E38 | `POST /api/projects/{p}/estimate` | A rough cost and 5-hour-window estimate for a template and its parameters; writes nothing (section 23) |
+| E39 | `GET /api/linear` | Whether a Linear key is saved; with `?ticket=`, the ticket parsed and, with a key, its title and state (section 26) |
+| E40 | `POST /api/linear/key` | Save a Linear key after Linear accepts it, or remove it (section 26) |
+| E41 | `POST /api/runs/{id}/ticket` | Pin, change or unpin a started run's ticket; writes `run-ticket` (section 26) |
+| E42 | `POST /api/runs/{id}/rename` | Give a run a name of its own, or back to the default; writes `run-renamed` (section 27) |
+| E43 | `POST /api/projects/{p}/templates/{name}/rename` | Rename a pipeline: its `pipeline` line and its file (section 27) |
+| E44 | `GET /api/ticket` | Which trackers are set up; with `?ref=`, the tracker it names and the ticket, with title and state when that tracker has credentials (section 28) |
+| E45 | `POST /api/jira/key` | Add one Jira site with its email and token after Jira accepts them, or remove one site (section 28) |
+| E46 | `GET /api/projects/{p}/git` | The main folder's branch, ahead/behind, changed files and last commits, from git (section 29) |
+| E47 | `GET /api/projects/{p}/git/diff?path=&staged=` | One changed file's diff, staged or not (section 29) |
+| E48 | `POST /api/projects/{p}/git/stage` | Stage or unstage whole files (section 29) |
+| E49 | `POST /api/projects/{p}/git/commit` | Commit what is staged, hooks and signing as configured (section 29) |
+| E50 | `POST /api/projects/{p}/git/fetch` | Fetch the upstream's remote (section 29) |
+| E51 | `POST /api/projects/{p}/git/pull` | Fetch, then fast-forward only (section 29) |
+| E52 | `POST /api/projects/{p}/git/push` | Push the branch to its upstream, never forced (section 29) |
+| E53 | `POST /api/projects/{p}/git/draft` | Draft a commit message from the staged diff with one Haiku call; returns its cost (section 29) |
+| E54 | `POST /api/runs/{id}/rerun` | Run a finished or stopped run again from a stage, earlier results kept; writes `run-rewound` (section 30) |
+| E55 | `POST /api/usage/daily-budget` | Set the working days and mode of the weekly pace (section 32) |
+
+On start the server listens first, then recovers unfinished runs (runner.md §6).
+POSTs wait for the recovery; a GET in that moment may show a run before its
+`recovered` event, which then arrives on the stream.
+
+### E1 `GET /api/runs`
+
+Every folder in `.tako/runs/` with a `run.tako`. `state` is the fold of its
+`events.jsonl` (section 6); no events other than `run-archived` and `run-restored` means `ready` (section 17). Order: runs that
+need you first (section 15.2: an open wait other than a chat's "your turn",
+or a result to merge), then `ready` runs, then the rest; within each, by
+`updated`, newest first (ADR-011, changed by ADR-016).
+
+```json
+{"runs": [
+  {"id": "bugfix-tkt-1234", "pipeline": "bugfix", "state": "waiting",
+   "waiting": ["approve"], "started": "2026-11-25T09:14:02+01:00",
+   "updated": "2026-11-25T09:44:30+01:00", "cost": 3.71, "problems": 0,
+   "imported": null,
+   "worktree": {"branch": "tako/bugfix-tkt-1234", "state": "open", "files": []}}
+]}
+```
+
+`worktree`: `null` for a run in the main tree; else `branch`, `state` and
+`files` as in section 11.3 (the list shows unmerged results; `files` tells
+a result to merge from an end commit that changes nothing, section 15.1).
+
+Each row also carries `waits` (section 15.1).
+
+`waiting` lists block ids that need the human. `problems` counts parse and
+check errors. `started` and `updated` are `null` for a `ready` run.
+`pipeline` is the template the `start` names; a `run.tako` that does not
+parse is still listed, with `pipeline` read from its `start` line, or
+`null` when that line cannot be read.
+`imported` is the `imported` field of the run's `run-started` (section 8),
+`null` for every run Tako conducted. `cost` is `null` for an imported run
+(unknown, shown as "cost unknown"), a number otherwise.
+
+### E2 `GET /api/runs/{id}`
+
+```json
+{
+  "id": "bugfix-tkt-1234",
+  "state": "waiting",
+  "pipeline": "bugfix",
+  "source": "start bugfix {\n  ticket \"TKT-1234: ...\"\n ...",
+  "graph": { "pipeline": "bugfix", "file": ".tako/runs/bugfix-tkt-1234/run.tako", "line": 10, "parameters": [], "blocks": [] },
+  "start": { "pipeline": "bugfix", "line": 1,
+             "values": [ {"name": "ticket", "kind": "text", "value": "TKT-1234: ...", "line": 2},
+                         {"name": "builder", "kind": "name", "value": "backend-engineer", "line": 4} ],
+             "skip": [ {"name": "explain", "line": 5} ], "conductor": "tako" },
+  "problems": [],
+  "events": [ {"seq": 1, "time": "2026-11-25T09:14:02+01:00", "type": "run-started", "pipeline": "bugfix"} ]
+}
+```
+
+- `pipeline`: as in E1, `null` when no `start` line can be read.
+- `source`: the text of `run.tako`, unchanged. The detail panel shows a
+  block's `line` from it.
+- `graph`: section 4. `null` if `run.tako` does not parse.
+- `start`: the `start` declaration as written (section 4); defaults are not filled in.
+- `problems`: `[{"check": "C3", "file": "...", "line": 13, "block": "fix", "message": "..."}]`.
+  `check` is `parse` or `C1` to `C12` (syntax.md §7).
+- `events`: every line of `events.jsonl`, in order. Empty for a `ready` run.
+- `worktree`: the fold of section 11.3, `null` for a run in the main tree.
+
+Full examples: `web/fixtures/*/graph.json` and `events.jsonl`.
+
+### E3 `GET /api/runs/{id}/events`
+
+Section 3.
+
+### E4 `POST /api/runs/{id}/start`
+
+Body: `parameters` (name to text) and `skipped` (block names), both
+optional; `{}` starts the run as written. Changing them keeps the run
+linked to its template (building-blocks.md §5).
+
+| Field | Meaning |
+|---|---|
+| `parameters` | Values over those in the `start`. A parameter left out keeps the `start`'s value, else its default. An `agent` parameter is written as a name, a `text` one in quotes |
+| `skipped` | Replaces the `start`'s `skip`. Only `optional` blocks (C12). Absent: the `skip` as written |
+
+Allowed only when the run is `ready`. The server writes the resulting
+`start` into `run.tako` and runs the checks on it; any problem refuses the
+start and leaves `run.tako` as it was. Then it freezes the pipeline: if
+`run.tako` holds only the `start`, the server appends the template's
+`pipeline` to it, and every pipeline it `use`s (syntax.md §1, ADR-007).
+Both land in one write, before `run-started`. From then on the run reads
+only `run.tako`. Then it writes `run-started` (its `parameters` are the
+merged values plus defaults), the `block-skipped` events for switched-off
+blocks, and starts the first block. On `run-started` the frontend reads E2
+again: `source` and `graph` now come from the frozen `run.tako`.
+
+```json
+POST {"parameters": {"ticket": "TKT-1234: reminder mail sent twice", "builder": "backend-engineer"},
+      "skipped": ["explain"]}
+200  {"seq": 1}
+400  {"error": "Run has problems: line 1, start \"bugfix\": the parameter \"ticket\" has no default and is not given — add a line ticket \"...\"."}
+400  {"error": "conductor session is not built yet — remove the line to let Tako conduct"}
+409  {"error": "Run is already running."}
+```
+
+`400`: the body is not of this shape, or the checks fail on the resulting
+`start` (or on `run.tako` itself). The text is `Run has problems: ` and the
+check messages, one per line; each quotes the parameter or block it is about.
+`400` also when the `start` says `conductor session`: not built yet
+(runner.md §11). Nothing is written; Tako never conducts in its place.
+`409`: the run is not `ready`, or it works in the main tree (section 11.1)
+and a block of another run is working there (section 11.2, one working
+turn per working tree). In that case the body also carries
+`"run": "<the working run's id>"` and `"run_project": "<its project's E13 id>"`, as in E11. A run that gets a worktree is
+never refused for this: its tree is new.
+
+### E5 `POST /api/runs/{id}/answer`
+
+`waiting` is the `seq` of the `block-waiting` event being answered.
+`choice` must be one of that event's `choices`. `text` is required for
+`answer`, optional for `approve`, `reject` and `deny`, ignored otherwise.
+A chat adds `attachments`, `mode` and `verdict` (section 10.3).
+
+```json
+POST {"waiting": 22, "choice": "approve", "text": "Looks right."}
+200  {"seq": 23}
+409  {"error": "Block approve is no longer waiting."}
+```
+
+`409` when that wait is no longer open: it was already answered (a double
+click), or the block has a later event. An answer never lands on a later
+wait of the same block. The chat's `409`s are in section 10.3.
+
+### E6 to E8 pause, resume, stop
+
+Body `{}`. Each writes one event, then acts.
+
+| Endpoint | Allowed when the run is | Writes | Then |
+|---|---|---|---|
+| `pause` | `running`, `waiting` | `run-paused` | Running blocks finish; no new block starts |
+| `resume` | `paused` | `run-resumed` | The next blocks start |
+| `stop` | `running`, `waiting`, `paused` | `run-stopped` | Running processes are ended. Final until E54 (section 30) |
+
+```json
+POST /api/runs/bugfix-tkt-1234/pause   {}
+200  {"seq": 23}
+```
+
+### E9, E10 output and diff
+
+`{block}` is the block id from section 4, percent-encoded
+(`encodeURIComponent`): `fix/review` is `fix%2Freview`. `{exec}` is the
+`exec` of its events. The server returns the file from runner.md §2 as it
+is: `output` as `text/markdown; charset=utf-8`, `diff` as
+`text/plain; charset=utf-8`. Which kinds have which result: syntax.md §4.
+
+```
+GET /api/runs/bugfix-tkt-1234/blocks/fix/1/diff
+200  diff --git a/src/Reminder.kt b/src/Reminder.kt ...
+404  {"error": "Block fix has no diff for execution 3."}
+```
+
+`404` when the file does not exist: the kind has no such result, or the
+execution has not finished.
+
+## 3. Live events: Server-Sent Events
+
+`GET /api/runs/{id}/events` answers with `Content-Type: text/event-stream`.
+Each event of the log is one SSE message: `id` is its `seq`, `data` is its
+line from `events.jsonl`, unchanged.
+
+```
+id: 23
+data: {"seq":23,"time":"2026-11-25T10:02:41+01:00","type":"human-answered","block":"approve","exec":1,"waiting":22,"choice":"approve","text":"Looks right."}
+
+: ping
+
+```
+
+| Rule | |
+|---|---|
+| Where to begin | The server sends every event with `seq` greater than N, in order, without gaps. N is the `Last-Event-ID` header if present, else the `after` query parameter, else 0 |
+| First connect | After E2 returned events up to `seq` 22: `new EventSource("/api/runs/bugfix-tkt-1234/events?after=22")` |
+| Reconnect | The browser's `EventSource` reconnects by itself and sends `Last-Event-ID`. Nothing is lost or repeated |
+| Duplicates | The frontend ignores any event whose `seq` it already has |
+| Keep-alive | A comment line (`: ping`) every 15 seconds |
+| End | The frontend closes the stream after `run-finished` or `run-stopped`; in a run with a worktree, after `run-stopped` it waits for `worktree-committed` first. After E16, E21, E22 or E54 it opens the stream again with `after` = the last `seq` it has (E21, E22: closed after `worktree-removed` or `worktree-failed`). A reconnect to such a run with nothing new gets `204`, which stops `EventSource` from retrying |
+
+## 4. The stage graph
+
+What the grammar's actions class (plus the checks pass) produces from a
+`pipeline` declaration. A plain tree in source order; the canvas lays it out.
+
+**Pipeline**
+
+| Field | Content |
+|---|---|
+| `pipeline` | Its name |
+| `file` | The file it was parsed from; `line` fields refer to it, except inside a `use` |
+| `line` | Line of the `pipeline` keyword |
+| `parameters` | `[{"name", "kind": "text" \| "agent", "default": string \| null, "line"}]` |
+| `blocks` | The top-level blocks, in order |
+
+**Every block**
+
+| Field | Content |
+|---|---|
+| `id` | The name. Loops and parallels have none, so they get `loop:N` and `parallel:N`, numbered per kind from 1 in source order. Blocks inside a `use` get the `use` block's id in front: `fix/review`, `fix/loop:1`. Runner events use the same ids in `block` |
+| `kind` | `stage`, `run`, `gate`, `use`, `loop`, `parallel` |
+| `name` | As written; `null` for `loop` and `parallel` |
+| `line` | Line of the block's first word (`optional`, `interactive` or the keyword) |
+| `optional` | `true` if written with `optional` |
+
+**Per kind**
+
+| Kind | Fields |
+|---|---|
+| `stage` | `interactive`, `performer`, `inputs`, `task` (text or `null`), `when` |
+| `run` | `command`: `{"kind": "text", "value": "make verify"}` or `{"kind": "parameter", "name": "verify"}`; `when` |
+| `gate` | `inputs`, `message` (text or `null`), `when` |
+| `use` | `pipeline` (its name), `file` (where that pipeline was read from), `inputs`, `when`, `children` (the used pipeline's blocks, ids prefixed). The `line` of every block in `children`, nested ones too, refers to this `file`; a nested `use` sets its own |
+| `loop` | `until` (a test), `max` (number), `children` |
+| `parallel` | `children` |
+
+**Parts**
+
+| Part | Shape |
+|---|---|
+| `performer` | `{"kind": "agent" \| "skill" \| "parameter", "name": "qa-engineer" \| "/code-review" \| "builder", "project": "shop-web" \| null}`. `project` is the handle of an agent written `shop-web/qa-engineer` (§19.9), else `null` |
+| input | `{"ref": "fix", "result": "diff" \| "output" \| "verdict" \| "question" \| null, "maybe": true \| false}`. `result` is `null` when not written (a parameter, or a block's output). `maybe` is the `?` |
+| test (`when`, `until`) | `{"block": "qa", "not": false, "value": "clean"}`. `when` is `null` when absent |
+
+**Other declarations.** `start` appears in E2; `agent` and `skill` are the
+same shape for the checks and later endpoints.
+
+| Declaration | Shape |
+|---|---|
+| `start` | `{"pipeline", "line", "values": [{"name", "kind": "text" \| "name", "value", "line"}], "skip": [{"name", "line"}], "conductor": "tako" \| "session"}`. `kind` is how the value was written: a string or a name |
+| `agent`, `skill` | `{"name", "line", "task": string \| null, "verdicts": [string]}`. A skill's `name` keeps its slash: `/code-review` |
+
+Example, `fix` from `bugfix`:
+
+```json
+{"id": "fix", "kind": "stage", "name": "fix", "line": 13, "optional": false,
+ "interactive": false, "performer": {"kind": "parameter", "name": "builder"},
+ "inputs": [{"ref": "ticket", "result": null, "maybe": false},
+            {"ref": "qa", "result": null, "maybe": true}],
+ "task": null, "when": null}
+```
+
+## 5. Event details the API relies on
+
+The format is runner.md §3. The API adds these exact fields. A client
+ignores fields it does not know.
+
+| Event | Fields |
+|---|---|
+| `block-waiting` | `reason`; `text` (the question, the gate's message, the failure detail; absent if none); `choices` (below) |
+| `human-answered` | `waiting` (the `seq` it answers), `choice`, `text` (absent if none) |
+| `block-failed` | `class`: `turn-limit`, `missing-verdict`, `service`, `process-died`, `no-progress`, `cannot-start`; `detail` |
+| `block-started` | `tree` (stages only): a git tree id for the runner's diff. The UI ignores it |
+| `block-skipped` | `reason`: `switched off`, `when`, or `human` (the human chose `skip`). Switched-off blocks are written right after `run-started` |
+| `loop-round`, loop `block-waiting` | `block` is the loop's id (`loop:1`) |
+| loop `block-finished` | The human chose `accept` at the loop limit. `block` is the loop's id; no other fields. The loop is `done` |
+| `recovered` | `found`: a list of `{block, state, exec, process}` (`process`: `alive`, `gone`, or `unknown` where processes cannot be listed, e.g. on Windows; running stages only); `action`: text for the human. Changes no block state |
+| `run-resumed` | Ends `paused` (kept, 2026-11-25). Section 23: `budget` (the new budget, or `null`), `reason: "window reset"` when Tako resumed it |
+| `run-paused` | Section 23: `reason: "budget"`, `budget`, `reached`, `next`, `resumes_at`; no extra fields after E6 |
+| `run-started` | `imported` (object, section 8) only in an imported run; absent otherwise. `framework` (object, section 12.3); absent in runs started before 2026-11-26 and in imported runs. `budget` (section 23.4); absent when none |
+| `block-started` | `message` (stages, imported runs only): the prompt the session sent, as `block-continued` carries its message |
+| chat events | `turn`, `mode`, `attachments`, `stream`, `cost` on turn waits, reason `tool`, `block-interrupted`: section 10.1 |
+| `worktree-*` | Six run events for the worktree: section 11.3 |
+| `run-started`, `block-started`, turn `block-continued`, `block-finished`, `turn` waits | `stages`, `model_requested`, `effort_requested`, `model`: section 24 |
+| `block-waiting` reason `tool` | `subagent`, `subagent_type` when a subagent asks: section 25.4 |
+| `run-started`, `run-ticket` (new) | `ticket`: section 26 |
+
+A gate writes `block-started`, then `block-waiting` (runner.md §4: only a
+running block can wait).
+
+**Choices per reason.** The runner writes them; the UI shows one button per
+choice and does not decide them. Stopping the run (E8) is always available.
+
+| Reason | Choices |
+|---|---|
+| `gate` | `approve`, `reject` |
+| `question` | `answer` |
+| `turn` (a chat, section 10) | `answer` (the next message), `accept` (Done: closes the chat) |
+| `tool` (a chat asks to use a tool) | `allow`, `always`, `deny`; for `ExitPlanMode` only `allow`, `deny` |
+| `failure` | `retry` (continue the session), `afresh` (new session, new exec), `skip` |
+| `permission` | `retry`, `accept` (the result as it is) |
+| `loop-limit` | `another-round`, `accept` |
+
+## 6. Folding events (what the frontend computes)
+
+The frontend computes every state from the graph and the events; the API
+sends no states except `state` in E1 and E2.
+
+| Event | Block state |
+|---|---|
+| none yet | `pending` |
+| `block-started`, `block-continued` | `running` |
+| `block-failed` | stays `running` (a retry or a `block-waiting` follows) |
+| `block-waiting` | `waiting` |
+| `human-answered` | stays `waiting` until the runner's next event for the block |
+| `block-finished` | `done` |
+| `block-skipped` | `skipped` |
+| `loop-round` | every block inside that loop, nested ones too, back to `pending` |
+| `run-rewound` | every block in its `blocks` back to `pending`, as `loop-round` does; `exec` and cost kept (section 30.1) |
+| `run-stopped` | every block still `running` or `waiting` shows as `stopped` (display only; no event per block, decided 2026-11-25) |
+| `limit-wait` | stays `running`; until the block's next event it shows as a limit wait with its reset time (`until`), no elapsed clock (display only) |
+| `block-interrupted` | `running` until the turn's `block-waiting`; from a `tool` wait too, which it closes |
+
+- **A loop or parallel** is `waiting` if it or any child is `waiting`, else
+  `running` if any child is `running`, `done` if all children are `done` or
+  `skipped`, else `pending`.
+- **The run:** no events other than `run-archived` and `run-restored`: `ready` (section 17); `run-stopped` is final until a `run-rewound` (section 30), which also clears `run-finished` and a pause; `run-finished`
+  decides unless a `block-continued` follows it (a finished stage continued
+  as a chat, E16: the run is open again until the next `run-finished`);
+  `run-paused` without a later `run-resumed` is `paused`; else
+  `waiting` if a block waits and none runs; else `running`. `worktree-*`
+  events never change the run's state; they may follow `run-finished` and
+  `run-stopped`.
+- **The worktree:** section 11.3.
+- **Cost per block:** the sum of `cost` over its `block-finished` events
+  and its `block-waiting` events with reason `turn`.
+- **Verdict of a block:** that of its last `block-finished`.
+
+## 7. Fixtures
+
+Recorded runs for building the frontend with no backend:
+
+| Path | Content |
+|---|---|
+| `web/fixtures/runs.json` | E1 response for the four runs below |
+| `web/fixtures/bugfix-tkt-1234/` | `run.tako`, `graph.json`, `start.json`, `events.jsonl`: a question answered, QA `blocking` so the loop runs a second round, a turn-limit retry, then the gate `approve` waiting. `blocks/` holds round 2's outputs and diff for E9, E10 |
+| `web/fixtures/quick-readme-typo/` | The same four files for a finished `quick` run |
+| `web/fixtures/bugfix-tkt-1288/` | The same four files for a `ready` run; `events.jsonl` is empty. For the start form (E4) |
+| `web/fixtures/bugfix-tkt-1300/` | `run.tako` that does not parse and its `problems.json` (E2 `problems`); no graph. A run with problems |
+| `web/fixtures/projects.json` | E13 response: the example in section 9.1 |
+| `web/fixtures/templates.json` | E15 response for the first project: the five shipped templates and some agents |
+| `web/fixtures/bugfix-tkt-1234/blocks/fix.2.live.jsonl` | E12 for `fix` exec 2: one `{"id", "parts"}` per line, as in section 9.3. Next to it `fix.2.stream.jsonl`, the trimmed stream it comes from (backend test) |
+| `web/fixtures/solo-chat/` (to be recorded) | A `solo` chat: the events of section 10.5, `blocks/work.1.live.jsonl` with `delta`, `parts`, `turn`, `blocks/work.1.turn-2.diff`, `attachments/1-login-error.png` |
+| `web/fixtures/quick-worktree/` (to be recorded) | A finished `quick` run in a worktree: the events of section 11.6, `result.diff` (E19), and `merge-ok.json`, `merge-conflict.json`, `merge-dirty.json` (E20) |
+
+`start.json` is E2's `start`.
+
+`graph.json` doubles as the expected output of the actions class for the
+`run.tako` next to it.
+
+## 8. Imported runs
+
+`tako import` turns the agent calls of a past Claude Code session into a
+finished run ([ADR-008](decisions/ADR-008-session-import.md)). It uses only
+the events above; no new event type. The run is a record: Tako never
+starts, resumes or recovers it (it ends final, so E4 to E8 answer `409`).
+
+**What it writes.** All three or nothing. If any path exists, it writes
+nothing and names it.
+
+| Path | Content |
+|---|---|
+| `.tako/<name>.tako` | The template, section 8.3 |
+| `.tako/runs/<session-date>-<name>-imported/` | `run.tako` (template plus `start` with `conductor session`), `blocks/<id>.1.output.md` per call, `events.jsonl` |
+| `.tako/runs/<today>-<name>/run.tako` | `start <name> { task "<first user message>" }`: a `ready` run |
+
+Each run folder is built in `.tako/tmp/` and renamed into `.tako/runs/`.
+A half-written folder with a `run.tako` would list as a `ready` run.
+
+### 8.1 Events
+
+One `run-started`, per call `block-started` and `block-finished` (or
+`block-failed`), then `run-finished` — or `run-stopped` if any call has no
+result; that call's `block-failed` takes the time of the session's last
+line. Times are the session's; `seq`
+follows time order. No `cost`, no `tree`, no diff file (E10 `404`).
+
+```json
+{"seq":1,"time":"2026-11-25T09:02:11+01:00","type":"run-started","pipeline":"api-contract-fixture","conductor":"session","parameters":{"task":"Design the API ...","context":""},"imported":{"session":"0f3c9a2e-5b71-4d8a-9e6f-2a1c7b4d8e90","file":"~/.claude/projects/-Users-you-dev-Tako/0f3c9a2e-5b71-4d8a-9e6f-2a1c7b4d8e90.jsonl","at":"2026-11-25T15:40:00+01:00"}}
+{"seq":2,"time":"2026-11-25T09:02:15+01:00","type":"block-started","block":"architect-api-contract","exec":1,"performer":"software-architect","session":"a1f0c2d3e4b5a6978","round":1,"message":"Design the API ..."}
+{"seq":3,"time":"2026-11-25T09:20:40+01:00","type":"block-finished","block":"architect-api-contract","exec":1,"duration":1105}
+{"seq":4,"time":"2026-11-25T09:21:02+01:00","type":"block-started","block":"challenger-verify-cli","exec":1,"performer":"constraint-challenger","session":"a2e1d0c9b8a7f6e54","round":1,"message":"..."}
+{"seq":5,"time":"2026-11-25T09:21:02+01:00","type":"block-started","block":"react-engineer-ux-fixes","exec":1,"performer":"react-engineer","session":"a3d2c1b0a9f8e7d65","round":1,"message":"..."}
+{"seq":6,"time":"2026-11-25T09:30:10+01:00","type":"block-finished","block":"challenger-verify-cli","exec":1,"duration":548}
+{"seq":7,"time":"2026-11-25T09:31:55+01:00","type":"block-failed","block":"react-engineer-ux-fixes","exec":1,"class":"process-died","detail":"imported: the session holds no result for this call"}
+{"seq":8,"time":"2026-11-25T09:31:55+01:00","type":"run-stopped"}
+```
+
+| Field | Meaning |
+|---|---|
+| `run-started` `time` | The session's first line |
+| `imported.session`, `.file` | The session's id and the file read (`~` for the home folder) |
+| `imported.at` | When the import ran |
+| `conductor` | `session`: the session conducted, not Tako |
+| `block-started` `time`, `session`, `performer`, `message` | The `Agent`/`Task` call's line, `agentId`, `subagent_type` as written, `input.prompt` |
+| `block-finished` `time`, `duration` | The result's line; seconds between start and result |
+| `blocks/<id>.1.output.md` | The result text (E9). Written before the events |
+| Last event | `run-finished` when every call has a result; else `run-stopped`, after a `block-failed` (`process-died`) for each call without one |
+
+**The UI relies on:** `run-started.imported` present means imported (header
+label "imported from session" plus the first 8 characters of `session`;
+"no diff (imported)" where E10 gives `404`). `message` is the stage's
+input. Nothing else differs; the fold is unchanged.
+
+### 8.2 Reading the session
+
+| What | Where |
+|---|---|
+| Session file | `~/.claude/projects/<dir>/<uuid>.jsonl`; `<dir>` is the repository's real path, every non-alphanumeric character as `-` |
+| A call | `type:"assistant"`, `message.content[]` `tool_use` with `name` `Agent` or `Task` |
+| Its result | The `tool_result` with that `tool_use_id`. For `isAsync` calls: `input.message` of the last `SubagentHandback` in `<uuid>/subagents/agent-<agentId>.jsonl`, else that file's last assistant text. A `.meta.json` without `finished: true` (a running subagent has no `finished` key), or no result: no result. A `SendMessage` continuation writes into the same file, so the result shown may be the continuation's |
+| Ignored in this version | `Skill` and `SendMessage` calls |
+
+### 8.3 The template
+
+```
+# Imported from Claude Code session 0f3c9a2e (2026-11-25). Edit freely.
+pipeline api-contract-fixture(task: text, context: text = "") {
+  stage architect-api-contract: software-architect <- task, context
+  parallel {
+    stage challenger-verify-cli: constraint-challenger <- task, context, architect-api-contract
+    stage react-engineer-ux-fixes: react-engineer <- task, context, architect-api-contract
+  }
+}
+```
+
+A fourth call after the `parallel` would read `<- task, context,
+challenger-verify-cli, react-engineer-ux-fixes`. Both forms pass
+`tako check` (2026-11-25).
+
+| Rule | |
+|---|---|
+| Stage name | Slug of `description`: lower-case, runs of other characters to one `-`, at most 4 words, must start with a letter. Not a reserved word, not `task` or `context`; a repeat gets `-2`, `-3` (C1) |
+| Performer | `subagent_type` slugged the same way (`Explore` to `explore`, `plugin:agent` to `plugin-agent`), so the file always parses. Unknown agents are left to C10 |
+| Inputs | `task, context`, then every stage of the previous step (one stage, or all stages of the previous `parallel`) |
+| `parallel` | Calls from one assistant message, if none of their subagents used `Edit`, `Write` or `NotebookEdit` (R2 runs them read-only). Otherwise those calls are stages in launch order |
+| No task text | Prompts stay in the imported run only; `.tako/runs/` is not committed |
+| Name | `--name`, else slug of the first user message, at most 4 words |
+
+## 9. Projects, new runs, live text
+
+Added 2026-11-26 ([ADR-009](decisions/ADR-009-start-from-tako.md)): start
+work from Tako, in any local project, and watch it.
+
+### 9.1 Projects (E13, E14)
+
+A project is a folder with a `.git` **folder** (a worktree's `.git` file
+and a subfolder of a repository do not count). The list comes from three
+sources, rebuilt from the files on every E13; nothing is cached as truth.
+
+| Order | Source | `source` |
+|---|---|---|
+| 1 | `tako serve --repo DIR` (default `.`), if it is a project | `serve` |
+| 2 | `~/.tako/projects.json`: `{"projects": ["/abs/path", ...]}`, written by E14 | `added` |
+| 3 | Claude Code's history: per folder in `~/.claude/projects/`, the newest `*.jsonl`, the first line in its head (64 KB) with a top-level `cwd` | `claude` |
+
+**Left out** (2026-11-28, list hygiene). Nothing is deleted; Claude Code's
+history is never changed.
+
+| Left out | Unless |
+|---|---|
+| A folder that no longer exists (or has no `.git` folder) | never |
+| A folder from Claude Code's history under a system temp folder: `/tmp`, `/private/tmp`, `/var/folders` (and their real paths), `$*TMPDIR`, `TMPDIR`. Agents' test folders | it is in `projects` (added by path, E14) |
+| A project whose id is in `~/.tako/projects.json` `hidden` (E34) | it is the `serve` folder |
+
+E33 leaves out the same (it reads E13's list, §15.4). A left-out project is
+not a project for the other endpoints (`{p}`: `404`).
+
+**`label`**: `name`, or `"<name> · <parent folder>"` when two listed
+projects have the same `name` (`/x/live16/repo` is `"repo · live16"`).
+For the UI; `name` and `handle` are unchanged.
+
+A folder in several sources is listed once, at its first. After the first
+source, order is `used` newest first, then `null`s by name. `used` is the
+modified time of that newest session file, `null` without one.
+`worktrees` is the number of folders in `~/.tako/worktrees/<id>/` (the
+project's worktrees; the disk is shown by count only; section 11.5). `orphans`
+(`{"count", "folders", "branches", "pins"}`, e.g. `{"count": 3, "folders": ["~/.tako/worktrees/-Users-you-dev-shop/<run-id>"], "branches": ["tako/<run-id>"], "pins": ["refs/tako/<run-id>/"]}`) lists the folders in `~/.tako/worktrees/<id>/` and the `tako/*` branches whose run folder is gone; Tako never removes them (runner.md §12, "Orphans"). `pins`: the `refs/tako/<run-id>/` prefixes of gone runs that still have a folder or branch there, one entry per run, `[]` for none; `count` counts entries of all three; pins without either are removed at start (§30.3, "Leftover pins"); a project with neither `.tako/` nor that folder has `{"count": 0, ...}` without a git call. A worktree's own cwd in
+Claude Code's history is never listed: its `.git` is a file.
+
+`id` is the real path with every non-alphanumeric character as `-`, as
+Claude Code names its folders (`/Users/you/dev/shop` is
+`-Users-you-dev-shop`). URL-safe and stable. On a clash the first wins.
+`{p}` not in the list: `404`.
+
+```json
+GET /api/projects
+200 {"projects": [
+  {"id": "-Users-you-dev-Tako", "name": "Tako",
+   "path": "/Users/you/dev/Tako", "source": "serve", "used": "2026-11-26T09:12:40+01:00", "worktrees": 2},
+  {"id": "-Users-you-dev-shop", "name": "shop",
+   "path": "/Users/you/dev/shop", "source": "claude", "used": "2026-11-24T17:03:11+01:00", "worktrees": 0}
+]}
+
+POST /api/projects  {"path": "~/dev/blog"}
+200 {"project": {"id": "-Users-you-dev-blog", "name": "blog", "path": "/Users/you/dev/blog", "source": "added", "used": null, "worktrees": 0}}
+400 {"error": "/Users/you/dev/blog is not a git repository (it has no .git folder)."}
+```
+
+Each project also carries `framework`, its default framework (section 12.2),
+and `readiness`, whether it is framework ready (section 14).
+
+E14: `path` is absolute or starts with `~/`. Already listed: `200`, nothing
+written. Otherwise appended to `~/.tako/projects.json` (written to a
+temporary file, then renamed; a path already there is not written twice)
+and its id taken off `hidden`. The server then recovers that project's
+unfinished runs, as at start.
+
+**E34 `POST /api/projects/{p}/hide`**, "Remove from list". No body. Puts
+the project's id on `hidden` in `~/.tako/projects.json` (temporary file,
+then rename; `projects` and `frameworks` are kept). E13 and E33 leave it
+out from then on; E14 with its path lists it again. Its runs, worktrees
+and Claude Code's history stay as they are.
+
+```json
+POST /api/projects/-private-tmp-x-repo/hide
+200 {"hidden": "-private-tmp-x-repo"}
+409 {"error": "shop has runs that are running, waiting or paused (2026-11-28-bugfix-x). Stop them or let them finish, then remove it from the list."}
+409 {"error": "Tako was started on Tako (--repo), so it stays in the list."}
+```
+
+`409` while a run of the project is `running`, `waiting` or `paused` (the
+fold, from E33's memo; a paused run is still live and must never vanish),
+and for the `serve` folder. `404`
+for a project not listed. `~/.tako/projects.json` = `{"projects": [...],
+"frameworks": {...}, "hidden": ["<id>", ...]}`.
+
+**Per project, unchanged meaning.** E1 to E10 and E12 work as before on that
+project's `.tako/runs/`. `seq`, Last-Event-ID and the fold are per run, so
+SSE needs nothing new. At start the server recovers the unfinished runs of
+every listed project. `runner.lock` (runner.md §6) still keeps one
+conductor per run, also across two `tako serve` processes. In memory, the
+server keys runners by project and run id: two projects may hold the same
+run id. `/api/runs…` stays an alias for the first project until `web/` has
+moved to the new paths, then it goes.
+
+### 9.2 Templates and agents (E15)
+
+What the new-run panel needs: the templates the project can start, in
+lookup order (its `.tako/`, `~/.tako/`, shipped; first of a name wins, as
+`tako templates`), and the agents an `agent` parameter can name.
+
+```json
+GET /api/projects/-Users-you-dev-Tako/templates
+200 {"templates": [
+  {"name": "solo", "source": "shipped", "purpose": "one stage of plain Claude Code, no pipeline.",
+   "parameters": [{"name": "task", "kind": "text", "default": null},
+                  {"name": "context", "kind": "text", "default": ""}],
+   "optional": [], "task": "task", "context": "context"},
+  {"name": "bugfix", "source": "shipped", "purpose": "a bug from a ticket. ...",
+   "parameters": [{"name": "ticket", "kind": "text", "default": null},
+                  {"name": "context", "kind": "text", "default": ""},
+                  {"name": "builder", "kind": "agent", "default": null},
+                  {"name": "tester", "kind": "agent", "default": "qa-engineer"}],
+   "optional": [{"name": "explain", "interactive": true}], "task": "ticket", "context": "context"}
+ ],
+ "agents": ["claude", "backend-engineer", "qa-engineer", "react-engineer"]}
+```
+
+| Field | Rule |
+|---|---|
+| `task` | The first parameter of kind `text` without a default; `null` if none. The UI's "Task" box, required |
+| `context` | `"context"` if the template has a `text` parameter of that name, else `null`. The UI's "More information" box |
+| other parameters | One field each: `agent` is a dropdown of `agents`, `text` one line; defaults preselected |
+| `agents` | `claude` (built in, plain Claude Code, ADR-009), then the names of `.claude/agents/*.md` in the project and in `~`, sorted, once each |
+| `optional` | `[{"name", "interactive"}]`. Checkboxes; switched-off ones go to E11 `skipped`. `interactive: true` ones start switched off, as in the Start panel today |
+| `source` | `repository`, `home` or `shipped` (where the template file was found) |
+| `tree` | `main` if the pipeline is one interactive stage and nothing else (it runs in the main tree, ADR-012), or has no blocks (E11 refuses it, section 13.6; no worktree is ever made for it), else `worktree`. The UI uses it for the early busy line |
+
+`?framework=NAME` filters the list to what that framework offers; without it,
+the project's default framework (section 12.2).
+
+### 9.3 Create and start a run (E11)
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs
+{"template": "bugfix",
+ "parameters": {"ticket": "TKT-1234: reminder mail sent twice",
+                "context": "Started after the scheduler change on 2026-11-20.\nLogs are attached to TKT-1234.",
+                "builder": "backend-engineer"},
+ "skipped": ["explain"]}
+200 {"id": "2026-11-26-bugfix-tkt-1234-reminder-mail", "seq": 1}
+400 {"error": "There is no template \"bugfx\" in shop."}
+400 {"error": "The task \"ticket\" is empty."}
+400 {"error": "Run has problems: line 4, start \"bugfix\": \"backend-enginer\" is no known agent — ..."}
+404 {"error": "There is no project -Users-you-dev-shp."}
+409 {"error": "Claude is working in shop's main tree (2026-11-26-solo-why-does-login-fail). Wait for its turn to end, or press Stop.",
+     "run": "2026-11-26-solo-why-does-login-fail", "run_project": "-Users-you-dev-shop"}
+```
+
+`parameters` and `skipped` mean what they mean in E4. `framework`
+(optional, default: the project's) is section 12.4. `stages` (optional) is section 24.2. `attachments`
+(optional, shape and limits as in section 10.2) are allowed for every
+template and saved under the run's `attachments/` in step 4. A chat stage
+that takes the `task` parameter gets them as blocks in its first message,
+listed on its `block-started`. For every other template, their
+absolute paths (`<project>/.tako/runs/<id>/attachments/…`, so a stage in a
+worktree finds them) are appended to the `context` value as
+`Attached files: …`, so agents read them with Read; the frozen `start`
+shows them. In order, nothing written until step 4:
+
+1. Check the body, the template (in E15's list), that it has blocks
+   (`The template "NAME" has no blocks yet.`, section 13.6) and that the
+   `task` parameter (E15) is given and not blank: `400`.
+2. The run will work in the main tree (section 11.1) and a block of another
+   run is working there: `409`. Two runs editing one working tree mix their
+   diffs (the reason for R2). A run that gets a worktree skips this step.
+3. Build `start TEMPLATE { … }` as E4 writes one (agents as names, texts
+   quoted, `skip`), freeze it with the template (ADR-007), check it. Any
+   problem: `400`, `Run has problems: ` and one message per line, as E4.
+4. Write the folder in `.tako/tmp/<id>/`, rename it into `.tako/runs/<id>/`.
+5. From here exactly E4: `run-started`, the `block-skipped`, the first block.
+
+`id` is `<date>-<template>-<slug>`, the slug from the task text (lower-case,
+other characters to `-`, at most 4 words), `-2`, `-3` on a clash. A crash
+between steps 4 and 5 leaves a `ready` run, listed and startable by E4.
+The UI then loads E2 and follows E3, as for any run.
+
+### 9.4 Live text (E12)
+
+While a stage works, its panel shows what Claude writes. E12 is a view of
+`blocks/<id>.<exec>.stream.jsonl` (runner.md §2); events.jsonl alone still
+decides every state. SSE, like E3:
+
+```
+id: 14
+data: {"parts":[{"text":"The reminder is scheduled twice because the retry handler ..."}]}
+
+id: 17
+data: {"parts":[{"text":"I'll fix the job."},{"tool":"Edit"}]}
+```
+
+| Rule | |
+|---|---|
+| One message | Per stream line of `type` `assistant` that has `text` or `tool_use` content. `parts` in order: `{"text"}` as written, `{"tool", "about"}` the tool's name and one short line: `file_path` (Read, Edit, Write), `command` (Bash, first 120 characters), `pattern` (Grep, Glob), else no `about`. No tool results or thinking |
+| `id` | The line's number in the stream file, from 1. Begin after Last-Event-ID, else `after`, else 0 |
+| Granularity | One message per assistant message, as Claude Code writes them. A chat's process also writes partial messages: each `stream_event` with a `text_delta` is one `{"delta": "…"}` message. Deltas build a draft; the next `parts` message replaces the draft |
+| `turn` | Chat executions only: the turn the line belongs to (section 10.1), from the `stream` field of the turn-starting events |
+| End | When the exec is no longer running (its block's last event is not `block-started` or `block-continued` of that exec), or the run has ended (`run-finished`/`run-stopped`), and every line is sent. A reconnect with nothing new gets `204` |
+| Continued session | Appends to the same file: on `block-continued` the UI opens E12 again with `after` = the last `id` |
+| `404` | The run has no `block-started` for that block and exec, or the block is not a stage. A started stage without a file yet sends nothing until it appears |
+
+## 10. Chat stages
+
+Added 2026-11-26 ([ADR-011](decisions/ADR-011-chat-stage.md)). A chat is
+a stage the user talks to turn by turn: an `interactive stage` (the shipped
+`solo` is one), or a finished stage continued from its panel (E16). One
+Claude Code process per open chat (runner.md §7). The log decides as
+everywhere: every message, permission answer, Stop and Done is an event
+first, then an action.
+
+### 10.1 Events
+
+One new type, `block-interrupted`. Everything else is an existing type with
+new fields.
+
+| Event | In a chat | Fields added |
+|---|---|---|
+| `block-started` | Turn 1 begins (an interactive stage) | `turn: 1`, `mode`, `stream: 0`, `attachments` (from E11, if any), `message` (the first message sent: for `solo` the task) |
+| `block-continued` | A turn begins: reason `answer` (a message on a turn wait) or `chat` (E16). Also after a tool answer: reason `allow`, `always`, `deny` | `turn`, `mode`, `tree` (git tree before the turn), `stream` (lines already in the stream file), `attachments`; `message` is the user's text |
+| `block-waiting` reason `turn` | Claude's turn ended: your turn | `turn`, `cost` (this turn), `duration`, `tree` (after the turn), `choices`, `verdicts` (only if the pipeline tests the block); `text` only after a failure or a restart |
+| `block-waiting` reason `tool` | Claude asks to use a tool | `request` (Claude's request id), `tool`, `input` (any string over 8 KB cut, with `…`), `text` (Claude's description; for `ExitPlanMode` the plan), `choices`, `tool_use_id` (the `tool_use` line the request belongs to) |
+| `human-answered` | The user answered | `attachments`, `mode`, `verdict` (on `accept`), `answers` (on a question, section 10.7) |
+| `block-interrupted` (new) | The user pressed Stop. The block is `running` again, also when it was on a `tool` wait | none |
+| `block-failed` | A turn ended without a result | as today; a turn wait follows, never an automatic retry |
+| `block-finished` | Done | as today; `verdict` is the user's choice; `cost` only if spent since the last turn |
+
+- **Turns.** Turn 1 is the stage's first message (for a stage continued by
+  E16: its original work). Each `block-continued` with reason `answer` or
+  `chat` begins the next turn.
+- **Mode** of the chat: the `mode` of its last `block-started` or
+  `block-continued`. `manual` (Claude Code 2.1.332's name for the default:
+  edits and commands ask), `acceptEdits`, or `plan`. The header switch
+  takes effect with the next E5 or E16 that carries `mode`; there is no
+  mode change between two answers.
+- **Allow always** rules of a chat: its `always` answers, as tool name plus,
+  for `Bash`, the exact command. Kept in the log only; never written to
+  `.claude/settings*.json`.
+- **Never in the log:** file bytes. Attachments are files, events name them.
+- **A working turn holds the working tree**, not an open chat. A turn works
+  from its `block-started` or `block-continued` until its `block-waiting`
+  (`turn`); a `tool` wait is still working. A chat on "your turn" holds
+  nothing: other runs and chats in its tree may start and work. The tree
+  is the run's own (section 11.1): a `solo` chat holds the main tree, a
+  chat stage of a pipeline run holds only that run's worktree.
+- **Subagents stay inside the turn.** Every chat process starts with
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in its environment. Without it,
+  Claude Code 2.1.332 runs subagents in the background: the turn's
+  `result` comes before their permission requests, which then sit unread,
+  and the idle close can kill them (runner.md V18). With it they run in
+  the turn, still in parallel, and the turn ends at one `result`.
+  Unattended stages get the same variable: without it `-p` waits for the
+  subagents and writes three `result` lines, only the first with
+  `structured_output`, so a stage with verdicts failed `missing-verdict`
+  and paid two extra calls (measured, framework-ready-probe round 2).
+- **Idle.** After 30 minutes on "your turn" Tako ends the process quietly.
+  No event: the turn wait stays as it is. The next message resumes with
+  `--resume <session>` without asking. The same after a Tako restart. A
+  `tool` wait is never ended for being idle.
+
+### 10.2 Attachments
+
+Sent as `attachments: [{"name", "type", "data"}]`, `data` base64, in E5,
+E11 and E16. The server saves each to
+`.tako/runs/<id>/attachments/<n>-<name>` (`n` counts up per run; other
+characters than letters, digits, `.`, `-`, `_` become `-`) before it writes
+the event that names them: `human-answered` (E5), `block-continued` (E16),
+and for E11 the `attachments` of the chat stage's `block-started`. Every
+attachment is named by an event; a file no event names is not part of the run.
+
+| Type | Limit | Sent to Claude as |
+|---|---|---|
+| `image/png`, `image/jpeg`, `image/gif`, `image/webp` | 5 MiB | an `image` block |
+| `application/pdf` | 10 MiB | a `document` block |
+| anything else | 10 MiB | its absolute path, in a line under the text; Claude reads it |
+
+At most 10 per message. Over a limit or a bad type: `400`. Body over 32 MiB: `413`. Limits are in MiB (1024 × 1024 bytes).
+
+### 10.3 E5 in a chat
+
+| On a wait with reason | `choice` | Body fields | Runner then |
+|---|---|---|---|
+| `turn` | `answer` | `text` (required unless `attachments`), `attachments`, `mode` | `block-continued`, sends the message |
+| `turn` | `accept` (Done) | `verdict`, required when the wait has `verdicts` | Ends the process, writes output and diff, `block-finished` |
+| `tool` | `allow`, `always` | `mode` (optional) | `block-continued`, answers allow |
+| `tool` | `deny` | `text` (optional: what Claude should do instead) | `block-continued`, answers deny with `text`, else "The user denied this in Tako." |
+| `tool`, `AskUserQuestion` | `allow` | `answers` (required, section 10.7) | `block-continued`, answers allow with the input plus `answers` |
+
+On an `ExitPlanMode` wait the UI shows `allow` as "Approve plan" and `deny`
+as "Keep planning". After an approval the mode becomes `manual`, or the
+answer's `mode`.
+
+| Status | When |
+|---|---|
+| `409` | The wait is not open (answered, or the block has a later event) |
+| `409` | `answer`: another block in the same tree is working (this run or another); the body carries `run`, as E11 |
+| `409` | Any answer that would start or continue another block while a chat turn in the same tree is working: "Wait for Claude's turn in work to end, or press Stop." A chat on "your turn" blocks no answer, in its own run or another |
+| `409` | E4, E11 of a main-tree run: a chat turn in the main tree is working, also on a `tool` wait (its run counts as `running` for the rule of section 9.3) |
+
+"The same tree" is section 11.2: a worktree belongs to one run, so only the
+main tree is ever shared between runs.
+| `400` | `verdict` missing or not in `verdicts`, or given when the wait has no `verdicts`; `mode` unknown; `attachments` with another choice than `answer`; `answers` missing or sent on another wait (a question left out is allowed, 10.7) |
+
+**A lost conversation.** If `--resume` finds no conversation for the
+chat's session, the turn starts a fresh session with the same id
+(runner.md §5). Its `block-waiting` (`turn`) then carries `fresh: true` and
+the `text` "Claude lost the earlier conversation; it starts fresh from here."
+Before that, at the moment of the fresh start, the log gets a second
+`block-continued` with `reason: "session-lost"`, `resumed: false` and a
+`detail`. The fresh session receives a recap of under 4,000 characters:
+the first message plus the last reply.
+
+### 10.4 E16 continue as a chat, E17 interrupt
+
+E16 continues the block's last execution. Body: `text`, `attachments`,
+`mode` (default `manual`). Writes `block-continued` with reason `chat`,
+then resumes the session with the message.
+
+```json
+POST /api/runs/bugfix-tkt-1234/blocks/fix/chat
+     {"text": "Also rename sendTwice to sendOnce.", "mode": "acceptEdits"}
+200  {"seq": 31}
+409  {"error": "Block fix is not done; it can be continued as a chat once it has finished."}
+```
+
+`409` unless all hold: the block is a stage and `done`; its execution has a
+session (not imported); the run is `waiting` or `finished`; no block in the
+run's tree is working (a chat on "your turn" does not count); a run with a
+worktree has not been merged or discarded ("The worktree of this run is
+gone: it was merged."). The chat resumes with cwd = the run's tree.
+
+E17 body `{}`. Writes `block-interrupted`, denies an open tool wait, then
+sends Claude's interrupt. The turn ends with its `block-waiting`.
+
+```json
+POST /api/runs/2026-11-26-solo-login-error/blocks/work/interrupt  {}
+200  {"seq": 12}
+409  {"error": "Claude is not working in work."}
+```
+
+`409` unless the block is a chat whose last event is `block-started`,
+`block-continued`, or a `block-waiting` with reason `tool`.
+
+**The diff per turn.** `GET …/blocks/{block}/{exec}/diff?turn=N` (E10)
+returns `blocks/<id>.<exec>.turn-N.diff`: the tree in the turn's
+`block-continued` (or `block-started`) against the tree at its end. Written
+before the turn's `block-waiting`. `404` when that turn has none (yet).
+Without `turn`, E10 is the whole execution, written at Done.
+Turns never overlap another working block in their tree (section 10.1), so
+a turn's diff is that turn's work alone. Files another run (or a merge,
+E21) changed in the main tree between two turns fall into neither turn's
+diff: the next turn starts from the tree at its start. The execution's
+diff (E10 without `turn`) does include them.
+
+### 10.5 One turn, worked example
+
+A `solo` chat. Turn 1 began from E11 with a screenshot; the user now asks for
+a fix, switches to `acceptEdits`, and Claude asks to run the tests.
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs
+{"template": "solo", "parameters": {"task": "Why does login fail? See the screenshot."},
+ "attachments": [{"name": "login error.png", "type": "image/png", "data": "iVBORw0KGgo…"}]}
+200 {"id": "2026-11-26-solo-why-does-login-fail", "seq": 1}
+
+POST /api/runs/2026-11-26-solo-why-does-login-fail/answer
+{"waiting": 3, "choice": "answer", "text": "Fix it and run the tests.", "mode": "acceptEdits"}
+200 {"seq": 4}
+
+POST …/answer {"waiting": 6, "choice": "always"}
+200 {"seq": 7}
+
+GET  …/blocks/work/1/diff?turn=2
+200  diff --git a/src/auth/session.ts b/src/auth/session.ts …
+
+POST …/answer {"waiting": 9, "choice": "accept"}
+200 {"seq": 10}
+```
+
+`events.jsonl`:
+
+```json
+{"seq":1,"time":"2026-11-26T11:02:00+01:00","type":"run-started","pipeline":"solo","conductor":"tako","parameters":{"task":"Why does login fail? See the screenshot.","context":""}}
+{"seq":2,"time":"2026-11-26T11:02:01+01:00","type":"block-started","block":"work","exec":1,"performer":"claude","session":"3f2a9c1e-…","round":1,"tree":"a1b2c3…","turn":1,"mode":"manual","stream":0,"attachments":["1-login-error.png"]}
+{"seq":3,"time":"2026-11-26T11:02:19+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":1,"cost":0.042,"duration":18,"tree":"a1b2c3…","choices":["answer","accept"]}
+{"seq":4,"time":"2026-11-26T11:03:40+01:00","type":"human-answered","block":"work","exec":1,"waiting":3,"choice":"answer","text":"Fix it and run the tests.","mode":"acceptEdits"}
+{"seq":5,"time":"2026-11-26T11:03:40+01:00","type":"block-continued","block":"work","exec":1,"reason":"answer","message":"Fix it and run the tests.","turn":2,"mode":"acceptEdits","tree":"a1b2c3…","stream":41}
+{"seq":6,"time":"2026-11-26T11:04:05+01:00","type":"block-waiting","block":"work","exec":1,"reason":"tool","request":"07ce1700-…","tool":"Bash","input":{"command":"npm test -- login","description":"Run the login tests"},"text":"Run the login tests","choices":["allow","always","deny"]}
+{"seq":7,"time":"2026-11-26T11:04:09+01:00","type":"human-answered","block":"work","exec":1,"waiting":6,"choice":"always"}
+{"seq":8,"time":"2026-11-26T11:04:09+01:00","type":"block-continued","block":"work","exec":1,"reason":"always"}
+{"seq":9,"time":"2026-11-26T11:04:50+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":2,"cost":0.118,"duration":70,"tree":"d4e5f6…","choices":["answer","accept"]}
+{"seq":10,"time":"2026-11-26T11:05:30+01:00","type":"human-answered","block":"work","exec":1,"waiting":9,"choice":"accept"}
+{"seq":11,"time":"2026-11-26T11:05:31+01:00","type":"block-finished","block":"work","exec":1,"duration":210,"files":["src/auth/session.ts"]}
+{"seq":12,"time":"2026-11-26T11:05:31+01:00","type":"run-finished","duration":211,"cost":0.16}
+```
+
+What Tako and Claude exchange on stdin and stdout between seq 5 and 9:
+
+```json
+→ {"type":"user","message":{"role":"user","content":[{"type":"text","text":"Fix it and run the tests."}]}}
+← {"type":"control_request","request_id":"07ce1700-…","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"npm test -- login",…},…}}
+→ {"type":"control_response","response":{"subtype":"success","request_id":"07ce1700-…","response":{"behavior":"allow"}}}
+← {"type":"result","subtype":"success","total_cost_usd":0.16,…}
+```
+
+Before seq 5 the mode changed from `manual` to `acceptEdits` (runner.md §7).
+The `Edit` of `session.ts` did not ask: `acceptEdits`. A second
+`npm test -- login` in this chat would be allowed without a wait.
+
+### 10.6 What the UI shows
+
+| Fold | Canvas card | Chat view |
+|---|---|---|
+| `running` | "Claude is working" | Draft from `delta`s, tool lines from `parts`, Stop |
+| `waiting`, reason `tool` | "Claude asks: Bash" | Inline Allow / Always / Deny (plan: Approve plan / Keep planning), Stop |
+| `waiting`, reason `turn` | "Your turn" | Input with paste/drop, mode switch, Done (with verdict buttons when `verdicts`), the turn's diff and cost |
+| `waiting`, reason `tool`, `AskUserQuestion` | "Claude asks you" | The questions, section 10.7 |
+
+After `/compact`, Claude Code repeats earlier command outputs as
+`assistant` lines (probe); the chat view shows each text once.
+
+The user's messages come from `human-answered` and `block-continued`
+(`message`, `attachments`); Claude's from E12, grouped by `turn`.
+Attachments show as thumbnails from E18
+(`Content-Type` from the file extension, `404` if missing). Slash commands (`/compact`, `/build-prompt …`) are sent as typed;
+verified for custom commands, skills, `/cost`, `/model`, `/mcp` and
+`/compact` (runner.md V12).
+
+**Subagents** a chat or stage fires (the `Agent` tool) appear as cards in
+the chat view and the stage panel, and as small child cards under their
+stage on the canvas, all from E12: section 25 (accepted 2026-11-29).
+
+### 10.7 Questions (`AskUserQuestion`)
+
+Claude asks with the tool `AskUserQuestion`; it arrives as a `tool` wait
+like any other (`tool: "AskUserQuestion"`, the questions in `input`), in
+every mode, and never under "Always". Its `choices` are `["allow",
+"deny"]`. A plain allow tells Claude "The user did not answer the
+questions", so E5 `allow` must carry `answers`: each question's text to
+the chosen label (runner.md V19). Deny works as for any tool.
+
+```json
+{"seq":14,"type":"block-waiting","block":"work","exec":1,"reason":"tool","request":"5d1e…","tool":"AskUserQuestion",
+ "input":{"questions":[{"question":"Which agent set should I write?","header":"Agents","multiSelect":false,
+   "options":[{"label":"Full set","description":"Eight agents, one per lane"},{"label":"Minimal","description":"Builder and QA"}]}]},
+ "text":"Which agent set should I write?","choices":["allow","deny"]}
+
+POST …/answer {"waiting": 14, "choice": "allow", "answers": {"Which agent set should I write?": "Full set"}}
+200 {"seq": 15}
+```
+
+| Rule | |
+|---|---|
+| Value | The option's `label`. With `multiSelect`: the chosen labels joined by `, `, or an array of labels when any chosen label itself contains `, `. "Other": the typed text as is. A question left out is allowed. (Measured, V19, framework-ready-probe round 2.) |
+| Log | `human-answered` carries `answers` as sent |
+| UI | Per question: `header`, the question, its options with their `description` (radio, or checkboxes when `multiSelect`), and an "Other" text field. One Send for all questions; Deny with an optional text |
+
+## 11. Worktrees
+
+Added 2026-11-26 ([ADR-012](decisions/ADR-012-worktree-per-run.md)). A
+pipeline run works in its own git worktree, so two pipeline runs and a chat
+can edit one project at once. The git commands are in runner.md §12.
+
+### 11.1 Which run works in which tree
+
+| Run | Works in |
+|---|---|
+| A pipeline that is one `interactive stage` and nothing else (`solo`, "Just Claude") | The main tree, next to the user's IDE |
+| Every other run Tako starts (E4, E11, `tako run`) | `~/.tako/worktrees/<project-id>/<run-id>` (`<project-id>` as in E13), on branch `tako/<run-id>`. Outside the project, so IDE search, `tsc`, jest and the like never see it |
+| An imported run; a run with no `worktree-created` (started before 2026-11-26) | The main tree |
+
+The run folder stays at `<project>/.tako/runs/<id>/`. Every process of the
+run (stage, chat, `run` command, resume, E16) starts with cwd = its tree.
+`tako run` works the same way and leaves the result on `tako/<run-id>`;
+merging it is done in the UI (or by hand: `git cherry-pick tako/<run-id>`).
+
+### 11.2 One working turn per working tree
+
+Replaces "one editing run per project" (ADR-009). A tree is held while a
+block in it works: a stage or `run` block `running`, a chat turn working or
+on a `tool` wait (section 10.1). A worktree belongs to one run, so only the
+main tree is ever shared between runs.
+
+| Call | `409` when |
+|---|---|
+| E4, E11, worktree run | Never for a busy tree: its tree is new |
+| E4, E11, main-tree run | A block of another run works in the main tree |
+| E5, E16 | The answer would start or continue a block while another block works in the same tree (section 10.3) |
+| E21 merge | A block of any run works in the main tree |
+
+The body carries `run`, the id of the working run, as today, and
+`run_project`, the E13 id of the project that run belongs to (2026-11-28):
+under §19.5 it may be another project's chat holding this tree.
+
+### 11.3 Events and the fold
+
+Six new run events. Each is written before the git action it names, except
+`worktree-removed` and `worktree-failed`, which report a finished action.
+
+| Type | Written | Fields |
+|---|---|---|
+| `worktree-created` | After `run-started` and its `block-skipped`, before `git worktree add` | `path` (absolute), `branch`, `base` (the snapshot commit: the user's tree at start, uncommitted and untracked work included), `head` (the commit `base` sits on; `null` on an unborn branch), `setup` (planned: `[{"path", "how": "copy" \| "clone" \| "link"}]`); `setup_notes` (texts, only when something was left out, e.g. `"node_modules not cloned: other volume"`) |
+| `worktree-committed` | When no process of the run can change the tree any more: before `run-finished`; after `run-stopped`, once its processes are gone. Again in E21 when the user edited the worktree by hand since. Before the branch moves | `commit` (the end), `files` (changed base → end, renames as two names); `reason: "hand edits"` on the commit E21 makes, absent otherwise |
+| `worktree-merged` | E21, before the user's branch moves | `into` (their branch), `onto` (its commit before), `commit` (the new commit on it) |
+| `worktree-discarded` | E22, before anything is removed | none |
+| `worktree-removed` | After the folder and the branch are gone | none |
+| `worktree-failed` | A merge or a removal failed after its event | `step`: `merge`, `remove`; `detail`: git's message |
+
+A failed setup has no event: the block that needs the tree fails with
+`cannot-start` (runner.md §12) and waits with reason `failure`; `retry`
+makes the tree again.
+
+**The fold** (E1, E2 `worktree`; `null` without `worktree-created`):
+
+```json
+{"path": "/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-11-26-quick-fix-readme-typo",
+ "branch": "tako/2026-11-26-quick-fix-readme-typo",
+ "base": "5e0c41d…", "end": "a7f93b2…", "files": ["README.md"],
+ "state": "committed", "removed": false, "failed": null}
+```
+
+| Field | Rule |
+|---|---|
+| `state` | `open` while the run is not `finished` or `stopped`, or has no `worktree-committed` since its last block event (E16 opens it again). Else by the last worktree event: `committed`, `merged`, `discarded`. A `worktree-failed` with `step` `merge` puts it back to `committed` |
+| `end`, `files` | From the last `worktree-committed`; `null` and `[]` before |
+| `removed` | `true` after `worktree-removed` |
+| `failed` | The last `worktree-failed` (`{step, detail}`) unless a `worktree-merged` or `worktree-discarded` follows it; else `null` |
+
+### 11.4 Result: E19 diff, E20 check, E21 merge, E22 discard
+
+**E19** `GET /api/runs/{id}/diff`: the file `<run>/result.diff`, `git diff
+-M <base> <end>`, written before each `worktree-committed`. Kept after
+merge and discard. `text/plain; charset=utf-8`.
+
+```
+GET /api/runs/2026-11-26-quick-fix-readme-typo/diff
+200  diff --git a/README.md b/README.md …
+404  {"error": "Run 2026-11-26-quick-fix-readme-typo has no result yet."}
+```
+
+`404` for a run without a worktree or before its first `worktree-committed`.
+
+**E20** `GET /api/runs/{id}/merge`: whether E21 would merge now. Computed
+from git on every call, never stored, never in the log (like E13's list).
+The UI calls it when the result panel opens and when the window gets focus
+again.
+
+```json
+200 {"into": "main", "busy_git": null, "conflicts": [], "dirty": [], "run": null, "applied": false, "can": true}
+200 {"into": "main", "busy_git": null, "conflicts": ["README.md"], "dirty": [], "run": null, "applied": false, "can": false}
+200 {"into": "main", "busy_git": null, "conflicts": [], "dirty": ["README.md"], "run": null, "applied": false, "can": false}
+200 {"into": null, "busy_git": "rebase", "conflicts": [], "dirty": [], "run": null, "applied": false, "can": false}
+409 {"error": "The result of 2026-11-26-quick-fix-readme-typo is not committed yet: the run is running."}
+```
+
+| Field | Rule |
+|---|---|
+| `into` | The branch checked out in the main tree; `null` on a detached or unborn HEAD |
+| `busy_git` | The git operation the main tree is in the middle of: `merge`, `rebase`, `cherry-pick`, `revert`, `bisect` (from `MERGE_HEAD`, `rebase-merge/` or `rebase-apply/`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`); else `null`. Set: `can` is false, and E21 answers 409 "Your main tree is in the middle of a git <op>. Finish or abort it, then merge again." with `busy_git` in the body |
+| `conflicts` | Files `git merge-tree --write-tree --name-only --merge-base=<base> HEAD <end>` names (exit 1) |
+| `dirty` | Files of `files` that are modified, staged, or untracked in the main tree |
+| `run` | A run whose block works in the main tree, else `null` |
+| `run_project` | The E13 id of the project `run` belongs to (its own, or another project's chat holding this tree, §19.5), else `null` |
+| `applied` | The merged tree equals `HEAD`'s tree: the change is already there (the user merged it themselves). Judged with the hand edits: if they are not in their branch, it is not applied |
+| `hand_edits` | Only when the user changed the worktree after its end commit: the files of `git -C <worktree> status --porcelain` (linked paths excluded). Every field above is then judged against the end E21 would commit from them (the same helper; nothing is written), so E20 and E21 always agree |
+| `can` | `into` set, `busy_git` null, `conflicts`, `dirty` empty, `run` null, `applied` false |
+
+`409` unless `worktree.state` is `committed`.
+
+**E21** `POST /api/runs/{id}/merge`, body `{}`. Applies only the run's own
+change (base → end) to the user's current branch as one commit. Their other
+uncommitted files, staged or not, stay as they are.
+
+```json
+200 {"seq": 9}
+409 {"error": "These files have uncommitted changes in your tree, and the run changed them too: README.md. Commit or stash them, then merge again.",
+     "dirty": ["README.md"]}
+409 {"error": "The run's change conflicts with main in: README.md. Merge it yourself: git cherry-pick tako/2026-11-26-quick-fix-readme-typo, then press Clean up.",
+     "conflicts": ["README.md"]}
+```
+
+**Hand edits first.** If `git -C <worktree> status --porcelain` is not
+empty (the user edited the worktree after the end commit), E21 first commits
+those changes as a new end on `base`: `result.diff`, then
+`worktree-committed` with `reason: "hand edits"`, then the branch moves
+(runner.md §12). The checks below run first against a candidate end that
+includes those edits; only if they all pass is the new end committed, so
+a refused merge writes nothing and the `409` names the reason as usual.
+Once the new end is committed, any later failure ends in `worktree-failed`.
+
+`409` unless E20 says `can`, with the same reasons: `dirty` and
+`conflicts` in the body as shown; `run` and `run_project` when the main tree is busy;
+`busy_git` when git is mid-operation there; a detached HEAD; `applied` ("The change is already in main. Press Clean up.").
+Then: `worktree-merged`, the merge, the clean-up, `worktree-removed`. If
+git refuses after the event (the user saved a run file in between), the
+runner writes `worktree-failed` (`step: merge`) and nothing has changed.
+
+**E22** `POST /api/runs/{id}/discard`, body `{}` or `{"force": true}`.
+The UI's Discard and Clean up both send it. Writes `worktree-discarded`,
+removes the worktree and deletes the branch, writes `worktree-removed`.
+The end commit stays in the log; until git's garbage collection,
+`git branch tako/<id> <end>` brings it back. Hand edits in the worktree
+that were never committed are lost, hence the check below.
+
+```json
+200 {"seq": 9}
+409 {"error": "You changed files in the worktree after the run ended: README.md, notes.txt. They are lost if you discard. Merge to keep them, or discard anyway.",
+     "dirty_worktree": ["README.md", "notes.txt"]}
+409 {"error": "Run 2026-11-26-quick-fix-readme-typo is still running. Stop it first."}
+```
+
+`409` unless the run is `finished` or `stopped` and `worktree.state` is
+`committed`. `409` with `dirty_worktree` (the files of
+`git -C <worktree> status --porcelain`) when that list is not empty and
+the body lacks `force: true`. Nothing is written in either case.
+
+**What the UI shows** at a finished or stopped run with a worktree: the
+files and E19's diff; "Merge into <into>" only when E20 says `can`;
+otherwise the reason (conflicting files with the `cherry-pick` line, dirty
+files, the busy run). "Discard" always, with a confirmation; "Clean up"
+instead when E20 says `applied`. After E21 or E22 the result panel shows
+"Merged into main" or "Discarded"; E16 is off.
+
+| E20 says | "Ask Claude to merge it" starts Just Claude (E11, `solo`) in the main folder with the task |
+|---|---|
+| `conflicts` | "Cherry-pick tako/<id> onto <into> and resolve the conflicts in <files>. Never use git merge on that branch: it holds a snapshot of my uncommitted work. Show me the result before committing." |
+| `dirty` | "Commit or set aside my uncommitted changes in <files>, then cherry-pick tako/<id> onto <into>. Never use git merge on that branch: it holds a snapshot of my uncommitted work. Ask me before committing." |
+
+The chat then opens. E11's `409` (the main folder is busy) shows as for
+any new run.
+
+**E22's `409` with `dirty_worktree`:** the UI asks again, listing the
+files ("These edits in the worktree are lost: …"), and on yes sends
+`{"force": true}`. The same for Clean up.
+
+### 11.5 Disk
+
+E13 carries `worktrees`, a folder count. No size: `du` over `node_modules`
+is slow, and on APFS it counts cloned blocks that use no space.
+
+### 11.6 Worked example
+
+A `quick` run in `shop`, merged into `main`.
+
+```json
+{"seq":1,"time":"2026-11-26T14:00:02+01:00","type":"run-started","pipeline":"quick","parameters":{"task":"Fix the typo in the install section of README.md.","context":"","builder":"claude","verify":"make verify"},"skipped":[],"conductor":"tako"}
+{"seq":2,"time":"2026-11-26T14:00:02+01:00","type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-11-26-quick-fix-the-typo-in","branch":"tako/2026-11-26-quick-fix-the-typo-in","base":"5e0c41d9…","head":"c2a8e710…","setup":[{"path":".claude","how":"copy"},{"path":"node_modules","how":"clone"}]}
+{"seq":3,"time":"2026-11-26T14:00:09+01:00","type":"block-started","block":"build","exec":1,"performer":"claude","session":"9b0d…","round":1,"tree":"77e1…"}
+{"seq":4,"time":"2026-11-26T14:01:40+01:00","type":"block-finished","block":"build","exec":1,"cost":0.21,"duration":91,"files":["README.md"]}
+{"seq":5,"time":"2026-11-26T14:01:40+01:00","type":"block-started","block":"check","exec":1}
+{"seq":6,"time":"2026-11-26T14:02:21+01:00","type":"block-finished","block":"check","exec":1,"verdict":"ok","duration":41,"files":[]}
+{"seq":7,"time":"2026-11-26T14:02:21+01:00","type":"worktree-committed","commit":"a7f93b2e…","files":["README.md"]}
+{"seq":8,"time":"2026-11-26T14:02:21+01:00","type":"run-finished","duration":139,"cost":0.21}
+{"seq":9,"time":"2026-11-26T14:20:05+01:00","type":"worktree-merged","into":"main","onto":"d41f0c3a…","commit":"0b6e95d1…"}
+{"seq":10,"time":"2026-11-26T14:20:06+01:00","type":"worktree-removed"}
+```
+
+The user had an uncommitted change to `src/app.ts` at seq 1 and still has it
+after seq 10: it was in `base`, so it is not part of base → end, and the
+merge did not touch it.
+
+## 12. Frameworks
+
+Added 2026-11-26 ([ADR-013](decisions/ADR-013-frameworks.md)). A
+framework decides what of the user's own setup a run's Claude processes see:
+an extra system prompt, their `~/.claude/CLAUDE.md`, their skills, Claude's
+auto memory, and which templates New run offers. It is picked per run and
+frozen at start. It is not part of the language: no `.tako` text names it.
+
+### 12.1 A framework
+
+A folder with a `framework.json` and, optionally, its own files.
+
+| Where | Rule |
+|---|---|
+| `resources/frameworks/<name>/framework.json` | Shipped: `default`, `pipelines`, `full` |
+| `~/.tako/frameworks/<name>/framework.json` | The user's. Same name as a shipped one: theirs wins |
+| `<name>` | Lower-case letters, digits, `-`. `legacy` is reserved (12.3): a folder of that name gets a `problem` |
+
+All five fields are required; anything missing or of the wrong kind is a
+`problem` (E24).
+
+| Field | Kind | Means |
+|---|---|---|
+| `prompt` | path or `null` | A markdown file appended to the system prompt. Absolute, `~/…`, or relative to the framework's folder. Read as it is, no copy is kept outside runs: it may point straight at a notes folder or at `~/.claude/CLAUDE.md`. Tako reads that one file; links and `@imports` inside it are not followed |
+| `user_claude_md` | bool | `false`: `~/.claude/CLAUDE.md` is excluded. `true`: not excluded, so it loads where Claude Code finds it by walking up, which is every repository under the home folder and none outside it (ADR-006 correction) |
+| `user_skills` | bool | Tako's plugin with `~/.claude/skills` loads (ADR-006, route A) |
+| `auto_memory` | bool | Claude's per-repository `MEMORY.md` in `~/.claude/projects/` loads |
+| `templates` | `all`, `shipped`, `none-but-solo` | What E15 lists and E11 accepts, by name after the usual lookup: everything; only names Tako ships (a repository's own `bugfix` still replaces the shipped one); only `solo` |
+
+| Shipped | `prompt` | `user_claude_md` | `user_skills` | `auto_memory` | `templates` |
+|---|---|---|---|---|---|
+| `default` | `null` | `false` | `false` | `false` | `none-but-solo` |
+| `pipelines` | `null` | `false` | `true` | `true` | `all` |
+| `full` | `"~/.claude/CLAUDE.md"` | `false` (so it is not loaded twice) | `true` | `true` | `all` |
+| `legacy` (built in, no file, never listed or selectable) | `null` | `true` | `true` | `true` | `all` |
+
+Example of a user's own, `~/.tako/frameworks/team/framework.json`:
+
+```json
+{"prompt": "~/notes/system-prompt/Primer.md",
+ "user_claude_md": false, "user_skills": true, "auto_memory": true, "templates": "all"}
+```
+
+### 12.2 Listing and choosing: E24, E13, E23
+
+**E24** `GET /api/frameworks`. Order: `default`, `pipelines`, `full`, then
+the others by name. Read from the files on every call. `prompt` is the
+resolved absolute path.
+
+```json
+GET /api/frameworks
+200 {"frameworks": [
+  {"name": "default", "source": "shipped", "prompt": null, "user_claude_md": false,
+   "user_skills": false, "auto_memory": false, "templates": "none-but-solo", "problem": null},
+  {"name": "full", "source": "shipped", "prompt": "/Users/you/.claude/CLAUDE.md", "user_claude_md": false,
+   "user_skills": true, "auto_memory": true, "templates": "all", "problem": null},
+  {"name": "team", "source": "home", "prompt": "/Users/you/notes/system-prompt/Primer.md",
+   "user_claude_md": false, "user_skills": true, "auto_memory": true, "templates": "all", "problem": null}
+]}
+```
+
+`source`: `shipped` or `home`. `problem`: why it cannot be used now (bad
+`framework.json`, prompt file missing or not a file), else `null`; e.g.
+`"The prompt file /Users/you/…/Primer.md is missing."`. A
+framework with a problem is listed, but E11, E4 and E23 refuse it. When
+`framework.json` itself is missing or invalid, `prompt`, the three flags
+and `templates` are `null`; they are set whenever `problem` is `null`.
+
+**E13** gains `framework` per project: the name stored for it in
+`~/.tako/projects.json`, else `"full"` (maintainer, 2026-11-26: the user's format
+already applies everywhere, so an unset project keeps it). If `full` has a
+`problem` (no `~/.claude/CLAUDE.md`), an unset project gets `"pipelines"`
+instead (maintainer, amended 2026-11-27; was `"default"`), so a fresh install
+starts without a refusal and sees the pipelines at once. A stored name that no longer
+exists is still shown; E11 without `framework` then answers `400`.
+
+**E23** `POST /api/projects/{p}/framework` sets the project's default.
+
+```json
+POST /api/projects/-Users-you-dev-shop/framework  {"framework": "full"}
+200 {"project": {"id": "-Users-you-dev-shop", "name": "shop", "path": "/Users/you/dev/shop",
+                 "source": "claude", "used": "2026-11-24T17:03:11+01:00", "worktrees": 0, "framework": "full"}}
+400 {"error": "There is no framework \"ful\"."}
+```
+
+`400` for an unknown name, `legacy`, or a framework with a `problem`.
+Written to `~/.tako/projects.json` (temporary file, then rename), keyed by
+the project's real path, next to the existing list; E14 keeps it:
+
+```json
+{"projects": ["/Users/you/dev/blog"],
+ "frameworks": {"/Users/you/dev/shop": "full", "/Users/you/dev/Tako": "pipelines"}}
+```
+
+Changing the default never touches a started run.
+
+### 12.3 Freezing a run's framework
+
+At start, before `run-started` (E11 step 4, E4, `tako run`), Tako copies
+the prompt file's text to `<run>/framework.md`. `run-started` then names
+it, as events name attachments:
+
+```json
+"framework": {"name": "full", "prompt_source": "/Users/you/.claude/CLAUDE.md",
+              "prompt_file": "framework.md", "hash": "sha256:9f2c…",
+              "user_claude_md": false, "user_skills": true, "auto_memory": true}
+```
+
+| Field | Rule |
+|---|---|
+| `prompt_file` | `framework.md` in the run folder, or `null` with no prompt. `prompt_source` and `hash` are then `null` too |
+| `prompt_source` | The live file it was copied from. For display only |
+| `hash` | SHA-256 of `framework.md`. A record: two runs with the same hash had the same prompt |
+| the three bools | As resolved at start. `templates` is not frozen: it only matters before start |
+| absent | The run started before frameworks, or was imported: it runs as `legacy`, exactly as before |
+
+**Every process of the run uses the frozen values**, never the live
+framework: each stage, retry, `afresh`, `--resume`, E16 and recovery after
+a restart. A chat keeps its framework for life. Tako passes the same
+`--append-system-prompt-file` on resume and never `--system-prompt-snapshot
+off`; Claude Code replays the system prompt the session started with
+anyway (framework probe Q4). Flags: runner.md §7.
+
+### 12.4 E11 and E4 take `framework`
+
+`framework` is optional; absent means the project's default (E13). In E11
+step 1, `400` when the framework is unknown, `legacy`, has a `problem`, or
+does not offer the `template` (E15 with `?framework=`). E4 takes the same
+field and the same checks, except the template check: a run file has
+already chosen its pipeline. `tako run FILE` uses the project's default.
+
+Worked example: a `bugfix` run in `shop` with `full`.
+
+```json
+GET /api/projects/-Users-you-dev-shop/templates?framework=default
+200 {"templates": [{"name": "solo", …}], "agents": ["claude", …]}
+
+POST /api/projects/-Users-you-dev-shop/runs
+{"template": "bugfix", "framework": "full",
+ "parameters": {"ticket": "TKT-1234: reminder mail sent twice", "builder": "backend-engineer"}}
+200 {"id": "2026-11-26-bugfix-tkt-1234-reminder-mail", "seq": 1}
+400 {"error": "Framework default does not offer the template bugfix."}
+400 {"error": "Framework team cannot be used: The prompt file /Users/you/notes/system-prompt/Primer.md is missing."}
+```
+
+```json
+{"seq":1,"time":"2026-11-26T15:10:02+01:00","type":"run-started","pipeline":"bugfix","parameters":{"ticket":"TKT-1234: reminder mail sent twice","context":"","builder":"backend-engineer","tester":"qa-engineer"},"skipped":[],"conductor":"tako","framework":{"name":"full","prompt_source":"/Users/you/.claude/CLAUDE.md","prompt_file":"framework.md","hash":"sha256:9f2c41d0…","user_claude_md":false,"user_skills":true,"auto_memory":true}}
+{"seq":2,"time":"2026-11-26T15:10:02+01:00","type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-11-26-bugfix-tkt-1234-reminder-mail","branch":"tako/2026-11-26-bugfix-tkt-1234-reminder-mail","base":"5e0c41d9…","head":"c2a8e710…","setup":[{"path":".claude","how":"copy"}]}
+{"seq":3,"time":"2026-11-26T15:10:08+01:00","type":"block-started","block":"fix","exec":1,"performer":"backend-engineer","session":"9b0d…","round":1,"tree":"77e1…"}
+```
+
+The `fix` process (cwd the worktree) is started with, among its usual flags:
+
+```
+--setting-sources project,local --plugin-dir /Users/you/.tako/plugins/tako-user
+--append-system-prompt-file /Users/you/dev/shop/.tako/runs/2026-11-26-bugfix-tkt-1234-reminder-mail/framework.md
+--settings {"claudeMdExcludes":["/Users/you/.claude/CLAUDE.md"],"permissions":{"allow":["Read(//Users/you/dev/shop/.tako/runs/2026-11-26-bugfix-tkt-1234-reminder-mail/attachments/**)"]}}
+```
+
+### 12.5 What the UI shows
+
+- **New run:** a Framework dropdown from E24, preset to the project's
+  `framework`. Frameworks with a `problem` are disabled, the problem as
+  their hint. Changing it reloads E15 with `?framework=`; a template no
+  longer listed falls back to `solo`. When the choice differs from the
+  project's default: "Make default for <project>" (E23).
+- **A run's header:** the name from `run-started`'s `framework`; nothing
+  when absent.
+
+## 13. Building a pipeline
+
+Added 2026-11-26 ([ADR-014](decisions/ADR-014-pipeline-builder.md),
+accepted). The user drags agents onto the canvas, connects them and presses
+Run. **The `.tako` file stays the only source.** The UI sends graph edits;
+the server writes the text (one writer, next to the parser), checks it and
+returns the new graph; the canvas draws that. Nothing else is stored: no
+positions, no draft, no event log (a template is not a run). v1: stages,
+gates and connections. Loops, parallel, `run`, `use`, parameters and task
+texts stay text-only for now; a file that has them opens, draws and keeps
+them. Section 16 adds a Text editor and block texts. Section 21 adds
+moving and loops on the canvas.
+
+Choices marked (accepted) were defaults the maintainer accepted on 2026-11-26.
+
+### 13.1 Which file
+
+| Rule | |
+|---|---|
+| Editable | A template whose file is in the project's `.tako/` (E15 `source: repository`). Only the named `pipeline` declaration changes; every other byte of the file stays |
+| Home and shipped | Read-only. "Make it mine" is E26 with `from`: a copy in `.tako/`, which wins the lookup (section 9.2) (accepted) |
+| New | E26 writes `.tako/<name>.tako`: a normal template, listed by E15, startable by E11, in git like any repository file |
+| Not written | A file that does not parse (fix the text first), `.tako/agents.tako`, anything outside `.tako/` |
+
+### 13.2 Endpoints
+
+| # | Method and path | Does |
+|---|---|---|
+| E25 | `GET /api/projects/{p}/agents` | The agents with their details, for the sidebar |
+| E26 | `POST /api/projects/{p}/templates` | Create a template, empty or as a copy |
+| E27 | `GET /api/projects/{p}/templates/{name}` | One template: text, version, graph, problems |
+| E28 | `POST /api/projects/{p}/templates/{name}/edit` | Apply graph edits; returns what E27 returns |
+
+**E25** lists every agent the project can run, the same set as E15's
+`agents` (which stays a name list for the New run dropdown): `claude`
+first, then `.claude/agents/*.md` of the project and of `~`, sorted. On a
+name in both, the project's file wins, as in Claude Code. Fields come from
+the frontmatter (`name`, `description`, `tools`, `model`, `color`, read by
+the existing frontmatter reader, no YAML library) and from Tako's contracts
+(`task`, `verdicts`, syntax.md §5). `prompt` is the file's body, so a click
+shows the details without a second call (accepted). `tools: null` means all
+tools. A file Tako cannot read is listed with `problem` set.
+
+```json
+GET /api/projects/-Users-you-dev-Tako/agents
+200 {"agents": [
+  {"name": "claude", "source": "builtin", "file": null, "description": "Plain Claude Code, no agent file.",
+   "tools": null, "model": null, "color": null, "task": "Work on the task as plain Claude Code, with no agent file.",
+   "verdicts": [], "prompt": null, "problem": null},
+  {"name": "backend-qa", "source": "repository", "file": ".claude/agents/backend-qa.md",
+   "description": "QA for Tako's Raku backend — reviews a change …", "tools": ["Read", "Edit", "Write", "Bash", "Grep", "Glob"],
+   "model": "opus", "color": "green", "task": null, "verdicts": [], "prompt": "## Identity\n…", "problem": null}
+]}
+```
+
+`source`: `builtin`, `repository` or `home`. `file` is relative to the
+project when inside it, else absolute.
+
+**E26** creates `.tako/<name>.tako`. Body: `name` (required), `purpose`
+(optional, one line), `from` (optional, a template name in E15's lookup).
+
+- Without `from`: the canonical new file (syntax.md §9), parameters
+  `task: text, context: text = ""` so New run's two boxes work (accepted).
+- With `from`: the purpose comment and the `pipeline` declaration of that
+  template, as written, the name replaced. Pipelines it `use`s are not
+  copied; the lookup still finds them.
+- `name` must be a name (syntax.md §2), not `agents`, and not a name E15
+  already lists, except a copy of itself (`from` = `name`), which replaces
+  a home or shipped template for this project (accepted).
+
+```json
+POST /api/projects/-Users-you-dev-Tako/templates
+{"name": "review-fix", "purpose": "a builder, then QA on its diff, then you approve."}
+200 {"name": "review-fix", "file": ".tako/review-fix.tako", "source": "repository", "editable": true,
+     "version": "sha256:4b1e…", "text": "# review-fix: a builder, then QA on its diff, then you approve.\n\npipeline review-fix(task: text, context: text = \"\") {\n}\n",
+     "graph": {"pipeline": "review-fix", "file": ".tako/review-fix.tako", "line": 3, "parameters": […], "blocks": []},
+     "problems": []}
+409 {"error": "There is already a template \"bugfix\" (shipped). Pick another name, or copy it with from: \"bugfix\"."}
+```
+
+`400` bad body or name; `404` unknown project or `from`; `409` name taken
+or `.tako/<name>.tako` exists. Written to `.tako/tmp/`, then renamed.
+
+**E27** reads any template in the lookup. `version` is `sha256:` of the
+file's bytes, computed on every read. `graph` is section 4 (with `use`
+children), `null` when the file does not parse; `problems` as E2, checked
+as `tako check` checks a template. `editable` is `true` for `source:
+repository` when the file parses.
+
+```json
+GET /api/projects/-Users-you-dev-Tako/templates/bugfix
+200 {"name": "bugfix", "file": "/…/resources/templates/bugfix.tako", "source": "shipped", "editable": false,
+     "version": "sha256:77d0…", "text": "# bugfix: …", "graph": {…}, "problems": []}
+```
+
+**E28** applies `ops` (section 13.3) in order, all or none, to the text
+whose `version` the UI last saw, writes the file and answers like E27. No
+Save button: every gesture is one call and saved at once (accepted). In
+order, under the server's lock (one command at a time, as E11):
+
+1. Read the file and hash it; not `version`: `409`.
+2. Splice, parse, check.
+3. Write `.tako/tmp/<name>.tako`.
+4. Read and hash the file again; changed since step 1: `409`, the tmp file
+   removed. Then rename. Only the rename itself (under 1 ms) is left open:
+   editors take no lock.
+
+```json
+POST /api/projects/-Users-you-dev-Tako/templates/review-fix/edit
+{"version": "sha256:4b1e…",
+ "ops": [{"op": "add-stage", "name": "build", "agent": "raku-engineer", "inputs": ["task", "context"]},
+         {"op": "add-stage", "name": "qa", "agent": "backend-qa", "inputs": ["build.diff", "task"]},
+         {"op": "add-gate", "name": "approve", "inputs": ["build.diff", "qa"]}]}
+200 {"name": "review-fix", "version": "sha256:c90a…", "editable": true,
+     "text": "# review-fix: …\n\npipeline review-fix(task: text, context: text = \"\") {\n  stage build: raku-engineer <- task, context\n  stage qa: backend-qa <- build.diff, task\n  gate approve <- build.diff, qa\n}\n",
+     "graph": {…}, "problems": [], …}
+400 {"error": "Op 2: there is no block or parameter \"bild\".", "op": 2}
+409 {"error": "The file changed on disk; your edit was not applied. The canvas now shows the file.",
+     "version": "sha256:91ff…", "text": "…", "graph": {…}, "problems": […]}
+```
+
+| Code | When |
+|---|---|
+| `400` | Bad body, or an op is refused (13.3). `op` is its index from 1. Nothing written |
+| `404` | Unknown project or template |
+| `409` | `version` is not the file's: it changed on disk (the user's editor, a second tab). The body carries the file as it is now. Never overwritten silently |
+| `409` | Not editable: home or shipped ("copy it first", E26 `from`), or the file does not parse ("fix the text first") |
+
+**Problems never block a save, only a run** (accepted). An edit whose text
+parses is written even if C1–C12 report problems (a `when` on a removed
+block); the canvas shows them on the blocks, and E11 refuses to start
+until they are gone. The writer never writes text that does not parse;
+such an op is refused.
+
+### 13.3 Graph edits (v1)
+
+A reference is written as in the language, without `?`: `task`, `build`,
+`build.diff`. The server adds `?` where C3 needs it (the source is
+`optional` or has a `when`). Blocks are named by their id; ids inside a
+`use` (`fix/review`) and `loop:N`, `parallel:N` are refused (section 21.1
+lets ops name `loop:N` and `parallel:N`).
+
+| Op | Fields | Does |
+|---|---|---|
+| `add-stage` | `name`, `agent`, `inputs`?, `after` or `before`? | `stage NAME: AGENT <- INPUTS`. Without `after`/`before`: at the end of the pipeline. Next to a block inside a loop: in that loop |
+| `add-gate` | `name`, `message`?, `inputs`?, `after` or `before`? | `gate NAME <- INPUTS "MESSAGE"`, placed as above |
+| `remove` | `block` | Removes a stage, gate, `run` or `use` and every input that refers to it. A `when` or `until` naming it stays and shows as a problem |
+| `connect` | `from`, `to` | Adds `from` to the inputs of `to` (a stage, gate or `use`). Already there: nothing changes |
+| `disconnect` | `from`, `to` | Removes every input of `to` naming `from`, whatever its result |
+| `set-agent` | `block`, `agent` | A stage's performer: an agent, an `agent` parameter or a skill |
+| `rename` | `block`, `name` | Renames a block; every input, `when` and `until` naming it follows |
+
+`name` is chosen by the UI (it has the graph): the agent's name, made free
+with `-2`, `-3`. Refused (`400`): an unknown block or parameter; a name
+that is not a name or is taken (C1); `from` = `to`; a `remove` that would
+empty a loop or parallel (it would not parse).
+
+**Order** (accepted). Blocks run in file order; an input, a `when` and an
+`until` must point to an earlier block (C2). After each op that adds a
+reference (`add-stage`, `add-gate`, `connect`), in op order, the server
+fixes the order, moving blocks with their comments:
+
+1. **Units.** Take the innermost container that holds both ends (the
+   pipeline's top level, or a loop). Each end is replaced by the child of
+   that container holding it: a block, or a whole loop or parallel. No
+   block ever leaves its loop.
+2. **The taker moves down (the one rule, pinned by a test).** If the
+   taker's unit comes before the source's, it moves to just after the
+   source's unit. Every unit between them that depends on it, directly or
+   not, moves with it, keeping their order. Nothing else moves.
+3. **Edges** are inputs and `when`/`until` tests. An input with `?` to a
+   later block is a loop's feedback (C4) and ignored, but only when both
+   ends are in one loop at some level; elsewhere it counts.
+4. **Refused (`400`)** only on a cycle (the source depends on the taker),
+   or when both ends are siblings in one `parallel`, with C2's message
+   (`the reference "b" points to a block that comes later — move "b"
+   before "a"`).
+
+### 13.4 Positions: the file order is the layout
+
+No positions are stored (accepted). The canvas lays the graph out as it
+does today (`web/src/layout.ts`): file order, left to right, wrapping rows.
+A drop's x/y means "insert here": the UI turns it into `after` or `before`
+the nearest card (`screenToFlowPosition`). A sidecar of x/y per block was
+rejected: it would be a second store that goes stale with every hand edit,
+and blocks have no position the run uses.
+
+### 13.5 Comments and hand-written files
+
+The server splices, it does not re-print: the parser gives every block its
+span, and only the blocks an op touches are written anew (syntax.md §9).
+
+| Text | After an edit |
+|---|---|
+| Everything outside the edited `pipeline` (the purpose comment, other declarations) | Byte for byte |
+| A block no op touches | Byte for byte, with its comments, blank lines and alignment |
+| A touched block (its inputs, agent or name changed) | Re-printed in canonical form; its comments stay where they were; string texts keep their exact source |
+| The comment lines directly above a block (no blank line between) and a comment on its last line | Belong to the block: removed with it, moved with it |
+| A comment separated by a blank line, or before `}` | Stays in place |
+| A comment inside a block's text (after `<-`, between two inputs, before `when`) | Moved to the line above the block when it is re-printed |
+| CRLF line endings | The file comes back with LF |
+
+Comments are found by the grammar (a `ws` that records each `#` it
+matches, like `Tracking` in `lib/Tako/Parse.rakumod`), never by a regex: a
+`#` inside a text is not a comment.
+
+Loop ids are by position (`loop:N`); v1 adds no loops, so they do not
+change. Test: for every file F and op list, the result re-parses to the
+graph of "F's graph with the ops applied", and with no ops the bytes are
+unchanged.
+
+### 13.6 Run
+
+Run opens the New run panel (section 9.3) with this template chosen: the
+Task box needs text, and the framework may be changed there. Start is E11
+with `template` as usual; E11 freezes the template into the run, so later
+edits never touch a started run. E11 answers `400` "The template \"NAME\" has
+no blocks yet." for a pipeline with no blocks (section 9.3, step 1). A `ready` run that only names the
+template (`start` alone) gets the edited shape when it starts, as today
+(building-blocks.md §5). Run is disabled while the template has problems
+or no blocks, or when the project's framework does not offer it (E15 with
+`?framework=`; `shipped` and `none-but-solo` hide new names).
+
+### 13.7 What the UI shows
+
+- **Sidebar:** every agent from E25, always; dragging one leaves it there.
+  A click shows its description, model, tools, verdicts and prompt.
+- **Edges are inputs.** One solid edge per `<-` reference, from the source
+  card (or from the pipeline's parameters node at the left) to the
+  taker. File order is shown by position and a faint arrow, so both are
+  visible and never confused. Feedback inputs in a loop (`review?` into
+  `fix`) are drawn too.
+- **Gestures** (`@xyflow/react`): drop → `add-stage`; `onConnect` →
+  `connect`; delete → `onBeforeDelete` sends `remove` or `disconnect` and
+  resolves on `200`; `isValidConnection` refuses a block to itself. The
+  canvas redraws only from the response, never from its own guess.
+- **409 stale:** the canvas reloads from the body and says the file changed
+  on disk.
+
+## 14. Making a project framework ready
+
+Accepted 2026-11-26 ([ADR-015](decisions/ADR-015-framework-ready.md)). One
+button per project grounds agents for that repository with the user's
+`/create-agents` skill, in a Just Claude chat, and sets the project to
+`full`. Tako itself only reads: E13 reports facts, the action is E11 and
+E23. **No new endpoint; E29 stays free.** Choices the maintainer can veto are
+marked (veto).
+
+### 14.1 Ready, in plain words
+
+A project is **framework ready** when all three hold:
+
+1. **It has its own agents:** at least one `.claude/agents/*.md` in the
+   repository. Agents only in `~/.claude/agents/` do not count (veto). Two
+   reasons: they are not grounded in this repository, and a chat cannot
+   use them as subagents, because Claude Code does not load
+   `~/.claude/agents` under `--setting-sources project,local` (runner.md
+   V20). Stages still run them: Tako inlines the file.
+2. **The user's skills are there:** `build-prompt`, `walkthrough` and
+   `create-agents`, each a folder in `~/.claude/skills/` or the project's
+   `.claude/skills/` (existence only). Not C10: C10 knows `~/.claude/skills`
+   under every framework, also where they do not load. The three names are
+   a fixed list in the server (veto: it could become a framework field).
+3. **Its framework is `full`:** E13's `framework` is `"full"` (stored, or
+   the fallback for an unset project, section 12.2).
+
+Which templates can run is computed (E13 `templates`) but not shown and not required: the shipped templates
+name generic agents (`qa-engineer`, `business-analyst`) that a grounded
+set may not have, and New run lets the user pick another (veto).
+
+### 14.2 E13 adds `readiness`
+
+Each project in E13 gains `readiness`. Read from the files on every call,
+never stored, never written. No check is run: templates come from
+`template-infos` (as E15) and each `agent` default is looked up with
+`agent-path` (as C12 does at start), measured 0.3 s.
+
+```json
+GET /api/projects
+200 {"projects": [
+  {"id": "-Users-you-dev-shop", "name": "shop", "path": "/Users/you/dev/shop",
+   "source": "claude", "used": "2026-11-24T17:03:11+01:00", "worktrees": 0, "framework": "pipelines",
+   "readiness": {
+     "ready": false,
+     "agents": {"repository": [], "home": ["code-reviewer", "qa-engineer"]},
+     "skills": [{"name": "build-prompt", "found": "home"},
+                {"name": "walkthrough", "found": "home"},
+                {"name": "create-agents", "found": null}],
+     "templates": [
+       {"name": "solo", "source": "shipped", "missing": []},
+       {"name": "bugfix", "source": "shipped", "missing": []},
+       {"name": "analysis", "source": "shipped",
+        "missing": [{"name": "software-architect", "parameter": "architect"},
+                    {"name": "constraint-challenger", "parameter": "challenger"},
+                    {"name": "ai-engineer", "parameter": "summarizer"}]},
+       {"name": "feature", "source": "shipped",
+        "missing": [{"name": "business-analyst", "parameter": "analyst"}, …]}
+     ]}}
+]}
+```
+
+| Field | Rule |
+|---|---|
+| `ready` | The three conditions of 14.1 |
+| `agents` | Names of `.claude/agents/*.md`, sorted, per folder: the repository's and `~`'s. A name in both is in both lists. `claude` is never listed |
+| `skills` | The fixed three, in this order. `found`: `repository`, `home`, or `null`. The repository wins when both have it |
+| `templates` | Every template E15 lists for the project (as `templates: all`), in E15's order |
+| `missing` | Each `agent` parameter whose default has no agent file (`agent-path`, repository then `~`), in parameter order. `parameter` names it: New run can pick another agent. Parameters without a default (`builder`) are never missing. A template that does not parse: `missing: null` |
+
+### 14.3 The action: E11, then E23
+
+The UI's "Make framework ready" does only what is missing, in this order:
+
+1. **No repository agents:** E11 with a fixed body. A normal `solo` run:
+   a Just Claude chat in the main tree (ADR-012), where `/create-agents`
+   does its recon, proposes the set, waits for the user's yes and writes
+   `.claude/agents/`, `docs/agent-roles/` and the CLAUDE.md pointer. Claude
+   writes them, with the user allowing the tool uses in the chat; the Tako
+   server writes none of them (ADR-005, contract option B).
+
+   ```json
+   POST /api/projects/-Users-you-dev-shop/runs
+   {"template": "solo", "framework": "full", "parameters": {"task": "/create-agents"}}
+   200 {"id": "2026-11-26-solo-create-agents", "seq": 1}
+   409 {"error": "Claude is working in shop's main tree (2026-11-26-solo-why-does-login-fail). Wait for its turn to end, or press Stop.",
+        "run": "2026-11-26-solo-why-does-login-fail"}
+   400 {"error": "Framework full cannot be used: …"}
+   ```
+
+   - **The first message is exactly `/create-agents`** (for `solo` it is
+     the task, section 10.1). It resolves to the plugin's
+     `tako-user:create-agents` (framework-ready probe, 1).
+   - **`framework: "full"` is always sent**, whatever the project's
+     default. Without Tako's skills plugin (`default`), `/create-agents`
+     is a silent, paid miss: no error, just a turn that did nothing
+     (probe, 1b).
+   - **The UI refuses** when `create-agents` is not `found`. E11 is
+     generic and does not know the task is a skill.
+   - **Its confirm step** is an `AskUserQuestion` wait if the skill uses
+     one (section 10.7), else a plain turn.
+   - **Writes into `.claude/` always ask**, also in `acceptEdits` and
+     under allow rules: a Claude Code safety check (runner.md V20).
+     "Always" on the first `Write` makes it one click per tool for the
+     rest of the chat. `docs/agent-roles/` and `CLAUDE.md` follow the
+     chat's mode. Recon in the repository (`ls`, `git log`, `grep`)
+     mostly does not ask.
+   - The task text is fixed in the UI and has no arguments (veto).
+2. **Framework not `full`:** E23 `{"framework": "full"}`, only after step 1
+   answered `200` or was not needed. A failed step 1 leaves the project
+   as it was. This replaces an explicit choice such as `pipelines` (veto).
+3. **A skill missing:** nothing. Tako never installs, copies or links a
+   skill. The UI names the missing skill and where it belongs.
+
+The chat is an ordinary run: listed, followed and ended (Done) like any
+other. There is no "ready" event and no ready state: after a run of the
+project finishes, the UI reloads E13, and the files decide.
+
+### 14.4 What the UI shows
+
+- **Project header:** when `ready` is false, a line of what is missing
+  ("No agents of its own yet", "Skill /walkthrough missing from
+  ~/.claude/skills/", "Framework is pipelines, needs full"), and a button
+  named by what it does: **Create agents (chat)** (step 1) or **Switch to
+  full** (only step 2). Hidden while the setup chat is open; its run row
+  is the way back. When `ready`: a small
+  "Framework ready" mark, no button.
+- **Button disabled**, the reason as its hint: step 1 is needed and
+  `create-agents` is not `found` ("Make framework ready needs your
+  /create-agents skill in ~/.claude/skills/. Tako does not install
+  skills."); or `full` has a `problem` (E24).
+- **After the click:** the new chat opens, as after New run.
+- **Templates:** New run and the builder are unchanged.
+
+### 14.5 README text, when built
+
+> **Make framework ready.** A project without agents of its own shows
+> **Make framework ready**. It opens a Just Claude chat that runs your
+> `/create-agents`: Claude looks at the repository, proposes a set of
+> agents, asks you, and writes them to `.claude/agents/`, with primers in
+> `docs/agent-roles/` and a pointer in `CLAUDE.md`. Every write into
+> `.claude/` asks, whatever the mode; press **Always** once to allow the
+> rest. The project is then set to the `full` framework. Your skills
+> (`build-prompt`, `walkthrough`, `create-agents`) must be in
+> `~/.claude/skills/`; Tako never installs them, it only tells you which
+> is missing.
+
+### 14.6 Settled
+
+1. Nothing in the repo says `/create-agents` writes outside the
+   repository; its footprint is `.claude/agents/`, `docs/agent-roles/` and
+   the CLAUDE.md pointer. A write outside would be a visible tool wait;
+   Tako never allows it unasked.
+2. The answer format is in 10.7 (measured).
+
+## 15. Status in the run list, the project in every header
+
+**Accepted 2026-11-27** ([ADR-016](decisions/ADR-016-status-across-projects.md)).
+The maintainer's asks of 2026-11-26 and 2026-11-27, in the shape accepted:
+(a) every header names its project, (b) every row says running, stopped or
+waiting for you, highlighted where the user must act, (c) one line names the runs
+waiting in other projects. One new endpoint (E29), one new E1 field
+(`waits`). No new event; nothing is written to disk.
+
+### 15.1 Status: facts from the server, words from the UI
+
+The server folds the log and sends facts, never words. The UI turns the
+facts into words with one pure function, used for E1 rows, E29 entries and
+the open run's live fold (section 6). No status is ever stored.
+
+| Fact | Rule |
+|---|---|
+| `state` | The run's fold, as today (section 6) |
+| `waits` | Every open wait: `{"block", "reason", "tool"}`. `reason` from its `block-waiting`; `tool` for reason `tool`, else `null`. In block id order |
+| `worktree.state` | Section 11.3 |
+
+**Needs you** (one rule, both sides): `state` is not `paused` and one of
+`waits` has a `reason` other than `turn`, or `worktree.state` is
+`committed` and its end commit changes a file (`worktree.files` is not
+empty). A chat on "your turn" is not counted; its questions and tool
+approvals are (15.8, 1).
+
+| Facts | Words (row and run header) | Needs you |
+|---|---|---|
+| `ready` | ready to start | no |
+| `ready`, `problems` > 0 | problem | no (as today) |
+| `running`, no wait | running | no |
+| `paused` | paused | no (15.8, 3) |
+| wait `gate` | waiting for you · gate approve | yes |
+| wait `question`, or `tool` `AskUserQuestion` (in a chat too) | waiting for you · question · work | yes |
+| wait `tool` (in a chat too) | waiting for you · allow Bash · work (`ExitPlanMode`: approve plan) | yes |
+| wait `turn` (a chat) | your turn · work | no (15.8, 1) |
+| wait `failure`, `permission`, `loop-limit` | waiting for you · failed · fix (permission, loop limit) | yes (15.8, 2) |
+| `worktree.state` `committed` and its end commit changes a file (`files` not empty) | waiting for you · result to merge | yes (15.8, 4) |
+| `worktree.state` `committed`, `files` empty | as `finished` / `stopped` | no (nothing to merge: E20 says `applied`, the result panel offers Clean up) |
+| `finished` | done; done · merged; done · discarded | no |
+| `stopped` | stopped; stopped · merged; stopped · discarded | no |
+
+- There is no failed run: a failure out of retries is a `failure` wait (runner.md §4).
+- Several waits: their words joined by ", ".
+- The block is named by its title when the UI has the graph, else by its id (as today).
+- **Readable without colour:** a row that needs you has the `!` mark, the
+  words "waiting for you" in bold, a double left border, and comes first.
+  Colour adds to these, never replaces them.
+
+### 15.2 E1 gains `waits`; rows that need you come first
+
+```json
+{"id": "bugfix-tkt-1234", "pipeline": "bugfix", "state": "waiting",
+ "waiting": ["approve"], "waits": [{"block": "approve", "reason": "gate", "tool": null}], "…": "…"}
+```
+
+- `waits`: as in 15.1. `waiting` (ids) stays until `web/` reads `waits`, then it goes.
+- Order: needs you, then `ready`, then the rest; within each, `updated`
+  newest first. Replaces "waiting first": a result to merge rises too, and
+  a chat on "your turn" no longer does (ADR-011's "listed first" ends).
+- Fixture: `web/fixtures/runs.json` gains `waits` (to be recorded).
+
+### 15.3 E29 `GET /api/attention`
+
+**Replaced by E33 (§18, removed 2026-11-27).** Needs-you now comes from
+E33's rows; the memos of 15.4 serve E33. Kept below as the record.
+
+The runs that need the user, in every project E13 lists. Only for line (c).
+
+```json
+GET /api/attention
+200 {"projects": [
+  {"id": "-Users-you-dev-blog", "name": "blog",
+   "runs": [
+     {"id": "2026-11-27-bugfix-tkt-1301", "waits": [{"block": "approve", "reason": "gate", "tool": null}], "result": false},
+     {"id": "2026-11-26-quick-fix-readme", "waits": [], "result": true}]}
+]}
+```
+
+| Field | Rule |
+|---|---|
+| `projects` | Only projects with at least one run that needs you, in E13's order. The chosen project is included; the UI leaves it out |
+| `runs` | The runs that need you (15.1), in E1's order |
+| `result` | `worktree.state` is `committed` and its end commit changes a file |
+
+Never `404`. Nothing waits: `{"projects": []}`. A project whose folder or
+`.tako/runs/` cannot be read is left out, not an error. Fixture:
+`web/fixtures/attention.json` (to be recorded), E29 for three projects:
+a gate wait, a chat on a `tool` wait, a result to merge, and one project
+whose only open wait is a chat on "your turn" and is therefore absent. The
+scenario that records it also holds a run in `shop` whose end commit
+changes no file (`files: []`): it is absent too.
+Raku and TypeScript tests both check the needs-you rule against it.
+
+### 15.4 Fresh and cheap
+
+The two memos below now serve E33 (§18.2), which replaced E29.
+
+The UI reads E29 on the timer that reads E1 (every 5 s while the page is
+visible, one read at a time, App.tsx:41), and once when the page becomes
+visible again. No SSE (15.7).
+
+The server keeps two memos in memory. Each is rebuildable from the files at
+any moment; neither is written to disk or read by a POST (a POST loads its
+run as today). After a restart both are empty and refill on the first call.
+
+| Memo | Holds | Thrown away when |
+|---|---|---|
+| Per run, keyed by the path of `events.jsonl` | The facts of 15.1, `updated` | The size or modified time of `events.jsonl` differs from the stat taken on this call. The log only grows (runner.md §3), so every event changes the size. A run folder that is gone drops its entry |
+| The project list | `id`, `name`, `path` only | The modified time of `~/.claude/projects/` (a folder added or removed) or of `~/.tako/projects.json` (E14, E23, E34) differs. Every E13 also replaces it |
+
+- **Nothing changed:** two stats, one folder listing per project that has
+  `.tako/runs/`, one stat per run. No log read, no parse, no git.
+- **A run changed:** one read and fold of its log (measured 2026-11-27:
+  8 runs, 209 events, 0.02 s together). No `events.jsonl` means `ready`: never read.
+- **No graph needed:** waits come from the events. State.rakumod:250 takes
+  them from graph ids only, so E29 reads them from every block record with
+  an open wait, or parses the frozen `run.tako`. The raku-engineer picks; E1
+  and E29 must agree.
+
+### 15.5 What the UI shows
+
+**(a) The project in every header.** The first item is the project's E13
+`name`, then ` · `; its `path` is the tooltip. No API change.
+
+| Header | Today | Proposed |
+|---|---|---|
+| Run (a chat opens inside it, so it shows there too) | `2026-11-26-bugfix-tkt-1234 · pipeline bugfix · …` (App.tsx:873-875) | `Tako · 2026-11-26-bugfix-tkt-1234 · pipeline bugfix · …` |
+| Builder | `pipeline bugfix · .tako/bugfix.tako` (Builder.tsx:168-169) | `Tako · pipeline bugfix · …` |
+| New run panel | `new run` (NewRunPanel.tsx:177-178) | `new run · Tako` |
+
+**(b) Every row** carries the words of 15.1 and, when it needs you, the
+marks of 15.1. The open run's row comes from its live fold, as today.
+
+**(c) The top line**, above the project picker, only when another project
+has a run that needs you: `! 2 waiting in blog · 1 in shop`, one
+link per project. A click switches the project and opens that project's
+first run in E29 (`runHref(project, id)`); Back returns.
+
+### 15.6 Out
+
+Not asked: a tab title, notification or sound for waits; answering a wait
+from the top line; E1 reading the run memo (its `problems` depend on agent
+files, which the memo does not watch).
+
+### 15.7 Constraints treated as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `events.jsonl` is the only truth; nothing is stored that it could not rebuild | law | overview.md:69-96, runner.md §1.1 |
+| A POST writes its event first; the UI changes state only from events | law | runner.md §1.2, api.md §1 |
+| Backend and frontend meet only at the API; the UI builds against recorded runs | law | overview.md:65-67 |
+| One local server on 127.0.0.1 serves many projects | law | api.md §1, §9.1 |
+| A browser keeps at most 6 HTTP/1.1 connections per host; each open SSE stream holds one; E3 and E12 already use some | platform | the server speaks HTTP/1.1 only (Server.rakumod:168-219) |
+| A folder's modified time changes when an entry is added or removed | platform | POSIX, APFS |
+| `events.jsonl` only grows: one line per append, file closed after | our code today | EventLog.rakumod:32-52 |
+| Run state: `running` beats `waiting`; waits are listed for graph blocks only | our code today | State.rakumod:242-253 |
+| E1 puts only `waiting` runs first; a result to merge is not | our code today | Runs.rakumod:220-226 |
+| E1 parses and checks every run on every call | our code today | Runs.rakumod:183-226 |
+| "Nothing is cached": the server holds only runners. This design adds the two memos | our code today, changed | Server.rakumod:19-22, Runs.rakumod:1-3 |
+| E13 per project: session head read, git for orphans, readiness 0.3 s | our code today | Projects.rakumod:48-72, 114-122; api.md §14.2 |
+| The list shows one project and reads E1 every 5 s while visible | our code today | App.tsx:41, 60, 221-238 |
+| Block names in rows come from one E2 per waiting run | our code today | App.tsx:115-126 |
+| Waiting rows: `!`, bold, double left border | our code today | App.tsx:816-846, App.module.css:68-75 |
+| No header names the project | our code today | App.tsx:873-875, Builder.tsx:168-169, NewRunPanel.tsx:177-178 |
+
+**Why no SSE for E29:** one stream would need a watch on every
+`.tako/runs/` of every project in one process, and would hold one of the
+browser's six connections for good. The 5 s poll costs a few stats (15.4)
+and matches E1. Revisit if 5 s feels slow.
+
+### 15.8 Decided (maintainer, 2026-11-27)
+
+1. **No.** A chat on "your turn" shows plain "your turn": not highlighted, not counted in the top line. Its questions and tool approvals are.
+2. **Yes.** Failure, permission and loop-limit waits need you: the run is stuck until you choose.
+3. **Yes.** A paused run with an open wait shows "paused", not highlighted: you paused it.
+4. **Yes.** A stopped run's committed result needs you until Merge or Discard.
+5. **Yes.** E29 is polled every 5 s while the page is visible; no SSE.
+
+## 16. Editing texts in the builder
+
+Accepted 2026-11-27 ([ADR-017](decisions/ADR-017-builder-text-editing.md));
+The maintainer's answers are in 16.9. Built 2026-11-27. The goal: a pipeline never needs an editor outside Tako.
+Two pieces, in this order (the constraint-challenger's option (c),
+[probe](decisions/notes/builder-text-probe.md)):
+
+1. **Text**: the whole file in a CodeMirror 6 editor in the builder (16.4a),
+   saved with the same `version` (new E30). It can do everything the canvas cannot: parameters,
+   the purpose comment, loops, `parallel`, `run`, `use`, and it can fix a
+   file that does not parse.
+2. **`set-text`**: one new E28 op for the text of one block: a stage's
+   task, a gate's message, a `run`'s command. A box in the card panel.
+
+No parameter ops in this slice (16.6, 16.9 #4). The language does not
+change: still 12 items, C1–C12, the same three escapes.
+
+### 16.1 E30 `POST /api/projects/{p}/templates/{name}/text`
+
+Replaces the file with `text`, when the file on disk is still `version`.
+Answers like E27. Under the server's lock, the steps of E28 (§13.2): hash,
+write `.tako/tmp/<name>.tako`, hash again, rename (`write-template`, as
+today).
+
+```json
+POST /api/projects/-Users-you-dev-Tako/templates/review-fix/text
+{"version": "sha256:c90a…",
+ "text": "# review-fix: a builder, then QA, then you.\n\npipeline review-fix(task: text, context: text = \"\") {\n  loop until qa is clean, max 3 {\n    stage build: raku-engineer <- task, context, qa?\n    stage qa: backend-qa <- build.diff, task\n  }\n  gate approve <- build.diff, qa\n}\n"}
+200 {"name": "review-fix", "file": ".tako/review-fix.tako", "source": "repository", "editable": true,
+     "version": "sha256:5d02…", "text": "…", "graph": {…}, "problems": []}
+200 {"name": "review-fix", …, "version": "sha256:e817…", "graph": null,
+     "problems": [{"check": "parse", "file": ".tako/review-fix.tako", "line": 5, "block": null,
+                   "message": "line 5: this text has no closing quote."}]}
+409 {"error": "The file changed on disk; your text was not saved. It is still in the box.",
+     "version": "sha256:91ff…", "text": "…", "graph": {…}, "problems": […]}
+```
+
+| Rule | |
+|---|---|
+| Which files | As E28: `.tako/` of the project, not `agents.tako`. A home or shipped template is copied first (E26 `from`), by the UI, as for a gesture |
+| A file that does not parse | Can be saved (16.9 #1). The answer has `graph: null` and the parse problem with its line. Run stays blocked by the problem |
+| The name | When the text parses, it must still declare `pipeline NAME`: the file is named after it (`400`). When it does not parse, this is not checked |
+| Line breaks | `\r\n` becomes `\n`. Otherwise written exactly as sent; nothing is re-printed |
+| No change | Text equal to the file: nothing written, `200` |
+
+| Code | When |
+|---|---|
+| `400` | Bad body; the parsed text lost `pipeline NAME` |
+| `404` | Unknown project or template |
+| `409` | `version` is not the file's (body: the file now); or home or shipped ("copy it first") |
+| `413` | Over the body limit (§1) |
+
+**Changes elsewhere, for 16.9 #1:**
+
+| Where | Change |
+|---|---|
+| E27, E28, E30 `editable` | `true` for a file in the project's `.tako/` (not `agents.tako`), whether or not it parses. Canvas gestures need `graph` not `null`, as the UI checks today |
+| §13.1 "Not written: a file that does not parse" | E30 writes it; ops still do not |
+| E28 on a file that does not parse | Still `409`, now: `The file .tako/NAME.tako does not parse — fix it in Text first.` Ops need a parse |
+| E15 | A `.tako/NAME.tako` that does not parse is listed as `NAME`, first of its name as usual, with `"problem": "line 5: …"`, no parameters, `task` and `context` `null`. Every other entry has `"problem": null`. So the Pipelines list still opens it, and a broken copy of `bugfix` never lets the shipped `bugfix` run in its place |
+| E11 | That template: `400 The template "NAME" does not parse (line 5) — fix it in the builder's Text.` |
+
+### 16.2 E28 op `set-text`
+
+| Op | Fields | Does |
+|---|---|---|
+| `set-text` | `block`, `text` (a text, or `null`) | Sets the block's text: a stage's task, a gate's message, a `run`'s command. `null` or only whitespace removes it (stage and gate). The block is re-printed like any touched block (§13.5) |
+
+```json
+POST /api/projects/-Users-you-dev-Tako/templates/review-fix/edit
+{"version": "sha256:5d02…",
+ "ops": [{"op": "set-text", "block": "build", "text": "Fix it and add a test.\nKeep the \"Run\" button."}]}
+200 {…, "text": "…\n    stage build: raku-engineer <- task, context, qa? \"Fix it and add a test.\n      Keep the \\\"Run\\\" button.\"\n…"}
+```
+
+The text is the value, as E27's graph shows it (`task`, `message`,
+`command.value`): no quotes, no escapes. The server writes it (16.3).
+
+### 16.3 How a text is written (syntax.md §9)
+
+| Case | Written as |
+|---|---|
+| Escapes | `\` as `\\`, `"` as `\"`. Nothing else is escaped. These are the only escapes the grammar has (`\n` is the third) |
+| One line | `"Fix it."` |
+| Several lines (16.9 #5) | Over several lines: the first right after `"`, each next one indented two spaces more than the block, blank lines empty. Used only when reading it back gives exactly the text sent (the indentation rule, syntax.md §2, can strip a shared indent); otherwise on one line with `\n` |
+| Untouched texts | Byte for byte, as today |
+
+Example:
+
+```
+  stage build: raku-engineer <- task, context "Fix it and add a test.
+    Keep the \"Run\" button."
+```
+
+### 16.4 What the UI shows while typing
+
+| Box | Where | Saves |
+|---|---|---|
+| Task / Message / Command | Card panel, under Agent; a monospace textarea. A stage without a text shows the agent's standard task (E25 `task`) as a grey placeholder | `set-text`: when the box loses focus, and after 1 s without typing. Never per keystroke. Enter is a line break |
+| Text | The existing Text panel (Builder.tsx:263), now the CodeMirror editor of 16.4a, full height | E30: the same two moments |
+
+- **One version, one queue.** Both boxes go through the builder's edit
+  queue (Builder.tsx:87-123), each on the version the step before returned.
+  A click on the canvas first takes focus from the box, so its save goes
+  first.
+- **The box is not overwritten under the cursor.** After a save, the box
+  takes the server's text only when it differs from what was sent (a
+  gesture, the other box, the disk). In Text that is one CodeMirror
+  transaction, so Cmd+Z can still go back past it. In the card's textarea,
+  setting the value may clear its undo history (unverified, probe finding 3).
+- **Esc** leaves the box, as today (Builder.tsx:158-171); leaving saves.
+  The handler must also count CodeMirror's editable area (`.cm-content`)
+  as a field, or Esc in Text closes the panel.
+- **While saving:** "Saving…" next to the box's label; the box stays
+  editable. Saved: the label shows nothing.
+- **Problems in Text:** 16.4a. Under the editor, the same list as today
+  (`line N: …`), each a button that puts the cursor on that line. While
+  the file does not parse, the canvas says "This file does not parse —
+  fix it in Text" and the Text panel stays open.
+- **400** (an op refused): the box keeps what was typed; the refusal under it.
+- **409 stale:** the box keeps what was typed, marked "Not saved — the
+  file changed on disk". Two buttons: **Keep mine** (save it on the new
+  version) and **Take the file**. Never overwritten silently.
+- **Parameters** stay as read-only rows in the Inputs panel, with one
+  line: "Edit parameters in Text." Which one is New run's Task box (E15
+  `task`) is marked.
+
+### 16.4a The Text editor: CodeMirror 6
+
+The maintainer's choice (16.9 #3). The card's Task / Message / Command box stays a
+plain textarea: it holds prose, not `.tako`.
+
+| Part | How |
+|---|---|
+| Packages | `@codemirror/state` 6.7.6, `@codemirror/view` 6.43.15, `@codemirror/language` 6.13.1, `@codemirror/commands` 6.11.1, `@codemirror/lint` 6.9.7, and `@lezer/highlight` 1.2.5 (see below). Exact versions in `web/package.json`, no `^`. Each was published by 2026-10-19, so it is at least two weeks old (npm, checked 2026-11-27) |
+| `@lezer/highlight` | Not under `@codemirror/`, but CodeMirror's own, and `@codemirror/language` already depends on it. Colours need it (`classHighlighter`, `tags`); without it the only highlight style is the built-in one, which is light only. Pinned so the lock file cannot float it |
+| Not used | `codemirror` (the bundle package), `@codemirror/autocomplete`, `search`, `lang-*`, `theme-one-dark`, `@lezer/lr`, Monaco, Prism. No other editor library |
+| Loaded | With `import()` when the Text panel first opens, so the canvas does not wait for it |
+| Line numbers | `lineNumbers()` (view) |
+| Undo | `history()` with `historyKeymap` and `defaultKeymap` (commands) |
+| Colours | A `StreamLanguage` (language) for `.tako`, no Lezer grammar. Tokens: the reserved words (syntax.md §2) as `keyword`; the name after `pipeline`, `stage`, `gate`, `run`, `use` as `definition`; texts as `string`, over lines, `\"` `\\` `\n` inside; `#` to the end of the line as `comment`, but not inside a text; `<-` as `operator`. `classHighlighter` gives `tok-*` classes |
+| Light and dark | The `tok-*` classes and `EditorView.theme` use CSS variables only (`--text`, `--surface`, `--line`, `--error` and four new `--code-*` variables), set in both blocks of `index.css` (`:18`, `prefers-color-scheme`). No colour is written in code |
+| Problems | `setDiagnostics` (lint) from E27/E30 `problems`: a marker in the gutter (`lintGutter()`) and the whole line marked, for every problem with a `line` in this file. A problem without a line shows in the list only. Replaced after every save; Tako's checks run on the server only, never in the editor |
+| Saving | An update listener: 1 s after the last change, E30; and on blur (`EditorView.domEventHandlers`). Never per keystroke |
+| Tests | jsdom has no layout: tests read the editor's state (text, diagnostics, history), not where things are drawn |
+
+### 16.5 Refusals (400, E28 `set-text`)
+
+| When | Error |
+|---|---|
+| `text` not a text or `null` | `Op 1: "text" must be a text, or null to remove it.` |
+| A `use` | `Op 1: "fix" is a use — it has no text of its own.` |
+| A loop or parallel | `Op 1: the loop "until qa is clean" (line 2) — only a stage, gate, run or use can be named here.` (a parallel: `the parallel on line 2`). A loop's test and limit: `set-loop` (§21.2) |
+| `run NAME: PARAM` | `Op 1: "check" runs the parameter "verify" — change it in Text.` |
+| A `run` given `null` or blank | `Op 1: a run needs a command — remove "check" instead.` |
+| Inside a `use` | As today: `Op 1: "fix/review" is inside a use — edit the pipeline it uses.` |
+
+### 16.6 Out of this slice
+
+- Parameter ops (`add-parameter`, `rename-parameter`, …). Text covers them.
+  Even a following rename cannot reach a ready run's `start` or another
+  template's `use` (C11, C12): they show problems where they are checked.
+- An op for the purpose comment. Text covers it; New run reads it as today.
+- Agent prompts (`.claude/agents/*.md`) and `.tako/agents.tako`: Tako
+  never writes them.
+- In the editor: completion, search, folding, a Lezer grammar, checks
+  run in the browser.
+
+### 16.7 Fixture server (`web/src/fixtureTemplates.ts`)
+
+| Piece | The fixture does |
+|---|---|
+| `set-text` | A case in `apply()` (`:205-276`): sets `task`, `message` or `command.value`, with the refusals of 16.5. Printed by `printTemplate` on one line with `\n` (`:21`); the several-line rule is the live server's |
+| E30 | `saveText(name, version, text)`: the same version check (`Stale`); stores the text as sent. It has no `.tako` parser: it keeps the last graph, unless the text's `"` or `{ }` do not pair or `pipeline NAME(` is missing, then `graph: null` and one `parse` problem at the line where it noticed |
+| Known limit | In fixture mode the canvas does not follow a text edit, and the next gesture re-prints from the graph, dropping it. The live server never does. Enough to build the box, the queue, 409 and the problems list |
+| E15 | `listed()` includes a broken file with `problem` |
+
+### 16.8 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The `.tako` file is the only source: no draft, no stored layout. The box between two saves is not a store: nothing reads it but the box | law | api.md:1302-1305, ADR-014 |
+| A write names the version it was made on; the file is never overwritten silently | law | api.md:1422, Server.rakumod:635-637 |
+| The language does not change: 12 items; escapes only `\"`, `\\`, `\n` | law | overview.md:104, syntax.md:31, Grammar.rakumod:73 |
+| Continuation lines of a text lose their common indentation | law (language rule, 2026-11-26) | syntax.md:41-45, Actions.rakumod:17-24 |
+| Tako writes only `.tako/`; agent files and `agents.tako` stay unwritten | law | api.md:1312-1319 |
+| Started runs are frozen; a ready run naming the template gets it as it is at start | law | ADR-007, api.md:1512-1514 |
+| A per-file edit cannot follow references in other files (`start`, `use`) | law (of the problem) | syntax.md:241-242 (C11, C12) |
+| A textarea's value has `\n` line breaks | platform | HTML standard, textarea API value |
+| Setting a textarea's value from code may clear its undo history (card box only) | platform, unverified | probe finding 3 |
+| CodeMirror's editable area is a `contenteditable` div, not a `textarea` | platform | `@codemirror/view` |
+| Versions published at least two weeks before 2026-11-27 | platform (npm registry) | `npm view <pkg> time`, checked 2026-11-27 |
+| jsdom does no layout | platform | jsdom |
+| A click elsewhere takes focus (blur) before its click handler runs | platform | DOM event order: mousedown, blur, click |
+| Raku strings are NFC | platform | ADR-014:58-60 |
+| E28 refuses a file that does not parse | our code today, changed (message) | Server.rakumod:694 |
+| `write-template` writes any text under the version check | our code today | Server.rakumod:629-641 |
+| Every op parses first; the splicer never writes text that does not parse | our code today, kept for ops | Builder.rakumod:81, 233-234 |
+| A new text is written on one line with `\n` | our code today, changed by 16.9 #5 | Runs.rakumod:311-313, syntax.md:303 |
+| A touched block is re-printed; untouched texts keep their bytes | our code today | Builder.rakumod:157-204 |
+| A file that does not parse lists no template (E15) | our code today, changed | Runs.rakumod:57-71, Server.rakumod:599-601 |
+| `editable` needs a parse | our code today, changed | Server.rakumod:612 |
+| The Text panel is a `<pre>`; the Inputs panel is read-only | our code today | Builder.tsx:251, 263, 285-321 |
+| One edit queue, one version; a 409 drops queued gestures | our code today | Builder.tsx:78-123 |
+| No code-editor package yet; this slice adds the six of 16.4a | our code today, changed | web/package.json |
+| Light and dark come from CSS variables under `prefers-color-scheme` | our code today | web/src/index.css:1-31 |
+| Esc in a field blurs it, matched by `textarea, input` | our code today, extended to `.cm-content` | Builder.tsx:162 |
+| The fixture re-prints from the graph | our code today | fixtureTemplates.ts:49-67 |
+| Body limit 32 MiB | our code today | api.md §1, Server.rakumod:66 |
+
+### 16.9 Decided (maintainer, 2026-11-27)
+
+1. **Yes.** Text that does not parse is saved: a broken file is fixable
+   in Tako, and Run stays blocked by its problem. With the condition of
+   16.1: E15 lists the broken file (`problem`), E11 refuses it (`400`).
+2. **Yes.** "Task text" is a block's text in the template (task, message,
+   command), not an agent's standard task or prompt.
+3. **No textarea: CodeMirror 6**, with line numbers, `.tako` colours and
+   problems in the gutter and on the line, in light and dark (16.4a).
+   `@codemirror/*` core packages only, exact versions at least two weeks
+   old; plus `@lezer/highlight`, CodeMirror's own, for the colours.
+4. **Yes.** Parameters and the purpose only in Text this slice.
+5. **Yes.** A multi-line text is written over several lines when it reads
+   back exactly, else on one line with `\n`.
+
+## 17. History: archive runs and pipelines
+
+**Accepted 2026-11-27** (maintainer: yes to all five defaults in 17.8) ([ADR-018](decisions/ADR-018-archive-to-history.md)).
+The maintainer's ask (2026-11-27): runs and pipelines the user no longer wants to see go
+to History, never to the bin. The shape approved: (1) a run goes to
+History by itself once nothing is left to do; Archive takes any other run
+that has stopped; (2) Archive in a pipeline's row moves its file to
+`.tako/archive/`; (3) "History (N)" at the bottom of the left list, each
+row with Restore; (4) no real delete. Two new run events, E31, E32, one new
+E1 parameter, one new E15 field. The language does not change.
+
+### 17.1 A run in History: one fold rule
+
+Two new run events, written only by E31. Neither has extra fields.
+
+| Type | Written | Fields |
+|---|---|---|
+| `run-archived` | E31 archive | none |
+| `run-restored` | E31 restore | none |
+
+The fold gives `archived`: `null`, or `{"at", "by"}`.
+
+| Order | Rule | `archived` |
+|---|---|---|
+| 1 | The log holds a `run-archived` or `run-restored`: the last of them decides | `run-archived`: `{"at": its time, "by": "user"}`. `run-restored`: `null` |
+| 2 | Else, nothing is left to do (below) | `{"at": updated, "by": "auto"}` |
+| 3 | Else | `null` |
+
+**Nothing left to do** (rule 2, derived, never written):
+
+- `worktree.state` is `merged` or `discarded` (a finished or stopped run);
+- the run is `finished` and its end commit changes no file
+  (`worktree.state` `committed`, `files` empty: "done · no changes");
+- the run is `finished` and works in the main tree (`worktree` null): Just
+  Claude after Done, an imported run (17.8 #1).
+
+Rules:
+
+- **Auto is derived, not written.** It holds for every run finished before
+  this slice, with no migration, and needs no writer in E21, E22 or the
+  runner.
+- **A restore stays.** Restore writes `run-restored`, so rule 1 decides
+  from then on: a restored auto run stays in the list until archived by hand.
+- **Rule 2 is live.** A run that opens again (E16 on a finished chat) no
+  longer meets it and leaves History by itself; at its next Done it goes back.
+- **Neither event changes the run's state.** `ready` = no events other than
+  `run-archived` and `run-restored` (section 6 said "no events"). Both set
+  `updated`, like any event.
+- **One rule, two sides:** `fold` (State.rakumod) and `web/src/fold.ts`,
+  both tested against the fixtures of 17.7, as needs-you is (§15.3).
+
+Example: a `quick` run that finished with no changes (§11.6, `files: []`),
+restored, then archived by hand.
+
+```json
+{"seq":8,"time":"2026-11-26T14:02:21+01:00","type":"run-finished","duration":139,"cost":0.21}
+{"seq":9,"time":"2026-11-27T09:10:00+01:00","type":"run-restored"}
+{"seq":10,"time":"2026-11-27T09:30:12+01:00","type":"run-archived"}
+```
+
+After seq 8: `{"at": "2026-11-26T14:02:21+01:00", "by": "auto"}`. After
+seq 9: `null`. After seq 10: `{"at": "2026-11-27T09:30:12+01:00", "by": "user"}`.
+
+### 17.2 Which runs Archive takes
+
+Archive takes a `ready` run (17.8 #2), and a `finished` or `stopped` run
+with no result to merge whose worktree is not `open`.
+
+| Run | E31 archive |
+|---|---|
+| `running`, `waiting`, `paused` | `409` `Run X is still running. Stop it first.` (`waiting`, `paused` likewise) |
+| A result to merge (`worktree.state` `committed`, `files` not empty) | `409` `Run X has a result to merge. Merge or discard it — either sends it to History.` with `"result": true` (17.8 #3) |
+| `stopped`, `worktree.state` still `open` (its end commit is not written yet) | `409` `Run X is still committing its result. Try again in a moment.` |
+| Already in History (rule 1 or 2) | `409` `Run X is already in History.` |
+
+**A run archived by hand** (`by: "user"`): E4 and E16 answer `409` `Run X
+is in History. Restore it first.` No other POST applies to such a run,
+except E22 (Discard, Clean up), which still works: it only removes.
+**A run in History by rule 2** refuses nothing; see "Rule 2 is live".
+
+### 17.3 E1 and E29
+
+- **E1** lists only runs whose `archived` is `null`, in today's order. The
+  answer gains `archived`: how many runs are in History. E1 folds every run
+  anyway (Runs.rakumod:287-297), so the count costs nothing.
+- **`GET /api/runs?archived=1`**: only the runs in History, `archived.at`
+  newest first. Same rows.
+- Every E1 row and E2 carry `archived` (`null` in the default list).
+- **E29** (replaced by E33, §18; E33 counts such runs in `history.runs`
+  and never lists them) never lists a run whose `archived` is not `null`. By 17.2 no such
+  run can need you; the filter keeps it so. Its memo re-folds a run on any
+  append (§15.4), so an archive shows within one poll.
+
+```json
+GET /api/projects/-Users-you-dev-shop/runs
+200 {"runs": [{"id": "2026-11-27-bugfix-tkt-1301", "state": "waiting", "archived": null, "…": "…"}],
+     "archived": 3}
+
+GET /api/projects/-Users-you-dev-shop/runs?archived=1
+200 {"runs": [
+  {"id": "2026-11-26-quick-fix-the-typo-in", "state": "finished", "archived": {"at": "2026-11-27T09:30:12+01:00", "by": "user"},
+   "worktree": {"branch": "tako/2026-11-26-quick-fix-the-typo-in", "state": "committed", "files": []}, "…": "…"}]}
+```
+
+### 17.4 E31 archive or restore a run
+
+`POST /api/runs/{id}/archive` and `POST /api/runs/{id}/restore`, body `{}`.
+Each writes one event through the run's runner, as E21 and E22 do
+(`runner.lock`, runner.md §6), and answers its `seq`.
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs/2026-11-25-bugfix-tkt-1288/archive  {}
+200 {"seq": 1}
+409 {"error": "Run 2026-11-25-bugfix-tkt-1290 has a result to merge. Merge or discard it — either sends it to History.", "result": true}
+
+POST /api/projects/-Users-you-dev-shop/runs/2026-11-26-quick-fix-the-typo-in/restore  {}
+200 {"seq": 9}
+409 {"error": "Run 2026-11-27-bugfix-tkt-1301 is not in History."}
+```
+
+- Archive: the refusals of 17.2. Restore: `409` unless `archived` is not
+  `null`; restoring an auto run writes `run-restored` too (17.1).
+- The UI changes when the event arrives, never from the response (§1). For
+  an open run whose stream is closed, it opens E3 again with `after` = its
+  last `seq`, as after E21, and closes it after that event. For the list,
+  it reads E1 again.
+
+### 17.5 E32 archive or restore a pipeline
+
+`POST /api/projects/{p}/templates/{name}/archive` and
+`POST /api/projects/{p}/archive/{file}/restore`, body `{}`. `{file}` is the
+last part of an E15 `archived` entry's `file`. Both under the server's lock
+(one command at a time, as E26 to E30). Nothing is written but one rename.
+
+**Archive:**
+
+1. `name` is in the lookup (E15) with `source: repository`, and its file is
+   not `agents.tako`. Unknown: `404`. Home or shipped: `409` `The template
+   "bugfix" is shipped with Tako and is not a file of this project; only
+   .tako/ files go to History.` (`in ~/.tako` likewise).
+2. The target is `.tako/archive/<its file name>`. Taken (archived before):
+   `<stem>.2.tako`, then `.3`, the first free. A name has no dot (syntax.md
+   §2), so the suffix never makes another name.
+3. Create `.tako/archive/`, then rename. One rename inside one folder
+   tree: atomic, every byte kept.
+
+```json
+POST /api/projects/-Users-you-dev-Tako/templates/review-fix/archive  {}
+200 {"file": ".tako/archive/review-fix.2.tako", "names": ["review-fix"]}
+409 {"error": "The template \"bugfix\" is shipped with Tako and is not a file of this project; only .tako/ files go to History."}
+```
+
+`names`: every template that left the lookup with the file (a hand-written
+file may declare several; a broken one claims its names, §16.1).
+
+**No `version`.** A move writes no byte, so nothing can be overwritten.
+A builder save still queued for that template gets `404` afterwards.
+
+**Restore:**
+
+1. `{file}` is a plain `*.tako` file name in `.tako/archive/`. Else `404`.
+2. The target is `.tako/<stem>.tako`, the stem without its `.N`. Exists:
+   `409`, nothing moved.
+3. Rename. The answer as for archive, with the new `file`.
+
+```json
+POST /api/projects/-Users-you-dev-Tako/archive/review-fix.2.tako/restore  {}
+200 {"file": ".tako/review-fix.tako", "names": ["review-fix"]}
+409 {"error": "There is a .tako/review-fix.tako already. Archive it first, or rename its pipeline in Text."}
+```
+
+Both directions refuse when `.tako/archive` is a link or a file, and move nothing (QA, 2026-11-27):
+`409 ".tako/archive is a link; Tako moves pipelines only inside .tako/. Make .tako/archive a plain folder, then try again."`
+(or "… is not a folder" when it is a file).
+
+### 17.6 The lookup, E15, and what names an archived pipeline
+
+- **The lookup never reads `.tako/archive/`.** It reads only the `*.tako`
+  files directly in `.tako/` (Runs.rakumod:40-52, already so). An archived
+  pipeline leaves E15, New run, E11, E27, the Pipelines list, readiness
+  (§14) and every `use`.
+- **An archived file shadows nothing.** ADR-017's shadow is part of the
+  lookup, so an archived broken `bugfix.tako` no longer hides the shipped
+  `bugfix`; neither does an archived "Make it mine" copy. Restore shadows
+  it again.
+- **E15 gains `archived`**, not filtered by `?framework`, by `name`, then
+  `file`:
+
+```json
+"archived": [{"name": "review-fix", "file": ".tako/archive/review-fix.2.tako",
+              "purpose": "a builder, then QA on its diff, then you approve."}]
+```
+
+  `name`: the file's stem without `.N` (where Restore puts it). `purpose`:
+  as E15 reads it for the pipeline `name`, else `""`.
+- **A started run** is frozen (ADR-007): untouched.
+- **A `ready` run that only names an archived pipeline** shows the C12
+  problem (`start` names no known pipeline), and E4 refuses it, until the
+  pipeline is restored (17.8 #4). A template that `use`s it shows C11 the
+  same way. E32 neither refuses nor lists them.
+- **Git:** `.tako/.gitignore` holds `runs/` only (R6), so
+  `.tako/archive/` is tracked and the move shows as a rename in
+  `git status`. Whether to commit it is the user's call, as for any file.
+
+### 17.7 What the UI shows
+
+| Where | Shows |
+|---|---|
+| A run's row in the run list | "Archive", next to the row as Run sits in a pipeline row, only when E31 would take it (17.2, from E1's facts). One click, no confirmation |
+| A pipeline's row (PipelineList.tsx) | "Archive", next to Run. One click. When `names` holds more than this name: one line "Also archived: a, b". If the builder shows it, the builder closes |
+| Bottom of the left list, below Pipelines | **History (N)**, N = E1 `archived` + the length of E15 `archived`; only when N > 0. Closed by default; a click opens it |
+| History, group "Runs" | One row per run of E1 `?archived=1`, read when History opens and on the 5 s tick while it is open: id · the §15.1 words (done · merged, stopped, ready to start) · cost · the day of `archived.at` · **Restore**. A click on the row opens the run as today; its header says "in History" |
+| History, group "Pipelines" | One row per E15 `archived` entry: the name (purpose as tooltip) · **Restore**. No open: restore first |
+| After Restore | One click, no confirmation. The run returns to the run list (by `updated`, so near the top); the pipeline to Pipelines. A `409` shows under the row |
+| A run that goes to History while open | It stays open, its header says "in History"; its row leaves the list |
+
+**Fixtures** (to be recorded):
+
+| Path | Content |
+|---|---|
+| `web/fixtures/runs.json` | Gains `archived` (count) and `archived: null` on each row |
+| `web/fixtures/runs.archived.json` | E1 `?archived=1`: a merged run (auto), a finished Just Claude chat (auto), a stopped run (user), a `ready` run (user) |
+| `web/fixtures/templates.json` | Gains `archived`: `review-fix.tako` and `review-fix.2.tako` |
+| `web/fixtures/history/` | `events.jsonl` files the fold rule is tested on, in Raku and TypeScript: 17.1's example; a `ready` run with `run-archived`, `run-restored` (still `ready`); a finished run reopened by E16 (out of History) |
+
+**Changes elsewhere:**
+
+| Where | Change |
+|---|---|
+| Section 6, "The run" | `ready` = no events other than `run-archived` and `run-restored` |
+| E2 | Carries `archived`. `events` of a `ready` run may hold those two |
+| E4, E16 | `409` for a run archived by hand (17.2) |
+| runner.md §3 | The two events |
+| Recovery | Unchanged. It must never take up a `ready` run that was archived: the fold change above keeps it `ready` (Server.rakumod:148) |
+
+### 17.8 Open for the maintainer (a yes takes the default)
+
+1. **Finished runs in the main tree** (Just Claude after Done, imported
+   runs) go to History by themselves? Default **yes**: there is nothing to
+   merge; continuing one (E16) brings it back.
+2. **A `ready` run never started** can be archived? Default **yes**.
+3. **A run with a result to merge:** Archive refuses ("Merge or discard
+   it"), no "archive anyway"? Default **yes, refuse**: both send it to
+   History, and History never hides unmerged work.
+4. **Archiving a pipeline a `ready` run names** is allowed, and that run
+   shows a problem until Restore? Default **yes**, no warning list.
+5. **History closed by default**, Archive and Restore one click with no
+   confirmation? Default **yes**: nothing is lost, Restore undoes it.
+
+### 17.9 Out
+
+Not asked: a real delete or "empty History"; archiving shipped or home
+templates (not files of this project; hiding them would need a list, a
+second store); a date on archived pipelines (templates have no log, and a
+rename keeps the file's time); search in History; Archive in the run header.
+
+### 17.10 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `events.jsonl` is the only truth; nothing is stored that it could not rebuild | law | overview.md:84-96, runner.md:14-16 |
+| Write first, then act; the UI changes only from events | law | runner.md:17-20, api.md:39-41 |
+| One runner per run writes its log, under `runner.lock` | law | runner.md:222-227 |
+| Started runs are frozen; a `ready` run follows its template | law | ADR-007, api.md:1510-1515 |
+| Tako writes only `.tako/` and `~/.tako/` | law | api.md:1312-1319, 2050 |
+| Nothing is deleted (maintainer, 2026-11-27) | law (the ask) | this section |
+| A rename within one file system is atomic and keeps the bytes and the modified time | platform | POSIX `rename(2)` |
+| Git shows a moved tracked file as a rename once both paths are staged | platform | git rename detection |
+| `.tako/.gitignore` holds `runs/` only, so `.tako/archive/` is tracked | our code today | runner.md:343 (R6) |
+| `ready` = no events at all; any event folds to a state, `running` by default | our code today, changed | State.rakumod:246-251, web/src/fold.ts:209, App.tsx:312 |
+| Recovery takes up every run that folds to `running`, `waiting` or `paused` | our code today | Server.rakumod:148 |
+| Every event sets `updated` | our code today | State.rakumod:216 |
+| E4 only for `ready` | our code today | Server.rakumod:979 |
+| The lookup reads only `*.tako` directly in `.tako/` and `~/.tako/`, no subfolder | our code today | Runs.rakumod:40-52 |
+| A broken file shadows only from `.tako/` itself | our code today | Runs.rakumod:74, 88-94 |
+| E1 loads and folds every run on every call | our code today | Runs.rakumod:287-297 |
+| E29 re-folds a run when its log's size changes | our code today | Attention.rakumod:78-95 |
+| Needs you: a wait other than `turn`, or a result with files | our code today | State.rakumod:287-297, status.ts:32-34 |
+| "done · no changes" = committed, no files | our code today | status.ts:91-96 |
+| After E21 or E22, E16 is off | our code today | api.md:1089-1090 |
+| The Pipelines list shows E15 `source: repository` only | our code today | PipelineList.tsx:20-24 |
+| Project routes take only `runs`, `templates`, `framework`, `agents` | our code today, extended (`archive`) | Server.rakumod:423 |
+| One server lock for every template write | our code today | Server.rakumod:43, 660, 692, 732 |
+
+## 18. One list for all projects, runs as tabs
+
+**Accepted 2026-11-27** (maintainer: yes to all four defaults in 18.12) ([ADR-019](decisions/ADR-019-all-projects-one-list-runs-as-tabs.md)).
+The maintainer's asks (2026-11-27), step 2 of the Quiet restyle (layout:
+[style.md](design/style.md) "Structure"): (1) every project's runs in one
+left list, grouped under letter badges; (2) open runs as tabs on top, like
+an editor; (3) a thin icon rail on the far left. One new endpoint (E33).
+No new event; nothing new on the server's disk. The browser keeps which tabs
+are open, as it keeps the last project today (remember.ts).
+
+### 18.1 E33 `GET /api/all-runs`
+
+The left list for every project, in one call.
+
+```json
+GET /api/all-runs
+200 {"projects": [
+  {"id": "-Users-you-dev-Tako", "name": "Tako", "path": "/Users/you/dev/Tako",
+   "history": {"runs": 12, "pipelines": 1},
+   "runs": [
+     {"id": "2026-11-27-feature-run-status", "pipeline": "feature", "state": "running", "waits": [],
+      "started": "2026-11-27T10:02:11+01:00", "updated": "2026-11-27T10:09:40+01:00", "cost": 0.84,
+      "problems": null, "imported": null, "archived": null,
+      "worktree": {"branch": "tako/2026-11-27-feature-run-status", "state": "open", "files": []}}]},
+  {"id": "-Users-you-dev-blog", "name": "blog", "path": "/Users/you/dev/blog",
+   "history": {"runs": 3, "pipelines": 0},
+   "runs": [
+     {"id": "2026-11-27-bugfix-tkt-1301", "pipeline": "bugfix", "state": "waiting",
+      "waits": [{"block": "approve", "reason": "gate", "tool": null}],
+      "started": "2026-11-27T09:14:02+01:00", "updated": "2026-11-27T09:44:30+01:00", "cost": 1.12,
+      "problems": null, "imported": null, "archived": null,
+      "worktree": {"branch": "tako/2026-11-27-bugfix-tkt-1301", "state": "open", "files": []}}]}
+]}
+```
+
+| Field | Rule |
+|---|---|
+| `projects` | Every E13 project that has a `.tako/` folder, in E13's order. A project without one has no runs, pipelines or History; New run still lists it (from E13) |
+| `runs` | E1's rows (§2 E1, §15.2, §17.3) without `waiting`: same fields, same order, History left out. May be empty |
+| `problems` | For a `ready` run: counted as E1 counts them. For a started run: `null`, not checked (it is frozen; the words read `problems` only for `ready`, status.ts:76-80; E2 still has the full list) |
+| `history.runs` | E1's `archived` count for the project |
+| `history.pipelines` | The `*.tako` files directly in `.tako/archive/` (§17.5) |
+| `usage` | Top level, beside `projects`: the newest Claude usage reading, or `null` when none was seen yet (§20) |
+
+Never `404`. Nothing anywhere: `{"projects": []}`. A project whose folder or
+`.tako/runs/` cannot be read is left out, as in E29.
+
+### 18.2 Fresh and cheap
+
+- **The E29 memo, widened.** E33 reads the run memo of §15.4
+  (Attention.rakumod:60-65). Its facts grow to the E1 row: `pipeline`,
+  `started`, `cost` and `imported` come from the same fold. One memo, two
+  readers; still keyed by the size and modified time of `events.jsonl`,
+  still never read by a POST.
+- **A `ready` run has no log**, so the memo never holds it. E33 loads it as
+  E1 does (parse, then check) on every call: its problems depend on template
+  and agent files that no stat here covers. Such runs are few: E11 starts
+  its run at once.
+- **An unchanged poll costs:** two stats for the project list; per project
+  with `.tako/`: one listing of `.tako/runs/`, one stat per run, one listing
+  of `.tako/archive/`. No log read, no git.
+- **Polled** every 5 s while the page is visible, one read at a time, and
+  once when it shows again (§15.4). The UI stops polling E1 and E29.
+- **Small:** History is left out, and finished runs go there by themselves
+  (§17.1 rule 2), so the answer holds the live runs only.
+- **No SSE**, for the reasons of §15.7.
+
+**Why not E1 per project:** E1 parses and checks every run on every call
+(Runs.rakumod:222-262, 296-297). Polling it for N projects is N times that,
+every 5 s, over N requests that share the browser's six connections with
+the open run's stream.
+
+### 18.3 What E33 replaces
+
+| Today | With E33 |
+|---|---|
+| E1 polled for the chosen project (App.tsx:262-295) | E33 polled. E1 stays for History's `?archived=1`, the tests and the CLI |
+| E29 polled for the "waiting in" line | Needs-you comes from E33's rows (status.ts). E29 is removed (18.12 #1, done 2026-11-27) |
+| Block titles of waiting rows: one E2 per waiting run (App.tsx:152-164) | Unchanged, now across projects; asked once per run |
+| `/api/runs…`, the alias for the first project (Server.rakumod:404-409) | Unchanged. E33 is a new path, so the alias keeps its meaning |
+
+### 18.4 The left list
+
+| Part | Shows |
+|---|---|
+| Head | "Runs" · **+** (add a project by path, E14) · **New run** |
+| Group | One per E33 project with at least one run: chevron · badge · name (path as tooltip) · how many runs · `! N` in amber text when N runs need you. Hover or focus: a **+** for "New run here" |
+| Rows | As today (style.md "Side column rows"), one per run of the group, in E33's order. The badge is not repeated per row |
+| Group order | Groups with a run that needs you first, then the rest; inside each, E33's order. A group moves only when its needs-you changes |
+| Open or closed | Default: open when it has a run that needs you, or holds the active tab; closed otherwise. A click toggles; the choice is kept per browser (18.7). A group that starts to need you opens again |
+| **+** | A path field under the head (E14). Added: New run opens with that project chosen (it has no runs, so no group yet). A refusal shows under the field, in the server's words |
+
+Gone: the project picker (ProjectPicker.tsx, App.tsx:948-950), the "N
+waiting in other project" line (App.tsx:928-947), and the per-project
+blocks under the list (App.tsx:951-1048), moved by 18.9.
+
+### 18.5 The rail
+
+Three items, top to bottom (four since 2026-11-29: **Sessions** after History, §27.5, ADR-027). One view at a time; the view is kept per browser.
+
+| Item | Shows in the side column |
+|---|---|
+| **Runs** (default) | The list of 18.4 |
+| **Pipelines** | A group per E33 project, open by default (UX, 2026-11-27); a group with archived pipelines shows "N archived · in History", a link to History. Opening one reads its E15; rows as PipelineList today (open in a builder tab, Run, Archive) and **New pipeline** at the group's foot |
+| **History** | A group per E33 project whose `history.runs` + `history.pipelines` > 0, open by default (UX, 2026-11-27). Opening one reads E1 `?archived=1` and E15 `archived` for it, again on each 5 s tick while open; rows and Restore as §17.7 |
+
+- While Pipelines or History shows, the Runs item carries `! N`: the runs
+  that need you, over all projects. Read from E33, which keeps polling.
+- No Settings item (18.12 #4).
+
+### 18.6 Tabs
+
+A tab is a run (`project`, `run`) or a pipeline in the builder (`project`,
+`name`). New run is a panel over the active tab, not a tab (18.12 #3).
+
+| Action | Result |
+|---|---|
+| Single click on a row | Opens it as the **preview** tab (title in italics), in place of the current preview. Already open: activates it |
+| Double click on a row or on the preview tab | The tab is **kept** (pinned): no italics, never replaced |
+| Typing in the tab (a chat message, the start panel), an answer or an edit | The tab is **kept** (UX, 2026-11-27); unsent chat text stays per open tab until it is sent or the tab closes |
+| Any POST from the tab (E4 to E8, E16, E17, a chat message, E21, E22, E31; E28 and E30 in the builder) | Keeps it |
+| E11 from New run | The new run opens kept and active |
+| Close | × or middle click, always. Alt+W closes the active tab only when the focus is not in a text field, a textarea or CodeMirror (there, on a Mac, Option+W types `∑`) (18.12 #2). The active tab passes to its left neighbour, else its right one, else nothing |
+| Where a new tab goes | Right of the active tab. A preview that is replaced keeps its place |
+
+- **A tab shows** the badge · the run's name, cut in its middle · its
+  status sign (style.md "Status language") · ×. The sign comes from E33's
+  row; for the active tab, from its live fold. A pipeline tab: badge ·
+  `pipeline <name>`.
+- **One stream.** Only the active tab holds E3 (and E12 when shown).
+  Activating a tab reads E2 and opens E3 with `after` (§3), as opening a
+  run does today. Its view (the chosen block, Expand) stays in memory for
+  the session, never in storage.
+- **Gone things close.** A run or template that answers `404`, or a project
+  E13 no longer lists, closes its tab on load or activation. A run in History
+  still opens (its header says "in History", §17.7).
+- **No tab:** "Nothing open. Pick a run on the left, or New run." On a
+  first load with no saved tabs and no run in the URL, the first run that
+  needs you opens as the preview (as App.tsx:248-252 does now).
+
+### 18.7 The URL and the saved tabs
+
+- **The URL names the active tab only:** `?project=P&run=R` (as url.ts
+  today, so old links work) or `?project=P&pipeline=NAME`. No tab: no query.
+- **Switching tabs replaces the URL** (`replaceState`), never pushes. Back
+  and forward no longer move between runs; the popstate handler
+  (App.tsx:227-236) goes.
+- **On load:** the saved tabs come back; then the URL's tab is activated,
+  added as the preview when it was not saved. A pasted link opens.
+- **Storage:** one key, `tako.workspace`, in `localStorage`:
+
+```json
+{"v": 1, "view": "runs", "active": 0,
+ "tabs": [{"kind": "run", "project": "-Users-you-dev-blog", "run": "2026-11-27-bugfix-tkt-1301", "kept": true},
+          {"kind": "pipeline", "project": "-Users-you-dev-Tako", "name": "review-fix", "kept": false}],
+ "open": {"-Users-you-dev-blog": true}}
+```
+
+- Read and write in `try`/`catch`, as remember.ts:5-18. Blocked, missing,
+  unparseable or another `v`: an empty workspace, never an error.
+- **Addresses and choices only:** never a state, cost, wait or event. A
+  tab's status always comes from E33 or its run's fold.
+- `tako.project` (remember.ts) now means "the project of the last New
+  run": New run's default.
+- The recorded runs (18.10) use `tako.fixtures.workspace`, so recorded
+  tabs never mix with real ones.
+
+### 18.8 New run
+
+- **Project** is its first field: every E13 project, default `tako.project`,
+  else E13's first. A group's **+** chooses that project.
+- Under it, for the chosen project: framework readiness and Make it ready
+  (§14.4, ProjectReadiness.tsx) and the framework with Make default (§12.5),
+  moved here from under the picker. Changing the project reads its E15.
+- Header: `new run · <badge> <name>` (§15.5a).
+- After E11: the run opens as a kept, active tab; `tako.project` is set.
+
+### 18.9 Where the per-project things go
+
+| Thing | Today | Proposed |
+|---|---|---|
+| Project picker | Top of the list | Gone: the groups, and New run's project field |
+| "N waiting in other project" | Above the picker | Gone: needs-you groups come first and open; the rail's `! N` |
+| Framework ready | Under the picker | New run, for the chosen project |
+| Framework default | New run (§12.5) | Unchanged |
+| Pipelines, New pipeline | Under the run list | Rail: Pipelines |
+| History | Bottom of the list | Rail: History |
+| Add project by path | Inside the picker | **Add project…**, the last item of New run's Project list (UX, 2026-11-27: a "+" in the runs list read as "new run"); with no project yet, the path field shows in the Runs view |
+| The project in every header (§15.5a) | Name | Badge and name |
+
+### 18.10 The recorded runs (fixture server)
+
+- `fixtureServer().allRuns()` answers E33 by folding its in-memory sources,
+  as `attention()` does today (fixtureSource.ts:633-645): an answer given in
+  a recorded run shows in the list.
+- It needs a project, not first in E13's order, with a run that waits: add
+  `web/fixtures/blog.runs.json` (a gate wait), loaded by the name rule
+  that loads `notes.runs.json` (fixtureSource.ts:495-498).
+  `projects.json` keeps one project with no runs, seen only in New run.
+- `web/fixtures/all-runs.json`, recorded from the real server (three
+  projects: one with a wait, one with nothing waiting, one with History
+  only). The Raku and TypeScript tests check the row shape, the order and
+  needs-you against it, as `attention.json` does now.
+- `attention()` and `attention.json` went with E29 (2026-11-27). The Raku
+  test writes `all-runs.json` again with `TAKO_RECORD_FIXTURES=1`
+  (t/33-all-runs.rakutest).
+
+### 18.11 Out
+
+Not asked: dragging tabs, split views, "close others", tabs shared across
+browsers, a Settings view, searching projects, hiding or removing a project,
+notifications.
+
+### 18.12 Decided (maintainer, 2026-11-27)
+
+1. **Yes. E33 replaces E29.** E29 goes once `web/` reads E33; needs-you is
+   derived from E33's rows.
+2. **Yes. Close key: Alt+W** (Option+W), only when the focus is not in a text
+   field, a textarea or CodeMirror: there, on a Mac, Option+W types `∑`. × and
+   middle click always work. Browsers keep Cmd/Ctrl+W for themselves.
+3. **Yes. New run is a panel, the builder a tab.** New run lives seconds and
+   ends in a run tab; a pipeline is worked on for minutes.
+4. **Yes. No Settings item on the rail.** The framework is chosen in New
+   run, the theme follows the system.
+
+### 18.13 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `events.jsonl` is the only truth; nothing is stored that it could not rebuild | law | overview.md:69-96 |
+| Backend and frontend meet only at the API; the UI builds against recorded runs | law | overview.md:65-67 |
+| One local server on 127.0.0.1 serves many projects | law | api.md §1, §9.1 |
+| Amber means "needs you", blue means "chosen"; nothing else is coloured | law (style) | style.md:3 |
+| A browser keeps at most 6 HTTP/1.1 connections per host; each open SSE stream holds one | platform | Server.rakumod:168-219 speaks HTTP/1.1 only |
+| Chrome, Edge, Firefox and Safari keep Cmd/Ctrl+W, T and N; a page cannot stop them (to confirm in each browser before building) | platform | browser reserved shortcuts |
+| `localStorage` is per origin: `127.0.0.1:8256`, `localhost:8256` and Vite's port each keep their own; it may be blocked | platform | Web Storage |
+| `replaceState` changes the URL without a history entry | platform | History API |
+| E1 parses and checks every run on every call | our code today | Runs.rakumod:222-262, 296-297 |
+| The run memo folds a run without a graph, re-folded on a stat change | our code today, widened | Attention.rakumod:60-108 |
+| The UI polls E1 and E29 every 5 s while visible | our code today, changed | App.tsx:262-295 |
+| The URL is `?project=&run=`; choosing a run pushes; Back switches runs | our code today, changed | url.ts:1-23, App.tsx:227-236, 707 |
+| The last project is kept in `localStorage`, read in `try`/`catch` | our code today | remember.ts:1-18 |
+| Picker, "waiting in" line, readiness, Pipelines and History sit in one `<nav>` | our code today, changed | App.tsx:927-1048 |
+| The first waiting run opens when the URL names none | our code today | App.tsx:248-252 |
+| Status words read `problems` only for `ready` | our code today | status.ts:76-80 |
+| `/api/runs…` is the first project's alias, used by nine Raku test files | our code today | Server.rakumod:404-409 |
+| The fixture server builds E29 from its sources; extra projects load by `<name>.runs.json` | our code today | fixtureSource.ts:495-498, 633-645 |
+| The mock-up's badge is green (`#5fb865`, the done colour) | our code today, changed | style-directions.html:87 |
+
+## 19. Multi-repo runs
+
+**Accepted 2026-11-27** (maintainer: yes to all five defaults in 19.15) ([ADR-020](decisions/ADR-020-multi-repo-runs.md)).
+The maintainer's case (2026-11-27): working in the backend repository, he
+delegates part of a feature to the frontend engineer of the frontend
+repository. Today: two runs, the spec passed by hand. Facts from the
+[probe](decisions/notes/multi-repo-probe.md). Two phases:
+
+| Phase | What | Language |
+|---|---|---|
+| 1 | **Just Claude with a second repo.** A chat in the main tree also works in other projects' main trees, with their agents and skills | Unchanged |
+| 2 | **A stage in another project.** `stage ui: frontend/frontend-engineer <- spec`: the agent comes from that repository and works in its own worktree there; one result per repository, merged separately | A project prefix on an agent name (19.9) |
+
+Phase 1 is complete below. Phase 2 is written far enough to accept the
+language change; its endpoints follow the same shapes.
+
+### 19.1 A project's handle (both phases)
+
+The name a project goes by in `.tako` text and file names. E13 gains `handle`.
+
+| Rule | |
+|---|---|
+| Form | The folder name, lower-cased, each run of characters other than `a-z0-9` as one `-`, no `-` at either end. `Tako` → `tako`, `blog_server` → `blog-server` |
+| Clash | Two E13 projects with one handle: each becomes `<parent folder>-<handle>` by the same rule (`client-a-frontend`). Still clashing: `null` |
+| Not nameable | Not a `name` of syntax.md §2 (starts with a digit) or a reserved word, or `turn-N` (a turn's diff file name): `null` |
+| Home | A run's own project. Its handle is allowed and means "home" |
+
+```json
+GET /api/projects
+200 {"projects": [
+  {"id": "-Users-you-dev-shop-api", "name": "shop-api", "handle": "shop-api", "path": "/Users/you/dev/shop-api", "…": "…"},
+  {"id": "-Users-you-dev-shop-web", "name": "shop-web", "handle": "shop-web", "path": "/Users/you/dev/shop-web", "…": "…"}
+]}
+```
+
+A handle is resolved once, at start, and frozen in `run-started` (19.2).
+A later clash or rename never changes a started run.
+
+### 19.2 `run-started` gains `projects` (both phases)
+
+Every project the run works in besides its home, handle → real path.
+Absent for a run in one repository.
+
+```json
+{"seq":1,"time":"2026-11-27T10:00:02+01:00","type":"run-started","pipeline":"solo","parameters":{"task":"Add the discount field to the order API and show it in the cart.","context":""},"skipped":[],"conductor":"tako","framework":{"name":"full","…":"…"},"projects":{"shop-web":"/Users/you/dev/shop-web"},"append_file":"append.md"}
+```
+
+`append_file` (phase 1, 19.4): the text Tako appends to the chat's system
+prompt, frozen in the run folder; absent without `projects`.
+
+### 19.3 Phase 1: E11 takes `projects`
+
+```json
+POST /api/projects/-Users-you-dev-shop-api/runs
+{"template": "solo", "parameters": {"task": "Add the discount field to the order API and show it in the cart."},
+ "projects": ["-Users-you-dev-shop-web"]}
+200 {"id": "2026-11-27-solo-add-the-discount-field", "seq": 1}
+400 {"error": "Only Just Claude can work in a second repository for now; template bugfix works in a worktree."}
+400 {"error": "shop-web has no handle Tako can use: two projects are called frontend (/a/frontend, /b/frontend)."}
+409 {"error": "Claude is working in shop-web's main tree (2026-11-27-solo-fix-cart-css). Wait for its turn to end, or press Stop.",
+     "run": "2026-11-27-solo-fix-cart-css", "run_project": "-Users-you-dev-shop-web"}
+```
+
+- `projects`: E13 ids. Optional. Only for a template E15 marks `tree: main`
+  (Just Claude); else `400`. Each must be listed in E13, not the home
+  project, listed once, and have a `handle`; else `400`.
+- Step 2 of §9.3 (`409` for a busy main tree) applies to every project named.
+- Frozen in step 4 as `run-started.projects` and `<run>/append.md`.
+- No adding or removing a project once the chat has started (19.15 #2).
+
+### 19.4 Phase 1: the chat process
+
+The chat keeps its cwd in the home main tree. Per project in `projects`:
+
+| What | How | Fact |
+|---|---|---|
+| Write access | `--add-dir <path>` | Under `acceptEdits` it grants writes (probe 5) |
+| Its skills | Loaded by `--add-dir` | Verified (probe 1) |
+| Its agents | Passed inline in the chat's `--agents` JSON as `<handle>-<name>` (`shop-web-frontend-engineer`), from its `.claude/agents/*.md`, each prompt opened with the line below. Never written to a file | `--add-dir` also loads them under their plain names, but the same names exist in both repositories and have drifted; the home copy wins under the plain name, the prefix keeps them apart (V21, verified) |
+| Its `CLAUDE.md` | Not loaded by Claude Code. `append.md` names it and tells Claude to read it before working there | Probe 1: not even with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` |
+| Its MCP servers, settings | Not loaded: they follow the cwd | Out (19.14) |
+
+The line opening each inline agent's prompt, and the section of `append.md`:
+
+```
+You work in the repository shop-web at /Users/you/dev/shop-web. Your cwd is another
+repository: use absolute paths under /Users/you/dev/shop-web, and run commands as
+`cd /Users/you/dev/shop-web && …`. Read /Users/you/dev/shop-web/CLAUDE.md first.
+```
+
+A subagent always runs in the session's cwd (probe 1); this line is how it
+finds its repository. `append.md` = the framework's frozen prompt
+(`framework.md`, §12.3) followed by one such section per project, passed as
+the one `--append-system-prompt-file`. It replaces `framework.md` on the
+command line for this run only, on every launch and `--resume`.
+
+### 19.5 Phase 1: one working turn per tree, across projects
+
+A working turn of such a chat holds its home main tree **and** each
+project's main tree (§10.1, §11.2). "A block works in P's main tree" now
+also counts every run, in any project, whose `run-started.projects` names
+P's path and whose chat turn is working.
+
+| Call | `409` when (added) |
+|---|---|
+| E11, E4 of a main-tree run in P | Such a chat's turn is working |
+| E21 merge into P | The same |
+| E5 `answer` in the chat | A block of another run works in any tree the chat holds |
+
+The server finds these runs in the run memo (§18.2), whose fold gains
+`projects`. Today `!busy` reads only P's own runs (Server.rakumod:929-939).
+
+Every answer that names the busy `run` (the `409`s above, E4, E5, E11, E16,
+E21, and E20's `run`) also carries `run_project`: the E13 id of the
+project that run belongs to, which is not P when another project's chat
+holds P's tree (added 2026-11-28, so the UI opens the right run).
+
+### 19.6 Phase 1: diffs per tree
+
+Each field that names the chat's git tree (`tree` on `block-started`,
+`block-continued`, `block-waiting` `turn`) gains a sibling `trees`:
+`{"shop-web": "<tree>"}`. Each turn and the Done write one diff per
+project next to today's: `blocks/work.1.turn-2.shop-web.diff`,
+`blocks/work.1.shop-web.diff`. `block-finished` gains
+`project_files: {"shop-web": ["src/Cart.tsx"]}`.
+
+```
+GET /api/projects/-Users-you-dev-shop-api/runs/2026-11-27-solo-add-the-discount-field/blocks/work/1/diff?project=shop-web
+200  diff --git a/src/Cart.tsx b/src/Cart.tsx …
+```
+
+E10 without `project`: the home diff, as today. These diffs are records
+only: nothing is merged, the chat edits the main trees as Just Claude does.
+
+### 19.7 Phase 1: E1, E33, the UI
+
+- **The run is listed once, under its home project.** E1 and E33 rows gain
+  `projects`: the E13 ids of the other projects (`[]` without). History,
+  needs-you and Archive are unchanged.
+- **New run**, when the template's `tree` is `main`: "Also work in", a
+  multi-select of the other E13 projects with a handle. Sent as E11 `projects`.
+- **Run header and row:** the home badge, then each other project's badge,
+  path as tooltip.
+- **Chat diff view:** one section per tree, home first, each headed by its badge.
+
+### 19.8 Phase 1 worked example
+
+```json
+{"seq":1,"time":"2026-11-27T10:00:02+01:00","type":"run-started","pipeline":"solo","parameters":{"task":"Add the discount field to the order API and show it in the cart.","context":""},"skipped":[],"conductor":"tako","framework":{"name":"full","prompt_file":"framework.md","…":"…"},"projects":{"shop-web":"/Users/you/dev/shop-web"},"append_file":"append.md"}
+{"seq":2,"time":"2026-11-27T10:00:03+01:00","type":"block-started","block":"work","exec":1,"performer":"claude","session":"4e1a…","round":1,"turn":1,"mode":"acceptEdits","stream":0,"message":"Add the discount field…","tree":"9c0e…","trees":{"shop-web":"51d2…"}}
+{"seq":3,"time":"2026-11-27T10:06:40+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":1,"cost":0.92,"duration":397,"tree":"a311…","trees":{"shop-web":"7f04…"},"choices":["answer","accept"]}
+{"seq":4,"time":"2026-11-27T10:09:12+01:00","type":"human-answered","block":"work","exec":1,"waiting":3,"choice":"accept"}
+{"seq":5,"time":"2026-11-27T10:09:12+01:00","type":"block-finished","block":"work","exec":1,"duration":550,"files":["src/main/kotlin/Order.kt"],"project_files":{"shop-web":["src/Cart.tsx"]}}
+{"seq":6,"time":"2026-11-27T10:09:12+01:00","type":"run-finished","duration":550,"cost":0.92}
+```
+
+The process (cwd `/Users/you/dev/shop-api`) is started with, among its usual flags:
+
+```
+--add-dir /Users/you/dev/shop-web
+--append-system-prompt-file /Users/you/dev/shop-api/.tako/runs/2026-11-27-solo-add-the-discount-field/append.md
+--agents {"shop-web-frontend-engineer": {"description": "…", "prompt": "You work in the repository shop-web at …\n\n<body of shop-web/.claude/agents/frontend-engineer.md>"}, …}
+```
+
+### 19.9 Phase 2: the language (built 2026-11-28, 2d5f606)
+
+An agent may be named with a project in front: `PROJECT/AGENT`. Everywhere
+an agent is named: a stage's performer, an `agent` parameter's default, a
+value in `start`. syntax.md §10 has the grammar.
+
+```
+pipeline fullstack(task: text, api: agent = backend-engineer, web: agent = shop-web/frontend-engineer) {
+  stage spec: analyst <- task
+  gate approve-spec <- spec
+  stage build: api <- spec
+  stage ui: web <- spec, build.diff
+  stage qa: shop-web/qa-engineer <- spec, ui.diff
+}
+```
+
+| Rule | |
+|---|---|
+| Meaning | The agent file comes from that project (its `.claude/agents/`, then `~/.claude/agents`), its contract from that project's `.tako/agents.tako`, and the stage works in that project's worktree of the run |
+| Resolution | The prefix is a handle (19.1), resolved against E13 at check time and frozen at start (19.2) |
+| Not prefixed | A skill (`/name`), a `run` command, a gate: they belong to the home project. A skill of another repository is deferred (its agents can call it: the stage's cwd is that repository) |
+| C10, extended | A prefix names exactly one project with a handle, and that project has the agent. Messages: `"shop-wb" is no project Tako knows — add it (New run → Add project…) or check the spelling.`; `"frontend" names two projects (/a/frontend, /b/frontend): write a-frontend or b-frontend.` A broken `.tako/agents.tako` in another project is reported only in files that name that project (Parse.rakumod:56-60) |
+| Stage graph (§4) | `performer` gains `project`: `{"kind": "agent", "name": "qa-engineer", "project": "shop-web"}`; `null` when not prefixed. A `start` value keeps the text: `{"kind": "name", "value": "shop-web/frontend-engineer"}` |
+| Builder | E28 `add-stage` and `set-agent` accept `PROJECT/AGENT`. E25 gains `projects` (built, d3439d6): per other E13 project with a handle and its own `.claude/agents/*.md`, `{"id", "handle", "agents": [same rows as E25]}`, so the sidebar groups them; a project with none is left out. `~/.claude/agents` are not repeated: they are already in the home list (Server.rakumod:486) |
+
+Admission (building-blocks.md §2). This changes the form of the performer;
+it adds no item, so the language stays at 12. It replaces the Deferred
+`in` per block, whose trigger was "a pipeline spanning two repositories".
+
+| Test | Answer |
+|---|---|
+| T1 Evidence | The maintainer's backend → frontend delegation (2026-11-27); today two runs and a hand-carried spec |
+| T2 No substitute | Two runs cannot pass `spec` or `build.diff`. The agent's name alone is ambiguous: all 9 frontend agent names also exist, drifted, in the backend repository (probe 3) |
+| T3 Visible | The agent field of a card, with the project's badge; the stage's status as today |
+| T4 Bounded | The project comes from Tako's list, never invented, never computed with |
+| T5 One sentence | "A stage can run an agent from another of your projects, and it then works in that project." |
+
+### 19.10 Phase 2: where each block works
+
+| Block | Works in |
+|---|---|
+| Stage with a prefix naming another project P | P's worktree of the run: `~/.tako/worktrees/<P-id>/<run-id>`, branch `tako/<run-id>` in P |
+| Every other block | The home tree, as §11.1 |
+| A pipeline of one interactive stage with a prefix | P's worktree (the main-tree exception is for Just Claude only) |
+
+- **Lazy.** P's worktree is made right before the first block that works
+  in P: base (objects only, §11.3), `worktree-created` with `project`, `git
+  worktree add`, setup from P's main tree, then `block-started`. Its base is
+  P's tree at that moment. A block skipped by `when` never makes one. The
+  home worktree is still made at start, as today.
+- **Run id** free across repositories: E11 adds `-2`, `-3` until the id has
+  no run folder or worktree folder of that id and no `tako/<id>` branch in
+  any project the pipeline names (built, QA 2026-11-28). For E4, and as the
+  backstop for a race, an existing branch in P fails the block
+  `cannot-start` with the detail `Branch tako/<id> already exists in shop-web` (built, Runner.rakumod:355).
+- **Inputs are text**, as today. A diff from a block in another repository
+  than the taking block's is headed `## <block>.diff (repository <handle>)`,
+  e.g. `## build.diff (repository shop-api)` (built, Runner.rakumod:784).
+- **Frameworks.** The run's framework (§12.4, default: the home project's)
+  applies to every process in every repository. Each stage still loads its
+  own repository's `.claude/`, `CLAUDE.md`, `.mcp.json` and MCP entry,
+  because its cwd is that repository's worktree. P's default framework is
+  not used.
+- **`parallel`:** R2 as before.
+
+### 19.11 Phase 2: events and the fold (built 2026-11-28, d3439d6)
+
+| Event | Gains |
+|---|---|
+| `run-started` | `projects` (19.2): every handle the frozen pipeline and its start name, resolved |
+| `block-started` | `project`: the handle, only when the stage works in another project. Its `tree`, `files` and diff are of that tree |
+| `worktree-created`, `-committed`, `-merged`, `-discarded`, `-removed`, `-failed` | `project`: the handle; absent for the home worktree |
+
+**The fold** gives `worktrees`: one entry per `worktree-created`, home first,
+each the §11.3 object plus `project` (`null` for home). The rules of §11.3
+apply per entry: `open` until a `worktree-committed` of that project
+follows its last block event in that project. The end (runner.md §12)
+commits every worktree, one `worktree-committed` each. `worktree` stays,
+meaning the home entry, until `web/` reads `worktrees`, then it goes.
+
+### 19.12 Phase 2: one result per repository (built 2026-11-28, d3439d6)
+
+Git cannot merge two repositories in one step (probe 4): a "merge both"
+could half succeed. Each worktree is a result of its own.
+
+**Rows** (Runs.rakumod:280-290). E1 and E33 rows gain `worktrees`:
+`[{"project": null | handle, "branch", "state", "files"}]`, home first,
+`[]` without worktrees. `worktree` (the home entry, `null` without) and
+`projects` (19.7) stay. E2 gains `worktrees`: the full fold entries of 19.11,
+each with `project` (State.rakumod:309-311).
+
+```json
+{"id": "2026-11-27-fullstack-discount", "state": "finished", "…": "…",
+ "worktree": {"branch": "tako/2026-11-27-fullstack-discount", "state": "committed", "files": ["src/main/kotlin/Order.kt"]},
+ "worktrees": [{"project": null, "branch": "tako/2026-11-27-fullstack-discount", "state": "committed", "files": ["src/main/kotlin/Order.kt"]},
+               {"project": "shop-web", "branch": "tako/2026-11-27-fullstack-discount", "state": "merged", "files": ["src/Cart.tsx"]}],
+ "projects": ["-Users-you-dev-shop-web"]}
+```
+
+| Endpoint | Change |
+|---|---|
+| E19 diff | `GET …/diff?project=<handle>`. File `result.diff` (home), `result.<handle>.diff` |
+| E20 check | `GET …/merge?project=<handle>`. `into`, `dirty`, `busy_git`, `run` (with `run_project`) are judged in that project's main tree |
+| E21 merge | `POST …/merge` `{"project": "shop-web"}`. The commit message ends `Tako run <id> (from <home folder name>)`; the conflict text says `conflicts with <into> in <handle>: … Merge it yourself there` |
+| E22 discard | `POST …/discard` `{"project": "shop-web", "force": false}` |
+| All four | No `project`: home. `404` `Run <id> has no worktree in <handle>.` when the run has none there; `400` when `project` is not a text (Server.rakumod:192-199, 1326-1365) |
+
+```json
+POST /api/projects/-Users-you-dev-shop-api/runs/2026-11-27-fullstack-discount/merge  {"project": "shop-web"}
+200 {"seq": 14}
+409 {"error": "The run's change conflicts with main in shop-web: src/Cart.tsx. Merge it yourself there: git cherry-pick tako/2026-11-27-fullstack-discount, then press Clean up.",
+     "conflicts": ["src/Cart.tsx"]}
+```
+
+- **Result panel:** one section per worktree, home first, headed by badge,
+  name and branch; each with its files, diff, Merge / Discard / Clean up.
+- **Needs you** (§15.1): any entry `committed` with files. Words: "waiting
+  for you · result to merge", plus the handles when not all of them.
+- **History** (§17.1 rule 2): every entry is merged, discarded, or (run
+  `finished`) committed with no files. One merged and one open: the run
+  stays in the list and needs you.
+- **Archive** (§17.2): `409` while any entry has a result to merge.
+- **Orphans** (E13): a folder or `tako/*` branch in P is not an orphan when
+  a run of that id in any listed project names P in `run-started.projects`.
+- **E1 and E33:** listed under the home project only; `projects` as in 19.7.
+
+### 19.13 Phase 2 worked example (shortened)
+
+```json
+{"seq":1,"type":"run-started","pipeline":"fullstack","parameters":{"task":"Discount field","api":"backend-engineer","web":"shop-web/frontend-engineer"},"projects":{"shop-web":"/Users/you/dev/shop-web"},"…":"…"}
+{"seq":2,"type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop-api/2026-11-27-fullstack-discount","branch":"tako/2026-11-27-fullstack-discount","base":"5e0c…","head":"c2a8…","setup":[]}
+{"seq":9,"type":"worktree-created","project":"shop-web","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop-web/2026-11-27-fullstack-discount","branch":"tako/2026-11-27-fullstack-discount","base":"81fe…","head":"77b0…","setup":[{"path":"node_modules","how":"clone"}]}
+{"seq":10,"type":"block-started","block":"ui","exec":1,"performer":"shop-web/frontend-engineer","project":"shop-web","session":"d3c9…","round":1,"tree":"0a4e…"}
+{"seq":12,"type":"worktree-committed","commit":"a7f9…","files":["src/main/kotlin/Order.kt"]}
+{"seq":13,"type":"worktree-committed","project":"shop-web","commit":"e21b…","files":["src/Cart.tsx"]}
+{"seq":14,"type":"worktree-merged","project":"shop-web","into":"main","onto":"9d3c…","commit":"b40a…"}
+{"seq":15,"type":"worktree-removed","project":"shop-web"}
+```
+
+After seq 15 the run still needs you: the home result (seq 12) is not merged.
+
+### 19.14 Out
+
+Adding or removing a project once a chat has started; a second repository
+for a chat stage of a pipeline (it would edit P's main tree from a pipeline
+run); P's MCP servers and settings in a phase 1 chat; a skill from another
+project; `run` and `gate` in another project; a "Merge all" button; a run
+listed under several projects; `tako sessions` telling apart the sessions
+of P's worktrees that belong to another project's run.
+
+### 19.15 Decided (maintainer, 2026-11-27)
+
+1. **Yes. Both phases, chat first.** Delegation is a chat today (the AI decides)
+   and sometimes a fixed pipeline: build phase 1 now, phase 2 after it.
+   Answer "only ever a chat" and phase 2 is dropped, with no language change.
+2. **Yes. In a phase 1 chat, the second repository works in its main tree**, as
+   Just Claude does and as your session reaches it today (`--add-dir` or
+   absolute paths; we assume `--add-dir`). Its project is chosen at New run
+   and fixed for the chat. Alternative: a worktree of it, merged after Done.
+3. **Yes. The language takes the project prefix** `shop-web/frontend-engineer`
+   (your sketch; one form of the performer, still 12 items), not the
+   challenger's `in shop-web` per block (a 13th item, and it could put a
+   backend agent in the frontend repository).
+4. **Yes. A run is listed under its home project only**, with the other
+   projects' badges on its row; never twice.
+5. **Yes. Each repository's result is merged on its own** (git cannot do both
+   at once), on branch `tako/<run-id>` in each, the id kept free across
+   them; the run leaves the list only when every result is settled.
+
+### 19.16 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `events.jsonl` is the only truth; write first, then act | law | overview.md:69-96, runner.md §1 |
+| Git cannot merge two repositories in one atomic step | law | probe 4 |
+| Two agents editing one tree at once mix their diffs (R2, one working turn per tree) | law | runner.md §9 R2, api.md §11.2 |
+| The language has 12 items; `in` per block is Deferred until a pipeline spans two repositories | law | building-blocks.md:85, :106-109 |
+| Tako never edits agent or skill files; it writes only `.tako/` and `~/.tako/` | law | ADR-005, ADR-015 |
+| `--add-dir B` loads B's agents and skills, not B's `CLAUDE.md` (also not with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`) | platform | probe 1 |
+| A subagent always runs in the session's cwd; the Agent tool has no cwd | platform | probe 1 |
+| Under `acceptEdits`, `--add-dir` grants writes | platform | probe 5, runner.md V14 |
+| A session can be resumed from another cwd | platform | probe 2, worktree-probe row 5 |
+| Which agent wins when the cwd and an `--add-dir` have one of the same name: the cwd's; an inline `--agents` one beats both (V21, verified) | platform | probe follow-up |
+| Two append-prompt flags in one launch: unverified; one combined file avoids the question | platform | runner.md V16 |
+| The performer is `<skill> \| <name>`; a name has no `/` | our code today, changed | Grammar.rakumod:37, :61 |
+| An agent value in a default or `start` is a plain `name` | our code today, changed | Grammar.rakumod:22, :53 |
+| Agents are read by Tako and passed inline; the agent's repository and the cwd are separate arguments | our code today | Claude.rakumod:30-55, Runner.rakumod:608-611 |
+| One main tree per runner, one tree the stages change | our code today, changed | Runner.rakumod:27, :74-76 |
+| The fold keeps one `worktree`: the first `worktree-created` | our code today, changed | Runner.rakumod:79-80, State.rakumod:201-218 |
+| The home worktree is made at start | our code today | Runner.rakumod:210-225 |
+| The worktree helpers already take the project | our code today | Worktree.rakumod:14-20 |
+| The busy check reads only the project's own runs | our code today, changed | Server.rakumod:929-939 |
+| An orphan is a worktree or `tako/*` branch with no run folder in that project | our code today, changed | Worktree.rakumod:59 |
+| E13 `name` is the folder name, any case | our code today | Projects.rakumod:121 |
+| Contracts are read per repository from `.tako/agents.tako` | our code today | Parse.rakumod:64-67 |
+| Inputs are files handed over as text under `## <ref>` | our code today | Runner.rakumod:647, 662 |
+
+## 20. Claude usage: E33 `usage`, E35
+
+**Amended 2026-11-30 by §31** (ADR-031): E35 reads `claude -p "/usage"` at no
+token cost, the haiku call below is only its fallback, and 20.1 row 1 no
+longer holds.
+
+Decided by the maintainer 2026-11-28, with a refresh button; facts from the
+[usage probe](decisions/notes/usage-probe.md).
+
+**Source.** Every `claude -p` stream carries at least one
+`rate_limit_event` whose `rate_limit_info.unifiedWindows` holds
+`five_hour` and `seven_day`, each with `utilization` (0 to 1), `resetsAt`
+(Unix seconds) and `status`. Wherever Tako reads stream lines (a stage's
+call, a chat's process), each such line is written to
+`~/.tako/usage.json`, a temp file then rename (Usage.rakumod). It is
+account state, not run state: no event, nothing in `events.jsonl`. The
+numbers are account-wide, so they are only as fresh as Tako's last call
+(`seen_at`); use in a terminal or VS Code shows at Tako's next call.
+
+**E33** gains a top-level `usage`, read from that file with a stat-checked
+memo (Attention.rakumod `usage`: read again only when its size or modified
+time differs):
+
+```json
+GET /api/all-runs
+200 {"projects": [...],
+     "usage": {"five_hour": {"used": 0.43, "resets_at": "2026-11-28T12:50:00+01:00"},
+               "seven_day": {"used": 0.76, "resets_at": "2026-11-28T22:00:00+01:00"},
+               "seen_at": "2026-11-28T10:41:00+01:00"}}
+```
+
+| Field | Rule |
+|---|---|
+| `usage` | `null` when `~/.tako/usage.json` is missing or cannot be read |
+| `five_hour`, `seven_day` | `{used, resets_at}`; `null` when the reading lacks that window |
+| `used` | `utilization` as sent: 0 to 1, two decimals |
+| `resets_at` | `resetsAt` as ISO 8601 with the local offset; `null` when absent |
+| `seen_at` | When Tako read the line, ISO 8601 with the local offset |
+
+**E35 `POST /api/usage/refresh`**, the refresh button. No body. Runs one
+call with Tako's command (`--claude`, `TAKO_CLAUDE`) and environment:
+`claude -p "Reply OK." --output-format stream-json --verbose --model haiku
+--tools "" --no-session-persistence --setting-sources project,local
+--strict-mcp-config`, in `~/.tako/tmp/usage` (its stream file is deleted
+after). It costs about $0.002 per click and counts toward the 5-hour window
+itself.
+
+```json
+POST /api/usage/refresh
+200 {"usage": {"five_hour": {...}, "seven_day": {...}, "seen_at": "..."}}
+409 {"error": "A usage refresh is already running. Wait for it to finish."}
+500 {"error": "Claude Code not found (\"claude\"). Install it, or start Tako with --claude."}
+500 {"error": "Claude Code answered without usage numbers (<first stderr line, or exit N>)."}
+```
+
+A failed refresh leaves `usage.json` as it was. Other methods: 405.
+
+### 20.1 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The numbers exist only as the answer to a model call and are account-wide | law | usage probe, finding 2 |
+| Every `-p` stream carries `unifiedWindows` (43 of 43 streams) | platform | usage probe, finding 1 |
+| No machine-readable usage command outside a session; the statusline JSON runs only in the TUI | platform | usage probe, finding 3 |
+| `--tools ""`, `--no-session-persistence`, `--strict-mcp-config` exist | platform | `claude --help`, 2.1.332 |
+| The refresh call goes through `invoke`, the same reader as a stage | our code today | Claude.rakumod `invoke` |
+
+## 21. Builder v2: move, repeat, plain words
+
+**Accepted 2026-11-28** ([ADR-022](decisions/ADR-022-builder-v2.md)); the
+maintainer's answers are in 21.11. **Built 2026-11-28 (9cec8bd)**; what the
+build added is in 21.12.
+The maintainer's feedback (2026-11-28): building by hand is clunky; moving,
+reordering and deleting cards takes too many steps; loops and parallels
+cannot be made on the canvas; "gate" means nothing to a new user. He
+approved the shape: quick actions on a card, drag to reorder, multi-select
+to group, loops on the canvas, "approval" in the UI. **Parallels stay off
+the canvas** (21.11): today a `parallel` runs its blocks one after another
+and its stages are read-only (R2), so it would add no speed. A parallel
+written in Text still draws, moves, unwraps and is removed; drops near it
+land right.
+
+**No new endpoint, no new language item.** E28 (§13.2) gets five ops and
+three widened ones; undo uses E30 (§16.1). Still 12 items, C1–C12. The
+`.tako` file stays the only source; nothing else is stored.
+
+### 21.1 Naming loops and parallels in ops
+
+Fixes the v1 limit of ADR-014 ("a drop before a leading loop lands inside it").
+
+| Rule | |
+|---|---|
+| Ids | An op may name a loop or parallel by its graph id, `loop:N` or `parallel:N` (§4: numbered per kind from 1 in source order, nested ones included). Ids inside a `use` stay refused |
+| Which text | Ops apply in order. Each op names ids as they are in the text the ops before it left. `wrap-loop`, `unwrap`, `move` and `remove` can renumber loops and parallels; named blocks keep their names |
+| Where | `after`/`before` a container: at the container's own level, outside it (`before`: above its own comments; `after`: below its `}` line). `after`/`before` a block inside a container: inside, as today |
+| Messages | A refusal still names a container in the user's words, never by id: `the loop "until qa is pass" (line 4)`, `the parallel on line 7` |
+| Selection | The UI finds a new container in the answer as the parent of the first block it wrapped; ids are never predicted |
+
+Accepted ids per op: `after`, `before` (every placing op), `move.block`,
+`blocks` of `wrap-loop`, `unwrap.block`, `set-loop.block`, `remove.block`. Every
+other field refuses them as today (`set-agent`, `set-text`, `rename`,
+`connect`, `disconnect`, `duplicate`).
+
+### 21.2 The ops
+
+| Op | Fields | Does |
+|---|---|---|
+| `move` | `block`, `after` or `before`? | Moves a block, or a whole loop or parallel, with its comments, to the place named. Neither field: the end of the pipeline. Re-indented to its new level (syntax.md §9) |
+| `duplicate` | `block`, `name` | A copy of a stage, gate, `run` or `use`, right after it in the same container: same agent, inputs, text, `optional`, `interactive`, `when`. Nothing gets its result. Its comments are not copied |
+| `wrap-loop` | `blocks` (1 or more), `until`, `max` | Puts the blocks in a new `loop until …, max N { }`. `until` is `{"block", "not"?, "value"}` (the graph's test shape, §4); `max` a whole number from 1. Both required: the UI fills them in (21.4) |
+| `set-loop` | `block` (`loop:N`), `until`?, `max`? | Changes a loop's test or limit; at least one. Only the header's test and number are re-written; its comments stay |
+| `unwrap` | `block` (`loop:N` or `parallel:N`) | Removes the container; its blocks stay where they are, in order, one level out. A loop's feedback inputs (a `?` to a later block of that loop) are removed: without a next round they mean nothing |
+
+**Widened:**
+
+| Op | Change |
+|---|---|
+| `add-stage`, `add-gate` | `after`/`before` may name a container (21.1) |
+| `connect` | `feedback`? (`true`/`false`, default `false`). `true`: writes `FROM?` and moves nothing. Both ends must be in one loop and `from` later than `to`; else `400` |
+| `remove` | A container: removed with every block in it; every input naming one of them goes, as for one block. The last block of a container: the container goes too (was `400`: an empty container does not parse) |
+
+**`wrap-loop` placement.** The `blocks` must be children of one container (or
+all at the top level). The new container stands where the first of them
+(in file order) stood; the others move up to it, in file order, with their
+comments. The first block's comments stay above it, inside. The header gets
+the first block's indentation; the blocks go one level deeper.
+
+**`?` after a move or wrap.** Where C3 now needs a `?` (a source moved into
+an optional container), the server adds it to the takers, re-printing them.
+It never removes one: a spare `?` on an earlier block is valid.
+
+### 21.3 Refusals: never carry, never guess
+
+**`move`, `wrap-loop` and `unwrap` refuse; they never move a block the user did not name.**
+The v1 rule "the taker moves down" (§13.3) stays for `connect` and the add
+ops, which have no position. A `move` has one: the user chose it.
+
+The server applies the op, parses, and runs the order checks. **Refused
+(`400`, nothing written) when the result has a C2, C4, C7, C8 or C9 problem
+the text before did not have.** The message names the pair:
+
+| Check | Example op | Error |
+|---|---|---|
+| C2 (earlier) | `move qa before build` | `Op 1: "qa" gets "build", so it must stay after "build".` |
+| C2 (later) | `move qa after approve` | `Op 1: "approve" gets "qa", so "qa" must stay before "approve".` |
+| C2 (gather) | `wrap-loop [build, review]`, `docs` between, `review` gets `docs` | `Op 1: "review" gets "docs", which stands between — move "docs" first.` |
+| C4 | `move build` out of its loop, `build <- qa?` | `Op 1: "build" gets "qa?" as feedback in the loop — it must stay in the loop with "qa".` |
+| C7 | `move qa` out of `loop until qa is pass` | `Op 1: the loop "until qa is pass" (line 4) tests "qa" — it must stay inside the loop.` |
+| C8 | `move qa` into the parallel holding `build`, `qa <- build.diff` | `Op 1: "qa" gets "build" — they cannot run side by side in a parallel.` |
+| C9 | `move talk` into a parallel, `talk` interactive | `Op 1: "talk" is a chat — a chat cannot run in a parallel.` |
+
+**Other refusals:**
+
+| When | Error |
+|---|---|
+| `wrap-loop` blocks not at one level | `Op 1: "qa" and "fix" are not at one level — pick blocks of the same loop, parallel or the pipeline itself.` |
+| `wrap-loop`/`set-loop` `until.block` not in the loop | `Op 1: the loop must test a block inside it — "approve" is not.` (C7) |
+| `max` not a whole number from 1 | `Op 1: "max" must be a whole number from 1.` |
+| `until.value` not a name | `Op 1: "value" must be a verdict, like "pass".` |
+| `duplicate` a container | `Op 1: the loop "until qa is pass" (line 4) — duplicate the blocks inside it.` |
+| `set-loop` on a parallel, `unwrap` on a block | `Op 1: "qa" is a stage — only a loop or parallel can be unwrapped.` |
+| `connect` `feedback` outside one loop | `Op 1: feedback needs "qa" and "build" in one loop, "qa" after "build".` |
+| A block moved into itself (a container after its own child) | `Op 1: the loop "until qa is pass" (line 4) cannot move into itself.` |
+| Moving the only block out of a parallel (built) | `Op 1: "a" is the only block in the parallel on line 2 — unwrap the parallel instead.` Out of a loop that tests it: C7, as above |
+| `wrap-loop` names a block twice (built) | `Op 1: "qa" is named twice.` |
+
+A wrong verdict value (C6) is a problem, not a refusal: an agent without
+declared verdicts takes any value (ADR-010), and problems never block a
+save (§13.2).
+
+### 21.4 One example per op
+
+All on this file (`review-fix`, version `sha256:5d02…`):
+
+```
+pipeline review-fix(task: text, context: text = "") {
+  stage build: raku-engineer <- task, context
+  stage qa: backend-qa <- build.diff, task
+  stage review: /code-review <- build.diff
+  gate approve <- build.diff, qa
+}
+```
+
+```json
+POST /api/projects/-Users-you-dev-Tako/templates/review-fix/edit
+{"version": "sha256:5d02…",
+ "ops": [{"op": "wrap-loop", "blocks": ["build", "qa"], "until": {"block": "qa", "value": "pass"}, "max": 3},
+         {"op": "connect", "from": "qa", "to": "build", "feedback": true}]}
+200 {…, "text": "…\n  loop until qa is pass, max 3 {\n    stage build: raku-engineer <- task, context, qa?\n    stage qa: backend-qa <- build.diff, task\n  }\n  stage review: /code-review <- build.diff\n  gate approve <- build.diff, qa\n}\n", …}
+```
+
+`set-loop`, `unwrap` and `add-stage` before a loop act on the loop above;
+`remove` a container on a parallel written in Text around `qa` and `review`.
+
+| Op | Body (`ops` item) | Result in the file |
+|---|---|---|
+| `move` | `{"op": "move", "block": "review", "before": "qa"}` | `review` on the line above `qa` |
+| `duplicate` | `{"op": "duplicate", "block": "qa", "name": "qa-2"}` | `stage qa-2: backend-qa <- build.diff, task` below `qa` |
+| `set-loop` | `{"op": "set-loop", "block": "loop:1", "max": 5}` | `loop until qa is pass, max 5 {` |
+| `unwrap` | `{"op": "unwrap", "block": "loop:1"}` | `build` and `qa` back at the top level; `qa?` removed from `build` |
+| `add-stage` before a loop | `{"op": "add-stage", "name": "plan", "agent": "claude", "inputs": ["task"], "before": "loop:1"}` | `plan` above the loop, outside it |
+| `remove` a container | `{"op": "remove", "block": "parallel:1"}` | the parallel, `qa` and `review` gone; `qa` gone from `approve`'s inputs |
+
+### 21.5 Comments
+
+ADR-014's rule, extended; nothing else changes (§13.5).
+
+| Op | The comments |
+|---|---|
+| `move` | The block's own (the lines directly above it, one at its line end) go with it |
+| `wrap-loop` | Each block keeps its own, inside the loop. The header is a new line with none |
+| `unwrap` | The container's own lines above stay where they are, now above its first block. A comment at the end of the header or the `}` line moves to its own line at that place. Comments inside go out with the blocks |
+| `remove` a container | Its own and every comment inside go with it |
+| `duplicate` | Not copied |
+| `set-loop` | The header's comments stay (only the test and the number are spliced) |
+
+### 21.6 What the UI shows
+
+| Piece | How |
+|---|---|
+| Quick actions | A small bar over the selected card: Move earlier, Move later, Duplicate, Change agent, Repeat until…, Delete. Over a loop or parallel: Move earlier, Move later, Unwrap (keep steps) (`unwrap`: its blocks stay), Delete (a loop asks "Delete the loop and its N steps?"); a loop's test and limit are in its panel |
+| Keys (focus on the canvas, not in a text field) | Delete/Backspace: `remove` (as today). Cmd/Ctrl+D: `duplicate`. Alt+Left/Up: move earlier, Alt+Right/Down: move later. Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z: undo, redo (21.7) |
+| Move earlier/later | One step among its siblings: `before` the sibling before it, `after` the one after (a container is passed over whole, never entered). At the first place in a container, earlier steps out: `before` the container. At the top-level edge: off |
+| Drag | A card or box is dragged to reorder; a drop line shows where it lands (`dropPlace`, the card and its insides left out); the drop is one `move`. The card snaps back until the answer redraws the canvas (§13.7) |
+| Multi-select | Shift-click adds a card. With 2+ cards at one level the bar shows: Repeat until…, Delete. Not at one level: those are off, "Pick cards at one level" |
+| A parallel from Text | Drawn as today; its box offers Move earlier, Move later, Remove parallel, Delete. A card dragged into it is a `move`, refused by C8 or C9 where they apply. No gesture makes a new one |
+| Repeat until… | A small form: "Repeat until [qa ▾] [is ▾] [pass ▾], at most [3] times", then `wrap-loop`, plus `connect feedback` from the tested block to the loop's first stage (checkbox "Hand qa's result to build in the next round", on). Several cards not side by side: the form repeats everything from the first to the last |
+| The form's first values | The tested block: the last stage, gate or `run` of the selection. Its value: a gate `approved`, a `run` `ok`, a stage the first of its agent's declared verdicts (E25 `verdicts`), else `pass`. `max` 3. The value list offers the declared verdicts; for an agent with none, any name |
+| Loop panel | The box's panel shows the same three fields; a change is `set-loop` |
+| Zoom | Buttons + − and Fit at the canvas corner. Fit uses `fitFor` (never below READABLE) |
+| Names | `duplicate`: the name made free from the original's without a trailing `-N` (`qa-2` duplicates to `qa-3`), as `freeName` |
+| Approval | The button is "Add approval step", tooltip "The run pauses here until you approve. You see the results of the steps before it." (built, `Builder.tsx:36`) A card says "approval · approve" (as "chat · work"); its panel says "Approval". The Text panel, the file and the server's messages keep `gate` |
+
+### 21.7 Undo
+
+Git stays the history; the builder adds undo for gestures in a row.
+
+| Rule | |
+|---|---|
+| Stack | In the tab's memory only: each applied E28 call pushes `{text before, version after}`. Nothing else reads it; the file stays the only source (as the box between saves, §16.8) |
+| Undo | Only when the file's version is still the top's `version after`: E30 with that version and `text before`. E30 writes it byte for byte, comments included. On `200` the entry goes to the redo stack |
+| Cleared | By any other write: an E30 save from Text, a `409`, a reload, closing the builder |
+| `409` on undo | The file changed elsewhere: nothing written, stacks cleared, "Cannot undo — the file changed." |
+| Fixture server | Its E30 returns the graph for a text it wrote itself, so in fixture mode the canvas follows an undo (built). Other typed text keeps the last graph, as §16.7 |
+
+### 21.8 Fixture server (`web/src/fixtureTemplates.ts`)
+
+`apply()` (`:240`) gets the five ops and the widened three on its graph,
+with the refusals of 21.3 for C2, C8 and "not at one level". It
+re-prints from the graph (§16.7), so comments are the live server's job.
+
+### 21.9 Tests that pin it
+
+- Every op on every file: the result re-parses to "the graph with the op
+  applied"; untouched blocks keep their bytes (§13.5).
+- `move` there and back, and `wrap-loop` then `unwrap` with no feedback, give
+  the same bytes.
+- Each row of 21.3 refuses and writes nothing.
+- A drop before a loop that starts the pipeline lands outside it.
+
+### 21.10 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The `.tako` file is the only source; no draft, no layout, no server-side undo history | law | ADR-014, api.md §13 intro |
+| The language does not change: 12 items, C1–C12 | law | overview.md "Decided", building-blocks.md §3 |
+| Blocks in `parallel` cannot edit files: their stages start without Edit, Write, NotebookEdit | law (R2, ADR-002) | runner.md:244, :340; Runner.rakumod:765 |
+| Blocks in two branches of one parallel do not reference each other; a branch is one direct child | law (C8) | syntax.md:238; Check.rakumod:231-233 |
+| No interactive stage in a parallel | law (C9) | syntax.md:239; Check.rakumod:364-376 |
+| A loop tests a block inside it | law (C7) | syntax.md:237; Check.rakumod:353-360 |
+| A `?` to a later block only inside one loop | law (C4) | syntax.md:234; Check.rakumod:262-272 |
+| `loop` needs `until` and `max`; containers hold one block or more; no `when` on them | law (grammar) | syntax.md:175-176, :95, :217 |
+| A text's continuation lines lose their common indentation, so re-indenting a whole block keeps its value; they are never re-indented | law | syntax.md:41-45, :303 |
+| Loop and parallel ids are by position, per kind, in source order | our code today (the graph) | api.md:290; Graph.rakumod:50 |
+| Writes name a version; never overwritten silently | law | api.md §13.2, §16.1; Server.rakumod:739, :791-823 |
+| `parallel` runs its blocks one after another today; why it stays off the canvas | our code today | runner.md:376 |
+| Ops refuse loop and parallel ids | our code today, changed (21.1) | Builder.rakumod:247-258 |
+| `remove` refuses to empty a container | our code today, changed | Builder.rakumod:341-346 |
+| The taker moves down, for references; feedback is a `?` to a later block in one loop | our code today, kept | Builder.rakumod:470-538 |
+| A block's comments: the lines directly above, one at its line end | our code today, kept | Builder.rakumod:121-140 |
+| The writer never writes text that does not parse | our code today, kept | Builder.rakumod:235 |
+| The Builder does not call the checks today; 21.3 needs C2, C4, C7, C8, C9 (no contracts needed) | our code today, changed | Builder.rakumod:9-14 |
+| `connect` adds `?` only for optional or `when` sources | our code today, changed (`feedback`) | Builder.rakumod:285-289 |
+| Cards cannot be dragged; Shift and multi-select are off | our code today, changed | BuilderCanvas.tsx:330, :335-336 |
+| A drop next to a loop names the loop's neighbour or its edge child | our code today, changed | builderRules.ts:303-335 |
+| Loops and parallels are not editable blocks in the UI | our code today, changed | builderRules.ts:55-59 |
+| "Add gate" button; the new gate is named `approve` | our code today, changed (label only) | Builder.tsx:276-279, :316 |
+| One title function for builder and run canvas ("gate approve") | our code today | labels.ts:44-57 |
+| One edit queue, one version | our code today, kept | Builder.tsx:155-159 |
+| `EditOp` lists today's eight ops | our code today, changed | contract.ts:377-387 |
+| React Flow moves a selected draggable node with the arrow keys unless `disableKeyboardA11y` | platform (@xyflow/react 13.0.3) | index.d.ts:1066-1071 |
+| `multiSelectionKeyCode` sets the multi-select key | platform (@xyflow/react 13.0.3) | index.d.ts:806 |
+| Cmd+D is the browser's bookmark key; a page's `keydown` `preventDefault` stops it | platform, unverified per browser | — |
+| Alt+Left is Back in Chrome and Firefox on Windows and Linux | platform | browser shortcuts |
+
+### 21.11 Decided (maintainer, 2026-11-28)
+
+1. **Yes.** A `move` that breaks an input is refused with the pair named;
+   nothing is carried.
+2. **Yes.** Loop test and limit are set in the "Repeat until…" form and the
+   loop panel, through `set-loop`.
+3. **Yes.** "Repeat until…" also hands the tested block's result to the
+   loop's first stage for the next round (`connect feedback`), box on.
+4. **Yes.** Cmd/Ctrl+Z undoes gestures in a row through E30, in-tab memory
+   only.
+5. **Yes.** "Approval" everywhere in the UI, the run canvas too.
+6. **Parallel off the canvas.** No `wrap-parallel`, no "Run in parallel
+   with…". `unwrap`, `remove`, `move` and `after`/`before` still work on a
+   parallel written in Text. Real parallel running is parked in
+   [ideas.md](ideas.md) as its own slice.
+
+### 21.12 As built (9cec8bd, 2026-11-28)
+
+| # | Rule | |
+|---|---|---|
+| 1 | `unwrap` refuses, naming the pair, when the result would break the order | A loop inside a parallel whose blocks would land in two branches that feed each other: C8. Same messages as 21.3 |
+| 2 | Unwrapping an inner loop keeps a `?` an outer loop still feeds back | Only a `?` that no loop around the result makes feedback is removed (21.2 `unwrap`) |
+| 3 | Moving the only block out of a container is refused | A loop that tests it: C7. A parallel: `"a" is the only block in the parallel on line 2 — unwrap the parallel instead.` (Builder.rakumod:735) |
+| 4 | An input without `?` that would point to a later block in the same loop is refused as C2 | Never turned into feedback; feedback is only `connect` with `feedback: true` |
+| 5 | Known gap: a chat brought into a parallel through a `use` | The op's check misses it (C9 through `use`); `tako check` and E11 still report it, so the run is blocked, not the save |
+| 6 | `wrap-loop` refuses a block named twice | `"qa" is named twice.` (Builder.rakumod:783) |
+
+## 22. Import a Claude Code session from the UI: E36, E37
+
+Approved by the maintainer 2026-11-28 ([ideas.md](ideas.md)). The New run
+menu's "Import a Claude Code session…" lists the project's sessions and
+imports one with a click. Both endpoints reuse `tako sessions` and
+`tako import` (Session.rakumod); what an import writes is section 8.
+
+**E36 `GET /api/projects/{p}/sessions`**, `?all=1` for every session.
+
+```json
+GET /api/projects/tako-3f2a/sessions
+200 {"total": 73,
+     "sessions": [
+       {"id": "1a2b3c4d-0000-4000-8000-000000000001", "short": "1a2b3c4d",
+        "started": "2026-11-20T10:00:00+01:00", "updated": "2026-11-20T10:15:00+01:00",
+        "message": "Fix the reminder mail that is sent twice.", "calls": 5,
+        "imported": ["2026-11-20-fix-the-reminder-mail-imported"]},
+       {"id": "3c4d5e6f-0000-4000-8000-000000000003", "short": "3c4d5e6f",
+        "started": "2026-11-19T16:02:11+01:00", "updated": "2026-11-19T16:40:00+01:00",
+        "message": "What does the runner do on a rate limit?", "calls": 0, "imported": []}]}
+```
+
+| Field | Rule |
+|---|---|
+| Which | The files `tako sessions` reads: the repository's folder in `~/.claude/projects/`, and its worktrees' (8.2) |
+| Order | Newest first by `updated` (the file's last write), as `tako sessions` |
+| Cap | The newest 50; `?all=1` gives all. `total` counts all, so the UI can offer "Show all N" |
+| `id`, `short` | The session id (file name); its first 8 characters |
+| `started` | The first line with a time, local; `null` without one |
+| `updated` | The file's last write, local |
+| `message` | The first user message, first line; more than 120 characters: the first 119 and `…` |
+| `calls` | Agent calls (`Agent`/`Task`). `0`: E37 answers `409`, so the UI can grey it out |
+| `imported` | The ids of this project's runs whose `run-started.imported.session` is this id (8.1), sorted; `[]` when none. Read from the first line of each run's `events.jsonl` |
+
+Cheap: one pass per listed file, and once the first message and time are
+known only lines that hold a `tool_use` of `Agent` or `Task` are parsed
+(about 0.25 s for an 11 MB file).
+
+**E37 `POST /api/projects/{p}/sessions/{id}/import`**, body `{}` or
+`{"name": "NAME"}`. The same as `tako import <id> [--name NAME]`, all or
+nothing; `id` is a full id from E36, never a path or a prefix.
+
+```json
+POST /api/projects/tako-3f2a/sessions/1a2b3c4d-0000-4000-8000-000000000001/import
+{}
+200 {"template": "fix-the-reminder-mail",
+     "imported": "2026-11-20-fix-the-reminder-mail-imported",
+     "ready": "2026-11-28-fix-the-reminder-mail",
+     "calls": 5, "parallels": 1, "missing": 0}
+```
+
+| Field | Meaning |
+|---|---|
+| `template` | The template's name; the file is `.tako/<template>.tako` (E27) |
+| `imported` | The finished run's id (E2) |
+| `ready` | The ready run's id, which starts the template (E4) |
+| `calls`, `parallels`, `missing` | As `tako import` prints them: agent calls, parallel groups, calls without a result (shown as failed) |
+
+| Status | When | `error` |
+|---|---|---|
+| 400 | `name` is not a text, not a name, or `agents` | `"Bad_Name" is not a name — use lower-case letters, digits and single hyphens, starting with a letter.` |
+| 404 | Unknown project | `There is no project nope.` |
+| 404 | No session with that exact id for the project | `There is no Claude Code session 1a2b for tako.` |
+| 409 | No agent calls, or no time stamps | `Session 3c4d5e6f has no agent calls; there is nothing to import.` |
+| 409 | The name is a template already (any source, as E26) | `There is already a template "fix-the-reminder-mail" (repository). Nothing written; choose another name.` |
+| 409 | A path it would write exists | `Nothing written: .tako/runs/2026-11-28-fix already exists. Choose another name.` |
+
+A refusal writes nothing. The UI opens the `imported` run, or the `ready`
+one; both reach E1 and E33 by their next read. Other methods: 405.
+
+### 22.1 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| Sessions are files in `~/.claude/projects/<encoded path>/`; the format is Claude Code's, not a contract | platform (Claude Code 2.1.332) | 8.2 |
+| An agent call's count needs the whole file read | law (calls can be anywhere in it) | Session.rakumod `session-summary` |
+| An import is marked only by `run-started.imported` | our code today | Session.rakumod `import-plan` |
+| E37 refuses a name any template has; `tako import` checks only the paths | our code today | Server.rakumod `!import`, bin/tako `import` |
+
+## 23. Usage estimate and budget: E38, `budget`
+
+**Status: accepted 2026-11-28** ([ADR-023](decisions/ADR-023-usage-estimate-and-budget.md)).
+The maintainer's ask and shape (2026-11-28): New run shows a rough
+estimate ("≈ 8–14% of your 5-hour window"); an optional budget pauses the
+run between stages; rough is fine; with no history it says it is a guess.
+Nothing here changes the language.
+
+### 23.1 The estimate model (E38 computes it, nothing stores it)
+
+A **sample** is one finished execution of a stage in any run's log: the
+`performer` of its `block-started`, the `cost` of its `block-finished`,
+plus the `cost` of its chat turn waits (State.rakumod:177, :192). Runs
+in History count. Imported runs (cost `null`) and executions with no
+`block-finished` do not.
+
+| Part | Rule |
+|---|---|
+| Stage cost, one execution | Samples of its performer in this project; fewer than 3: in all projects; fewer than 3: every stage sample of every performer (`from: "guess"`); fewer than 3 of those: $0.50 low, $2.00 high (`guess`). `low` = median, `high` = 80th percentile (nearest rank) |
+| Performer | As the run would resolve it: a name, or an `agent` parameter's value from the body, else its default. Unresolved: `guess`. `project/agent` (§19.9) looks in that project |
+| `run` block, gate | $0 |
+| Chat stage | Like any stage, from its past executions; flagged `chat: true` (it costs what you talk) |
+| Loop rounds | Runs of the same template (`run-started.pipeline`) that reached that loop: rounds = 1 + its `loop-round`s. 3 or more runs: `low` median, `high` 80th percentile; else `low` 1, `high` 2. Never above `max`. A stage in a loop counts once per round; nested loops multiply |
+| `optional` switched off | $0 |
+| Block with `when` | `low` $0, `high` its cost |
+| Total | `low` = sum of lows, `high` = sum of highs |
+
+**Dollars to window %.** One number, `per_dollar`: how much of the 5-hour
+window one dollar of Tako's calls uses. Learned from `~/.tako/usage.jsonl`
+(23.2), a fold over it:
+
+1. Group the reading lines by `five_hour.resets_at`: one group per window.
+2. Per window: `delta` = last reading's `used` − first's; `cost` = the
+   cost lines after the first reading and up to the last.
+3. Keep windows with `cost` ≥ $1.00 and `delta` ≥ 0.03 (`used` has two
+   decimals, so smaller steps are noise).
+4. `per_dollar` = median of `delta / cost` over the newest 10 kept windows.
+   No kept window: `null`, and the UI says "window % unknown yet".
+
+Use outside Tako (a terminal, VS Code) in the same window raises `delta`,
+so the estimate errs high, the safe side.
+
+**Fresh and cheap.** E38 folds every project's `events.jsonl` (E13's
+list, hidden projects included) and `usage.jsonl` through memos proved
+current by size and modified time, as E33's (Attention.rakumod:6-14).
+The first call reads every log once; later calls read only changed logs.
+Nothing is written to disk.
+
+### 23.2 `~/.tako/usage.jsonl`: the usage history
+
+Account state, like `usage.json` (§20), never run state: no run's log
+holds it. Append-only, one JSON object per line, never rewritten.
+
+```
+{"at":"2026-11-28T10:41:07+01:00","five_hour":{"used":0.43,"resets_at":"2026-11-28T12:50:00+01:00"},"seven_day":{"used":0.76,"resets_at":"2026-11-28T22:00:00+01:00"}}
+{"at":"2026-11-28T10:45:19+01:00","cost":0.84}
+```
+
+| Line | Written when | By |
+|---|---|---|
+| Reading (`five_hour`, `seven_day`) | A stream line carries `unifiedWindows`: same moment, same shape as `usage.json` | `record-usage` (Usage.rakumod:40), which already writes `usage.json` |
+| Cost (`cost`) | A Tako call ends with its own cost: a stage execution, a chat turn, an E35 refresh | Where the call's result line is read (Claude.rakumod:406, :747); the call's own cost as `exec-totals` computes it (Claude.rakumod:318) |
+
+`usage.json` stays: it is the newest reading, for E33. A failed append is
+noted, never thrown (as Usage.rakumod:48). Delete the file and the model
+starts again from "unknown".
+
+### 23.3 E38 `POST /api/projects/{p}/estimate`
+
+The body is E11's (`template`, `parameters`, `skipped`); only agent
+parameters and `skipped` change the answer. It writes nothing and runs no
+checks, so a blank task is fine. Blocks: those E11 step 3 would freeze
+(the template and every pipeline it `use`s), read in memory.
+
+```json
+POST /api/projects/-Users-you-dev-shop/estimate
+{"template": "bugfix", "parameters": {"builder": "backend-engineer"}, "skipped": ["explain"]}
+200 {"cost": {"low": 1.28, "high": 4.10},
+     "five_hour": {"low": 0.03, "high": 0.13},
+     "per_dollar": 0.031,
+     "basis": "partly-guess",
+     "stages": [
+       {"block": "fix", "performer": "backend-engineer", "low": 0.62, "high": 1.10, "from": "project", "chat": false},
+       {"block": "review", "performer": "/code-review", "low": 0.21, "high": 0.35, "from": "all", "chat": false},
+       {"block": "test", "performer": "qa-engineer", "low": 0.45, "high": 1.20, "from": "guess", "chat": false}],
+     "loops": [{"block": "loop:1", "low": 1, "high": 2, "max": 3, "runs": 5}]}
+400 {"error": "There is no template \"bugfx\" in shop."}
+404 {"error": "There is no project -Users-you-dev-shp."}
+```
+
+| Field | Rule |
+|---|---|
+| `cost` | Dollars, the whole run, two decimals |
+| `five_hour` | The run's share of the 5-hour window, 0 to 1: `cost × per_dollar`, `low` rounded down, `high` up, two decimals. `null` when `per_dollar` is `null` |
+| `per_dollar` | 23.1; `null` = unknown yet |
+| `basis` | `history` (no stage is `guess`), `guess` (every costed stage is), else `partly-guess` |
+| `stages` | Stages that cost (not `run`, not gates, not switched off), in file order. `low`, `high` per execution; `from`: `project`, `all` or `guess` |
+| `loops` | Each loop: rounds `low`, `high`, its `max`, and `runs` of history behind them (0: the defaults) |
+
+Today's window level is E33's `usage` (§20); the UI adds it, E38 does not
+repeat it. Other methods: 405.
+
+### 23.4 The budget
+
+A run may carry one budget, set at start. Both keys are optional; at least
+one is given; the run pauses at whichever is reached first.
+
+| Key | Meaning | Reached when |
+|---|---|---|
+| `five_hour` | A level of the 5-hour window, 0 < x ≤ 1: "pause at 70%" | The freshest reading's `five_hour.used` ≥ x, and its `resets_at` is still ahead |
+| `cost` | Dollars for this run | The run's cost (the fold's total, State.rakumod:300) ≥ x |
+
+**Where it lives.** E11 and E4 take `"budget": {"five_hour": 0.7}` (or
+`{"cost": 5.0}`, or both). `run-started` carries it as given; absent: no
+budget. Bad shape (unknown key, out of range, empty object): `400`
+`budget: five_hour is a share of the window between 0 and 1, e.g. 0.7.`
+
+**The check.** Before the runner writes a stage's `block-started`, in
+`step` (Runner.rakumod:643), never in the pure planner
+(Plan.rakumod:25). Gates, `run` blocks, retries, answers and chat turns
+are not checked. "The freshest reading" is `usage.json`; when its
+`seen_at` is older than 10 minutes and the run has a `five_hour` budget,
+the runner first makes one E35 call (#4). A failed refresh uses the old
+reading. One stage can carry the window past the budget: a stream's reading
+comes during its call, so it lags by up to one stage.
+
+**Reached.** The runner writes `run-paused`, then starts nothing:
+
+```json
+{"seq":31,"time":"2026-11-28T11:58:40+01:00","type":"run-paused","reason":"budget",
+ "budget":{"five_hour":0.7},"reached":{"five_hour":0.72,"seen_at":"2026-11-28T11:58:12+01:00"},
+ "next":"test","resumes_at":"2026-11-28T12:51:00+01:00"}
+```
+
+| Field | Rule |
+|---|---|
+| `reason` | `budget`. Absent on a pause from E6 |
+| `budget` | The budget in force |
+| `reached` | The value(s) that reached it: `five_hour` with `seen_at`, or `cost` |
+| `next` | The stage that did not start |
+| `resumes_at` | For a `five_hour` pause: the reading's `resets_at` plus one minute (#2). `null` for `cost` (it never resets) |
+
+The run is `paused` (runner.md §4): no new state, no block waits.
+
+**Resume.** E7 takes an optional `budget`, the new budget, or `null` for
+none. `run-resumed` carries it; the budget in force is `run-started`'s,
+replaced by every later `run-resumed` that has `budget`.
+
+```json
+POST /api/runs/bugfix-tkt-1234/resume
+{"budget": {"five_hour": 0.85}}
+200 {"seq": 32}
+409 {"error": "This run paused at its budget (5-hour window 72%, budget 70%). Raise the budget, or resume without one."}
+409 {"error": "The 5-hour window is at 72% already; a budget of 70% would pause again at once."}
+```
+
+On a budget pause, E7 without `budget` is `409` (it would pause again at
+the next stage); `{"budget": null}` goes on without one. A pause from E6
+resumes with `{}` as today.
+
+**After the reset (#2).** At `resumes_at` the server writes `run-resumed`
+with `"reason": "window reset"` (budget unchanged), then starts the next
+block. A Stop or a Resume before then cancels it. After a restart, the
+recovery (Server.rakumod:151) arms it again, or resumes at once when the
+time has passed. The next check finds a reading whose `resets_at` is past;
+the refresh (#4) replaces it.
+
+**E1 and E33 rows** gain `pause`: `null` unless the run is `paused`; then
+`{"reason": "budget", "reached": {…}, "budget": {…}, "resumes_at": …}`
+from the last `run-paused`, or `{"reason": "you"}` after E6.
+**Needs you** (§15.1) gains: `state` is `paused` and `pause.reason` is
+`budget` (State.rakumod:340 today excludes every pause).
+
+| Facts | Words |
+|---|---|
+| `paused`, `pause.reason` `budget`, `resumes_at` set | waiting for you · budget reached · resumes 12:51 |
+| `paused`, `pause.reason` `budget`, `resumes_at` `null` | waiting for you · budget reached ($5.12 of $5.00) |
+
+### 23.5 What the UI shows
+
+**New run** (NewRunPanel.tsx), under the Start button, one line, asked
+again 300 ms after the template, an agent field or a checkbox changes:
+
+| Case | Line |
+|---|---|
+| `five_hour` known | ≈ 3–13% of your 5-hour window (now 43%) · about $1.28–4.10 |
+| `per_dollar` `null` | about $1.28–4.10 · window % unknown yet |
+| `basis` `partly-guess` | … · partly a guess: no past runs of qa-engineer |
+| `basis` `guess` | A guess, no past runs to go by: about $1.00–4.00 |
+| A budget is set and now + `high` ≥ it | … · may pause at your budget |
+| A chat stage | … · plus what you talk |
+
+**Budget** (folded under "Budget (optional)"): "Pause between stages at
+[ ]% of the 5-hour window" and "or at $[ ] for this run". Empty: no budget.
+
+**The paused-for-budget card**, where waits open (the panel):
+
+> **Paused: budget reached.** The 5-hour window is at 72%; this run's
+> budget is 70%. The next stage, *test*, has not started. It resumes on
+> its own at 12:51, when the window resets.
+> [Raise to [85]% and resume] [Resume without budget] [Stop]
+
+For `cost`: "This run has cost $5.12; its budget is $5.00. It will not
+resume on its own." [Raise to $[8.00] and resume] [Resume without budget] [Stop].
+The raise field starts 15 points (or $3) above what was reached.
+
+**Fixture server.** `web/fixtures/budget-paused/` (to be recorded): a
+`bugfix` run whose log ends with the `run-paused` above; E38 answers from
+`web/src/fixtureTemplates.ts`: one with `five_hour`, one with
+`per_dollar: null`, one `guess`.
+
+### 23.6 Out
+
+The `seven_day` window as a budget (reopened 2026-11-30: §32 paces it); changing a budget while the run runs;
+a per-stage breakdown in the UI; checks before chat turns, retries and
+answers; backfilling `usage.jsonl` from old stream files.
+
+### 23.7 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The window numbers exist only as the answer to a model call, account-wide; outside use shows at Tako's next call | law | usage probe, finding 2 |
+| `utilization` has two decimals: 1% steps | platform | usage probe, finding 1 |
+| One or two `rate_limit_event`s per stream, during the call, not after it | platform | usage probe, finding 1 |
+| How the window weighs dollars across models is not published; one `per_dollar` mixes them | platform | none (unknown) |
+| `usage.json` keeps only the newest reading; nothing keeps the history | our code today | Usage.rakumod:40-51 |
+| Every stage execution's cost is on its `block-finished`; retries inside the execution included; chat turns on `turn` waits | our code today | Runner.rakumod:983-984, Claude.rakumod:318-329, State.rakumod:177, :192 |
+| An imported run's cost is `null` | our code today | §8, E1 |
+| The planner is pure; a pause is checked there | our code today | Plan.rakumod:23-25 |
+| A pause lets running blocks finish; resume needs `paused` | our code today | Runner.rakumod:589-597 |
+| A paused run never needs you | our code today | State.rakumod:340-342 |
+| A usage-limit wait already sleeps to the reset and goes on by itself | our code today | Runner.rakumod:864-880 |
+| The recovery takes up paused runs | our code today | Server.rakumod:151 |
+
+### 23.8 Decided (maintainer, 2026-11-28: all four defaults)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | `five_hour` budget: a level of the window ("pause once the window reads 70%") or this run's share ("this run may use 30%")? | **Level.** It is what the account reports, needs no model to check, and stays meaningful across a reset; the estimate shows the share next to "now 43%" |
+| 2 | After the 5-hour reset: resume by itself, or wait for you? | **By itself** at `resets_at` + 1 min, as a usage-limit wait does today. A `cost` budget never resumes by itself |
+| 3 | Learn dollars-to-% from an append-only `~/.tako/usage.jsonl` folded on read, or a `usage-model.json` rewritten in place? | **`usage.jsonl`.** The same shape as the event log: append, fold, nothing to lock; the model is a number computed from it |
+| 4 | Before a `five_hour` check on a reading older than 10 min, spend one haiku call (≈ $0.002) to refresh it? | **Yes.** After a long gate or a reset the reading is stale; a stale check pauses wrongly or not at all |
+
+## 24. Model and effort per chat and per stage
+
+**Accepted 2026-11-29** ([ADR-024](decisions/ADR-024-model-and-effort.md)).
+The maintainer's words (2026-11-28): "I need to see the selected effort
+level for the session and be able to change it same for the selected
+model". He answered 24.9 the same day with "Yes, plus per-stage override".
+The platform facts are in [the probe](decisions/notes/model-effort-probe.md).
+No new endpoint, event type, block state or language item.
+
+### 24.1 Where the choice lives
+
+For each launch, the first row that gives a value wins.
+
+| Order | Model | Effort |
+|---|---|---|
+| 1. A chat's next turn (E5 `answer`, E16) | The body's `model` | The body's `effort` |
+| 2. A chat's later turns | The chat's current one | The chat's current one |
+| 3. This run's choice for the block (`run-started` `stages`) | Its `model` | Its `effort` (`null`: none, even if the agent file has one) |
+| 4. The agent file | `model:` | `effort:` |
+| 5. Otherwise | The `model` of `~/.claude/settings.json`, else `sonnet` (Claude.rakumod:65-73) | None: no `--effort`, Claude Code picks |
+
+- **The chat's current choice** is the `model_requested` and
+  `effort_requested` of its last turn-starting event (`block-started`, or
+  `block-continued` with reason `answer` or `chat`), as `mode` is (§10.1).
+  A choice holds until changed. E16 starts from the stage's last
+  `block-started`.
+- **This run's choice** applies to every execution of the block: retries,
+  `afresh`, every loop round. For a chat stage it sets the first turn.
+- **A multi-repo stage** (`shop-web/qa`, §19) works the same. Its agent
+  file is read from that project's main tree, as today
+  (Runner.rakumod:907-915).
+- **Tako always passes `--model`.** An unset model ran on an uncached
+  default at twice the cost (Claude.rakumod:62-64). Tako passes `--effort`
+  only when an effort is chosen.
+- **Not here:** a run-wide default, a framework default, Tako writing
+  agent files.
+
+### 24.2 Request fields
+
+**Per turn: E5 and E16** take two optional fields.
+
+| Field | Values | Absent | `null` |
+|---|---|---|---|
+| `model` | An alias (`opus`, `sonnet`, `haiku`) or a full id: 1 to 100 characters of letters, digits, `.`, `_`, `-`, `:`, `[`, `]`, the first a letter | Keep the current one | `400` |
+| `effort` | `low`, `medium`, `high`, `xhigh`, `max` | Keep the current one | Back to none: no `--effort` |
+
+```json
+POST /api/runs/2026-11-26-solo-why-does-login-fail/answer
+{"waiting": 9, "choice": "answer", "text": "Now think hard about the race.", "model": "opus", "effort": "max"}
+200 {"seq": 10}
+400 {"error": "effort: one of low, medium, high, xhigh, max, or null for Claude Code's default."}
+400 {"error": "model and effort go with a message: choice answer on a turn wait, or E16."}
+```
+
+- **E5:** only with `choice: "answer"` on a `turn` wait. Any other choice
+  or wait: `400`.
+- **E16:** as E5 `answer`.
+
+**Per run: E11 and E4** take `stages`, keyed by block id (§4, `fix/review`
+inside a `use`). Each value holds `model` and/or `effort`, with the same
+values and the same `null` rules as above. A field left out means "from
+the agent file". Just Claude uses the same field for its one stage
+(`work`). There is no other New run field for this.
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs
+{"template": "bugfix", "parameters": {"ticket": "TKT-1310: totals off by a cent", "builder": "backend-engineer"},
+ "stages": {"fix": {"model": "opus", "effort": "high"}, "review": {"effort": null}}}
+200 {"id": "2026-11-29-bugfix-tkt-1310-totals-off", "seq": 1}
+400 {"error": "stages: \"deploy\" is not a stage of bugfix (it is a run block)."}
+400 {"error": "stages: fix: effort: one of low, medium, high, xhigh, max, or null for Claude Code's default."}
+```
+
+- **Refused (`400`):** a key that is not a stage block of the frozen
+  pipeline, a gate, a `run`, a loop, a parallel, or an unknown key in a
+  value. An empty value `{}` is also refused. A switched-off stage is
+  allowed; it never runs.
+- **Checked in E11 step 3, or in E4's checks, before anything is written.**
+  `stages` never goes into `run.tako`. The text holds the pipeline; a
+  run's choices live in its log, as `framework` and `budget` do.
+- **Frozen.** `run-started` carries `stages` as given, absent when none.
+  It cannot be changed after the start. A chat changes its own choice
+  per turn (above).
+- **The server checks the form, Claude Code checks the name.** The server
+  never keeps a list of models. An unknown name fails at no cost (probe,
+  finding 1), see 24.4. A bad effort only warns in Claude Code and runs
+  anyway, so the server refuses it.
+
+**The defaults New run shows** come from E38, which the panel already asks
+after every template, agent or checkbox change. Each row of E38's `stages`
+gains `model` and `effort`: what rows 4 and 5 of 24.1 give for that
+performer (`effort` `null` when none). That way there is no second call
+to keep in sync with the agent parameters.
+
+```json
+"stages": [{"block": "fix", "performer": "backend-engineer", "model": "sonnet", "effort": "high",
+            "low": 0.62, "high": 1.10, "from": "project", "chat": false}]
+```
+
+E25 agent rows gain `effort` next to `model` (the frontmatter, `null` if
+none).
+
+### 24.3 Events
+
+| Event | New fields |
+|---|---|
+| `run-started` | `stages`: this run's choices per block, as given in E11 or E4 (24.2); absent when none |
+| `block-started` (stage or chat) | `model_requested`: the value passed to `--model`, always set. `effort_requested`: the value passed to `--effort`, or `null` |
+| `block-continued`, reason `answer` or `chat` | `model_requested`, `effort_requested`, the values of this turn's launch |
+| `block-finished` (stage), `block-waiting` reason `turn` (chat) | `model`: what Claude really ran, or `null` when the stream named none |
+
+- **Write first.** The requested values are known before the launch, so
+  they go on the event written before it. The real model exists only in
+  the stream, so it goes on the event written after the call.
+- **Where `model` comes from:** the `message.model` of the call's last
+  `assistant` line whose `parent_tool_use_id` is `null` (the main
+  thread, not a subagent). An alias comes back as a full id (`sonnet` is
+  `claude-sonnet-5-5`).
+- **The real effort is never known.** The stream does not report it
+  (probe, finding 3). The UI says "asked".
+- **Not on:** `block-continued` of a stage (retry, question answer,
+  turn-limit, missing verdict, session-lost): it relaunches with the
+  execution's values. Tool answers: no relaunch.
+- **Runs from before** and imported runs have none of these fields: the UI
+  shows no model or effort.
+
+```json
+{"seq":2,"type":"block-started","block":"work","exec":1,"performer":"claude","session":"3f2a…","turn":1,"mode":"manual","model_requested":"haiku","effort_requested":"low","tree":"a1b2…","stream":0}
+{"seq":3,"type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":1,"cost":0.004,"model":"claude-haiku-5-5","choices":["answer","accept"]}
+{"seq":4,"type":"human-answered","block":"work","exec":1,"waiting":3,"choice":"answer","text":"Now think hard about the race.","model":"opus","effort":"max"}
+{"seq":5,"type":"block-continued","block":"work","exec":1,"reason":"answer","turn":2,"mode":"manual","model_requested":"opus","effort_requested":"max","message":"Now think hard about the race.","stream":38}
+{"seq":6,"type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":2,"cost":0.071,"model":"claude-opus-5-5","choices":["answer","accept"]}
+```
+
+`human-answered` carries `model` and `effort` as sent (absent when not
+sent), as it carries `mode`.
+
+### 24.4 How the runner applies it
+
+1. **Which values.** At each `block-started` the runner resolves 24.1
+   from the log: `run-started` `stages`, then the agent file, then the
+   fallback. A recovery or a loop round gets the same answer, because the
+   choice is in the log and not in memory.
+2. **Flags.** `--model` as today; `--effort <level>` when
+   `effort_requested` is set, on every launch of the execution, `--resume`
+   included. The main agent's inline JSON carries no `model`
+   (Claude.rakumod:42): `--model` is the only source. The probe did not
+   test which one wins; this makes it moot. Other projects' inline agents
+   keep theirs (subagents).
+3. **A live chat process.** A chat keeps one process across turns
+   (Runner.rakumod:1631-1647). When the turn's `model_requested` or
+   `effort_requested` differs from that process's, Tako closes it and
+   resumes the session with the new flags (the probe verified `--model`
+   on `--resume`), as it already does when `set_permission_mode` fails.
+   No unprobed control request.
+4. **After an idle close or a restart**, the resume uses the chat's
+   current choice from the fold, not the agent file.
+5. **An unknown model** is `block-failed` with class `cannot-start`
+   (ask the human at once, no retries) when the result line's `errors` or
+   `result` text contains `unrecognized_model`. Today it would read as
+   `service` and be retried three times (Claude.rakumod:297). `detail`:
+   `Claude Code does not know the model "opsu". Pick another model.` In a
+   chat, the turn wait follows with that `text`; the next message may
+   carry another `model`.
+6. **Cost.** A model switch makes Claude read the whole conversation into
+   a new cache: that turn costs more (probe: $0.064 against $0.003). An
+   effort change alone restarts the process but keeps the model's cache.
+
+### 24.5 The fold
+
+Per block, from its current execution (State.rakumod:148, :162, next to
+`mode`):
+
+| Field | From |
+|---|---|
+| `model_requested`, `effort_requested` | The last `block-started` or turn-starting `block-continued` |
+| `model` | The last `block-finished` or `turn` wait of that execution; cleared by the next turn-starting event |
+
+E2 needs no new field: it carries the events. E1 and E33 rows do not
+change.
+
+### 24.6 What the UI shows
+
+**The chat view header**, next to the mode switch:
+
+> Model: **sonnet** ▾ · Effort: **high** ▾
+
+- Values: the fold's `model_requested` and `effort_requested`; `null`
+  effort reads "default". Hover on the model: the real `model` of the last
+  turn (`claude-sonnet-5-5`). Hover on the effort: "as asked; Claude Code
+  does not report the effort it used."
+- Model picker (as built, models.ts:60-67; the same list in New run and
+  Start): Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2 by full id
+  (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`,
+  `claude-fable-5-2`), then "Latest Opus", "Latest Sonnet", "Latest Haiku"
+  (the aliases), then "Other…" (a text field). Effort picker: default,
+  low, medium, high, xhigh, max.
+- A change applies to the next message (E5 `answer`, or E16) and holds
+  after it. Enabled on "your turn" and before E16; disabled while Claude
+  works or a tool waits.
+- A model different from the current one shows under the input:
+  "Switching model costs more this turn: Claude reads the whole
+  conversation again."
+- An unknown model: the turn's failure text in the chat, the picker open.
+
+**Stage cards** add one quiet line: `sonnet · high` (requested) while
+running, the real model's short name after (`opus 5.5 · high`). No effort
+chosen: the model alone. **Stage details**, per execution: "Model:
+claude-opus-5-5 (asked: opus) · Effort: high (asked)".
+
+**New run and E4's Start panel** (as built, 2026-11-29, 24.9 #1): one
+general row, then the per-stage list behind a button.
+
+> Model · Effort  [from agent files ▾]  [from agent files ▾]   Per stage…
+
+- **The general row** fills every stage's entry in `stages`: a model
+  chosen there goes to every stage, an effort likewise. "from agent
+  files" leaves that field out. No new API field: it is the same
+  `stages` of 24.2.
+- **"Per stage…"** opens one row per stage of E38's `stages`, in file
+  order, closed by default:
+
+  > fix · backend-engineer  [from agent file (sonnet · high) ▾]  [from agent file ▾]
+
+- **A per-stage choice overrides the general one field by field**: a
+  stage with its own model keeps the general effort, and the other way
+  round.
+- Per-stage pickers: "from agent file (sonnet)", then the model list
+  above; effort "from agent file (high)" (or "(default)"), none, low,
+  medium, high, xhigh, max. "None" sends `null`.
+- Only stages whose result differs from the agent file go into `stages`.
+  The closed list shows "2 stages changed" when there are any.
+- Just Claude has one stage (`work`): the general row is all it shows.
+- A row whose stage gets switched off stays and is greyed out.
+
+**The run header** always shows a compact "model · effort" (RunModel.tsx):
+"Opus 5.5 · high" when every stage shares one choice, "from agent files"
+when none was made, "mixed" when stages differ (each stage's words in the
+tooltip). A chat shows its current choice.
+
+**Stage details** of a run with `stages` say "Model: opus (this run) ·
+Effort: high (agent file)", so it is clear where each value came from.
+
+**Fixtures** (recorded from the server with the fake Claude:
+`TAKO_RECORD_FIXTURES=1` on `t/42-model-effort.rakutest`):
+`web/fixtures/solo-model-switch/`, the five events of 24.3 in a `solo`
+run; `web/fixtures/bugfix-stage-models/`, a `bugfix` run with the `stages`
+of 24.2 in its `run-started`, recorded while `review` works.
+
+### 24.7 Out
+
+A run-wide default as its own API field (the general row fills `stages`, 24.6); a default per framework; changing a
+stage's choice after the start; `stages` in `run.tako`; Tako writing
+`model:` or `effort:` into agent files; the E38 estimate weighing the
+chosen model; a list of models from Claude Code; `set_model` over stdin;
+reading `effortLevel` from the user's settings.
+
+### 24.8 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| A prompt cache belongs to one model; a switch pays for the context again | law | probe, finding 1 |
+| `--model` on `--resume` switches cleanly; aliases resolve to full ids | platform | probe, finding 1 |
+| An unknown model fails at no cost with `unrecognized_model` | platform | probe, finding 1 |
+| The stream names the model (`system/init`, `assistant.message.model`, `model_usage_since_last_result`) | platform | probe, finding 1 |
+| Effort is set per launch by `--effort` (or the env var); values `low` … `max`; a bad value only warns | platform | probe, finding 2 |
+| The stream never names the effort | platform | probe, finding 3 |
+| `effort` in inline agent JSON and `effortLevel` in `--settings` showed no effect | platform | probe, finding 2 |
+| Every stage and chat launch gets `--model` from agent file, user `model`, `sonnet` | our code today | Claude.rakumod:65-73, :201, :491; Runner.rakumod:36, :915 |
+| The agent file parser reads only `description`, `model`, `color`, `tools` | our code today | Claude.rakumod:150 |
+| The main agent's inline JSON copies the file's `model` | our code today | Claude.rakumod:42 |
+| A chat keeps one process across turns; a mode change goes over stdin, else close and resume | our code today | Runner.rakumod:1631-1647 |
+| An error result Tako does not know is `service`, retried three times | our code today | Claude.rakumod:297 |
+| The chat's `mode` is folded from turn-starting events | our code today | State.rakumod:148, :162 |
+| No `effort` anywhere in `lib/` | our code today | `grep -n effort lib/Tako/*.rakumod` |
+| A run's start options that are not pipeline text (`framework`, `budget`) are frozen in `run-started`, never in `run.tako` | our code today | §12.3, §23.4 |
+| New run already asks E38 after every template, agent or checkbox change, and E38's rows name each stage's performer | our code today | §23.3, §23.5 |
+| A multi-repo stage's agent file is read from its project's main tree | our code today | Runner.rakumod:907-915 |
+
+### 24.9 Decided (maintainer, 2026-11-29: "Yes, plus per-stage override")
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Per stage in a pipeline: the agent file only, or also a per-stage choice in New run, or a run-wide default? | **Agent file by default, plus a per-stage choice in New run and E4** (`stages`, frozen in `run-started`, 24.2). The choice stays out of the `.tako` text, as `framework` and `budget` do. **"No run-wide default" is superseded (2026-11-29):** the maintainer asked for a general selection with per-stage hidden. New run and Start have one general row that fills every stage's `stages` entry; per-stage choices override it field by field (24.6). No new API field |
+| 2 | Read `effort:` from agent files at all? Claude Code itself may not honour it there (not probed) | **Yes.** The field name matches Claude Code's own `effort` |
+| 3 | A chat's change: hold until changed, or for one turn only? | **Hold until changed**, as the mode does |
+| 4 | A live chat process on a change: close and resume (probed), or try `set_model` over stdin first (unprobed, nothing for effort)? | **Close and resume.** One way for both fields |
+
+## 25. Subagents as cards in a chat and a stage
+
+**Accepted 2026-11-29** ([ADR-025](decisions/ADR-025-subagent-cards.md)). The maintainer
+answered 25.11 the same day: #1, #2 and #4 as the defaults; #3 changed,
+subagents also show on the canvas (25.7).
+The maintainer's habit in Just Claude: "use the repo agents". The platform
+facts are in [the probe](decisions/notes/subagent-linear-probe.md), Probe A.
+No new endpoint, event type, block state or language item. E12 gains four
+message kinds and `?only=subagents`. The `tool` wait gains two fields.
+
+### 25.1 What Tako keeps
+
+- **Nothing new is stored.** Tako already writes every line Claude Code
+  prints to `blocks/<id>.<exec>.stream.jsonl` (Claude.rakumod:483-484,
+  :799-800). Subagent lines and `task_*` lines are already there.
+- **A subagent is not a block.** Its status changes no block or run state,
+  so it gets no event (runner.md §2: one event per thing that happened to
+  a block). Its card is a view of the stream file through E12, as the live
+  text is (§9.4).
+- **The one fact that is run state is already an event.** A permission
+  request inside a subagent is a `tool` wait (§10.1). It gains `subagent`
+  and `subagent_type` (25.4).
+- **`--forward-subagent-text`** on every chat and stage launch, `--resume`
+  included (25.11 #2). Without it a card shows tool lines and the summary,
+  but never the subagent's own words (probe, finding 2).
+
+### 25.2 E12 gains four message kinds
+
+Each message comes from one stream line, with no state carried between
+lines: every line names its subagent. `subagent` is the `agent_id`, which
+equals `task_id` of the `task_*` lines.
+
+| Stream line | E12 message |
+|---|---|
+| A main-thread `assistant` line with an `Agent` or `Task` `tool_use` | As today. That tool part gains `call`: the `tool_use` id |
+| `system`, `task_started` | `{"subagent", "started": {"call": tool_use_id, "agent": subagent_type, "job": description, "prompt": first 2,000 characters, then "…"}}` |
+| An `assistant` line with `parent_tool_use_id` (the subagent's own) | `{"subagent", "parts"}`. Parts as in §9.4: tool parts always, text parts only with the flag |
+| `system`, `task_progress` | `{"subagent", "progress": {"doing": description, "tokens": usage.total_tokens, "tools": usage.tool_uses, "ms": usage.duration_ms}}` |
+| `system`, `task_notification` | `{"subagent", "ended": {"status", "summary", "tokens", "tools", "ms"}}` |
+| `task_updated`, the subagent's `user` lines (tool results), the hand-back `tool_result` | Nothing |
+
+- **Today** the subagent's tool lines show as if the main agent made them:
+  `live-message` ignores `parent_tool_use_id` (Projects.rakumod:383-399).
+  With `subagent` on them, the UI puts them in the card instead.
+- `turn` is added as today (Server.rakumod:321-345).
+
+```
+id: 41
+data: {"parts":[{"tool":"Agent","about":"echoer — Echo alpha","call":"toolu_01QK…"}],"turn":2}
+
+id: 42
+data: {"subagent":"a8d6af5b1de151cd8","started":{"call":"toolu_01QK…","agent":"echoer","job":"Echo alpha","prompt":"alpha"},"turn":2}
+
+id: 44
+data: {"subagent":"a8d6af5b1de151cd8","parts":[{"tool":"Bash","about":"echo alpha"}],"turn":2}
+
+id: 46
+data: {"subagent":"a8d6af5b1de151cd8","progress":{"doing":"Running Echo the given word","tokens":26413,"tools":1,"ms":1251},"turn":2}
+
+id: 51
+data: {"subagent":"a8d6af5b1de151cd8","ended":{"status":"completed","summary":"ALPHA","tokens":33125,"tools":1,"ms":2685},"turn":2}
+```
+
+### 25.3 The card (the UI folds E12)
+
+One card per `subagent`. It sits where the main thread's `Agent` part
+with the same `call` appears, in its turn. Two cards from one message
+stack in call order. Interleaved lines never mix: each carries its key.
+
+> **echoer** · Echo alpha · running · Running Echo the given word
+> ▸ 3 tool calls
+> I wrote `alpha.txt` containing the word "alpha" …
+> Summary: ALPHA · 33k tokens · 1 tool use · 2.7 s
+
+| From | Status |
+|---|---|
+| The `Agent` part, no `started` yet | starting |
+| `started` | running; the line shows `progress.doing` |
+| `ended`, `status` `completed` | done |
+| `ended`, any other `status` | failed · the status as sent |
+| An open `tool` wait with this `subagent` (25.4) | asks you (amber: needs you) |
+| No `ended`, and the turn's `block-waiting` (`turn`) arrived, or E12 ended | stopped (display only, as §6 `run-stopped`) |
+
+- **Tool calls** are collapsed to "N tool calls"; open, they are §9.4's
+  tool lines. **Messages** are the text parts, whole, as Claude Code sends
+  them (no drafts: subagents send no deltas, probe finding 2). **Summary**
+  and the numbers come from `ended`; while running, the numbers come from
+  the last `progress`.
+- **No cost per card.** The stream gives none (probe, finding 3). The
+  turn's `cost` (§10.1) includes the subagents. The card shows tokens.
+- **Open on click:** the full `prompt`, so the user sees the job given.
+
+### 25.4 A permission request inside a subagent
+
+`block-waiting` reason `tool` gains two fields. Both are absent when the
+main thread asks.
+
+| Field | From |
+|---|---|
+| `subagent` | The `can_use_tool` request's `agent_id` |
+| `subagent_type` | `subagent_type` of the `task_started` line whose `task_id` is that id, in the same stream file; absent if none is found |
+
+```json
+{"seq":14,"type":"block-waiting","block":"work","exec":1,"reason":"tool","request":"9370d1de-…","tool":"Write",
+ "input":{"file_path":"/Users/you/dev/scratch/alpha.txt","content":"alpha\n"},"text":"alpha.txt",
+ "tool_use_id":"toolu_01BtSLx3…","subagent":"abb9eba283307efdd","subagent_type":"echoer","choices":["allow","always","deny"]}
+```
+
+- **Write first holds.** Tako writes each stream line to the file before
+  it reads it (Claude.rakumod:799-800), so the `task_started` line is on
+  disk when the request arrives.
+- **One wait per block, as today.** A second request (the other subagent)
+  stays in the process's queue. It becomes the next `tool` wait once the
+  first is answered (Runner.rakumod:1821-1823, :2071). That subagent waits
+  meanwhile; nothing is lost (25.11 #4).
+- **`always` answers** cover subagent requests as they cover the main
+  thread's: tool name, and for `Bash` the exact command.
+- **Shown twice, answered once.** The card shows Allow / Always / Deny.
+  The chat's approval line shows the same wait as "echoer asks: Write
+  alpha.txt". Both send E5 with the same `waiting`. The later click gets
+  `409` and both close when the event arrives.
+- **E1 and E33 `waits`** gain `subagent_type` (`null` otherwise). Words:
+  "waiting for you · allow Write · work (echoer)".
+- **Recovery** (runner.md §6) names it: "Tako restarted while echoer asked
+  to use Write. That request was not run."
+
+### 25.5 Stages
+
+- The same E12 messages and the same card, in the stage panel's live
+  text. `--forward-subagent-text` goes on `cli-args` too.
+- An unattended stage has no permission prompts (`--permission-prompts
+  none`, Claude.rakumod:233). A subagent's refused call is R3's
+  `permission` wait, as today. No `subagent` field there.
+- **Verified (V23, 2026-11-29):** a `-p` stage stream carries the same
+  `task_*` lines and the same tagged subagent lines as a chat, fresh and
+  on `--resume`. Stages get cards as chats do.
+
+### 25.6 What the builder must change
+
+- **Condition: `outcome-of` skips every line that carries a
+  `parent_tool_use_id`** (Claude.rakumod:269-279), for `text`, for the
+  reset at a `tool_use` and for everything else it reads there.
+  - **This fixes a bug that exists today, without the flag:** a
+    subagent's `tool_use` clears reply text the main thread wrote before
+    it, so a stage's `output.md` and the chat recap can lose the main
+    reply.
+  - **With the flag,** the subagent's text would also land in front of
+    the stage's reply.
+- **Forwarded text (V24, verified 2026-11-29):** plain `type:
+  "assistant"` lines whose text is the subagent's, tagged
+  `parent_tool_use_id`, `agent_id`, `subagent_type`, `task_description`.
+  It works on `-p`, on `--resume` and in chats. 25.2's row for subagent
+  `assistant` lines covers them; no other rule is needed.
+- `live-message` (Projects.rakumod:383) gives the new kinds; the `tool`
+  wait (Runner.rakumod:1881-1913) adds the two fields.
+
+### 25.7 The canvas: child cards under a stage
+
+Decided by the maintainer 2026-11-29 (25.11 #3): subagents also show on
+the pipeline canvas. They come from the same E12 messages, never from
+events, and they are drawn inside the stage's node: not graph nodes, no
+edges, no change to the pipeline's text or to its layout order.
+
+> ┌ fix · backend-engineer · running ┐
+> │ …                                │
+> └──────────────────────────────────┘
+> &nbsp;&nbsp;├ echoer · asks you
+> &nbsp;&nbsp;├ explorer · running
+> &nbsp;&nbsp;├ qa-engineer · done
+> &nbsp;&nbsp;└ +2 more
+
+| Rule | |
+|---|---|
+| Where | A strip under the stage card, inside its node, indented, joined to it by a thin line. One line per child: the agent's name (`subagent_type`) and its status sign and word (style.md "Status language"). The job (`description`) is the line's tooltip |
+| Status | 25.3's fold, the same function. "asks you" is amber, as every needs-you; nothing else gets a colour |
+| Which execution | The stage's current execution (the fold's `exec`). Earlier loop rounds and `afresh` executions show none |
+| The cap | At most 3 lines, then "+N more". The 3: any child that asks you first, then running ones, then the latest finished, each group in start order |
+| Height | Every line has one fixed height, so the strip adds 0 to 4 lines to the leaf's height (layout.ts:43-52 computes a leaf's height from its content). The canvas reflows when a strip grows; at most four times per stage |
+| Click | A line, or "+N more", selects the stage and opens its view (the chat view or the stage panel) scrolled to that subagent's card, or to the first card for "+N more". The card is marked for 2 seconds |
+| Chat stages | The same rule over the whole execution, every turn. The chat view keeps every card; the canvas shows 3 |
+
+**Where the data comes from.** E12 gains one query parameter,
+`only=subagents`: it sends only the `started` and `ended` messages (25.2),
+with the same `id`s and the same end rule. No new endpoint, no second
+fold: the canvas and the card use one fold function over E12 messages.
+
+| Stage state on the canvas | What the active tab reads |
+|---|---|
+| Running (its current execution has a `block-started` or turn `block-continued` and no end) | E12 `?only=subagents` held open while it runs, from `after=0`. A stage whose panel is open reads the full E12 instead and the canvas uses those messages: one stream per stage, never two |
+| Finished, waiting, stopped (has a stream file) | E12 `?only=subagents` once, read to its end with `fetch`, when the run tab opens. One request at a time, in block order, so they never hold more than one connection |
+| Pending, skipped, `run`, gate, imported | Nothing: no stream file |
+
+- **Live for a running stage only.** A finished stage's children come from
+  its stream file and do not change. A stage continued as a chat (E16) is
+  running again and streams again.
+- **Connections.** Only the active tab reads (§18.6). Runs execute their
+  stages one at a time today (`parallel` runs in order, runner.md §11), so
+  a tab holds E3 and at most one live E12. Under the 6-per-host limit
+  (§18.13).
+- **Stopped children.** A child with no `ended` in an execution that no
+  longer runs shows "stopped", as in the card.
+- **Waits from E3.** "asks you" comes from the open `tool` wait's
+  `subagent` (25.4), which E3 delivers, not E12.
+
+### 25.8 Fixtures
+
+Recorded from the server with the fake Claude replaying the probe's lines:
+`web/fixtures/solo-subagents/`, a `solo` chat where two subagents
+interleave, one asks to `Write` (the 25.4 event), both end, with
+forwarded text. `blocks/work.1.live.jsonl` holds the E12 messages.
+`web/fixtures/bugfix-subagents/`, a `bugfix` run recorded while `fix`
+works with five subagents (3 lines plus "+2 more") and `explain` is done
+with one, for the canvas strip.
+
+### 25.9 Out
+
+Cost per subagent; nested cards (a subagent at `spawn_depth` 2 gets its
+own card at the top); `SendMessage` continuations; background subagents
+(the env var keeps them in the turn, §10.1); stopping one subagent alone;
+subagent tool results; cards in imported runs (no stream file); children
+as graph nodes with edges; children of earlier executions on the canvas.
+
+### 25.10 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `events.jsonl` holds what happened to blocks and the run, one line each, not one per agent message | law | runner.md:14-16, :55-56 |
+| A leaf card's height comes from its content; the layout follows file order | our code today | web/src/layout.ts:43-52 |
+| Only the active tab streams; at most 6 HTTP/1.1 connections per host | platform / our code today | §18.6, §18.13 |
+| The canvas and the `.tako` text are two views of one pipeline: children are drawn inside a stage's node, never as blocks | law | overview.md:27-29 |
+| Subagent lines carry `parent_tool_use_id`, `agent_id`, `subagent_type`; `task_started` links `task_id` to the `Agent` call's `tool_use_id` | platform | probe, findings 1-2 |
+| A subagent's text appears only with `--forward-subagent-text`, as whole messages; no deltas | platform | probe, finding 2 |
+| Usage per subagent, no cost | platform | probe, finding 3 |
+| Two subagents interleave in one stream | platform | probe, finding 4 |
+| A `-p` stage stream carries the same subagent lines; forwarded text is plain `assistant` lines tagged `agent_id`, on `-p`, `--resume` and in chats | platform | runner.md V23, V24 |
+| A subagent's `can_use_tool` carries `agent_id`, not `parent_tool_use_id` | platform | probe, finding 5 |
+| Every stdout line is written to the stream file before it is read | our code today | Claude.rakumod:483-484, :799-800 |
+| E12 maps one stream line to one message and ignores `parent_tool_use_id` | our code today | Projects.rakumod:383-415 |
+| `outcome-of` reads subagent lines too: a subagent's `tool_use` clears the main thread's reply text today | our code today | Claude.rakumod:269-279 |
+| A `tool` wait stops the chat's drive; the answer resumes it and the next request is read | our code today | Runner.rakumod:1821-1823, :2071 |
+| Subagents run inside the turn (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`) | our code today | Claude.rakumod:253-255 |
+
+### 25.11 Decided (maintainer, 2026-11-29)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Where does a card's data live? | **A view of the stream file through E12.** Not new events (`subagent-started`, `subagent-finished`): the stream already holds them, and a subagent changes no block state |
+| 2 | Pass `--forward-subagent-text`? | **Yes, on chats and stages**, so cards show the subagent's messages. Needs the `outcome-of` fix (25.6) |
+| 3 | §10.6 planned child cards on the canvas. Keep them? | **Yes, changed from the default.** Small child cards under their stage (name, live status; a click opens the stage's view at that card), from E12, not events: 25.7 |
+| 4 | Two subagents ask at once | **One wait at a time, queued** (today's code). Not two open waits on one block, which would need a new fold rule |
+
+## 26. Start a run from a Linear ticket, and pin the ticket
+
+**Accepted 2026-11-29** ([ADR-026](decisions/ADR-026-linear-ticket.md)). The maintainer
+answered 26.12 the same day: all four defaults.
+Decided by the maintainer: the id and link come from a pasted URL or id;
+an optional personal Linear API key is stored on this machine; with a
+key, the chip shows "ABC-123 · title · state", without one "ABC-123 ↗";
+agents read the full ticket through the user's claude.ai Linear connector.
+Facts: [the probe](decisions/notes/subagent-linear-probe.md), Probe B.
+Three new endpoints (E39 to E41), one new event type (`run-ticket`), no
+language item.
+
+### 26.1 The ticket and how it is read
+
+`ticket` is `{"id", "url", "title", "state"}`:
+
+| Field | Rule |
+|---|---|
+| `id` | `<letter><letters or digits>*-<digits>`, upper-cased, at most 20 characters (`ABC-123`, `ENG2-7`) |
+| `url` | The pasted URL without query and fragment, when it was a URL. With a key, Linear's `url`. Else `null`: a bare id names no workspace |
+| `title`, `state` | From Linear (`title`, `state.name`), only with a key. Else absent |
+
+**Parsing a ref** (a pasted URL or id), measured in Raku (probe, finding 8):
+`^ ['https://']? 'linear.app/' <-[/]>+ '/issue/' (<alpha><alnum>* '-' \d+)`,
+or the bare id. Anything else is refused: `400 {"error": "Not a Linear
+ticket. Paste its URL or an id like ABC-123."}`. A project URL
+(`…/project/foo-1a2b3c`) is refused too.
+
+### 26.2 The key: `~/.tako/linear.json`
+
+- **The file:** `{"key": "lin_api_…", "saved": "<time>"}`. Mode 0600, set
+  before a byte is written (as Claude.rakumod:644). Written to a temp file
+  and renamed.
+- **Sent only to `https://api.linear.app/graphql`**, as `Authorization:
+  <key>` (no `Bearer`, probe finding 7). Through `curl`, the key and the
+  query in a config read from stdin (`curl --config - --proto =https
+  --max-time 5`), never on the command line, where `ps` shows it
+  (26.12 #4). No `curl`: E39 and E40 say "curl not found; the ticket's
+  title and state need it."
+- **Never:** in an event, a stream file, a response body, an error text, a
+  log line, a Claude Code process's arguments or environment. The browser
+  only learns whether there is a key.
+- **The ticket's title is run data** like any task text: it sits in the
+  run's log (`.tako/runs/`, git-ignored, R6). It leaves the machine only
+  in the task Claude Code sends, as every task does.
+
+### 26.3 E39 `GET /api/linear`
+
+```json
+GET /api/linear
+200 {"key": true}
+
+GET /api/linear?ticket=https%3A%2F%2Flinear.app%2Facme%2Fissue%2FABC-123%2Fadd-discount-field
+200 {"key": true, "ticket": {"id": "ABC-123", "url": "https://linear.app/acme/issue/ABC-123/add-discount-field",
+     "title": "Add a discount field to the cart", "state": "In Progress"}, "checked": "2026-11-29T10:02:11+01:00", "error": null}
+200 {"key": false, "ticket": {"id": "ABC-123", "url": "https://linear.app/acme/issue/ABC-123/add-discount-field"}, "checked": null, "error": null}
+200 {"key": true, "ticket": {"id": "ABC-123", "url": null}, "checked": null, "error": "Linear could not be reached (timeout after 5 s)."}
+400 {"error": "Not a Linear ticket. Paste its URL or an id like ABC-123."}
+```
+
+- **One call** with a key: `{ issue(id: "ABC-123") { identifier title url
+  state { name } } }`. The field names are taken from Linear's public
+  schema: `issue(id:)` takes a UUID or an identifier (V25). A real call
+  with a personal key is still unverified.
+- **A moved ticket.** Its `identifier` changes when it moves to another
+  team (V25). E39 shows the `identifier` Linear returns. The run's frozen
+  `id` stays as it was pinned; E41 can pin the new one.
+- **A memo per id**, in the server's memory, for 5 minutes. A failed call
+  keeps the last memo and fills `error`. Lost on restart: it is Linear's
+  data, not run state.
+- **Errors in plain words:** "Linear refused the key. Add a new one.";
+  "Linear has no ticket ABC-123 this key can see."
+
+### 26.4 E40 `POST /api/linear/key`
+
+```json
+POST /api/linear/key  {"key": "lin_api_…"}
+200 {"key": true, "name": "<the key owner's name in Linear>"}
+400 {"error": "Linear did not accept this key."}
+502 {"error": "Linear could not be reached; the key was not saved."}
+
+POST /api/linear/key  {"key": null}
+200 {"key": false}
+```
+
+Checks the key with `{ viewer { name } }` first and saves it only if
+Linear accepts it. `null` deletes the file. Both clear the memo.
+
+### 26.5 E11 and E4 take `ticket`; `run-started` freezes it
+
+`ticket` (optional): a ref as in 26.1. Parsed in E11 step 1 and E4's
+checks (`400` as 26.1). The server freezes the ticket from the parse plus
+E39's memo; **E11 never calls Linear** itself. `run-started` carries
+`ticket`, absent when none. It never goes into `run.tako`, as `framework`,
+`budget` and `stages` (§24.2) do not.
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs
+{"template": "solo", "ticket": "https://linear.app/acme/issue/ABC-123/add-discount-field",
+ "parameters": {"task": "Linear ABC-123: Add a discount field to the cart. Read the ticket with the Linear tools (https://linear.app/acme/issue/ABC-123/add-discount-field), then plan the change."}}
+200 {"id": "2026-11-29-solo-abc-123-add-a-discount", "seq": 1}
+```
+
+```json
+{"seq":1,"type":"run-started","pipeline":"solo","conductor":"tako","parameters":{"task":"Linear ABC-123: …","context":""},
+ "ticket":{"id":"ABC-123","url":"https://linear.app/acme/issue/ABC-123/add-discount-field","title":"Add a discount field to the cart","state":"In Progress"}}
+```
+
+- **The run's name:** with `ticket`, the id's slug is the ticket id,
+  lower-cased, then the first words of the title (else of the task), at
+  most 4 words in all (§9.3).
+- **The task text is the UI's**, editable before Start (26.8). The server
+  builds no prompt.
+
+### 26.6 E41 `POST /api/runs/{id}/ticket` and `run-ticket`
+
+Pins, changes or unpins the ticket of a started run. Writes one
+`run-ticket` event through the run's runner, as E31 does (§17.4).
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs/2026-11-29-solo-why-does-login-fail/ticket  {"ticket": "ABC-124"}
+200 {"seq": 17}
+POST …/ticket  {"ticket": null}
+200 {"seq": 18}
+409 {"error": "Run 2026-11-29-bugfix-tkt-1288 has not started. Pick the ticket in the Start panel."}
+```
+
+```json
+{"seq":17,"type":"run-ticket","ticket":{"id":"ABC-124","url":null,"title":"Login fails after reset","state":"Todo"}}
+{"seq":18,"type":"run-ticket","ticket":null}
+```
+
+- Any started run, finished, stopped and archived ones included. A
+  `ready` run: `409` (E4 takes `ticket`).
+- `run-ticket` changes no block or run state, as `run-archived` does not.
+  An open run whose stream is closed opens E3 again with `after`, as after
+  E31.
+
+### 26.7 The fold, E1, E33
+
+- **The run's ticket:** the last `run-ticket`'s `ticket` (`null` unpins),
+  else `run-started.ticket`, else none.
+- **E1 and E33 rows** gain `ticket` (`null` when none). Its `title` and
+  `state` come from E39's memo when the server has one for that id, else
+  from the log. E33 never calls Linear.
+- E2 needs nothing new: it carries the events.
+
+### 26.8 What the UI shows
+
+**New run** gains "From a Linear ticket…" above Task. It opens one field,
+"Linear URL or id".
+
+- On paste or blur: E39 with the ref. The chip appears under the field.
+- It fills Task when Task is empty; otherwise it puts the line at the top:
+  `Linear ABC-123: <title>. Read the ticket with the Linear tools (<url>), then plan the change.`
+  (no title: `Linear ABC-123. …`; no url: no brackets). A whole sentence, so
+  Start right after a paste sends a usable task (UX, 2026-11-29); text already
+  typed moves to the next line.
+- E11 gets `ticket`. Every template can take it.
+- Under the field, when E39 says `key: false`: "Add a Linear API key to
+  see titles".
+
+**The chip:** with a title, "ABC-123 · Add a discount field to the cart ·
+In Progress"; without, "ABC-123 ↗"; without `url`, "ABC-123", no link.
+The link opens in a new tab (`rel="noopener noreferrer"`), and only for a
+`https://linear.app/` URL.
+
+| Where | Shows |
+|---|---|
+| Left list row | `ABC-123` as plain text, no link (as built) |
+| Tab | `ABC-123` as plain text before the run's name, no link (as built) |
+| Run header | The full chip, the only link to Linear, and a menu: Change ticket… (a field, E41), Remove ticket (E41 `null`), and without a key "Add a Linear API key to see titles" |
+
+**Refresh:** E39 when a run tab with a ticket opens, and on paste in New
+run. The 5-minute memo keeps it cheap.
+
+**The key form** opens from "Add a Linear API key to see titles" in New
+run and from the header's menu (26.12 #1). One password field, Save (E40), and Remove when
+a key exists. The text: "Stored only on this machine, in
+~/.tako/linear.json. Sent only to Linear. Create one in Linear under
+Settings → Security & access." No rail item.
+
+**How agents read the ticket.** A chat asks to use a Linear tool as any
+`tool` wait; Always covers it. An unattended stage is denied unless the
+user's own allow rules name the tool (ADR-011, probe finding 6;
+26.12 #3). The connector must show "connected" in `/mcp` (the
+maintainer's check, probe finding 6).
+
+### 26.9 Fixtures
+
+`web/fixtures/solo-linear-ticket/`: the run of 26.5, then the two
+`run-ticket` events of 26.6. The fixture server answers E39 from
+`web/fixtures/linear.json` (`key: true`, one ticket) and E40 with
+`{"key": true, "name": "You"}`.
+
+### 26.10 Out
+
+Tako reading the description; writing to Linear (comments, state);
+OAuth; other trackers; ticket search; a ticket in the `.tako` text or the
+`start` block; calls to Linear from E33's polling; a key per project; a
+workspace remembered for bare ids.
+
+### 26.11 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The ticket id is in the URL; the first path segment is the workspace | law | probe, finding 8 |
+| A bare id names no workspace, so no link without a key | law | probe, finding 8 |
+| Local-first: one process on 127.0.0.1; nothing leaves the machine except Claude Code's calls and, now, the key's calls to Linear | law | overview.md, method.md §6 |
+| Linear's API is `https://api.linear.app/graphql`; a personal key goes in `Authorization` without `Bearer` | platform | probe, finding 7 |
+| claude.ai connectors load under `claude -p` unless `--strict-mcp-config` | platform | probe, finding 6 |
+| Stages run with `--permission-prompts none`: an MCP tool no allow rule names is refused | platform / our code today | Claude.rakumod:233; ADR-011 |
+| Chats and stages pass no `--strict-mcp-config`; only E35 does | our code today | Claude.rakumod:224-244, :538-550; Usage.rakumod:138 |
+| Tako's only dependency is JSON::Fast; Raku's core has no TLS client | our code today | META6.json `depends` |
+| A secret file is made 0600 before a byte is written | our code today | Claude.rakumod:644 |
+| A run's start options that are not pipeline text are frozen in `run-started` | our code today | §12.3, §23.4, §24.2 |
+| A run event written after the start goes through the runner (`runner.lock`) | our code today | §17.4, runner.md §6 |
+| No Settings item on the rail | decided | §18.12 #4 |
+
+### 26.12 Decided (maintainer, 2026-11-29: all four defaults)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Where is the key entered? | **In New run's ticket field and the run header's ticket menu.** Not a ⚙ on the rail, which would undo §18.12 #4 |
+| 2 | Pin or change the ticket after the start? | **Yes: E41 writes `run-ticket`**, on any started run |
+| 3 | Unattended stages and the Linear tools | **No automatic permission.** Your own allow rule decides (ADR-011). Revisit once the connector is connected and its tool names are seen |
+| 4 | How Tako calls Linear over HTTPS | **`curl`, key and query on stdin.** Not the `IO::Socket::Async::SSL` module, which needs OpenSSL as a native library |
+
+## 27. Rename a run, rename a pipeline, Import sessions
+
+**Accepted 2026-11-29** ([ADR-027](decisions/ADR-027-rename-runs-and-pipelines.md)). The maintainer
+answered 27.6 the same day: all five defaults; Sessions as a rail item (a).
+The maintainer's asks: give a run a name of his own; rename a pipeline;
+"Import a Claude Code session…" as its own rail item; New run decluttered
+([new-run-declutter.md](notes/new-run-declutter.md)). Two new endpoints
+(E42, E43), one new event type (`run-renamed`), no language item. Facts:
+[the constraint check](notes/rename-constraints.md).
+
+### 27.1 A run's name: an event, not a folder
+
+The run id (its folder name) never changes: the worktree path, the branch
+`tako/<id>`, Claude Code's session folder, `--resume` and the saved tabs
+all key on it (runner.md §12, §6; rename-constraints.md #4). The shown
+name lives in the log.
+
+| Type | Written | Fields |
+|---|---|---|
+| `run-renamed` | E42 | `name`: the new name, or `null` (back to the default) |
+
+- **The fold:** `name` = the last `run-renamed`'s `name`, else `null`.
+  The UI shows `name`, else `runName(id)` (RunName.tsx, the one place that
+  turns an id into a label); the tooltip keeps the full id.
+- **No state change**, as `run-ticket` (§26.6). It does **not** set `updated` (maintainer, 2026-11-29: a rename is not activity), so age and list order stay; the fold skips it for `updated` on both sides.
+- **A `ready` run stays `ready`** (27.6 #1): `run-renamed` joins
+  `run-archived` and `run-restored` in the "not a start" rule — State.rakumod:314,
+  Runner.rakumod:319, Attention.rakumod:195, Projects.rakumod:254,
+  fold.ts:234 (`movesRun`). One shared list per side, tested on a fixture;
+  a miss would let recovery start a ready run.
+
+```json
+{"seq":12,"time":"2026-11-29T11:02:11+01:00","type":"run-renamed","name":"Discount field, second try"}
+{"seq":13,"time":"2026-11-29T11:04:40+01:00","type":"run-renamed","name":null}
+```
+
+### 27.2 E42 `POST /api/runs/{id}/rename`
+
+Writes one `run-renamed` through the run's runner, as E31 and E41 do
+(`!with-runner`, `runner.lock`, Server.rakumod:1702). A live run's runner
+appends it on its own `EventLog` lock, so it never interleaves with the
+runner's events.
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs/2026-11-29-solo-abc-123-add-a-discount/rename
+{"name": "Discount field, second try"}
+200 {"seq": 12}
+POST …/rename  {"name": ""}
+200 {"seq": 13}
+POST …/rename  {"name": "Discount field, second try"}   (already its name)
+200 {"seq": null}
+400 {"error": "A run's name is one line of at most 80 characters."}
+409 {"error": "Run 2026-11-29-bugfix-x is conducted by another Tako process. Rename it there, or when it has ended."}
+```
+
+| Rule | |
+|---|---|
+| `name` | A text or `null`. Trimmed. `null` or empty: back to the default (`name: null`) |
+| Limits | 1 to 80 characters (Raku `.chars`, graphemes), no control characters (no line break, no tab): `400` |
+| Unchanged | Equal to the fold's `name`: nothing written, `200 {"seq": null}` (as E14 "already listed") |
+| Unique | Not required. The id stays the address |
+| Which runs | Every run: `ready`, running, waiting, paused, finished, stopped, in History (by hand or auto), imported |
+| `409` | Only when another process holds `runner.lock` (X::Tako::Conflict) |
+
+The UI changes on the event, never on the response (§1). An open run whose
+stream is closed opens E3 again with `after`, as after E31.
+
+### 27.3 E1, E33, E2
+
+- **E1 and E33 rows** (History's `?archived=1` too) gain `name` (`null`
+  when none). E33 reads it from the run memo, which re-folds on the log's
+  size change (§15.4), so a rename shows within one 5 s poll.
+- **E2** needs nothing new: it carries the events.
+- **Tab, row, header, History row** show the name.
+- **Where to rename** (UX, [new-run-declutter.md](notes/new-run-declutter.md) #4):
+  click the name in the run header (E42) or the builder header (E43);
+  Enter saves, Esc cancels. Not from the tab (double click keeps it),
+  no context menu.
+- **What keeps the id:** E21's commit message (`Tako run <id>`), the
+  branch, the worktree folder, E36's `imported` list, the URL.
+
+### 27.4 E43 `POST /api/projects/{p}/templates/{name}/rename`
+
+A pipeline's identity is its `pipeline NAME` line; the file is named after
+it (E26 writes `.tako/<name>.tako`; E30 refuses text that drops the name,
+§16). E43 changes both, so they stay one name (27.6 #3).
+
+```json
+POST /api/projects/-Users-you-dev-Tako/templates/review-fix/rename
+{"version": "sha256:c90a…", "name": "build-and-check"}
+200 {"name": "build-and-check", "file": ".tako/build-and-check.tako", "version": "sha256:5e21…",
+     "still_named": {"runs": ["2026-11-29-review-fix-login"], "templates": ["feature-x"]}, "…": "as E27"}
+409 {"error": "There is already a template \"bugfix\" (shipped). Pick another name."}
+409 {"error": "The template \"bugfix\" is shipped with Tako. Copy it under the new name: New pipeline from it."}
+409 {"error": "The file changed on disk; nothing was renamed.", "version": "…", "text": "…", "graph": {…}, "problems": […]}
+```
+
+In order, under the server's lock (as E28, E32):
+
+1. `{name}` is in the lookup (E15) with `source: repository`, its file is
+   not `agents.tako`, and it parses. Unknown: `404`. Home or shipped:
+   `409`, and the way to a renamed copy is E26 with `from` and the new
+   `name`. Does not parse: `409` "fix the text first".
+2. The new `name`: a name (syntax.md §2), not `agents`, not a name E15
+   lists in any source (as E26): `400` / `409`. Equal to `{name}`: `200`,
+   nothing written.
+3. Read and hash the file; not `version`: `409` with the file now (as E28).
+4. Rewrite the declaration's name, and the purpose comment's leading
+   `OLD:` (as E26 `from` does, Builder.rakumod:893-921). Every other byte
+   stays. Parse and check.
+5. Target `.tako/<new>.tako` exists (any file, broken ones too): `409`,
+   nothing written. `rename(2)` would replace it silently
+   (rename-constraints.md #5).
+6. Write `.tako/tmp/<new>.tako`, hash the old file again (changed: `409`),
+   rename tmp to `.tako/<new>.tako`, remove `.tako/<old>.tako`. A crash
+   in between leaves both files, each a valid template; nothing is lost.
+   A file whose stem is not `{name}` (a hand-written file with several
+   pipelines) keeps its file name; only the line changes.
+
+| What names the old name | After E43 |
+|---|---|
+| A started run | Untouched: `run.tako` holds a frozen copy (ADR-007). Its E1 `pipeline` keeps the old name, which is true |
+| A `ready` run whose `start` names it | Shows C12 and E4 refuses it, as after Archive (§17.6) (27.6 #2). Listed in `still_named.runs` |
+| `use OLD` in another `.tako/` template | Shows C11, as after Archive. Listed in `still_named.templates` |
+| A shipped or home template of the old name | A "Make it mine" copy no longer shadows it: it is listed again |
+| Other projects, `project/agent` prefixes (§19.9) | Nothing: a prefix names an agent, never a pipeline; `use` takes no prefix; the lookup is per project |
+| The estimate (E38) | Matches past runs by `run-started.pipeline` (Estimate.rakumod:126): the new name starts with no history |
+| Builder tabs | The UI re-keys its own tab to the answer's `name`; another browser's tab gets `404` and closes (§18.6) |
+
+`still_named`: this project's `ready` runs and `.tako/` templates that
+name the old name, read under the same lock. The UI says "Still named
+review-fix: 1 ready run, feature-x."
+
+### 27.5 Import sessions: a rail item, no contract change
+
+UI only, on E13, E36 and E37 as they are (27.6 #4: the rail item).
+
+- **Rail item "Sessions"**, fourth, after History. It amends ADR-019 and
+  §18.5: "three items" becomes four; `View` gains `sessions`
+  (workspace.ts:12, Rail.tsx).
+- **One group per E13 project**, not E33: a project with sessions may have
+  no `.tako/` yet. Order: `used`, newest session first.
+- **Reads:** opening a group reads its E36 (one call per opened group, as
+  History reads E1 `?archived=1`). Closed by default. No poll; a Refresh
+  reads again.
+- Rows and Import as ImportSessions.tsx today; E37 opens the imported run
+  as a kept tab. New run loses its entry, so there is one way in.
+- E36 reads every listed session file (about 0.25 s for 11 MB); opening
+  many groups costs that per project, one request at a time.
+- **New run declutter** ([new-run-declutter.md](notes/new-run-declutter.md),
+  accepted as proposed) needs no contract change. It amends ADR-019 in one
+  line: readiness and the framework default move from New run's body into
+  its Options section (with Model · Effort, optional blocks, Also work
+  in…, Budget); leftover worktrees go to the project's group in Runs.
+
+### 27.6 Decided (maintainer, 2026-11-29: all five defaults)
+
+1. **A `ready` run can be renamed**, so `run-renamed` joins the "not a
+   start" list in five places: **Yes**, with one shared list per
+   side and a fixture test (27.1).
+2. **A pipeline rename leaves references as they are** (ready runs'
+   `start`, `use` lines in other templates): they show a problem, listed in
+   `still_named`, as after Archive: **Yes**. The other way rewrites
+   files the user did not open.
+3. **File name and pipeline name stay one name** (E43 renames both):
+   **Yes**; the E30 rule stands.
+4. **Import sessions is a rail item "Sessions"** over all projects,
+   grouped like the side list (not the foot of each Pipelines group); it
+   amends §18.5 and leaves New run. **Yes (a).**
+5. **A run's name: one line, at most 80 characters, not unique, empty
+   resets**: **Yes**.
+
+### 27.7 Fixtures
+
+`web/fixtures/history/` gains a `ready` run with `run-renamed` (still
+`ready`, never recovered). `web/fixtures/solo-linear-ticket/` gains the two
+events of 27.1. The fixture server answers E42 by appending to its
+in-memory log, and E43 from `templates.json`.
+
+### 27.8 Out
+
+A name on E11 or E4 at creation; renaming the run folder, branch or
+worktree; renaming a project or its handle; renaming home or shipped
+templates in place; rewriting references (27.6 #2); search by name;
+a `tako rename` command.
+
+### 27.9 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `events.jsonl` is append-only and the only truth | law | overview.md, runner.md §1 |
+| One writer per run log, under `runner.lock`; a run event after the start goes through the runner | law | runner.md §6, §17.4, §26.6 |
+| The run id is the folder name, fixed for life | platform | runner.md §12, V16, rename-constraints.md #4 |
+| Started runs are frozen; a `ready` run follows its template by name | law | ADR-007 |
+| A pipeline's identity is its `pipeline NAME` line | our code today | Runs.rakumod:84-100 |
+| A template file is named after its pipeline | our code today | E26, E30 (§16) |
+| Only `run-archived`, `run-restored` keep a run `ready` | our code today, changed | State.rakumod:314, Runner.rakumod:319, fold.ts:234 |
+| `rename(2)` replaces an existing target; APFS ignores case, names are lower-case | platform | rename-constraints.md #5 |
+| E36 is per project; Claude Code stores sessions per cwd | our code today / platform | §22 |
+| Tako writes only `.tako/` and `~/.tako/` | law | overview.md |
+
+## 28. Start a run from a Jira ticket: one ticket seam for Linear and Jira
+
+**Accepted 2026-11-29** ([ADR-028](decisions/ADR-028-jira-ticket.md)). The
+maintainer answered 28.10 the same day: all defaults except #4, several Jira
+sites. The maintainer's ask: start a run from a Jira ticket, the same shape as Linear
+(§26). Decided by him: Jira Cloud only (`<site>.atlassian.net`); self-hosted
+Jira later. Facts: [the constraint check](notes/jira-constraints.md). Two new
+endpoints (E44, E45), no new event type (`ticket` gains `tracker`), no
+language item.
+
+Two tiers, as Linear: **without a token**, a Jira URL gives id and link, no
+network call; **with an optional token**, the chip shows title and state.
+Tako never reads the description (§26.10 stands): agents read the ticket
+with the Atlassian tools (`getJiraIssue`, Atlassian's MCP server).
+
+### 28.1 One ticket, two trackers
+
+`ticket` (§26.1) gains `tracker`: `{"tracker", "id", "url", "title"?, "state"?}`.
+
+| Field | Rule |
+|---|---|
+| `tracker` | `"linear"` or `"jira"`. Written on every new ticket. Absent in a log: `"linear"` (logs before §28) |
+| `id` | Linear as §26.1. Jira: `<letter><letters, digits or _>*-<digits>`, upper-cased, at most 20 characters (`SHOP-42`) |
+| `url` | Jira: `https://<site>/browse/<id>`, built by Tako, never taken from Jira's answer. `<site>` is the pasted URL's host, else the one saved site (a bare id). A Jira ticket always has a link |
+| `title`, `state` | Jira: `fields.summary`, `fields.status.name`, only with a token, only of the shape in 28.4 |
+
+The fold, `run-ticket`, E41, E1 and E33 stay as §26.6 and §26.7 (the fold is
+tracker-free today: State.rakumod:116-161, :290). E39 and E40 stay exactly
+as they are. The memo (§26.3) is keyed by `tracker`, site and `id`:
+`ABC-123` can exist in both trackers.
+
+### 28.2 Which tracker a ref names
+
+One rule, in the server (E44, E11, E4, E41); `web/src/` copies it only for
+the recorded runs. A bare `ABC-123` names neither tracker nor site
+(constraint check #5), so the saved credentials decide; a URL names both.
+
+| The pasted text | Tracker |
+|---|---|
+| `[https://]linear.app/<ws>/issue/<id>…` | Linear (§26.1) |
+| `https://<sub>.atlassian.net/browse/<id>` (then `/`, `?`, `#` or the end) | Jira |
+| `https://<sub>.atlassian.net/<any path>?…selectedIssue=<id>…` (board, backlog, search) | Jira |
+| A bare id, only Jira saved, one site | Jira, on that site |
+| A bare id, only Jira saved, several sites | `400 {"error": "Several Jira sites are set up. Paste the ticket's URL."}` |
+| A bare id, only a Linear key saved, or neither | Linear (as today) |
+| A bare id, both saved | `400 {"error": "Both Linear and Jira are set up. Paste the ticket's URL."}` |
+| Anything else (a project URL, `*.jira.com`, a self-hosted host) | `400 {"error": "Not a ticket. Paste a Linear or Jira URL, or an id like ABC-123."}` |
+
+`<sub>`: `[a-z0-9][a-z0-9-]*`, lower-cased, at most 63 characters.
+
+### 28.3 The optional token: `~/.tako/jira.json`
+
+- **The file:** `{"sites": [{"site": "example.atlassian.net", "email":
+  "you@example.com", "token": "…", "saved": "<time>"}, …]}`, one entry per
+  site, at most one per host (28.10 #4). Made, renamed and
+  removed as the Linear key (§26.2, Linear.rakumod:49-67): 0600 before a
+  byte, a new temp file only, leftover `jira.json.*.tmp` removed on save
+  and removal.
+- **Law: a site's token goes only to that site**, `https://<site>/rest/api/3/…`.
+  The pasted URL's host picks the entry by exact match; the host itself is
+  never called unless it is a saved site (constraint check #3). A host with
+  no saved site: id and link, `credentials: false`, no call.
+- **Through `curl`, all of it on stdin**, as Linear: the same
+  `curl-args` (Linear.rakumod:93: `-q --config - --proto =https --max-time 5`).
+  The config holds `url`, `header = "Accept: application/json"` and
+  `user = "<email>:<token>"`; curl builds the Basic header (measured, curl
+  8.7.1; Raku needs no base64). GET, no `location`: a 3xx is not followed.
+- **Never:** the token in an argument, an environment, an event, a stream
+  file, a response, an error text, a log line or a Claude process. The
+  browser learns each site, its email and `token: true`.
+- **One shared module** (raku-engineer): the secret file, the curl call and
+  the memo are about half of Linear.rakumod and tracker-free (constraint
+  check #5). Linear and Jira are two small adapters on it.
+
+### 28.4 Reading a Jira ticket (with a token)
+
+One call per lookup: `GET https://<site>/rest/api/3/issue/<id>?fields=summary,status`.
+Neither field is ADF. The token is checked on save with
+`GET /rest/api/3/myself` (`displayName`).
+
+| Jira's answer | Kept | Else |
+|---|---|---|
+| `key` | A Jira id. A moved ticket answers with its new key: shown, the frozen `id` stays (as §26.3) | The parsed id |
+| `fields.summary` | A text, control characters removed, at most 255 characters | Absent |
+| `fields.status.name` | A text, at most 60 characters | Absent |
+
+An odd answer still shows "SHOP-42 ↗" (as 2fb8cac for Linear). Errors in
+plain words: 401, 403 "Jira refused the email and token. Jira tokens
+expire after at most a year; add a new one."; 404 "Jira has no ticket
+SHOP-42 this token can see."; 429 "Jira is busy; try again in a minute.";
+timeout, 5xx, no curl as §26.3.
+
+### 28.5 E44 `GET /api/ticket`
+
+```json
+GET /api/ticket
+200 {"linear": {"key": true}, "jira": [{"site": "example.atlassian.net", "email": "you@example.com", "token": true},
+                                     {"site": "example-two.atlassian.net", "email": "you@example.com", "token": true}]}
+200 {"linear": {"key": false}, "jira": []}
+
+GET /api/ticket?ref=https%3A%2F%2Fexample.atlassian.net%2Fbrowse%2FSHOP-42
+200 {"tracker": "jira", "credentials": true,
+     "ticket": {"tracker": "jira", "id": "SHOP-42", "url": "https://example.atlassian.net/browse/SHOP-42",
+                "title": "Add a discount field to the cart", "state": "In Progress"},
+     "checked": "2026-11-29T10:02:11+01:00", "error": null}
+200 {"tracker": "jira", "credentials": false,
+     "ticket": {"tracker": "jira", "id": "SHOP-42", "url": "https://example.atlassian.net/browse/SHOP-42"},
+     "checked": null, "error": null}
+200 {"tracker": "linear", "credentials": true, "ticket": {"tracker": "linear", "id": "ABC-123", "…": "as E39"},
+     "checked": "…", "error": null}
+400 {"error": "Not a ticket. Paste a Linear or Jira URL, or an id like ABC-123."}
+```
+
+Without `ref`: which trackers and Jira sites are set up. With `ref`: 28.2,
+then the memo or one call with the matching site's token (Linear: E39's).
+`credentials` is about that site. E11 and E33 never call Jira.
+
+### 28.6 E45 `POST /api/jira/key`
+
+```json
+POST /api/jira/key  {"site": "https://example.atlassian.net/jira/your-work", "email": "you@example.com", "token": "…"}
+200 {"credentials": true, "site": "example.atlassian.net", "name": "<your display name in Jira>"}
+400 {"error": "Not a Jira Cloud site. Use <name>.atlassian.net."}
+400 {"error": "Jira did not accept this email and token."}
+502 {"error": "Jira could not be reached; nothing was saved."}
+
+POST /api/jira/key  {"site": "example.atlassian.net", "token": null}
+200 {"credentials": false, "site": "example.atlassian.net"}
+```
+
+`site`: a host or a URL; its host is kept, lower-cased, `<sub>.atlassian.net`.
+`email`: one line, an `@`, no `:` (curl splits `user` at the first one), at
+most 254 characters. `token`: printable ASCII, no space, at most 500
+characters. Saved only after `/myself` answers 200. Adds the site, or
+replaces the entry with the same host; other sites stay. `token: null`
+removes that site's entry; the last one removed deletes the file. Both
+clear that site's memo.
+
+### 28.7 E11, E4, E41
+
+`ticket` stays a ref string, read by 28.2 (its `400`s). The frozen ticket
+carries `tracker`. §26.5 and §26.6 stand, the run name's slug too.
+
+```json
+{"seq":1,"type":"run-started","pipeline":"solo","conductor":"tako",
+ "parameters":{"task":"Jira SHOP-42: Add a discount field to the cart. Read the ticket with the Atlassian tools (https://example.atlassian.net/browse/SHOP-42), then plan the change.","context":""},
+ "ticket":{"tracker":"jira","id":"SHOP-42","url":"https://example.atlassian.net/browse/SHOP-42","title":"Add a discount field to the cart","state":"In Progress"}}
+```
+
+### 28.8 What the UI shows
+
+**New run:** "From a Linear ticket…" becomes **"From a ticket…"**, still a
+quiet link on the Task line ([new-run-declutter.md](notes/new-run-declutter.md) #5).
+One field, "Linear or Jira URL, or an id". On paste or blur: E44 with `ref`.
+
+- **Task:** Linear's line as §26.8. Jira:
+  `Jira SHOP-42: <title>. Read the ticket with the Atlassian tools (<url>), then plan the change.`
+  (no title: `Jira SHOP-42. …`). Placed and replaced as §26.8.
+- **The chip:** "SHOP-42 · title · state ↗" for both; without a token
+  "SHOP-42 ↗". Tooltip "Open SHOP-42 in Jira". `ticketHref`
+  (linear.ts:56-58) links `https://linear.app/` and
+  `https://<sub>.atlassian.net/browse/` only. Rows, tabs, header as §26.8.
+- **Hint under the field**, by E44's `tracker`: "Add a Jira token for
+  example.atlassian.net to see titles", or Linear's (§26.8).
+- **The Jira form** opens from that hint and from the run header's ticket
+  menu (as §26.12 #1; no rail item). The site picker: one row per saved
+  site (site · email · Remove, E45 `token: null`), then "Add a site": Site
+  (filled from the pasted URL), Email, API token (a password field), Save
+  (E45). The text: "Stored only on this machine, in
+  ~/.tako/jira.json. Sent only to your site. Create a token at
+  id.atlassian.com → Security → API tokens (one without scopes). It expires
+  after at most a year."
+- **Agents** read the ticket through the Atlassian MCP server or the
+  claude.ai connector, the user's own setup. An unattended stage needs the
+  user's own allow rule, as §26.12 #3.
+
+### 28.9 Fixtures
+
+`web/fixtures/solo-jira-ticket/`: the run of 28.7, then one `run-ticket`.
+The fixture server answers E44 from `web/fixtures/ticket.json` (both
+trackers; one Jira ticket with a title, one link only) and E45 with
+`{"credentials": true, "site": "example.atlassian.net", "name": "You"}`.
+
+### 28.10 Decided (maintainer, 2026-11-29: all defaults except #4)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Which tier? | **Both, the token optional, exactly like Linear.** If his org blocks classic tokens, links still work |
+| 2 | One ticket seam or two? | **One:** `tracker` in `ticket`, one read (E44), credentials per tracker (E40, E45); E39 kept |
+| 3 | A bare id | **The URL decides; a bare id goes to the one tracker and site set up; else paste the URL** |
+| 4 | Jira sites | **Several sites, with a picker** in the Jira form; a URL picks its site by host (not the default, one site) |
+| 5 | The description | **Not read by Tako** (§26.10 stands); agents use the Atlassian tools |
+
+### 28.11 Out
+
+Self-hosted Jira (Server, Data Center, personal access tokens); OAuth;
+tokens with scopes (they need `api.atlassian.com/ex/jira/<cloud id>`);
+the description, comments, attachments, custom fields; writing to Jira;
+JQL search; `*.jira.com` and custom domains.
+
+### 28.12 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| Jira Cloud only, `<site>.atlassian.net` | decided | maintainer, 2026-11-29 |
+| A site's token goes only to that saved site, never to a pasted host | law | jira-constraints.md #3 |
+| A bare id names neither tracker | law | jira-constraints.md #5 |
+| Basic `email:token` works on Jira Cloud with a classic token; tokens expire after at most 365 days; only burst rate limits | platform | jira-constraints.md #2 |
+| `summary` and `status.name` are plain text; only the description is ADF | platform | jira-constraints.md #1 |
+| curl's `user =` on stdin builds the Basic header; Raku's core has no TLS and no base64 | platform, measured | jira-constraints.md #3; META6.json |
+| The secret goes to curl on stdin, `-q` first, https only; a secret file is 0600 before a byte | our code today | Linear.rakumod:49-93, 2fb8cac |
+| E39, E40 and logs without `tracker` keep working | decided | this ask |
+| Local-first: nothing leaves the machine but Claude Code's calls and the tracker calls | law | overview.md |
+
+## 29. Git panel for a project's main folder
+
+**Accepted 2026-11-29** ([ADR-029](decisions/ADR-029-git-panel.md)). Research
+idea #4 ([research-deep-dive.md](notes/research-deep-dive.md) "#4"). Decided
+by the maintainer before the draft: the commit message is drafted only on a
+button press, by one Haiku call with its cost shown; staging is per file,
+never per hunk. He answered 29.12 the same day: defaults 1 to 4, auto-fetch
+for #5, Stage and Commit allowed during a turn. Facts: [the constraint
+check](notes/git-panel-constraints.md). Eight new project endpoints (E46 to
+E53), no event, no language item.
+
+### 29.1 Rules
+
+| Rule | Value |
+|---|---|
+| Git is the truth for git | Every answer is computed from git on the call, never stored, never in a log (as E20). No event: these are project actions, not run actions. A POST answers with the fresh E46 body |
+| Which folder | The project's main folder (E13 `path`). Worktrees stay in the result panel (§11). Each project of a multi-repo run has its own panel |
+| Who edits it | Just Claude chats edit the main folder uncommitted (§11.1). The panel shows those changes like any other |
+| What Tako runs | `status`, `diff`, `log`, `add`, `restore --staged`, `commit`, `fetch`, `merge --ff-only`, `push`. Nothing else |
+| What Tako never runs | `push --force` or `--force-with-lease`, `reset`, `rebase`, `stash`, `checkout`, `clean`, `commit --amend`, `commit --no-verify`, branch or tag deletion. There is no endpoint for them |
+| Paths | `path` and `paths` must be names E46 lists right now, byte for byte; else `400`. Passed after `--` with `GIT_LITERAL_PATHSPECS=1`: no globs, no `..`, nothing outside the project |
+| Remotes | HTTPS through the user's credential helper (osxkeychain, `gh`), and SSH with a key in ssh-agent or without a passphrase. A login that needs a prompt fails fast (29.2) |
+| Credentials | Never asked for, never stored, never logged |
+| Local-first | §1 holds: 127.0.0.1, Host check, JSON POSTs. Only `fetch`, `pull`, `push` (to the user's remote) and E53 (to Claude) leave the machine |
+
+### 29.2 Git with no terminal
+
+A child of `tako serve` started from a terminal inherits that terminal.
+Git, ssh, a curses pinentry and a hook doing `exec </dev/tty` then prompt on
+it and hang; closing stdin does not stop them (constraint check F1).
+
+**Detached.** Every git call of the panel runs with no controlling
+terminal: a fork, `setsid`, then exec. macOS has no `setsid` command and
+Raku's `run` cannot call it, so a small `perl -MPOSIX` wrapper does it.
+Stdin is `/dev/null`. Any prompt then fails at once ("Device not
+configured").
+
+**Environment.** `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and `GPG_TTY`
+from Tako's own environment are removed.
+
+| Variable | Set | Why |
+|---|---|---|
+| `GIT_OPTIONAL_LOCKS=0` | In `git-call` (Git.rakumod:9), for **every** git call Tako makes | A plain `git status` rewrites the index under `index.lock`; Claude's own git then fails (F3). Changes no result |
+| `GIT_TERMINAL_PROMPT=0` | Panel calls | Git fails instead of asking for a user name or password |
+| `GCM_INTERACTIVE=never` | Panel calls | Git Credential Manager fails instead of opening a prompt |
+| `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` | Panel calls, only when neither it nor `core.sshCommand` is set | ssh fails instead of asking for a passphrase. Keys in ssh-agent still work |
+| `GIT_LITERAL_PATHSPECS=1` | Panel calls | Paths are names, never patterns |
+
+**Hooks and signing run as configured.** A GUI pinentry (`pinentry-mac`,
+1Password) works; a terminal one fails, and git's text says so. The message
+always goes by `-F <file>`, so no editor opens. Hook output arrives on git's
+stderr, so `output` holds stdout and stderr.
+
+**Timeouts.** E46, E47: 10 s. E48: 30 s. E49: 300 s (hooks). E50 to E52:
+120 s. Then SIGTERM, 5 s later SIGKILL.
+
+**Git refused** (non-zero exit, timeout): `409` with git's text, cut to the
+last 64 KiB. A refused login (`terminal prompts disabled`, `Device not
+configured`, `Permission denied (publickey)`) adds the line "Push from a
+terminal once, or load your key into ssh-agent (`ssh-add`)."
+
+```json
+409 {"error": "git commit failed (exit 1). The pre-commit hook said:", "exit": 1, "timed_out": false,
+     "output": "husky - pre-commit hook exited with code 1\nsrc/app.ts:3:7 'x' is unused …"}
+409 {"error": "git push could not log in to origin. Push from a terminal once, or load your key into ssh-agent (ssh-add).",
+     "exit": 128, "timed_out": false,
+     "output": "fatal: could not read Username for 'https://github.com': terminal prompts disabled"}
+409 {"error": "Another git process holds .git/index.lock. Wait for it, or remove the file if no git is running."}
+```
+
+Tako never removes `index.lock` itself. A second git writer fails on it at
+once, never waits (F3).
+
+### 29.3 A Claude turn in the main folder
+
+A turn's diff is two snapshots of the files, each built in a temporary
+index (Git.rakumod:22-36). HEAD and the real index are not part of it, so a
+commit during a turn leaves the turn's diff intact (measured, F2). What a
+commit mid-turn can break is a file Claude is still writing. So:
+
+| Call | During a turn in the main tree |
+|---|---|
+| E46 | Lists every file. A file whose modified time is at or after the turn's start (to the second) has `changing: true` |
+| E48 stage | Allowed, except a `changing` file: `409` "Claude is changing src/cart.ts. Tick it when its turn ends." Unstaging is always allowed |
+| E49 commit | Allowed. It commits the index, which holds only files staged before Claude touched them, or not `changing` |
+| E51 pull, E21 merge | `409` with `run`, `run_project`, as §11.2: they rewrite working files |
+| E47, E50, E52, E53 | Allowed: they do not touch the files or the index |
+
+The turn's start is the `time` of the event that began the working turn of
+the run holding the tree (§11.2, §19.5): its `block-started`, or its last
+`block-continued` with reason `answer` or `chat`. At "your turn" nothing
+holds the tree (§10.3) and no file is `changing`.
+
+**Tako against Tako.** One panel action per project at a time, and never
+during E21's merge in that project: an in-memory flag set under `$!lock`
+(Server.rakumod:52), like E35's. The git call itself runs outside the lock.
+A crash drops the flag; git's `index.lock` covers the rest.
+
+| Call | `409` when |
+|---|---|
+| E48 to E52 | Another panel action or E21 runs in this project (`git_action` in the body) |
+| E21 | A panel action runs in that main tree (`git_action`; amends §11.2) |
+| E48, E49, E51, E52 | `busy_git` is set (§11.4), or HEAD is detached |
+
+### 29.4 E46 `GET /api/projects/{p}/git`
+
+One `git status --porcelain=v2 --branch -z --untracked-files=all` and one
+`git log -z --format=%H%x00%h%x00%an%x00%aI%x00%s`. `?log=N` (1 to 50,
+default 10).
+
+```json
+200 {"branch": "main", "head": "a7f93b2", "detached": false, "unborn": false,
+     "upstream": "origin/main", "ahead": 1, "behind": 2, "fetched_at": "2026-11-29T09:12:40+01:00",
+     "busy_git": null, "run": "2026-11-29-solo-fix-cart", "run_project": "-Users-you-dev-shop",
+     "turn_started": "2026-11-29T09:20:03+01:00", "git_action": null,
+     "files": [
+       {"path": "src/app.ts", "index": "modified", "tree": "modified", "from": null, "conflicted": false, "changing": false},
+       {"path": "src/cart.ts", "index": null, "tree": "untracked", "from": null, "conflicted": false, "changing": true},
+       {"path": "docs/new.md", "index": "renamed", "tree": null, "from": "docs/old.md", "conflicted": false, "changing": false}],
+     "truncated": false,
+     "log": [{"commit": "a7f93b2e…", "short": "a7f93b2", "subject": "Fix the reminder mail", "author": "You",
+              "time": "2026-11-29T08:40:00+01:00", "pushed": false}]}
+404 {"error": "There is no project -Users-you-dev-shop."}
+409 {"error": "/Users/you/dev/shop is not a git repository any more."}
+```
+
+| Field | Rule |
+|---|---|
+| `branch` | The checked-out branch; `null` when detached |
+| `upstream`, `ahead`, `behind` | From `# branch.upstream` and `# branch.ab`; `null` without an upstream. Counted against the last fetch, never fetched here |
+| `fetched_at` | Modified time of `.git/FETCH_HEAD`; `null` if never fetched |
+| `busy_git` | As §11.4 (Worktree.rakumod `busy-git`) |
+| `run`, `run_project` | The run whose block works in the main tree, as E20; else `null` |
+| `turn_started` | The start of that run's working turn (29.3); `null` with `run` |
+| `git_action` | The panel action or merge running in this project (`stage`, `commit`, `fetch`, `pull`, `push`, `merge`), else `null` |
+| `index` | What is staged: `added`, `modified`, `deleted`, `renamed`, `typechange`, or `null` |
+| `tree` | What is not staged: `modified`, `deleted`, `typechange`, `untracked`, or `null`. Both set: partly staged |
+| `conflicted` | An unmerged entry (only while `busy_git` is set) |
+| `changing` | The file's modified time is at or after `turn_started` (29.3); `false` without a turn. A deleted file: `false` |
+| `truncated` | `true` when more than 2000 files changed; `files` holds the first 2000 |
+| `log[].pushed` | `false` for commits in `git rev-list @{u}..HEAD`; `true` otherwise; `null` without an upstream |
+
+### 29.5 E47 `GET /api/projects/{p}/git/diff?path=&staged=`
+
+One file's diff, `text/plain; charset=utf-8`, as E10. `staged=1`: `git diff
+--cached -M -- <path>`. Else `git diff -M -- <path>`; an untracked file
+gives `git diff --no-index -- /dev/null <path>`.
+
+```
+GET /api/projects/-Users-you-dev-shop/git/diff?path=src%2Fapp.ts&staged=1
+200  diff --git a/src/app.ts b/src/app.ts …
+400  {"error": "src/nope.ts is not among the changed files. Refresh the list."}
+409  {"error": "The diff of assets/big.json is larger than 2 MiB. Open it in your editor."}
+```
+
+### 29.6 E48 `POST /api/projects/{p}/git/stage`
+
+Whole files only, in git's real index (29.12 #1): VS Code, the terminal and
+Tako see one staged set. `staged: true`: `git add -A -- <paths>` (new,
+changed and deleted files alike). `staged: false`: `git restore --staged --
+<paths>`; on an unborn branch `git rm -q --cached -- <paths>`. The working
+files are never touched.
+
+```json
+POST {"paths": ["src/app.ts", "src/cart.ts"], "staged": true}
+200  {…the E46 body…}
+409  {"error": "Claude is changing src/cart.ts. Tick it when its turn ends.", "changing": ["src/cart.ts"],
+      "run": "2026-11-29-solo-fix-cart", "run_project": "-Users-you-dev-shop"}
+```
+
+A `changing` path refuses the whole call; nothing is staged.
+
+### 29.7 E49 `POST /api/projects/{p}/git/commit`
+
+Commits what is staged: `git commit -F <file>`, the message in a 0600 file
+in `~/.tako/tmp/git/`, deleted after. Hooks and signing run (29.2); there is
+no way to skip a hook (29.12 #3). The author is the user's git config. A
+first commit on an unborn branch is allowed.
+
+```json
+POST {"message": "Fix the reminder mail sent twice\n\nThe job ran on both nodes."}
+200  {…the E46 body…}
+400  {"error": "Write a commit message first."}
+409  {"error": "Nothing is staged. Tick the files to commit."}
+409  {"error": "git commit failed (exit 1). The pre-commit hook said:", "exit": 1, "timed_out": false, "output": "…"}
+```
+
+`message`: 1 to 65536 characters after trimming. `409` also for each row of
+29.3 "Tako against Tako".
+
+### 29.8 E50 fetch, E51 pull, E52 push
+
+Body `{}`. Each answers the fresh E46 body or a 29.2 `409`.
+
+| # | Path | Runs | Refused (`409`) when |
+|---|---|---|---|
+| E50 | `POST …/git/fetch` | `git fetch --no-recurse-submodules <remote>` of the upstream (no upstream: every remote) | Git refuses |
+| E51 | `POST …/git/pull` | E50, then `git merge --ff-only @{u}` | A turn works in the main tree (29.3); no upstream; the branches have diverged (`ahead` and `behind` both > 0 after the fetch); git refuses (a changed file would be overwritten) |
+| E52 | `POST …/git/push` | `git push --porcelain --no-follow-tags <remote> HEAD:refs/heads/<upstream branch>`. No upstream and exactly one remote: `git push -u --porcelain --no-follow-tags <remote> HEAD:refs/heads/<branch>` (29.12 #4) | No upstream and not exactly one remote (the body names the command); nothing to push; the remote refuses (non-fast-forward: "Pull first") |
+
+```json
+409 {"error": "Your branch and origin/main have both moved (1 ahead, 2 behind). Tako pulls only fast-forward. Ask Claude to rebase or merge it.",
+     "diverged": true}
+```
+
+Pull never rebases and never makes a merge commit. A diverged branch shows
+"Ask Claude" (29.10).
+
+### 29.9 E53 `POST /api/projects/{p}/git/draft`
+
+A commit message for what is staged, from one Claude call. Writes nothing in
+the repository.
+
+1. Input: `git diff --cached --stat`, then `git diff --cached -M`, cut to
+   40,000 characters (whole files dropped from the end; the stat is always
+   whole), then the subjects of the last 10 commits for their style.
+2. The call, E35's isolation (Usage.rakumod `refresh-args`) with the input
+   on stdin: `claude -p --output-format stream-json --verbose --model haiku
+   --tools "" --no-session-persistence --setting-sources project,local
+   --strict-mcp-config`, cwd `~/.tako/tmp/draft` (outside the repository).
+   The prompt: "Write a git commit message for this staged diff. Subject at
+   most 72 characters, imperative mood; a blank line and a short body only
+   when the change needs it. Match the style of the recent subjects. Reply
+   with the message only."
+3. The cost (`total_cost_usd` of the `result` line) goes to
+   `~/.tako/usage.jsonl` (`record-cost`, as E35). The stream file is deleted.
+
+```json
+POST {}
+200 {"message": "Fix the reminder mail sent twice\n\nRun the job on one node only.", "cost": 0.0041, "cut": false}
+409 {"error": "Nothing is staged. Tick the files first."}
+409 {"error": "A draft is already being written for shop."}
+500 {"error": "Claude Code not found (\"claude\"). Install it, or start Tako with --claude."}
+500 {"error": "Claude Code gave no message (<first stderr line, or exit N>)."}
+```
+
+`cut`: `true` when the diff was cut. One draft per project at a time. No
+progress for 60 s ends the call. The staged diff goes to Anthropic, as every
+Claude Code call does; only on the button press.
+
+### 29.10 What the UI shows
+
+- **Where.** The project's group header in the left list gets **Changes**.
+  It opens a tab (tab kind `git`, ADR-019), one per project:
+  "Changes · shop".
+- **Header.** Branch, `↑1 ↓2` against the upstream, "fetched 3 min ago",
+  Fetch, Pull, Push. No upstream: "No upstream".
+- **Auto-fetch** (29.12 #5). For each project with an open Changes tab, the
+  UI sends E50 every 5 minutes while the page is visible. A failed fetch
+  shows one quiet line under the header ("Fetch failed at 09:12: <git's
+  first line>"), never a dialog, and is tried again only at the next
+  5-minute tick. A `409` with `git_action` skips that tick silently.
+- **Files.** One list. The checkbox is `index` (ticked: staged; a dash:
+  partly staged, a tick stages the whole file). State in words: modified,
+  new, deleted, renamed from …, conflict. A click shows E47's diff with
+  `DiffText`; a partly staged file shows "Staged" and "Not staged".
+- **Claude is working** (`run` set). A warning line: "Claude is working in
+  this folder (chat <name>). Files it is changing wait for its turn to end.
+  Pull waits too." with a link to the run. Each `changing` file shows
+  "Claude is changing this" and its checkbox is off until "your turn".
+- **Commit box.** The message, **Draft message** ("Haiku, about 1 cent"),
+  Commit. After a draft: "drafted for $0.004"; "diff cut to 40 KB" when
+  `cut`. A draft fills an empty box; over typed text it asks "Replace your
+  message?". Commit is off with nothing staged or an empty message.
+- **Last commits.** 10 rows: short id, subject, author, time; ↑ on unpushed.
+- **Git said no.** `output` in a monospace box under the action, never in a
+  toast. **Ask Claude** starts Just Claude (E11, `solo`) in the main folder
+  with "This git command failed in this folder: <command>. Output: <output>.
+  Find out why and tell me how to fix it. Do not commit, push or change
+  history without asking me." A diverged pull uses "Bring <branch> up to
+  date with <upstream>. Never force-push. Show me the plan before you
+  change history."
+- **Refresh.** E46 on open, on window focus, after each POST (its answer),
+  and every 5 s while the tab is active and the page is visible.
+
+### 29.11 Fixtures
+
+`web/fixtures/git/`: `status.json` (the 29.4 body without `run`: one partly
+staged file, one rename, one untracked), `status-turn.json` (the 29.4 body
+as shown, one `changing` file), `diff/` (one file per path, staged and
+not), `draft.json` (the 29.9 `200`), `push-refused.json` (the login `409`
+of 29.2). The fixture server answers E46 to E53 from them. No
+`events.jsonl`: these endpoints write none.
+
+### 29.12 Decided (maintainer, 2026-11-29: defaults 1 to 4, #5 changed)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | What does a tick do? | **Stages the file in git's real index** (E48) |
+| 2 | Where does the panel live? | **"Changes" on each project's group header, opening a tab** per project |
+| 3 | A hook fails. May the user skip it? | **No.** Hooks always run; "Ask Claude" helps fix the cause |
+| 4 | Push of a branch with no upstream | **`git push -u` when the repository has exactly one remote**; else `409` naming the command |
+| 5 | Fetch | **The button, and a background fetch every 5 minutes while the page is visible**; a failure is one quiet line, never retried faster (not the default, button only) |
+| — | Stage and Commit during a Claude turn | **Allowed; files changed since the turn began wait for "your turn"** (29.3). Pull and merge keep the `409`. Decided from the constraint check F2 |
+
+### 29.13 Out
+
+Hunk staging; discarding changes in a file; switching or creating branches;
+stash; amend; rebase; force push; merge commits; resolving conflicts in
+Tako; tags; submodule contents; a changed-file count in the left list; a
+PR (research idea #5, which can reuse E53); the run worktrees (§11).
+
+**Known limit, not in scope.** E21's merge commit is made with `git
+commit-tree` (Worktree.rakumod:370), which signs nothing and runs no hooks
+(F4). A remote that requires signed commits refuses a push of a branch that
+holds one. Fix later: `commit-tree -S` when `commit.gpgSign` is true.
+
+### 29.14 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| Git is the truth for git; no second store of git state, no events for project actions | law | overview.md "The event log"; E20 precedent |
+| Only Pull and E21 rewrite working files, so only they wait for a turn | law | ADR-012, api.md §11.2; constraint check F2 |
+| A turn's diff ignores HEAD and the real index | our code today, measured | Git.rakumod:22-36, Runner.rakumod:502; F2 |
+| Tako writes the user's repository only on a click (as E21) | law | ADR-012 |
+| Staging per file, never per hunk; the draft only on a button press, Haiku, cost shown | decided | maintainer, research-deep-dive.md #4 |
+| Pull fast-forward only; no force push, reset, rebase or stash | decided | maintainer, 2026-11-29 |
+| The controlling terminal, not stdin, is what prompts; detaching makes every prompt fail fast; macOS has no `setsid` command | platform, measured | F1 |
+| A plain `git status` takes `index.lock`; `GIT_OPTIONAL_LOCKS=0` stops it | platform, measured | F3; git-status(1) "BACKGROUND REFRESH" |
+| A second git writer fails on `index.lock` at once | platform, measured | F3 |
+| osxkeychain with no terminal: at worst a GUI dialog, never a tty prompt | platform, unverified | F1 |
+| `git-call` inherits stdin, has no timeout and no `GIT_OPTIONAL_LOCKS` | our code today | Git.rakumod:8-13 |
+| `invoke` closes stdin at start, so the diff cannot go on stdin yet | our code today | Claude.rakumod:477-503 |
+| `$!lock` serialises every command; a 300 s commit must not hold it | our code today | Server.rakumod:52 |
+| E35's flags exist and isolate a one-shot call | platform | api.md §20.1 |
+
+## 30. Run again from a stage, earlier outputs kept
+
+**Accepted 2026-11-29** ([ADR-030](decisions/ADR-030-run-again-from-a-stage.md)). The maintainer
+answered 30.6 the same day: all five defaults. Research idea #8 ([research-deep-dive.md](notes/research-deep-dive.md) "#8").
+The maintainer decided on 2026-11-29: (a) the same run plus one new event,
+not a copy; (b) allowed on stopped runs too. One endpoint (E54), one event
+(`run-rewound`), no language item. Facts: [constraint check](notes/rerun-constraints.md).
+
+On a finished or stopped pipeline run, the user picks a stage and presses
+"Run again from here", with an optional note. Earlier blocks keep their
+results. The stage and everything after it run again as new executions
+(`spec.2`), in the run's worktree put back to how it was before that stage.
+
+### 30.1 The event `run-rewound`
+
+| Type | Written | Fields |
+|---|---|---|
+| `run-rewound` | E54, after its checks, **before** the worktree is put back | `from`: the stage's id. `blocks`: the ids set back to `pending`, in source order (30.2). `tree`: the tree the worktree is put back to (30.3). `text`: the note; absent when none |
+
+The server computes `blocks` from the graph; the folds only apply the list.
+So E33's memo, which folds without a graph, agrees with E1.
+
+**The fold, both sides.** One rule, mirrored in State.rakumod and fold.ts:
+
+1. Each block in `blocks` gets exactly what `loop-round` gives a block
+   inside its loop: `pending`; wait, answer, failures, verdict shown and
+   limit wait cleared. A loop in the list starts its rounds again: `round`
+   and its own `finished` cleared (30.6 #4).
+2. **Kept:** `exec` (the next execution is `exec + 1`, runner.md §2) and
+   `cost` (every execution still counts: block totals, the run total, a
+   budget's `cost`, the next `run-finished` totals). A non-loop block keeps
+   `finished`, so a `?` input hands on its last result, as in a loop round.
+3. **The run opens again:** `final` (finished or stopped) and `paused`
+   cleared. The run is `running` until the runner's next event says more.
+4. **The worktree:** `run-rewound` counts as a block event, so the
+   worktree is `open` until a new `worktree-committed` (§11.3).
+
+**"Has the run ended"** becomes one rule per language: the last of
+`run-finished`, `run-stopped`, `run-rewound` decides, and a `block-continued`
+after `run-finished` reopens (E16). Every helper uses it (30.7).
+
+`run-rewound` is not added to the "not a start" list (State.rakumod:54,
+`not-a-start.json`): E54 refuses a `ready` run, so the list is unchanged.
+
+### 30.2 Which blocks go back to `pending`
+
+`blocks` = the containers around the stage, the stage itself, and every
+block after it in source order (depth first, the order of `graph.json` and
+of the planner's walk). Blocks switched off at the start stay `skipped` and
+are left out. Blocks skipped by `when` or by the human are included.
+
+| Where the stage is | Set back | Kept |
+|---|---|---|
+| Top level | The stage and every later block, nested ones too | Everything before it |
+| Inside a loop | The loop, the stage, its later siblings, everything after the loop | The siblings before it, with their result from the last round. The loop starts again at round 1 with its full `max` |
+| Inside a parallel | The parallel, the stage, its later siblings, everything after the parallel | The siblings before it (walked in order in this slice, Plan.rakumod:20) |
+| Inside a `use` | The `use`, the stage, its later blocks, everything after the `use` | As at top level |
+| Nested (a loop in a `use`) | Each container on the way up, by the rows above | |
+
+Example, `bugfix` (§7): from `review` in round 2 gives
+`["loop:1", "review", "qa", "approve"]`. `fix` keeps round 2's result,
+`explain` stays switched off.
+
+### 30.3 Which tree, and putting it back
+
+**The tree** is the `tree` of the stage's first `block-started` since it
+last went back to `pending` (the run's start, a `loop-round` of a loop
+around it, or a `run-rewound` naming it). Not its latest one: an `afresh`
+after a failure snapshots the failed attempt's leftovers.
+
+**Pinned** (30.6 #3): before each stage's `block-started` in a worktree,
+the runner writes `refs/tako/<id>/<block>.<exec>` pointing at that tree
+(`update-ref`; `--` for the `/` of a `use`, as in file names). A ref
+survives `git gc`; a tree no ref names is pruned after about 2 weeks, also
+by a gc in the main repository (measured). The refs go with the clean-up
+of E21 and E22, before `worktree-removed`.
+
+**Leftover pins** (decided 2026-11-30). `refs/tako/<id>/` whose run folder
+is gone, with the §19.12 rule (a run of that id in any listed project that
+names this one is not gone). They are Tako's own refs and useless without
+the run's log, so the rule differs from worktrees and branches:
+
+| Case | What happens |
+|---|---|
+| No worktree folder and no `tako/<id>` branch of that id is left | Removed at `tako serve` start, after the orphan scan: `git for-each-ref --format='delete %(refname)' refs/tako/<id>/` into `git update-ref --stdin`; one log line names the ids |
+| A worktree folder or `tako/<id>` branch of that id is left | Listed in E13 `orphans.pins`, kept; the next start removes them once the user has removed those |
+
+A failed delete is noted, never thrown; the next start tries again.
+
+**Putting it back** (runner.md §12; measured, constraint check #3):
+
+1. The tree's folder exists, as before every stage (made again from
+   `tako/<id>` when gone).
+2. `NOW` = the snapshot of the worktree (a temporary index copied from the
+   real one, `add -A`, `write-tree`, linked paths excluded).
+3. `GIT_INDEX_FILE=$T git read-tree -m -u NOW <tree>` on that same
+   temporary index. Tracked files become the tree; ignored files
+   (`.env`, `node_modules`, build output) stay. The real index is not
+   touched.
+4. The setup again (runner.md §12, "Setup"): it copies only what is
+   missing, so a file a later stage took out of `.gitignore` comes back.
+
+The branch stays at the old end commit until the run's next end. No
+process of the run works until step 4 is done.
+
+**Failed after the event** (a pruned blob, a full disk): the runner writes
+`run-stopped` with `reason: "rewind failed"` and `detail` (git's message).
+The run's end is committed as after any stop. Nothing ran on the wrong tree.
+
+**Recovery** (runner.md §6): a `run-rewound` with no `block-started` and no
+`run-stopped` after it is put back again, steps 1 to 4, then the run goes on.
+
+### 30.4 The note
+
+The note goes to the stage as the **last input**, a section
+`## Your note for this run again` under `# Inputs` (Runner.rakumod:1058; a
+chat's first message the same, :1716). Not a task suffix: the task is the
+frozen contract of `run.tako` and the agent, the same for every execution;
+the note is data for this execution, which is what inputs are. An `afresh`
+rebuilds the inputs, so it keeps the note.
+
+- Only the stage named in `from` gets it, until its next `block-finished`.
+  Later stages see its new output, which answers the note.
+- The runner reads it from the log (the last `run-rewound` whose `from` is
+  the block, with no `block-finished` of it since). No fold field.
+- **Session** (30.6 #2): a fresh one, as every new execution today
+  (Runner.rakumod:930).
+
+### 30.5 E54 `POST /api/runs/{id}/rerun`
+
+Body: `block` (a stage id, as in §4), `text` (optional, the note), `force`
+(optional, as E22). Runs through `!with-runner` as E31 and E41 do, so it
+holds `runner.lock`: the runner that stopped the run is gone. Writes
+`run-rewound`, puts the tree back, then kicks the run as E7 does. The
+response names the event's `seq`; the UI follows the stream (§1).
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs/2026-11-29-bugfix-tkt-1310/rerun
+{"block": "review", "text": "Check the retry queue too, not only ReminderJob."}
+200 {"seq": 31}
+409 {"error": "You changed files in the worktree after the run ended: README.md. They are lost if you run again. Merge to keep them, or run again anyway.",
+     "dirty_worktree": ["README.md"]}
+```
+
+```json
+{"seq":31,"time":"2026-11-29T15:02:11+01:00","type":"run-rewound","from":"review","blocks":["loop:1","review","qa","approve"],"tree":"8c41e0d2…","text":"Check the retry queue too, not only ReminderJob."}
+{"seq":32,"time":"2026-11-29T15:02:14+01:00","type":"block-started","block":"review","exec":3,"performer":"/code-review","session":"d07a…","round":1,"tree":"8c41e0d2…"}
+```
+
+Checks, in this order. Each refusal writes nothing. The two that clear by themselves (`runner.lock` held, and a stop not yet `committed`) add `"code": "busy"` next to `error`, so the UI keeps Run again enabled for a retry.
+
+| Answer | When |
+|---|---|
+| `400` | The body is not this shape; `block` is not a stage of the run's graph |
+| `409` | The run is not `finished` or `stopped` ("Run is waiting. Stop it first, then run again from a stage."; 30.6 #1) |
+| `409` | Another process holds `runner.lock` (a `tako run` in a terminal) |
+| `409` | The run has no worktree: Just Claude (`solo`) or a run from before 2026-11-26. "Run again needs the run's own worktree; this run worked in your main folder." |
+| `409` | An imported run: "An imported session has no worktree snapshots to go back to." |
+| `409` | The run works in several repositories (`run-started.projects`): not in this slice |
+| `409` | The worktree is merged or discarded ("The worktree of this run is gone: it was merged."), or not yet `committed` (a stop still ending) |
+| `409` | The user put the run in History ("Restore it from History first."; 30.6 #5). An auto-archived run passes and comes back to the list by the fold |
+| `409` | The stage never started here, or its `block-started` has no `tree` |
+| `409` | `git rev-list --objects --quiet <tree>` fails (the tree or a blob of it is gone): "The snapshot from before review is gone (git removed it). Start a new run instead." |
+| `409` | A block outside `blocks` is not `done` or `skipped` (a chat opened by E16 and stopped mid-turn) |
+| `409` | A gate before the stage was rejected and no loop around it tests it: the run would stop again at once (R1). "The gate approve was rejected. Run again from a stage before it." |
+| `409` + `dirty_worktree` | `git -C <worktree> status --porcelain` (linked paths excluded) is not empty and `force` is not `true`. With `force`, those hand edits are lost |
+
+**Interplay, no special case:**
+
+| With | Then |
+|---|---|
+| Budget (§23) | The budget in force stays. Cost counts every execution, so a `cost` budget can be reached at once: `run-paused` (`budget`) before the stage, as at any stage. A stale window-reset timer writes nothing (Runner.rakumod:698) |
+| Gates | A gate in `blocks` asks again. One before the stage keeps its approval |
+| Ticket (§26), name (§27), framework (§12.3), `stages` (§24) | Unchanged. The rerun uses the frozen `framework.md` and `run-started.stages` |
+| E16 chat on a finished stage | Its stage is before or in `blocks`; a chat still open refuses (above) |
+| Live stream (§3) | The client opens E3 again with `after` after E54, as after E16. E3 no longer answers `204` for a rewound run |
+| `run-finished` | Written again at the end, totals over every execution |
+
+### 30.6 Decided (maintainer, 2026-11-29: all five defaults)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Allow E54 on a `waiting` run (its open waits in `blocks` dropped)? | **No.** Stop, then Run again: one rule, nothing of the run can act |
+| 2 | The rerun's session: fresh with the note, or a fork of the old one (`--resume A --fork-session --session-id B`, measured)? | **Fresh.** A fork remembers edits the rewind took away; a continued session already trusted a stale look at files (runner.md §7, verified) |
+| 3 | Pin every stage's tree with `refs/tako/<id>/<block>.<exec>`? | **Yes.** Without it, a rerun after about 2 weeks, or after any gc in the main repository, gets a 409 |
+| 4 | A loop in `blocks` starts again at round 1, or keeps its round count? | **Round 1, full `max`.** One rule for every loop in the list; the fold needs no graph |
+| 5 | A run the user archived: 409, or E54 restores it too? | **409, restore first.** History's rule stays as it is (§17.1) |
+
+### 30.7 Where the code changes
+
+| Place | Change |
+|---|---|
+| State.rakumod:244 | The `loop-round` reset becomes one helper, used by `run-rewound` too; `final`, `paused` cleared; `run-rewound` counts for `%last-block` |
+| fold.ts:174, :99 | The same: shared reset, `ending` and `paused` cleared |
+| Runner.rakumod:225-228 | `!emit`: "stopped" is the last `run-stopped` after the last `run-rewound` |
+| Runner.rakumod:1567 | `recover-worktree` takes the last `run-stopped`, not the first |
+| Runner.rakumod:930, :1058, :1716 | The ref before `block-started`; the note as the last input |
+| Server.rakumod:383, :1286 | `run-over` uses the one rule; E3 reconnects after a rewind |
+| worktree.ts:27, archive.ts:9, subagents.ts:58, data.ts:265, status.ts:109 | The one "has the run ended" rule (`runEnded`) |
+| history.ts:99 | Names a rerun execution ("run again 1") next to loop rounds |
+| Git.rakumod | `restore(repo, tree, exclude)`: steps 2 and 3 of 30.3 |
+| Worktree.rakumod:56, :316 | Orphan scan: E13 `orphans.pins`, and at start the removal of leftover pins (30.3) |
+
+**runner.md** (done 2026-11-29): §2 numbering, §3 the `run-rewound` row,
+§4 the transitions and "stopped", §6 and §12 "Recovery" the redo row.
+
+### 30.8 Fixtures
+
+`web/fixtures/bugfix-rerun/`: `run.tako`, `graph.json`, `events.jsonl` and
+`expected.json`. The log: `bugfix` in a worktree, two loop rounds, the gate
+rejected, `run-stopped` (`gate rejected`), `worktree-committed`, then
+`run-rewound` from `review` (seq 31 above), `review.3`, `qa.3` clean, the
+gate waiting. `expected.json` holds, after seq 30, 31 and the last, the run
+state, each block's state and `exec`, the run cost and the worktree state.
+Both test suites (`t/` on State.rakumod, `web` on fold.ts, worktree.ts,
+archive.ts) assert it. A miss fails CI on the side that drifted.
+
+### 30.9 Out
+
+A new run copied from the old one (decided against, (a)). Multi-repo runs.
+Changing a stage's model or effort for the rerun. Run again from a gate, a
+`run` block or a loop id. Running again inside a chat (api.md "Out").
+
+### 30.10 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The log is the only truth; one event, then act | law | runner.md §1 |
+| Events of an ended process never land after the run reopens; the lock is what keeps that | law | runner.md §6; constraint check row 2 |
+| "Stopped is final" is our docs, not an ADR; it is amended here | docs | runner.md:158, api.md:248 |
+| A tree no ref names is pruned after about 2 weeks, also by a gc in the main repository; a ref under `refs/tako/` pins it, `git notes` does not | platform, measured | constraint check #2 |
+| `read-tree -m -u NOW T` on a copied index restores exactly and keeps ignored files; `git clean -fdx` deletes them | platform, measured | constraint check #3 |
+| A new execution gets a fresh session | our code today | Runner.rakumod:930 |
+| The folds do not check `exec` | our code today | State.rakumod:163-237, fold.ts |
+
+## 31. Usage numbers for free, polled while the page is visible
+
+**Accepted 2026-11-30** ([ADR-031](decisions/ADR-031-usage-polling-and-daily-budget.md)).
+The maintainer's ask (ideas.md "Poll the usage numbers automatically"); the
+source is verified ([usage-source-challenge.md](notes/usage-source-challenge.md)
+"Verified 2026-11-29"). No event, no language item. It amends
+§20: E35's call and §20.1 row 1 ("the numbers exist only as the answer to a
+model call").
+
+### 31.1 The source: `claude -p "/usage"`
+
+E35 runs, with Tako's command and environment, in `~/.tako/tmp/usage`:
+
+```
+claude -p "/usage" --output-format stream-json --verbose
+       --no-session-persistence --setting-sources project,local --strict-mcp-config
+```
+
+Its `assistant` line carries `usage_report.rate_limits.limits[]`. Verified:
+exit 0, about 5 s, `total_cost_usd: 0`, 0 tokens, 0 API ms.
+
+| `limits[].kind` | Becomes | Rule |
+|---|---|---|
+| `session` | `five_hour` | `used` = `percent` / 100, two decimals |
+| `weekly_all` | `seven_day` | the same |
+| `weekly_scoped` | `models[]` (only if §32.9 #5 says yes) | `{model: scope, used, resets_at}` |
+| anything else | nothing | ignored |
+
+`resets_at` is written as ISO 8601 with the local offset, whole seconds, the
+same form as a stream reading (§20). The reading goes through `record-usage`
+(Usage.rakumod:41): `usage.json` replaced, one reading line appended to
+`usage.jsonl`. It costs nothing, so no cost line (Usage.rakumod:75 skips 0).
+
+**Fallback.** No `usage_report` in the reply (an older Claude Code, a
+`setup-token` login, the endpoint refusing): the manual button and the
+runner's budget check make today's haiku call (§20, ≈ $0.002). A poll never
+falls back: it would spend tokens and window every 5 minutes.
+
+### 31.2 E35 `POST /api/usage/refresh` with `max_age`
+
+No body: the button, as today (the fallback allowed). Body `{"max_age": 300}`:
+a poll. The server decides, so several tabs never add calls.
+
+```json
+POST /api/usage/refresh
+{"max_age": 300}
+200 {"usage": {"five_hour": {...}, "seven_day": {...}, "seen_at": "2026-11-29T10:41:00+01:00", "pace": {...}},
+     "refreshed": false, "why": "fresh"}
+```
+
+| Case | Answer |
+|---|---|
+| Poll, `usage.json`'s `seen_at` younger than `max_age` s (a stage or chat turn just gave a reading) | `200`, `refreshed: false`, `why: "fresh"`; no call |
+| Poll, a refresh is running | `200`, `refreshed: false`, `why: "busy"`; never 409 |
+| Poll, inside a back-off | `200`, `refreshed: false`, `why: "backoff"`, `retry_at` |
+| Poll, the call gave no `usage_report` | `200`, `refreshed: false`, `why: "failed"`; back-off of 30 min starts |
+| Call made, reading recorded | `200`, `refreshed: true` |
+| Button, a refresh is running | `409` as today |
+| Claude Code missing; button gets no numbers from either call | `500` as today |
+| `max_age` not a whole number from 60 to 3600 | `400` `max_age: seconds between 60 and 3600, e.g. 300.` |
+
+The back-off lives in the server's memory: a transient guard, not state.
+After a restart the first poll may call once more. The button and the
+runner's check ignore it (one call, asked for).
+
+### 31.3 Who polls: the browser, while the page is visible (§32.9 #4)
+
+The page asks E35 with `max_age: 300` every 5 minutes while
+`document.visibilityState` is `visible`, and once when it shows again. It
+is the same loop shape as E33's (App.tsx:347-368). No tab open, or hidden:
+no polls. Runs still get readings from their own streams, and the budget
+checks refresh a reading older than 10 min themselves (§23.4, §32.5), so no
+limit depends on the page.
+
+### 31.4 What the UI shows
+
+UsageLine.tsx: the rows stay. The ↻ tooltip becomes "Fetches fresh numbers
+from Claude Code's /usage (free)". A poll shows no spinner and no error; the
+"as of" tooltip (usage.ts:47) reads "as of 10:41". With §32.9 #5 yes, a weekly
+row per model below "week": "week · Opus 22%".
+
+### 31.5 Fixtures
+
+`web/fixtures/usage-report.jsonl`: one recorded `/usage` stream (no account
+details) for the parser test in `t/`. The fixture server answers E35 with
+`refreshed: false`, `why: "fresh"`, so the web suite never waits on a timer.
+
+### 31.6 Out
+
+Polling from the server; the status-line tee (challenge candidate 2); a
+direct call to the plan-usage endpoint (needs a token Tako may not hold);
+`extra_usage` (usage credits).
+
+### 31.7 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `-p "/usage"` returns `usage_report` at no token cost | platform, verified | usage-source-challenge.md "Verified" |
+| `usage_report` is marked experimental: its shape may change | platform | Agent SDK reference, `SDKUsageReport` |
+| The plan-usage endpoint's rate limit is shared with the user's own `/usage` and VS Code meter | platform | challenge finding 2 |
+| When rate limited, `/usage` may show bars loaded up to 60 min ago; whether `usage_report` then says so is unverified | platform, unverified | costs docs |
+| Every stage and chat turn already records a reading | our code today | Claude.rakumod:518, :867 |
+| E33 is already polled from the browser only while visible | our code today | App.tsx:347-368 |
+
+
+## 32. On pace for the week: a daily share of the weekly window
+
+**Accepted 2026-11-30** ([ADR-031](decisions/ADR-031-usage-polling-and-daily-budget.md)).
+The maintainer's ask (ideas.md "Daily share of the weekly usage"): about 20%
+of the weekly window per day, across projects. Reshaped by the
+[constraint check](notes/daily-budget-constraints.md): a pace against the
+week's fixed start, not a delta since midnight. Builds on §31 (free
+readings) and §23 (the budget pause). No language item, no new file of
+history; the setting is account state, like `linear.json`.
+
+### 32.1 Why a pace, not "today since midnight"
+
+The weekly window is a fixed slot (Sat 22:00 → Sat 22:00 local, measured
+over two windows) and starts at `used` 0. So `resets_at − 7 days` is an exact
+baseline with no reading at midnight. A midnight delta needs a reading at
+00:00 that rarely exists: today's first reading was 11:18 at 11%, so "today"
+was somewhere from 11 to 22 points (check, finding 2). The pace needs only
+the newest reading. Unused days carry over inside the week (#2).
+
+### 32.2 The setting: `~/.tako/daily-budget.json`
+
+`{"days": ["mon","tue","wed","thu","fri"], "mode": "warn", "saved": "2026-11-29T09:02:00+01:00"}`.
+Temp file, then rename. Missing or unreadable: the default (#1, #3).
+
+| Key | Rule |
+|---|---|
+| `days` | Working days, at least one, from `mon` … `sun`. The share per day is 100% ÷ their count (5 days: 20%) |
+| `mode` | `warn` (the line only), `pause` (32.5), `off` (no line) |
+
+### 32.3 The pace: one pure function
+
+`pace(reading, days, now)` in Usage.rakumod. Nothing stored, nothing folded.
+
+1. `end` = `seven_day.resets_at`; `start` = `end` − 7 days (real instants).
+   No `resets_at`, or `end` already past (a stale reading): `pace` is `null`.
+2. `work` = the hours of working days inside [`start`, `end`), by local
+   calendar day. Mon–Fri: 5 × 24 h; the Saturday and Sunday parts count 0.
+3. `allowed` = the working hours inside [`start`, the end of today) ÷
+   `work`, two decimals, at most 1. Monday night 0.20, Tuesday night 0.40;
+   on a day off it stays where the last working day left it.
+4. `used` = `seven_day.used`. Ahead when `used` > 0 and `used` ≥ `allowed` (a week at 0% is never ahead, also before the first working day when `allowed` is 0; PO 2026-11-30).
+
+A new week is a new `resets_at`, so the reset day needs no special case. If
+Anthropic ever moves the anchor, the rule follows `resets_at`, never a
+weekday.
+
+### 32.4 E33 gains `pace` and `daily_budget`; E55 sets it
+
+```json
+GET /api/all-runs
+200 {"projects": [...],
+     "usage": {"five_hour": {...}, "seven_day": {"used": 0.22, "resets_at": "2026-12-05T22:00:00+01:00"},
+               "seen_at": "2026-11-30T15:02:00+01:00",
+               "pace": {"allowed": 0.20, "per_day": 0.20, "next": "2026-12-01T00:00:00+01:00"}},
+     "daily_budget": {"days": ["mon","tue","wed","thu","fri"], "mode": "warn"}}
+```
+
+`pace.next`: when `allowed` next rises (the next working day's 00:00, or
+`end` when no working day is left this week). `daily_budget`: always
+present, the file or the default. E35's answer carries `pace` too.
+
+```json
+POST /api/usage/daily-budget
+{"days": ["mon","tue","wed","thu","fri","sat"], "mode": "pause"}
+200 {"daily_budget": {"days": [...], "mode": "pause"}}
+400 {"error": "days: pick at least one of mon, tue, wed, thu, fri, sat, sun."}
+400 {"error": "mode: one of warn, pause, off."}
+```
+
+E55, both keys required. It takes effect at the next check and resumes
+nothing by itself. Other methods: 405.
+
+### 32.5 The hard limit (`mode: pause`, an option; #3)
+
+**Before each stage.** In `!budget-pause` (Runner.rakumod:772), after
+`cost` and `five_hour`, on the same fresh reading (Runner.rakumod:828: one
+E35 call when older than 10 min, now free). Ahead (32.3 step 4): the runner
+writes `run-paused`, then starts nothing. Gates, `run` blocks, retries,
+answers and chat turns are not checked (§23.4's rule). Skipped for a run
+with `daily_budget: false` in force (32.6).
+
+```json
+{"seq":44,"time":"2026-11-30T16:20:03+01:00","type":"run-paused","reason":"daily-budget",
+ "reached":{"used":0.21,"allowed":0.20,"seen_at":"2026-11-30T16:19:40+01:00"},
+ "next":"test","resumes_at":"2026-12-01T00:01:00+01:00"}
+```
+
+`resumes_at` = `pace.next` + 1 min. When the run's `five_hour` budget is
+reached too, the later of the two, in one `run-paused` (check gap 1: no
+resume-then-pause churn). At `resumes_at` the server's reset timer
+(Server.rakumod:2205, already generic) writes `run-resumed` with
+`"reason": "new day"`, then drives the run; its next check decides again.
+
+**New runs.** E11 and E4 answer `409` while ahead, unless the body has
+`"daily_budget": false` (the run is then exempt, `run-started` carries it).
+Just Claude (`solo`, a chat) is never refused.
+
+```json
+409 {"error": "The week is at 21%; today's pace allows 20%. Start anyway, or wait until tomorrow 00:00.", "code": "daily_budget"}
+```
+
+**Words** (E1/E33 `pause`, needs you §15.1, status.ts:42): it needs you, like
+a budget pause. "waiting for you · daily budget reached · resumes Tue 00:01".
+
+**Both limits at once** (decided 2026-11-30): when a run's 5-hour budget and
+the daily budget are reached at the same stage boundary, Tako writes one
+`run-paused` with reason `budget` and `resumes_at` = the later of the two
+times, so the run resumes once, when both allow it.
+
+### 32.6 Go on anyway
+
+E7 on a `daily-budget` pause: `{}` is `409` while still ahead in `pause`
+mode, else it resumes (the setting changed). `{"daily_budget": false}`:
+`run-resumed` carries it and the run skips the daily check to its end. The
+fold: the last `daily_budget` of `run-started` and `run-resumed`; absent:
+checked.
+
+```json
+POST /api/runs/bugfix-tkt-1234/resume
+{"daily_budget": false}
+200 {"seq": 45}
+```
+
+### 32.7 What the UI shows
+
+**The usage line** (UsageLine.tsx, usage.ts `usageRows`) gains one row
+when `mode` is not `off` and `pace` is not `null`. The bar is `used` ÷
+`allowed`.
+
+| Facts | Row |
+|---|---|
+| Behind pace | pace 22% of 40% by tonight |
+| Ahead, `warn` | pace 42% of 40% by tonight · ahead (amber) |
+| Ahead, `pause` | pace 42% of 40% · new stages wait until Tue (amber) |
+| Tooltip | Mon–Fri, 20% a day; unused days carry over. Use outside Tako shows at the next reading |
+
+One line, never a dialog or a toast. **Clicking the row** folds out, under
+it: weekday toggles [Mon]…[Sun] · (•) Warn only ( ) Pause stages and new
+runs ( ) Off · [Save] → E55. New run shows the same 409 text under Start,
+with [Start anyway].
+
+**The paused card** (where §23.5's card opens):
+
+> **Paused: daily budget reached.** The week is at 21%; today's pace allows
+> 20%. The next stage, *test*, has not started. It resumes on its own
+> Tue 00:01. [Go on anyway] [Stop]
+
+### 32.8 Fixtures, out
+
+`web/fixtures/daily-budget-paused/` (to be recorded): a `bugfix` run ending
+in the `run-paused` above. The fixture server's E33 carries `pace` and
+`daily_budget`; E55 answers from memory. `t/` tests `pace` on a Mon–Fri
+week, a 7-day week, a reading on the day off and a stale `resets_at`.
+
+**Out:** "today since midnight" (32.1); a share other than 100% ÷ days;
+checks before chat turns; per-model weekly pace; a midnight `/usage` read.
+
+### 32.9 Decided (maintainer, 2026-11-30: all five defaults; §31 and §32)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Which days count: Mon–Fri (20% a day) or all 7 (14.3%)? | **Mon–Fri, changeable** in the fold-out. Weekend use then eats into the week's slack, never a "weekend day" |
+| 2 | Pace with carry-over, or strict days ("today since midnight")? | **Pace.** Exact from the window start; strict days need a reading at 00:00 that rarely exists |
+| 3 | The hard limit in v1? | **Warning only by default**; `pause` as an option: stages wait, new runs are refused unless "anyway", chats never |
+| 4 | Who polls: the browser while visible, or a server timer? | **Browser while visible.** Only it knows visibility; fewest reads on the endpoint his VS Code meter shares; budget checks refresh themselves |
+| 5 | A weekly row per model (`weekly_scoped`)? | **No.** Stage readings carry none, so the rows would lag; add later if wanted |
+
+### 32.10 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The weekly window is fixed (Sat 22:00 local) and starts at 0; whether the anchor can move is unverified | platform, measured | check finding 1 |
+| Readings are whole points: ±1 point is ±5% of a 20-point day | platform | check finding 3 |
+| Use outside Tako shows only at the next reading | law | check finding 4 |
+| A limit acts only between stages; a running stage overshoots about 1 point per 15–25 min, k runs k stages | our code today | check finding 4, Runner.rakumod:803 |
+| §23.6 put "the `seven_day` window as a budget" out; reopened here on its merits | decided 2026-11-28 | api.md §23.6 |
+| Raku's `$*TZ` is a fixed offset read at start: across a daylight-saving change, local days are an hour off until restart | platform | Raku docs, `$*TZ` |
+| The reset timer fires on any `run-paused` with `resumes_at` | our code today | Server.rakumod:2205, Runner.rakumod:706 |
+
+## 33. Your own order: drag tabs, runs, pipelines and projects
+
+**Accepted 2026-11-30** (maintainer: all five defaults in 33.7) ([ADR-032](decisions/ADR-032-own-order-in-the-browser.md)).
+The maintainer's ask (ideas.md "Reorder by drag and drop", 2026-11-30): drag
+tabs to any place, and drag runs and pipelines in the left list into his own
+priority order. UI only: no endpoint, no event, nothing on the server's disk.
+The order is a choice, like the open tabs (§18.7), never a state.
+
+### 33.1 Where it lives: `tako.workspace` gains `order` (#1)
+
+```json
+{"v": 1, "view": "runs", "active": 0, "tabs": [...], "open": {...},
+ "order": {"groups": ["-Users-you-dev-blog", "-Users-you-dev-Tako"],
+           "runs": {"-Users-you-dev-Tako": ["2026-11-27-feature-run-status", "2026-11-26-bugfix-tkt-1234"]},
+           "pipelines": {"-Users-you-dev-Tako": ["review-fix", "feature"]}}}
+```
+
+- Ids and names only, keyed by E13 project id. Still `v: 1`: an older
+  `web/` ignores `order`; a missing or unreadable `order` is `{}`.
+- A group, a project's runs or its pipelines without an entry keep today's
+  automatic order (§15.2, §18.4). The first drop stores the whole list as
+  shown; "Sort by activity" (#4) removes the entry.
+- Tabs need nothing new: `tabs` is already in order.
+- Recorded runs keep `tako.fixtures.workspace`, so all of this works with
+  no runner (§18.10).
+
+### 33.2 How the own order meets the rules
+
+| Rule | With an own order |
+|---|---|
+| Needs you first (§15.1, ADR-016) | Kept (#2). Rows that need you stay on top, in the own order among themselves; when one stops needing you it returns to its own place |
+| `ready` before the rest (§15.2) | Gone in that group: the own order decides |
+| New in the list (a new run, a restored run, a new pipeline, a newly added project) | At the top of the own order (below the needs-you rows), in E33's or E15's order |
+| Gone from E33 or E15 (archived, removed, deleted) | Not shown; dropped from `order` on the next save. Only for projects present in the answer: an unreadable project keeps its entry |
+| A project E13 no longer lists | Its entries go, as its tabs close (§18.6) |
+| Activity (`updated`), rename (ADR-027) | Never move a row in an own order. A pipeline rename (E43) swaps the name in place, as `renameTab` does |
+| Group order (§18.4) | Groups that need you first, then the own `groups` order (#3). One project order for Runs, Pipelines and History; Sessions keeps its recency order (§27.5) |
+| Drop limits | A row drops only inside its own group and its own part (needs-you or the rest); a group head only among groups. Elsewhere the drop line does not show |
+
+### 33.3 Tabs
+
+- Drag a tab left or right to any place. The moved tab becomes kept
+  (pinned), as in VS Code; `active` follows the tab it named.
+- One pure function `moveTab(ws, from, to)` in workspace.ts; rows use one
+  `moveIn(list, id, to)` in sideList.ts.
+
+### 33.4 The gesture: pointer events, no new dependency
+
+| Part | Rule |
+|---|---|
+| Start | Primary button held and moved 4 px. Less is a click: single click, double click and middle click work as today |
+| While dragging | A 2 px drop line where it would land; the list scrolls when the pointer nears its top or bottom edge, the tab strip at its left or right edge |
+| Drop | `pointerup` stores the move. Escape or `pointercancel` puts it back |
+| Poll | The 5 s E33 poll goes on; the drag holds ids, never indexes, so rows that shift underneath do not move the wrong thing |
+| How | `pointerdown` / `pointermove` / `pointerup` with `setPointerCapture`, one small hook for tabs, rows and group heads. Not HTML5 `draggable`: jsdom has no `DataTransfer` to test it with, and its ghost image and drop effects differ per browser. No library (dnd-kit and the like): one list, one axis, one hook do not justify a dependency |
+
+### 33.5 Keyboard (#5)
+
+| Focus on | Keys | Does |
+|---|---|---|
+| A run or pipeline row, a group head | Alt+Shift+↑ / ↓ | Moves it one place inside its drop limits (33.2) |
+| A tab | Alt+Shift+← / → | Moves it one place |
+
+Only while the focus is on the row, head or tab button, never in a text
+field or CodeMirror (where Alt+Shift+arrows select words). The focus stays
+on the moved item. An `aria-live="polite"` line says "Moved to 2 of 5".
+
+### 33.6 Fixtures, tests
+
+No new fixture: the recorded `all-runs.json` is enough. `web/` tests the
+pure functions (`moveTab`, `moveIn`, the order of 33.2 with needs-you,
+new and gone ids) and `parseWorkspace` with and without `order`; a
+component test drags with `fireEvent.pointerDown/Move/Up` and moves with
+Alt+Shift+arrows.
+
+### 33.7 Decided (maintainer, 2026-11-30: all five defaults)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Where does the order live: this browser (`tako.workspace`) or `~/.tako/list-order.json` behind a new endpoint? | **This browser.** Tabs and open groups already live there (ADR-019); no endpoint; works on recorded runs. Moving it to `~/.tako` later is one file and one GET/POST |
+| 2 | Do needs-you rows still float above your order? | **Yes.** "Comes first" is how a wait shows without colour (§15.1); your order resumes when the wait ends |
+| 3 | Can projects (groups) be dragged too? | **Yes**, one order for Runs, Pipelines and History |
+| 4 | A way back to the automatic order? | **Yes:** in the group's ⋯ menu, "Sort by activity" (its rows) and "Default project order" (all groups) |
+| 5 | Keyboard: Alt+Shift+arrows only, or also "Move up / Move down" menu items? | **Keys only**, with the spoken line. Rows have no menu today; a menu per row is more than the ask |
+
+### 33.8 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The saved workspace holds addresses and choices, never a state | decided 2026-11-27 | api.md §18.7, ADR-019 |
+| Needs-you rows come first; that is their colour-free mark | decided 2026-11-27 | api.md §15.1, ADR-016 |
+| A rename does not move a run | decided 2026-11-29 | ADR-027 |
+| `parseWorkspace` ignores unknown keys, so `order` needs no `v: 2` | our code today | web/src/workspace.ts:115-133 |
+| jsdom has no `DataTransfer` and no layout; drop maths must be pure | platform | jsdom |
+| Alt+Shift+arrows select words in text fields on a Mac | platform | macOS text system |

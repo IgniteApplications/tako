@@ -1,0 +1,4 @@
+{
+  "about": "The event types that leave a run ready (api.md §17.1, §27.1). Raku: @NOT-A-START in lib/Tako/State.rakumod; web: movesRun in web/src/fold.ts. Both sides test against this list.",
+  "types": ["run-archived", "run-restored", "run-renamed"]
+}

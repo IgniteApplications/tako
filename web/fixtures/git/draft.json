@@ -1,0 +1,5 @@
+{
+  "cost": 0.0041,
+  "cut": false,
+  "message": "Fix the reminder mail sent twice\n\nRun the job on one node only."
+}

@@ -1,0 +1,367 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Builder;
+use Tako::Parse;
+use Tako::Server;
+use Tako::Projects;
+use Tako::Worktree;
+use Tako::Framework;
+
+# Editing texts in the builder (ADR-017, api.md §16, syntax.md §9): the
+# E28 op `set-text`, the whole-file save E30, and what a file that does
+# not parse means for E15, E27, E28 and E11. HOME is always a scratch
+# folder; no Claude is called.
+
+sub ops-text(Str $text, Str $p, **@ops) {
+    my %r = apply-ops($text, $p, @ops);
+    %r<error> ?? %r !! %r<text>
+}
+
+#| A block's graph data by id, nested ones too.
+sub block-data(Str $text, Str $p, Str $id) {
+    my sub find(@b) {
+        for @b -> $b { return $b if $b<id> eq $id; with find(($b<children> // []).list) { return $_ } }
+        Nil
+    }
+    find(parse-text($text, known => %()).pipeline($p).data<blocks>.list)
+}
+
+#| The lines of `b` that differ from those of `a`, as (index, line).
+sub changed(Str $a, Str $b) {
+    my @a = $a.lines;
+    my @b = $b.lines;
+    (^max(@a, @b)).grep({ (@a[$_] // '') ne (@b[$_] // '') }).map({ ($_, @b[$_] // '') }).List
+}
+
+my $base = q:to/END/;
+    # demo: a test pipeline.
+
+    pipeline demo(task: text, verify: text = "make test") {
+      # the builder
+      stage build: builder <- task  # why
+      stage qa: reviewer <- build.diff,  # inner
+                task "Review it.
+                  Twice."
+      gate approve <- qa "Look at it."
+      run check: "make verify"
+      run param: verify
+      loop until qa2 is clean, max 2 {
+        stage qa2: reviewer <- build
+      }
+      use sub: other <- task
+    }
+
+    pipeline other(task: text) {
+      stage inner: builder <- task
+    }
+    END
+
+subtest 'set-text: one line, quotes, comments kept, untouched blocks byte for byte' => {
+    my $t = ops-text($base, 'demo', { op => 'set-text', block => 'build', text => 'Fix it.' });
+    is-deeply changed($base, $t), ((4, '  stage build: builder <- task "Fix it."  # why'),),
+        'only its line; the comment above and the end comment stay';
+    is block-data($t, 'demo', 'build')<task>, 'Fix it.', 'reads back';
+
+    my $v = 'Say "hi" to C:\temp\new and \n stays two characters';
+    $t = ops-text($base, 'demo', { op => 'set-text', block => 'build', text => $v });
+    is $t.lines[4], Q{  stage build: builder <- task "Say \"hi\" to C:\\temp\\new and \\n stays two characters"  # why},
+        'only " and \ are escaped';
+    is block-data($t, 'demo', 'build')<task>, $v, 'reads back exactly';
+
+    $t = ops-text($base, 'demo', { op => 'set-text', block => 'qa', text => 'One line.' });
+    is $t, $base.subst("  stage qa: reviewer <- build.diff,  # inner\n            task \"Review it.\n              Twice.\"",
+                       "  # inner\n  stage qa: reviewer <- build.diff, task \"One line.\""),
+        'a re-written block: one line, the comment inside it goes above';
+
+    $t = ops-text($base, 'demo', { op => 'set-text', block => 'approve', text => 'Check the diff.' });
+    is-deeply changed($base, $t), ((8, '  gate approve <- qa "Check the diff."'),), 'a gate\'s message';
+    is block-data($t, 'demo', 'approve')<message>, 'Check the diff.', 'reads back';
+
+    $t = ops-text($base, 'demo', { op => 'set-text', block => 'check', text => 'make verify && echo "ok"' });
+    is-deeply changed($base, $t), ((9, Q{  run check: "make verify && echo \"ok\""}),), 'a run\'s command';
+    is block-data($t, 'demo', 'check')<command><value>, 'make verify && echo "ok"', 'reads back';
+}
+
+subtest 'set-text: null or blank removes it; the same text changes nothing' => {
+    my $t = ops-text($base, 'demo', { op => 'set-text', block => 'approve', text => Any });
+    is-deeply changed($base, $t), ((8, '  gate approve <- qa'),), 'null removes a gate\'s message';
+    is block-data($t, 'demo', 'approve')<message>, Any, 'gone';
+    $t = ops-text($base, 'demo', { op => 'set-text', block => 'qa', text => " \n\t " });
+    is block-data($t, 'demo', 'qa')<task>, Any, 'only whitespace removes a stage\'s task';
+    ok $t.contains("  # inner\n  stage qa: reviewer <- build.diff, task\n"), 'its comment kept above';
+    is ops-text($base, 'demo', { op => 'set-text', block => 'build', text => Any }), $base,
+        'removing a text that is not there: same bytes';
+    is ops-text($base, 'demo', { op => 'set-text', block => 'qa', text => "Review it.\nTwice." }), $base,
+        'the same multi-line text: same bytes, written as by hand';
+    is ops-text($base, 'demo', { op => 'set-text', block => 'approve', text => 'Look at it.' }), $base,
+        'the same message: same bytes';
+}
+
+subtest 'set-text: several lines when it reads back exactly, else one line with \n' => {
+    my $v = "Fix it and add a test.\nKeep the \"Run\" button.";
+    my $t = ops-text($base, 'demo', { op => 'set-text', block => 'qa2', text => $v });
+    is $t, $base.subst("    stage qa2: reviewer <- build\n",
+                       "    stage qa2: reviewer <- build \"Fix it and add a test.\n      Keep the \\\"Run\\\" button.\"\n"),
+        'api.md §16.2: the next line two spaces deeper than the block; everything else byte for byte';
+    is block-data($t, 'demo', 'qa2')<task>, $v, 'reads back exactly';
+
+    $t = ops-text($base, 'demo', { op => 'set-text', block => 'build', text => "First.\n\nThird." });
+    ok $t.contains("  stage build: builder <- task \"First.\n\n    Third.\"  # why\n"), 'a blank line stays empty';
+
+    # The six values of the probe (docs/decisions/notes/builder-text-probe.md, finding 2),
+    # on a stage at the top level and one inside a loop.
+    my @tricky = "x\n\n  y", "trailing  \n", "  leading space\nnext", "tab\there\nand é ✓ # not a comment",
+                 Q{a literal \n, a \\ and a "quote"} ~ "\nsecond", "line one\n    indented line\nline three";
+    for <build qa2> -> $block {
+        for @tricky.kv -> $i, $value {
+            my $r = ops-text($base, 'demo', { op => 'set-text', :$block, text => $value });
+            is block-data($r, 'demo', $block)<task>, $value, "$block, value {$i + 1}: reads back exactly";
+        }
+    }
+    my $r = ops-text($base, 'demo', { op => 'set-text', block => 'build', text => "x\n\n  y" });
+    is $r.lines[4], Q{  stage build: builder <- task "x\n\n  y"  # why}, 'a shared indent would be lost: one line with \n';
+    $r = ops-text($base, 'demo', { op => 'set-text', block => 'build', text => "  leading space\nnext" });
+    is $r.lines[4], Q{  stage build: builder <- task "  leading space}, 'the first line keeps its spaces, over several lines';
+    $r = ops-text($base, 'demo', { op => 'set-text', block => 'build', text => "line one\n    indented line\nline three" });
+    ok $r.contains("\"line one\n        indented line\n    line three\"  # why"), 'an inner indent: over several lines';
+    $r = ops-text($base, 'demo', { op => 'set-text', block => 'build', text => "a\r\nb" });
+    is block-data($r, 'demo', 'build')<task>, "a\nb", 'a CRLF line break becomes LF';
+    $r = ops-text($base, 'demo', { op => 'set-text', block => 'qa', text => "a\n b" });
+    is block-data($r, 'demo', 'qa')<task>, "a\n b", 'replacing a hand-written multi-line text';
+    nok $r.contains('Twice.'), 'the old text is gone';
+}
+
+subtest 'set-text: refusals' => {
+    my sub refusal(%op) { apply-ops($base, 'demo', [%op,])<error> }
+    is refusal({ op => 'set-text', block => 'build', text => 5 }), 'Op 1: "text" must be a text, or null to remove it.', 'not a text';
+    is refusal({ op => 'set-text', block => 'build' }), 'Op 1: "text" must be a text, or null to remove it.', 'missing';
+    is refusal({ op => 'set-text', block => 'sub', text => 'x' }), 'Op 1: "sub" is a use — it has no text of its own.', 'a use';
+    is refusal({ op => 'set-text', block => 'loop:1', text => 'x' }),
+        'Op 1: the loop "until qa2 is clean" (line 12) — only a stage, gate, run or use can be named here.', 'a loop';
+    is refusal({ op => 'set-text', block => 'param', text => 'x' }),
+        'Op 1: "param" runs the parameter "verify" — change it in Text.', 'a run of a parameter';
+    is refusal({ op => 'set-text', block => 'check', text => Any }), 'Op 1: a run needs a command — remove "check" instead.', 'a run given null';
+    is refusal({ op => 'set-text', block => 'check', text => '  ' }), 'Op 1: a run needs a command — remove "check" instead.', 'a run given blank';
+    is refusal({ op => 'set-text', block => 'sub/inner', text => 'x' }),
+        'Op 1: "sub/inner" is inside a use — edit the pipeline it uses.', 'inside a use';
+    is refusal({ op => 'set-text', block => 'nope', text => 'x' }), 'Op 1: there is no block "nope".', 'unknown';
+}
+
+# --- Over HTTP: E30, E28 on a broken file, E15, E27, E11 --------------------------------
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+my $repo = make-repo();
+my $home = temp-home();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/agents.tako').spurt("agent reviewer \{\n  task \"Review it.\"\n  verdict clean | blocking\n}\n");
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+my $pid = project-id($repo.resolve.Str);
+
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+sub get(Str $path) { http('GET', "/api/projects/$pid$path") }
+sub post(Str $path, $body) { http('POST', "/api/projects/$pid$path", :$body) }
+sub sha(Str $t) { 'sha256:' ~ sha256-hex($t.encode) }
+
+my $file = $repo.add('.tako/texty.tako');
+my $good = q:to/END/;
+    # texty: a builder, then QA, then you.
+
+    pipeline texty(task: text, context: text = "") {
+      loop until qa is clean, max 3 {
+        stage build: builder <- task, context, qa?
+        stage qa: reviewer <- build.diff, task
+      }
+      gate approve <- build.diff, qa
+    }
+    END
+
+subtest 'E30: the whole file, saved under the version' => {
+    is post('/templates', { name => 'texty' })<status>, 200, 'E26: a new template';
+    my $v = get('/templates/texty')<json><version>;
+    my $r = post('/templates/texty/text', { version => $v, text => $good });
+    is $r<status>, 200, '200' or diag $r<body>;
+    is $file.slurp, $good, 'written as sent';
+    is-deeply $r<json>{<name file source editable text version>}:p.Hash,
+        %( name => 'texty', file => '.tako/texty.tako', source => 'repository', editable => True,
+           text => $good, version => sha($good) ), 'answered like E27';
+    is $r<json><graph><blocks>».<id>, ('loop:1', 'approve'), 'the graph of the new text';
+    is-deeply $r<json><problems>, [], 'no problems';
+    nok $repo.add('.tako/tmp').e, 'no tmp folder left';
+    is keys($r<json>).sort, <editable file graph name problems source text version>, 'exactly the keys of E27';
+
+    $r = post('/templates/texty/text', { version => sha($good), text => $good });
+    is-deeply ($r<status>, $r<json><version>), (200, sha($good)), 'the same text: 200, nothing written';
+
+    $r = post('/templates/texty/text', { version => sha($good), text => $good.subst("\n", "\r\n", :g) ~ "# end\r\n" });
+    is $r<status>, 200, 'CRLF' or diag $r<body>;
+    is $file.slurp(:bin), ($good ~ "# end\n").encode, '\r\n becomes \n';
+
+    my $now = $good ~ "# end\n";
+    $file.spurt($now ~ "# The user's edit\n");
+    $r = post('/templates/texty/text', { version => sha($now), text => $good });
+    is $r<status>, 409, 'the file changed on disk: 409';
+    is $r<json><error>, 'The file changed on disk; your text was not saved. It is still in the box.', 'in its words';
+    is-deeply ($r<json><text>, $r<json><version>), ($now ~ "# The user's edit\n", sha($now ~ "# The user's edit\n")),
+        'with the file as it is now';
+    ok $r<json><graph>.defined, 'and its graph';
+    is $file.slurp, $now ~ "# The user's edit\n", 'never overwritten';
+}
+
+subtest 'E30: text that does not parse is saved; ops wait for a fix' => {
+    my $v = sha($file.slurp);
+    my $broken = $good.subst('stage qa: reviewer <- build.diff, task', 'stage qa: reviewer <- build.diff, task "open');
+    my $r = post('/templates/texty/text', { version => $v, text => $broken });
+    is $r<status>, 200, '200' or diag $r<body>;
+    is $file.slurp, $broken, 'written as typed';
+    is-deeply ($r<json><graph>, $r<json><editable>, $r<json><version>), (Any, True, sha($broken)),
+        'graph null, still editable, the new version';
+    is-deeply $r<json><problems>[0]{<check file line>}:p.Hash, %( check => 'parse', file => '.tako/texty.tako', line => 6 ),
+        'the parse problem with its line';
+    like $r<json><problems>[0]<message>, /^ 'line 6: this text has no closing quote.' /, 'in plain words';
+    is-deeply get('/templates/texty')<json>{<graph editable>}:p.Hash, %( graph => Any, editable => True ), 'E27 says the same';
+
+    $r = post('/templates/texty/edit', { version => sha($broken), ops => [{ op => 'set-text', block => 'qa', text => 'x' },] });
+    is-deeply ($r<status>, $r<json><error>), (409, 'The file .tako/texty.tako does not parse — fix it in Text first.'),
+        'E28: ops need a parse';
+    is $file.slurp, $broken, 'nothing written';
+
+    $r = post('/templates/texty/text', { version => sha($broken), text => $good.subst('pipeline texty(', 'pipeline other(') });
+    is $r<status>, 400, 'parsed text that lost "pipeline texty": 400';
+    like $r<json><error>, / 'pipeline "texty"' /, 'says which';
+    is $file.slurp, $broken, 'nothing written';
+
+    $r = post('/templates/texty/text', { version => sha($broken), text => $good });
+    is-deeply ($r<status>, $r<json><graph><blocks>».<id>.List), (200, ('loop:1', 'approve')), 'fixed in Text: a graph again';
+}
+
+subtest 'E30: refusals' => {
+    my $v = sha($file.slurp);
+    is post('/templates/texty/text', { version => $v })<status>, 400, 'no text';
+    is post('/templates/texty/text', { version => $v, text => 5 })<status>, 400, 'text not a text';
+    is post('/templates/texty/text', { version => 'abc', text => $good })<status>, 400, 'a bad version';
+    is post('/templates/nope/text', { version => $v, text => $good })<status>, 404, 'unknown template';
+    my $r = post('/templates/quick/text', { version => get('/templates/quick')<json><version>, text => 'x' });
+    is $r<status>, 409, 'a shipped template: 409';
+    like $r<json><error>, / 'copy it first' /, 'copy it first';
+    is http('GET', "/api/projects/$pid/templates/texty/text")<status>, 405, 'GET: 405';
+}
+
+subtest 'E28 set-text over HTTP (api.md §16.2)' => {
+    my $r = post('/templates/texty/edit', { version => sha($file.slurp),
+        ops => [{ op => 'set-text', block => 'build', text => "Fix it and add a test.\nKeep the \"Run\" button." },] });
+    is $r<status>, 200, '200' or diag $r<body>;
+    ok $r<json><text>.contains("    stage build: builder <- task, context, qa? \"Fix it and add a test.\n      Keep the \\\"Run\\\" button.\"\n"),
+        'over two lines, as api.md shows';
+    is $r<json><graph><blocks>[0]<children>[0]<task>, "Fix it and add a test.\nKeep the \"Run\" button.", 'the graph has the value';
+}
+
+subtest 'E15, E27, E11: a broken copy never lets the shipped template run in its place' => {
+    my $broken = "# bugfix: my broken copy.\n\npipeline bugfix(task: text) \{\n  stage fix: builder <- task \"open\n}\n";
+    $repo.add('.tako/bugfix.tako').spurt($broken);
+    my $r = get('/templates');
+    is $r<status>, 200, 'E15: 200' or diag $r<body>;
+    my @bugfix = $r<json><templates>.grep(*<name> eq 'bugfix');
+    is @bugfix.elems, 1, 'one bugfix';
+    is-deeply @bugfix[0]{<source parameters optional task context>}:p.Hash,
+        %( source => 'repository', parameters => [], optional => [], task => Any, context => Any ),
+        'the broken copy: no parameters, task and context null';
+    like @bugfix[0]<problem>, /^ 'line 4: this text has no closing quote.' /, 'with its problem';
+    is @bugfix[0]<purpose>, 'my broken copy.', 'its purpose comment';
+    is-deeply $r<json><templates>.grep(*<name> ne 'bugfix').map(*<problem>).unique.List, (Any,), 'every other entry: problem null';
+    ok $r<json><templates>.first(*<name> eq 'quick'), 'the shipped ones are still there';
+
+    $r = get('/templates/bugfix');
+    is-deeply $r<json>{<source file graph editable>}:p.Hash,
+        %( source => 'repository', file => '.tako/bugfix.tako', graph => Any, editable => True ), 'E27: the broken copy';
+
+    $r = http('POST', '/api/runs', body => { template => 'bugfix', parameters => { task => 'hello' } });
+    is-deeply ($r<status>, $r<json><error>),
+        (400, 'The template "bugfix" does not parse (line 4) — fix it in the builder\'s Text.'), 'E11: 400, its words';
+    nok $repo.add('.tako/runs').e && $repo.add('.tako/runs').dir.elems, 'no run folder';
+
+    # A pipeline that uses bugfix gets no shipped bugfix either.
+    $repo.add('.tako/caller.tako').spurt("pipeline caller(task: text) \{\n  use b: bugfix <- task\n}\n");
+    $r = get('/templates/caller');
+    ok $r<json><problems>.first({ .<message>.contains('bugfix') }), 'a `use` of it finds no bugfix: a problem';
+    $repo.add('.tako/caller.tako').unlink;
+
+    $repo.add('.tako/bugfix.tako').unlink;
+    $r = get('/templates');
+    is $r<json><templates>.first(*<name> eq 'bugfix')<source>, 'shipped', 'removed: the shipped one again';
+}
+
+subtest 'a broken copy of solo: no ready run, `tako run` or `tako check` gets the shipped solo' => {
+    my $broken = "pipeline solo(task: text) \{\n  interactive stage work: claude <- task \"open\n}\n";
+    $repo.add('.tako/solo.tako').spurt($broken);
+    LEAVE $repo.add('.tako/solo.tako').unlink;
+    my $start = "start solo \{\n  task \"x\"\n}\n";
+
+    # A ready run made before the copy broke.
+    my $id = '2026-11-27-ready-solo';
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir(:p);
+    $dir.add('run.tako').spurt($start);
+    my $r = http('POST', "/api/projects/$pid/runs/$id/start");
+    ok $r<status> == 400 | 409, "E4: refused ($r<status>)" or diag $r<body>;
+    nok $dir.add('events.jsonl').e, 'nothing written, nothing ran';
+
+    # The CLI, with a claude that cannot be the real one.
+    my $file = temp-dir('tako-cli-start').add('start.tako');
+    $file.spurt($start);
+    my sub tako(*@args) {
+        my $root = $?FILE.IO.parent.parent.absolute;
+        my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", |@args, :cwd($repo), :out, :err,
+                    :env(%*ENV, HOME => $home.absolute);
+        %( out => $p.out.slurp(:close), err => $p.err.slurp(:close), exit => $p.exitcode )
+    }
+    my $before = $repo.add('.tako/runs').dir».basename.sort.List;
+    my %c = tako('run', $file.absolute, '--claude=/nonexistent/not-claude');
+    isnt %c<exit>, 0, '`tako run`: refused' or diag %c<out> ~ %c<err>;
+    is-deeply $repo.add('.tako/runs').dir».basename.sort.List, $before, '...and no run folder';
+    %c = tako('check', $file.absolute);
+    isnt %c<exit>, 0, '`tako check`: a problem' or diag %c<out>;
+    %c = tako('templates');
+    like %c<out>, /'solo' \N* \n [\N* \n]*? '  problem: line 2: this text has no closing quote.'/, '`tako templates`: problem';
+}
+
+subtest 'E30: a body that is not UTF-8, and the contracts file' => {
+    my $v = sha($file.slurp);
+    my $b = Buf.new('{"version":"'.encode.list, |$v.encode.list, |'","text":"pipeline texty() {}\n'.encode.list,
+                    0xC3, 0x28, |'"}'.encode.list);
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $got = Buf.new;
+    my $closed = Promise.new;
+    $conn.Supply(:bin).tap({ $got.append($_) }, done => { $closed.keep }, quit => { $closed.keep });
+    await $conn.write(("POST /api/projects/$pid/templates/texty/text HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n"
+                       ~ "Content-Type: application/json\r\nContent-Length: {$b.elems}\r\n\r\n").encode ~ $b);
+    await Promise.anyof($closed, Promise.in(20));
+    $conn.close;
+    like $got.decode('utf8-c8').lines.head, /' 400 '/, 'not UTF-8: 400';
+    is sha($file.slurp), $v, 'nothing written';
+
+    my $agents = $repo.add('.tako/agents.tako');
+    my $r = post('/templates/agents/text', { version => sha($agents.slurp), text => "pipeline agents() \{}\n" });
+    ok $r<status> == 404 | 409, "agents.tako: refused ($r<status>)";
+    like $agents.slurp, /'agent reviewer'/, 'never written';
+}
+
+subtest 'E11 follows E15: the first of a name decides, broken or not' => {
+    $repo.add('.tako/a-first.tako').spurt("pipeline quick(task: text) \{\n  gate approve \"Ok?\"\n}\n");
+    $repo.add('.tako/quick.tako').spurt("pipeline quick(task: text) \{\n  gate approve \"open\n}\n");
+    LEAVE { $repo.add(".tako/$_.tako").unlink for <a-first quick> }
+    my %e15 = get('/templates')<json>.<templates>.first(*<name> eq 'quick');
+    is-deeply %e15{<source problem>}:p.Hash, %( source => 'repository', problem => Any ), 'E15: the valid one, no problem';
+    my $r = http('POST', '/api/runs', body => { template => 'quick', parameters => { task => 'hello' } });
+    is $r<status>, 200, 'E11 runs it, as E15 offers it' or diag $r<body>;
+
+    $repo.add('.tako/a-first.tako').unlink;
+    $r = http('POST', '/api/runs', body => { template => 'quick', parameters => { task => 'hello' } });
+    is $r<status>, 400, 'the broken one first: 400';
+}
+
+$server.stop;
+done-testing;

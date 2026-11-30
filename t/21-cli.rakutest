@@ -1,0 +1,122 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+
+# bin/tako templates and bin/tako check, as a person or an AI calls them.
+
+my $root = $*PROGRAM.parent.parent.absolute;
+my $home = temp-home();
+my $repo = make-repo();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/mine.tako').spurt(q:to/END/);
+    # mine: a test template. It says hello
+    # and stops.
+
+    pipeline mine(word: text, helper: agent = reviewer, note: text = "none") {
+      stage hello: helper <- word
+      loop until check is ok, max 2 {
+        optional run check: "echo ok"
+      }
+      optional gate approve
+    }
+
+    pipeline quick(task: text) {
+      stage build: builder <- task
+    }
+
+    pipeline odd() {
+      stage s: nosuch
+    }
+    END
+
+sub tako(*@args) {
+    my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", |@args, :cwd($repo), :out, :err,
+                :env(%*ENV, HOME => $home.absolute);
+    %( out => $p.out.slurp(:close), err => $p.err.slurp(:close), exit => $p.exitcode )
+}
+
+subtest 'templates: plain text' => {
+    my %r = tako('templates');
+    is %r<exit>, 0, 'exit 0' or diag %r<err>;
+    my @blocks = %r<out>.split("\n\n").grep(*.trim);
+    my $mine = @blocks.first(*.starts-with("mine\n"));
+    ok $mine, 'a block for the repository template';
+    like $mine, /'purpose: a test template. It says hello and stops.'/, 'purpose from the comment, one line';
+    like $mine, /'from: repository (.tako/mine.tako)'/, 'where it comes from';
+    like $mine, /'word: text (required)'/, 'a required parameter';
+    like $mine, /'helper: agent = reviewer'/, 'an agent default';
+    like $mine, /'note: text = "none"'/, 'a text default, quoted';
+    like $mine, /'optional blocks: check, approve'/, 'optional blocks, inside loops too';
+    is @blocks.grep(*.starts-with("quick\n")).elems, 1, 'a name is listed once';
+    like @blocks.first(*.starts-with("quick\n")), /'from: repository'/, 'the repository wins';
+    like @blocks.first(*.starts-with("bugfix\n")), /'from: shipped' .* 'optional blocks: explain'/,
+        'shipped templates too';
+}
+
+subtest 'templates --json' => {
+    my %r = tako('templates', '--json', '--repo', $repo.absolute);
+    is %r<exit>, 0, 'exit 0';
+    my @t = from-json(%r<out>)<templates>.list;
+    my %mine = @t.first(*<name> eq 'mine');
+    is-deeply (%mine<source>, %mine<file>, %mine<optional>), ('repository', '.tako/mine.tako', [<check approve>]),
+        'source, file, optional';
+    is-deeply %mine<parameters>[0], { name => 'word', kind => 'text', default => Any }, 'required: default null';
+    is %mine<parameters>[1]<default>, 'reviewer', 'a default';
+    ok @t.first(*<name> eq 'feature'), 'shipped ones too';
+    is @t.first(*<name> eq 'spec')<source>, 'shipped', 'spec is shipped (ADR-021)';
+}
+
+subtest 'check' => {
+    $repo.add('ok.tako').spurt("start mine \{\n  word \"hi\"\n}\n");
+    my %r = tako('check', 'ok.tako');
+    is-deeply (%r<exit>, %r<out>), (0, ''), 'no problems: exit 0, no output';
+
+    $repo.add('bad.tako').spurt("start mine \{\n  word \"hi\"\n  helper nosuch\n}\n");
+    %r = tako('check', 'bad.tako');
+    is %r<exit>, 1, 'a problem: exit 1';
+    like %r<out>, /^ 'bad.tako:3: start "mine": "nosuch"' .* 'no known agent'/, 'file:line: message';
+
+    $repo.add('odd.tako').spurt("start odd \{\n}\n");
+    %r = tako('check', 'odd.tako');
+    is %r<exit>, 1, 'a problem in the template: exit 1';
+    like %r<out>, /^ '.tako/mine.tako:17: ' .* 'nosuch'/, 'named at its line in the template file';
+
+    $repo.add('agents.tako').spurt(q:to/END/);
+        pipeline many(task: text) {
+          stage a: nosuch <- task
+          stage b: nosuch <- task
+          stage c: general-purpose <- task
+          stage d: builder <- task
+        }
+        END
+    %r = tako('check', 'agents.tako');
+    is %r<exit>, 1, 'missing agents: exit 1';
+    my @lines = %r<out>.lines;
+    is @lines.elems, 2, 'one line per missing agent';
+    like @lines[0], /^ 'agents.tako:2,3: "nosuch" is no known agent (blocks "a", "b") — add .claude/agents/nosuch.md'/,
+         'its lines and blocks';
+    like @lines[1], /^ 'agents.tako:4: "general-purpose" was Claude Code\'s built-in agent (block "c") — swap in one of your own agents, or add .claude/agents/general-purpose.md.' $/,
+         'a hint for a built-in type';
+    my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'check', $repo.add('agents.tako').absolute,
+                '--repo', $repo.absolute, :cwd($repo.parent), :out, :err, :env(%*ENV, HOME => $home.absolute);
+    like $p.out.slurp(:close), /^ "{$repo.basename}/agents.tako:2,3: "/, 'the path relative to the current folder';
+    $p.err.slurp(:close);
+
+    $repo.add('syntax.tako').spurt("start mine \{\n  word \"hi\n}\n");
+    %r = tako('check', 'syntax.tako');
+    like %r<out>, /^ 'syntax.tako:2: '/, 'a syntax error with its line';
+
+    %r = tako('check', 'nosuch.tako');
+    is %r<exit>, 1, 'an unreadable file: exit 1';
+    like %r<err>, /'nosuch.tako: cannot read the file'/, 'says so';
+}
+
+subtest '--help names both' => {
+    my %r = tako('--help');
+    my $all = %r<out> ~ %r<err>;
+    like $all, /'tako templates'/, 'templates';
+    like $all, /'tako check <file>'/, 'check';
+}
+
+done-testing;

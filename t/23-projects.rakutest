@@ -1,0 +1,601 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Projects;
+use Tako::EventLog;
+use Tako::Server;
+use Tako::Worktree;
+use Tako::Runs;
+use Tako::Parse;
+
+# Many projects, new runs and live text (docs/api.md §9, ADR-009). HOME is
+# always a scratch folder: no test reads the real ~/.claude or ~/.tako.
+
+my $fixtures = $?FILE.IO.parent.parent.add('web/fixtures/bugfix-tkt-1234/blocks');
+
+sub git-init(IO::Path $dir --> IO::Path) {
+    $dir.mkdir;
+    my $p = run 'git', 'init', '-q', :cwd($dir), :out, :err;
+    $p.out.slurp(:close); $p.err.slurp(:close);
+    $dir
+}
+
+#| A Claude Code session folder for `cwd` with one session file.
+sub session-for(IO::Path $home, Str $cwd, Str :$folder = project-id($cwd)) {
+    my $dir = $home.add(".claude/projects/$folder");
+    $dir.mkdir;
+    $dir.add("{(^1_000_000).pick}.jsonl").spurt(
+        to-json({ type => 'summary' }, :!pretty) ~ "\n" ~ to-json({ type => 'user', :$cwd }, :!pretty) ~ "\n");
+}
+
+sub real(IO::Path $p --> Str) { $p.resolve.Str }
+
+# --- Pure parts --------------------------------------------------------------------
+
+subtest 'project-id and is-project' => {
+    is project-id('/Users/you/dev/shop'), '-Users-you-dev-shop', 'as Claude Code names its folders';
+    is project-id('C:\\dev\\my shop'), 'C--dev-my-shop', 'Windows paths and spaces too';
+    my $root = temp-dir('tako-isproj');
+    ok is-project(git-init($root.add('a'))), 'a .git folder: a project';
+    $root.add('b').mkdir;
+    $root.add('b/.git').spurt("gitdir: /elsewhere\n");
+    nok is-project($root.add('b')), 'a worktree .git file: not a project';
+    $root.add('a/sub').mkdir;
+    nok is-project($root.add('a/sub')), 'a subfolder of a repository: not a project';
+    nok is-project($root.add('none')), 'a missing folder: not a project';
+}
+
+#| Parts without the `about` line (added 2026-11-26; the fixture predates it).
+sub no-about(@messages) { @messages.map({ (.<parts> // []).map({ .Hash.grep(*.key ne 'about').Hash }).List }).List }
+
+subtest 'E12 view: the stream fixture gives the expected live text' => {
+    my @expected = $fixtures.add('fix.2.live.jsonl').lines.map(&from-json);
+    my @got = gather for $fixtures.add('fix.2.stream.jsonl').lines.kv -> $i, $line {
+        with live-message($line) { take %( id => $i + 1, |$_ ) }
+    }
+    is-deeply no-about(@got), no-about(@expected), 'parts as in fix.2.live.jsonl';
+    is-deeply live-message(q:to/L/.trim)<parts>,
+        {"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"npm test"}},{"type":"tool_use","name":"Edit","input":{"file_path":"a.ts"}},{"type":"tool_use","name":"Task","input":{"x":1}}]}}
+        L
+        [{ tool => 'Bash', about => 'npm test' }, { tool => 'Edit', about => 'a.ts' }, { tool => 'Task' }],
+        'a tool part has its about line';
+    sub agent-about($input) {
+        live-message(to-json({ type => 'assistant', message => { content => [
+            { type => 'tool_use', name => 'Agent', :$input },] } }))<parts>[0]<about>
+    }
+    is agent-about({ subagent_type => 'raku-engineer', description => 'Build E31' }), 'raku-engineer — Build E31',
+        'Agent: subagent_type — description';
+    is agent-about({ description => 'Look around' }), 'Look around', 'only a description';
+    is agent-about({ subagent_type => 'Explore', description => 42 }), 'Explore', 'only a subagent_type as text';
+    is agent-about({ subagent_type => 'x', description => 'y' x 200 }).chars, 120, 'at most 120 characters';
+    nok agent-about({ prompt => 'p' }), 'neither: no about';
+    is-deeply live-message('{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}}'),
+        { delta => 'Hel' }, 'a text_delta is a delta';
+    nok live-message('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}}'),
+        'other deltas show nothing';
+    is-deeply @got.map(*<id>).List, (2, 5, 9, 11, 14), 'ids are the stream line numbers';
+    if @expected.first(*<id>:exists) {
+        is-deeply @got.map(*<id>).List, @expected.map(*<id>).List, 'and match the fixture ids';
+    }
+    nok live-message('{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]}}'),
+        'thinking alone shows nothing';
+    nok live-message('{"type":"user","message":{"content":[{"type":"text","text":"x"}]}}'), 'user lines show nothing';
+    nok live-message('{"type":"assist'), 'a torn line shows nothing';
+}
+
+subtest 'E13 list-projects: three sources, once each, in order' => {
+    my $home = temp-home();
+    my $serve = make-repo();
+    my $added = git-init(temp-dir('tako-p').add('added'));
+    my $old   = git-init(temp-dir('tako-p').add('older'));
+    my $new   = git-init(temp-dir('tako-p').add('newer'));
+    my $plain = temp-dir('tako-plain');
+    $home.add('.tako').mkdir;
+    $home.add('.tako/projects.json').spurt(to-json({ projects => [real($added), real($serve)] }));
+    session-for($home, real($serve));
+    session-for($home, real($old));
+    sleep 1.1;
+    session-for($home, real($new));
+    session-for($home, real($plain));       # not a git repository
+    session-for($home, real($added), folder => 'moved-elsewhere');
+
+    my @p = list-projects(:$serve, :$home);
+    is-deeply @p.map(*<name>).List, ($serve.basename, 'newer', 'older', 'added'),
+        'serve first, then used newest first, then without by name';
+    is-deeply @p.map(*<source>).List, <serve claude claude added>, 'each at its first source';
+    is @p[0]<id>, project-id(real($serve)), 'id from the real path';
+    is @p[0]<path>, real($serve), 'path is the real path';
+    ok @p[0]<used> ~~ /^ \d**4 '-' .* <[+-]> \d\d ':' \d\d $ | 'Z' $/, 'used: a time with its zone';
+    nok @p[3]<used>.defined, 'no session file: used is null';
+    is-deeply @p.map(*<id>).unique.elems, 4, 'each project once';
+    is list-projects(serve => temp-dir('tako-nogit'), :$home).head<source>, 'claude',
+        '--repo that is no project is not listed';
+}
+
+subtest 'E14 add-project' => {
+    my $home = temp-home();
+    git-init($home.add('blog'));
+    my %r = add-project('~/blog', :$home);
+    ok %r<added>, 'added';
+    is %r<project><source>, 'added', 'source added';
+    is %r<project><path>, real($home.add('blog')), 'the real path';
+    nok %r<project><instant>:exists, 'nothing but the listed fields';
+    is-deeply from-json($home.add('.tako/projects.json').slurp), { projects => [real($home.add('blog'))] },
+        'written to ~/.tako/projects.json';
+    is-deeply $home.add('.tako').dir.map(*.basename).List, ('projects.json',), 'no temporary file left';
+    my $before = $home.add('.tako/projects.json').slurp;
+    %r = add-project(real($home.add('blog')), :$home);
+    nok %r<added>, 'already listed: not added again';
+    is $home.add('.tako/projects.json').slurp, $before, 'nothing written';
+    $home.add('notgit').mkdir;
+    like add-project('~/notgit', :$home)<error>, /'notgit is not a git repository (it has no .git folder).'/,
+        'not a git repository';
+    like add-project('blog', :$home)<error>, /'absolute or start with ~/'/, 'a relative path';
+    git-init($home.add('two'));
+    $home.add('.tako/projects.json').spurt('{nope');
+    like add-project('~/two', :$home)<error>, /'cannot be read'/, 'an unreadable list is not overwritten';
+    is $home.add('.tako/projects.json').slurp, '{nope', '...and stays as it was';
+}
+
+subtest 'agent-names' => {
+    my $home = temp-home();
+    my $repo = make-repo();
+    $home.add('.claude/agents').mkdir;
+    $home.add('.claude/agents/zeta.md').spurt("x\n");
+    $home.add('.claude/agents/builder.md').spurt("x\n");
+    is-deeply agent-names(:$repo, :$home), <claude builder reviewer zeta>, 'claude first, then sorted, once each';
+}
+
+subtest 'a text value written by start-text parses back the same' => {
+    my $repo = git-init(temp-dir('tako-quote').add('r'));
+    my $home = temp-home();
+    my @templates = templates(:$repo, :$home);
+    my $t = @templates.first(*.pipeline.name eq 'solo');
+    my $empty = "start solo \{\n\}\n";
+    my $start = parse-text($empty, known => %(), library => @templates».pipeline).starts.head;
+    sub back(Str $v) {
+        my $text = start-text(%( source => $empty, :$start, pipeline => $t.pipeline ), { task => $v }, Nil);
+        load-run(:$repo, id => 'x', :$home, source => $text, :new)<start>.values.first(*.name eq 'task').value
+    }
+    for "quote \" and \\ back", "two\nlines", "tab\tinside", "ünïcödé 修复 🐙", "\\n literal", "ends with \\"
+        -> $v { is back($v), $v, $v.raku }
+    is back("Trace:\n\tat a()\n\tat b()"), "Trace:\n\tat a()\n\tat b()", 'indented continuation lines';
+    is back("Code:\n    if x \{\n        y();\n    }\n"), "Code:\n    if x \{\n        y();\n    }\n", 'an indented code block';
+    is back("  lead\n\n\n  tail  "), "  lead\n\n\n  tail  ", 'leading spaces and blank lines';
+    is back("one\r\n\ttwo\r\n"), "one\n\ttwo\n", '\\r\\n becomes \\n, the rest is kept';
+
+    # Property: any text of tabs, spaces, line breaks, quotes, backslashes and
+    # letters (the dangerous pairs \n, \" and \\ included) survives writing and parsing.
+    my @atoms = "\t", ' ', '  ', "\n", "\n\n", "\n\t", "\n    ", '"', '\\', '\\n', '\\"', 'n', 'a', 'x y', '#', '{', '}';
+    my @bad;
+    for ^300 {
+        my $v = @atoms.roll((0..14).pick).join;
+        @bad.push: $v unless back($v) eq $v;
+    }
+    is-deeply @bad, [], '300 random texts parse back unchanged';
+}
+
+# --- Over HTTP -----------------------------------------------------------------------
+
+my $home = temp-home();
+my $a = make-repo();
+my $b = make-repo();
+for $a, $b -> $r {
+    $r.add('.tako/runs').mkdir;
+    $r.add('.tako/mini.tako').spurt(q:to/END/);
+        # mini: build, then approve.
+        pipeline mini(task: text, context: text = "", builder: agent = builder) {
+          stage build: builder <- task, context
+          gate  approve "Ok?"
+        }
+
+        pipeline waits() {
+          gate approve "Ok?"
+        }
+        END
+}
+
+#| A run folder; with `events`, an events.jsonl of those (seq and time added).
+sub make-run(IO::Path $repo, Str $id, Str $text, **@events) {
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.add('blocks').mkdir;
+    $dir.add('run.tako').spurt($text);
+    my $seq = 0;
+    $dir.add('events.jsonl').spurt(@events.map({
+        event-line(%( seq => ++$seq, time => '2026-11-26T09:00:00+01:00', |$_ )) ~ "\n"
+    }).join) if @events;
+    $dir
+}
+
+my $frozen-waits = "start waits \{\n}\n\npipeline waits() \{\n  gate approve \"Ok?\"\n}\n";
+my @waiting = { type => 'run-started', pipeline => 'waits', parameters => {}, skipped => [], conductor => 'tako' },
+              { type => 'block-started', block => 'approve', exec => 1 },
+              { type => 'block-waiting', block => 'approve', exec => 1, reason => 'gate',
+                choices => [<approve reject>] };
+make-run($a, 'same', $frozen-waits, |@waiting);
+make-run($b, 'same', $frozen-waits, |@waiting);
+$home.add('.tako').mkdir;
+$home.add('.tako/projects.json').spurt(to-json({ projects => [real($b)] }));
+
+fake-calls([ok-call('All done.', so => {}),]);
+my $server = Tako::Server.new(repo => $a, port => 0, :$home, claude => fake-command(),
+                              dist => temp-dir('tako-dist'), poll => 0.2).start;
+my $port = $server.port;
+my $pa = project-id(real($a));
+my $pb = project-id(real($b));
+
+sub http(Str $method, Str $path, :$body, :%headers --> Hash) { http-request($port, $method, $path, :$body, :%headers) }
+
+sub get(Str $path) { http('GET', $path) }
+sub post(Str $path, $body = {}) { http('POST', $path, :$body) }
+
+#| SSE: what the server sends until it closes or the time is up.
+sub sse(Str $path, :%headers, :&until = { False }, Real :$wait = 10 --> Str) {
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $got = '';
+    my $enough = Promise.new;
+    $conn.Supply.tap({ $got ~= $_; $enough.keep if !$enough && until($got) },
+                     done => { $enough.keep unless $enough }, quit => { $enough.keep unless $enough });
+    await $conn.print("GET $path HTTP/1.1\r\nHost: localhost:$port\r\n"
+                      ~ %headers.map({ "{.key}: {.value}\r\n" }).join ~ "\r\n");
+    await Promise.anyof($enough, Promise.in($wait));
+    $conn.close;
+    $got
+}
+
+sub messages(Str $text --> List) {
+    $text.split("\n\n").grep(*.contains('data: ')).map({
+        my %m = .lines.map({ .split(': ', 2) }).grep(*.elems == 2).map({ .[0] => .[1] });
+        %( id => +%m<id>, |from-json(%m<data>) )
+    }).List
+}
+
+sub wait-for(Str $p, Str $id, Str $state, Real :$seconds = 30 --> Bool) {
+    my $end = now + $seconds;
+    while now < $end {
+        return True if get("/api/projects/$p/runs/$id")<json><state> eq $state && !$server.driving($id, $p);
+        sleep 0.1;
+    }
+    False
+}
+
+subtest 'recovery at start covers every listed project' => {
+    for $a, $b -> $r {
+        my @types = from-json("[{$r.add('.tako/runs/same/events.jsonl').lines.join(',')}]").map(*<type>);
+        ok 'recovered' ∈ @types, "{$r.basename}: recovered";
+    }
+}
+
+subtest 'E13 and the per-project routes' => {
+    my @p = get('/api/projects')<json><projects>.list;
+    is-deeply @p.map(*<id>).List, ($pa, $pb), 'the --repo project, then the added one';
+    is-deeply @p.map(*<source>).List, <serve added>, 'with their sources';
+    is-deeply get("/api/projects/$pa/runs")<json>, get('/api/runs')<json>, '/api/runs is the first project';
+    my %ra = get("/api/projects/$pa/runs/same")<json>;
+    my %rb = get("/api/projects/$pb/runs/same")<json>;
+    is %ra<state>, 'waiting', 'run "same" of the first project';
+    is %rb<state>, 'waiting', 'and the run of the same id in the second';
+    is get("/api/projects/-nope/runs")<status>, 404, 'unknown project: 404';
+    is get("/api/projects/-nope/runs")<json><error>, 'There is no project -nope.', 'says which';
+    is get("/api/projects/$pa/other")<status>, 404, 'unknown endpoint: 404';
+    is http('PUT', '/api/projects')<status>, 405, 'PUT /api/projects: 405';
+
+    # A command on one project's run leaves the other's alone.
+    my $w = %rb<events>.grep(*<type> eq 'block-waiting').tail<seq>;
+    is post("/api/projects/$pb/runs/same/answer", { waiting => $w, choice => 'approve' })<status>, 200,
+        'answer the second project\'s run';
+    ok wait-for($pb, 'same', 'finished'), 'it finishes';
+    is get("/api/projects/$pa/runs/same")<json><state>, 'waiting', 'the first project\'s run still waits';
+    is get('/api/runs/same')<json><state>, 'waiting', 'also through the alias';
+}
+
+subtest 'E15 templates and agents' => {
+    my $r = get("/api/projects/$pa/templates");
+    is $r<status>, 200, '200';
+    my @t = $r<json><templates>.list;
+    is @t[0]<name>, 'mini', 'the project\'s templates first';
+    is-deeply @t[0], { name => 'mini', source => 'repository', purpose => 'build, then approve.',
+                       parameters => [{ name => 'task', kind => 'text', default => Any },
+                                      { name => 'context', kind => 'text', default => '' },
+                                      { name => 'builder', kind => 'agent', default => 'builder' }],
+                       optional => [], task => 'task', context => 'context', tree => 'worktree', problem => Any }, 'every field';
+    is @t.first(*<name> eq 'solo')<tree>, 'main', 'tree: solo works in the main tree';
+    is @t.first(*<name> eq 'bugfix')<tree>, 'worktree', '...bugfix in a worktree';
+    my %w = @t.first(*<name> eq 'waits');
+    ok !%w<task>.defined && !%w<context>.defined, 'no task, no context: null';
+    my %solo = @t.first(*<name> eq 'solo');
+    is-deeply (%solo<source>, %solo<task>, %solo<context>), ('shipped', 'task', 'context'), 'solo is shipped';
+    is @t.first(*<name> eq 'bugfix')<task>, 'ticket', 'bugfix: the task is ticket';
+    is-deeply @t.first(*<name> eq 'bugfix')<optional>, [{ name => 'explain', interactive => True },],
+        'optional: name and interactive';
+    is-deeply @t.first(*<name> eq 'feature')<optional>.map({ .<name> => .<interactive> }).List,
+        (fit => False, accept => False, explain => True, test-plan => False), '...for each optional block';
+    is-deeply $r<json><agents>, [<claude builder reviewer>], 'agents: claude, then the project\'s';
+    is get('/api/projects/-nope/templates')<status>, 404, 'unknown project: 404';
+}
+
+subtest 'E11 create and start' => {
+    my $runs = $a.add('.tako/runs');
+    my @before = $runs.dir».basename.sort.List;
+    sub refused($body, $status, $why, $what) {
+        my $r = post("/api/projects/$pa/runs", $body);
+        is $r<status>, $status, "$what: $status";
+        like $r<json><error> // '', $why, '...with the reason';
+    }
+    refused({ parameters => { task => 'x' } }, 400, /'template must be'/, 'no template');
+    refused({ template => 'mni', parameters => { task => 'x' } }, 400,
+            /'There is no template "mni" in ' $($a.basename) '.'/, 'unknown template');
+    refused({ template => 'mini', parameters => { task => '  ' } }, 400, /'The task "task" is empty.'/, 'blank task');
+    refused({ template => 'mini' }, 400, /'The task "task" is empty.'/, 'no task');
+    refused({ template => 'mini', parameters => { task => 'x', builder => 'nosuch' } }, 400,
+            /^ 'Run has problems: ' .* '"nosuch"' .* 'no known agent'/, 'check problem');
+    refused({ template => 'mini', parameters => { task => 'x' }, skipped => ['build'] }, 400,
+            /'cannot be skipped'/, 'skip a block that is not optional');
+    refused({ template => 'mini', parameters => { task => 3 } }, 400, /'parameters'/, 'a value not a text');
+    is-deeply $runs.dir».basename.sort.List, @before.List, 'nothing written for a refused run';
+    nok $a.add('.tako/tmp').e, 'and no .tako/tmp';
+
+    my $context = "Started after the scheduler change.\nLogs are \"attached\".";
+    my $r = post("/api/projects/$pa/runs", { template => 'mini',
+                  parameters => { task => 'TKT-1234: Fix the typo!', :$context } });
+    is $r<status>, 200, 'created and started';
+    my $id = "{Date.today}-mini-tkt-1234-fix-the";
+    is-deeply $r<json>, { :$id, seq => 1 }, 'id from date, template and task; seq of run-started';
+    my $text = $runs.add("$id/run.tako").slurp;
+    ok $text.starts-with("start mini \{\n  task    \"TKT-1234: Fix the typo!\"\n"
+                         ~ "  context \"Started after the scheduler change.\\nLogs are \\\"attached\\\".\"\n}\n"),
+        'run.tako starts with the start as E4 writes it';
+    ok $text.contains('pipeline mini('), 'frozen with its template';
+    nok $a.add('.tako/tmp').e, '.tako/tmp is gone';
+    ok wait-for($pa, $id, 'waiting'), 'the run reaches its gate';
+    my %e = get("/api/projects/$pa/runs/$id")<json><events>[0];
+    is-deeply %e<parameters>, { task => 'TKT-1234: Fix the typo!', :$context, builder => 'builder' },
+        'run-started has the values and the defaults';
+    is get('/api/runs')<json><runs>.first(*<id> eq $id)<state>, 'waiting', 'listed like any run';
+
+    $r = post("/api/projects/$pa/runs", { template => 'mini', parameters => { task => 'TKT-1234: Fix the typo!' } });
+    is $r<json><id>, "$id-2", 'the same task again: -2';
+    ok wait-for($pa, "$id-2", 'waiting'), 'that one waits too';
+}
+
+subtest '409: one working turn per working tree (api.md §11.2)' => {
+    make-run($a, 'busy', $frozen-waits,
+             { type => 'run-started', pipeline => 'waits', parameters => {}, skipped => [], conductor => 'tako' },
+             { type => 'block-started', block => 'approve', exec => 1 });
+    make-run($a, 'ready-one', "start solo \{\n  task \"Hi.\"\n}\n");
+    my $r = post("/api/projects/$pa/runs", { template => 'solo', parameters => { task => 'Another.' } });
+    is $r<status>, 409, 'E11 of a main-tree run while another run works there: 409';
+    is $r<json><error>, "Claude is working in {$a.basename}'s main tree (busy). Wait for its turn to end, or press Stop.",
+        'names the running run';
+    is $r<json><run>, 'busy', '...also as "run"';
+    $r = post("/api/projects/$pa/runs", { template => 'mini', parameters => { task => 'In a worktree.' } });
+    is $r<status>, 200, 'E11 of a pipeline run: never refused, its tree is new';
+    ok wait-for($pa, $r<json><id>, 'waiting'), 'it goes to its gate';
+    post("/api/projects/$pa/runs/{$r<json><id>}/stop", {});
+    $r = post("/api/projects/$pa/runs/ready-one/start");
+    is $r<status>, 409, 'E4 of a main-tree run too';
+    like $r<json><error>, /'main tree (busy)'/, '...with the same reason';
+    is $r<json><run>, 'busy', '...and "run"';
+    $r = post("/api/projects/$pb/runs", { template => 'mini', parameters => { task => 'Other project.' } });
+    is $r<status>, 200, 'another project is not blocked';
+    ok wait-for($pb, $r<json><id>, 'waiting'), 'its run goes to its gate';
+    $a.add('.tako/runs/busy/events.jsonl').spurt(
+        event-line({ seq => 3, time => '2026-11-26T09:00:01+01:00', type => 'run-stopped' }) ~ "\n", :append);
+    is post("/api/projects/$pa/runs/ready-one/start")<status>, 200, 'once it is stopped, E4 starts';
+}
+
+subtest 'E11 solo is a chat with plain Claude Code: no --agent' => {
+    my $p = git-init(temp-dir('tako-solo').add('solo-project'));
+    $p.add('README.md').spurt("x\n");
+    run('git', '-C', ~$p, 'add', '-A', :out, :err);
+    run('git', '-C', ~$p, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-qm', 'x', :out, :err);
+    my $log = fake-calls([{ chat => [[{ say => 'Hi.' },],] },]);
+    my $r = post('/api/projects', { path => real($p) });
+    is $r<status>, 200, 'project added';
+    my $pid = $r<json><project><id>;
+    $r = post("/api/projects/$pid/runs", { template => 'solo', parameters => { task => 'Say hi.' } });
+    is $r<status>, 200, 'solo started' or diag $r<json><error>;
+    ok wait-for($pid, $r<json><id>, 'waiting'), 'and waits for the user\'s turn';
+    my @args = fake-args($log).tail.list;
+    nok @args.grep('--agent' | '--agents'), 'Claude Code started without --agent' or diag @args.raku;
+    ok @args.grep('--session-id'), 'with its session id';
+    ok @args.grep('--input-format'), 'as a chat';
+    my @events = get("/api/projects/$pid/runs/{$r<json><id>}")<json><events>.list;
+    is @events.first(*<type> eq 'block-started')<message>, 'Say hi.', 'block-started carries the first message';
+    post("/api/projects/$pid/runs/{$r<json><id>}/stop", {});
+    fake-calls([ok-call('All done.', so => {}),]);
+}
+
+#| A project with only `.claude/agents/*.md` files (no agents.tako), added over E14.
+sub agents-only-project(--> Str) {
+    my $p = make-repo();
+    for <qa-engineer business-analyst software-architect code-reviewer product-owner-validator test-plan-author> {
+        $p.add(".claude/agents/$_.md").spurt("---\nname: $_\ndescription: $_\n---\nYou are $_.\n");
+    }
+    run('git', '-C', ~$p, 'add', '-A', :out, :err);
+    run('git', '-C', ~$p, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-qm', 'agents', :out, :err);
+    post('/api/projects', { path => real($p) })<json><project><id>
+}
+
+subtest 'E11 in a project with agent files only: bugfix, feature and quick start (ADR-010)' => {
+    my $pid = agents-only-project();
+    my $r = post("/api/projects/$pid/runs", { template => 'bugfix', parameters => { ticket => 'Fix it.', builder => 'builder' } });
+    is $r<status>, 400, 'bugfix with explain on: 400';
+    like $r<json><error> // '', /'skill "/walkthrough" is not known'/, '...because /walkthrough is not known';
+
+    my $log = fake-calls([ok-call('Fixed.', so => {}), ok-call('Fine.', so => { verdict => 'pass' }),
+                          ok-call('Clean.', so => { verdict => 'clean' })]);
+    $r = post("/api/projects/$pid/runs", { template => 'bugfix', skipped => ['explain'],
+                                           parameters => { ticket => 'Fix it.', builder => 'builder' } });
+    is $r<status>, 200, 'bugfix with explain off starts' or diag $r<json><error>;
+    ok wait-for($pid, $r<json><id>, 'waiting'), 'and reaches its gate: qa was clean';
+    my @qa = fake-args($log).first({ .grep('qa-engineer') }).list;
+    my $schema = @qa[(@qa.first('--json-schema', :k) // 0) + 1];
+    is-deeply from-json($schema)<properties><verdict><enum>, [<clean other>],
+        'qa-engineer declares no verdicts: the runner passes the tested one plus other';
+    my @review = fake-args($log).first({ .grep(*.contains('/code-review')) }).list;
+    is-deeply from-json(@review[@review.first('--json-schema', :k) + 1])<properties><verdict><enum>, [<pass blocking>],
+        '/code-review keeps its declared verdicts';
+    post("/api/projects/$pid/runs/{$r<json><id>}/stop");
+
+    $pid = agents-only-project();
+    fake-calls([ok-call('Spec.', so => {}),]);
+    $r = post("/api/projects/$pid/runs", { template => 'feature', skipped => ['explain'],
+                                           parameters => { ticket => 'Add it.', builder => 'builder' } });
+    is $r<status>, 200, 'feature starts' or diag $r<json><error>;
+    ok wait-for($pid, $r<json><id>, 'waiting'), 'and reaches approve-spec';
+    post("/api/projects/$pid/runs/{$r<json><id>}/stop");
+
+    $pid = agents-only-project();
+    fake-calls([ok-call('Built.', so => {}),]);
+    $r = post("/api/projects/$pid/runs", { template => 'quick',
+                                           parameters => { task => 'Do it.', builder => 'builder', verify => 'true' } });
+    is $r<status>, 200, 'quick starts' or diag $r<json><error>;
+    ok wait-for($pid, $r<json><id>, 'finished'), 'and finishes';
+    fake-calls([ok-call('All done.', so => {}),]);
+}
+
+subtest 'a declared contract wins over the inferred verdicts' => {
+    my $repo = make-repo();
+    my $h = temp-home();
+    $repo.add('.claude/agents/qa-engineer.md').spurt("x\n");
+    my $start = "start bugfix \{\n  ticket \"x\"\n  builder builder\n  skip explain\n\}\n";
+    is-deeply load-run(:$repo, id => 'x', home => $h, source => $start, :new)<contracts><qa-engineer><verdicts>,
+        [<clean other>], 'agent file only: inferred';
+    $repo.add('.tako').mkdir;
+    $repo.add('.tako/agents.tako').spurt("agent qa-engineer \{\n  verdict clean | blocking\n\}\n");
+    my %run = load-run(:$repo, id => 'x', home => $h, source => $start, :new);
+    is %run<problems>.elems, 0, 'no problems';
+    is-deeply %run<contracts><qa-engineer><verdicts>, [<clean blocking>], 'agents.tako declares them: those win';
+    $repo.add('.tako/agents.tako').spurt("agent qa-engineer \{\n  verdict pass | blocking\n\}\n");
+    like load-run(:$repo, id => 'x', home => $h, source => $start, :new)<problems>».<message>.join("\n"),
+        /'"clean" is not a verdict of "qa" — use one of: pass, blocking'/, 'and C6 stays strict for them';
+}
+
+subtest 'E14 over HTTP, then recovery of that project' => {
+    my $c = git-init($home.add('third'));
+    make-run($c, 'left', $frozen-waits, |@waiting);
+    my $r = post('/api/projects', { path => '~/third' });
+    is $r<status>, 200, 'added';
+    is $r<json><project><source>, 'added', 'as added';
+    my @types = from-json("[{$c.add('.tako/runs/left/events.jsonl').lines.join(',')}]").map(*<type>);
+    ok 'recovered' ∈ @types, 'its unfinished run is recovered';
+    is post('/api/projects', { path => '~/third' })<status>, 200, 'again: 200';
+    is from-json($home.add('.tako/projects.json').slurp)<projects>.grep(real($c)).elems, 1, 'listed once';
+    $r = post('/api/projects', { path => '~/nothing' });
+    is $r<status>, 400, 'not a repository: 400';
+    like $r<json><error>, /'is not a git repository'/, 'says why';
+    is post('/api/projects', { path => 3 })<status>, 400, 'path not a text: 400';
+    $r = post('/api/projects', { path => "/tmp/a\0b" });
+    is $r<status>, 400, 'a NUL in the path: 400, not 500';
+    like $r<json><error>, /'NUL'/, 'says why';
+}
+
+subtest 'E11 twice at once: two pipeline runs start, each in its worktree; odd texts survive' => {
+    my $r = make-repo();
+    $r.add('.tako').mkdir;
+    $a.add('.tako/mini.tako').copy($r.add('.tako/mini.tako'));
+    my $pr = post('/api/projects', { path => real($r) })<json><project><id>;
+    fake-calls([ok-call('Slow.', so => {}, sleep => 3),]);
+    my $task = "Fix \"quotes\", a \\ backslash,\nand ünïcödé 修复 🐙";
+    my $context = "line one\nline\t\"two\"\\";
+    my @r = await (^2).map({ start post("/api/projects/$pr/runs", { template => 'mini',
+                                                                     parameters => { :$task, :$context } }) });
+    is-deeply @r.map(*<status>).sort.List, (200, 200), 'both 200' or diag @r.map(*<body>).join("\n");
+    my $ok = @r.first(*<status> == 200)<json><id>;
+    is-deeply $r.add('.tako/runs').dir».basename.sort.List, @r.map(*<json><id>).sort.List, 'two run folders';
+    is worktrees-home($r, :$home).dir.elems, 2, 'two worktrees, in ~/.tako/worktrees/<project-id>/';
+    nok $r.add('.tako/tmp').e, 'no .tako/tmp left';
+    ok wait-for($pr, $_, 'waiting'), 'each run reaches its gate' for @r.map(*<json><id>);
+    is get('/api/projects').<json><projects>.first(*<id> eq $pr)<worktrees>, 2, 'E13: worktrees 2';
+    is-deeply get("/api/projects/$pr/runs/$ok")<json><events>[0]<parameters>,
+              { :$task, :$context, builder => 'builder' }, 'quotes, newlines and unicode parse back the same';
+    fake-calls([ok-call('All done.', so => {}),]);
+}
+
+subtest 'E12 live text over SSE' => {
+    my $graph = "start one \{\n}\n\npipeline one() \{\n  stage fix: builder\n  gate approve\n}\n";
+    my @started = { type => 'run-started', pipeline => 'one', parameters => {}, skipped => [], conductor => 'tako' },
+                  { type => 'block-started', block => 'fix', exec => 1 },
+                  { type => 'block-failed', block => 'fix', exec => 1, class => 'process-died', detail => 'x' },
+                  { type => 'block-started', block => 'fix', exec => 2 };
+    my $done = make-run($a, 'live-done', $graph, |@started,
+                        { type => 'block-finished', block => 'fix', exec => 2 });
+    $fixtures.add('fix.2.stream.jsonl').copy($done.add('blocks/fix.2.stream.jsonl'));
+    my @expected = $fixtures.add('fix.2.live.jsonl').lines.map(&from-json);
+
+    my $text = sse("/api/projects/$pa/runs/live-done/blocks/fix/2/live");
+    like $text, /'Content-Type: text/event-stream'/, 'an event stream';
+    my @m = messages($text);
+    is-deeply no-about(@m), no-about(@expected), 'every message of the fixture';
+    is-deeply @m.map(*<id>).List, (2, 5, 9, 11, 14), 'id = line number';
+    is-deeply messages(sse("/api/runs/live-done/blocks/fix/2/live?after=9")).map(*<id>).List, (11, 14),
+        'after: only later lines';
+    is http('GET', '/api/runs/live-done/blocks/fix/2/live', headers => { 'Last-Event-ID' => 14 })<status>, 204,
+        'ended, nothing new: 204';
+    is get('/api/runs/live-done/blocks/approve/1/live')<status>, 404, 'a gate: 404';
+    is get('/api/runs/live-done/blocks/fix/3/live')<status>, 404, 'no such execution: 404';
+    is get('/api/runs/live-done/blocks/fix/1/live')<status>, 204, 'an ended execution without a file: 204';
+
+    # While it runs: lines arrive as they are written; the end closes the stream.
+    my $running = make-run($a, 'live-running', $graph, |@started);
+    my $stream = $running.add('blocks/fix.2.stream.jsonl');
+    my @lines = $fixtures.add('fix.2.stream.jsonl').lines;
+    $stream.spurt(@lines[^3].map(* ~ "\n").join);
+    my $got = start sse("/api/runs/live-running/blocks/fix/2/live", wait => 20);
+    sleep 1;
+    $stream.spurt(@lines[3..*].map(* ~ "\n").join, :append);
+    sleep 1;
+    $running.add('events.jsonl').spurt(event-line({ seq => 5, time => '2026-11-26T09:00:05+01:00',
+                                                   type => 'block-finished', block => 'fix', exec => 2 }) ~ "\n",
+                                       :append);
+    my $t = now;
+    my @live = messages(await $got);
+    is-deeply @live.map(*<id>).List, (2, 5, 9, 11, 14), 'every message, also those written later';
+    ok now - $t < 10, 'the stream ends after block-finished';
+
+    # A half-written line waits for its end; a client that leaves frees its stream.
+    my $open = make-run($a, 'live-open', $graph, |@started).add('blocks/fix.2.stream.jsonl');
+    my $half = @lines[4].chars div 2;
+    $open.spurt(@lines[^4].map(* ~ "\n").join ~ @lines[4].substr(0, $half));
+    my $before = $server.streams;
+    my $partial = start sse("/api/runs/live-open/blocks/fix/2/live", until => { messages($_).elems >= 2 },
+                            wait => 30);
+    my $opened = now + 30;
+    sleep 0.05 while $server.streams == $before && now < $opened;
+    is $server.streams, $before + 1, 'the stream is open';
+    $open.spurt(@lines[4].substr($half) ~ "\n", :append);
+    my @two = messages(await $partial);
+    is-deeply @two.map(*<id>).List, (2, 5), 'the torn line is sent once it is whole';
+    my $end = now + 10;
+    sleep 0.1 while $server.streams > $before && now < $end;
+    is $server.streams, $before, 'the client left: no stream, tap or watch is kept';
+}
+
+subtest 'serve starts when a listed project is gone or unreadable' => {
+    my $h = temp-home();
+    my $locked = make-repo();
+    $locked.add('.tako/runs/r').mkdir;
+    $locked.add('.tako/runs').chmod(0o000);
+    $h.add('.tako').mkdir;
+    $h.add('.tako/projects.json').spurt(to-json({ projects => ['/no/such/tako/project', real($locked)] }));
+    session-for($h, '/no/such/claude/project');
+    LEAVE $locked.add('.tako/runs').chmod(0o755);
+    my $s = Tako::Server.new(repo => temp-dir('tako-nogit'), port => 0, home => $h,
+                             claude => fake-command(), dist => temp-dir('tako-dist'));
+    lives-ok { $s.start }, 'start does not die';
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $s.port);
+    my $got = '';
+    my $closed = Promise.new;
+    $conn.Supply.tap({ $got ~= $_ }, done => { $closed.keep }, quit => { $closed.keep });
+    await $conn.print("GET /api/projects HTTP/1.1\r\nHost: 127.0.0.1:{$s.port}\r\n\r\n");
+    await Promise.anyof($closed, Promise.in(10));
+    $conn.close;
+    is-deeply from-json($got.split("\r\n\r\n", 2)[1])<projects>.map(*<path>).List, (real($locked),),
+        'E13 lists only the project that exists';
+    $s.stop;
+}
+
+$server.stop;
+done-testing;

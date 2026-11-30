@@ -1,0 +1,238 @@
+{
+ "templates": [
+  {
+   "name": "rate-limiter",
+   "source": "repository",
+   "purpose": "Imported from Claude Code session 5d0c2e91 (2026-11-24). Edit freely.",
+   "parameters": [
+    {
+     "name": "task",
+     "kind": "text",
+     "default": null
+    },
+    {
+     "name": "context",
+     "kind": "text",
+     "default": ""
+    }
+   ],
+   "optional": [],
+   "task": "task",
+   "context": "context",
+   "tree": "worktree"
+  },
+  {
+   "name": "analysis",
+   "source": "shipped",
+   "purpose": "a question to think through, not to build. Read-only agents look at it side by side, one summary joins their views, then you can question the summary in the chat panel.",
+   "parameters": [
+    {
+     "name": "question",
+     "kind": "text",
+     "default": null
+    },
+    {
+     "name": "context",
+     "kind": "text",
+     "default": ""
+    },
+    {
+     "name": "architect",
+     "kind": "agent",
+     "default": "software-architect"
+    },
+    {
+     "name": "challenger",
+     "kind": "agent",
+     "default": "constraint-challenger"
+    },
+    {
+     "name": "summarizer",
+     "kind": "agent",
+     "default": "ai-engineer"
+    }
+   ],
+   "optional": [
+    {
+     "name": "discuss",
+     "interactive": true
+    }
+   ],
+   "task": "question",
+   "context": "context",
+   "tree": "worktree"
+  },
+  {
+   "name": "bugfix",
+   "source": "shipped",
+   "purpose": "a bug from a ticket. The builder fixes it, an independent review and QA check the diff until QA is clean, then you approve.",
+   "parameters": [
+    {
+     "name": "ticket",
+     "kind": "text",
+     "default": null
+    },
+    {
+     "name": "context",
+     "kind": "text",
+     "default": ""
+    },
+    {
+     "name": "builder",
+     "kind": "agent",
+     "default": null
+    },
+    {
+     "name": "tester",
+     "kind": "agent",
+     "default": "qa-engineer"
+    }
+   ],
+   "optional": [
+    {
+     "name": "explain",
+     "interactive": true
+    }
+   ],
+   "task": "ticket",
+   "context": "context",
+   "tree": "worktree"
+  },
+  {
+   "name": "feature",
+   "source": "shipped",
+   "purpose": "a ticket from spec to test plan. Spec and your approval first, then build and QA until clean, code review until it passes, a product check and your final approval.",
+   "parameters": [
+    {
+     "name": "ticket",
+     "kind": "text",
+     "default": null
+    },
+    {
+     "name": "context",
+     "kind": "text",
+     "default": ""
+    },
+    {
+     "name": "builder",
+     "kind": "agent",
+     "default": null
+    },
+    {
+     "name": "analyst",
+     "kind": "agent",
+     "default": "business-analyst"
+    },
+    {
+     "name": "architect",
+     "kind": "agent",
+     "default": "software-architect"
+    },
+    {
+     "name": "tester",
+     "kind": "agent",
+     "default": "qa-engineer"
+    },
+    {
+     "name": "reviewer",
+     "kind": "agent",
+     "default": "code-reviewer"
+    }
+   ],
+   "optional": [
+    {
+     "name": "fit",
+     "interactive": false
+    },
+    {
+     "name": "accept",
+     "interactive": false
+    },
+    {
+     "name": "explain",
+     "interactive": true
+    },
+    {
+     "name": "test-plan",
+     "interactive": false
+    }
+   ],
+   "task": "ticket",
+   "context": "context",
+   "tree": "worktree"
+  },
+  {
+   "name": "quick",
+   "source": "shipped",
+   "purpose": "a small, clear task. One builder makes the change, then the project's verify command runs. No gates, no review.",
+   "parameters": [
+    {
+     "name": "task",
+     "kind": "text",
+     "default": null
+    },
+    {
+     "name": "context",
+     "kind": "text",
+     "default": ""
+    },
+    {
+     "name": "builder",
+     "kind": "agent",
+     "default": null
+    },
+    {
+     "name": "verify",
+     "kind": "text",
+     "default": "make verify"
+    }
+   ],
+   "optional": [],
+   "task": "task",
+   "context": "context",
+   "tree": "worktree"
+  },
+  {
+   "name": "solo",
+   "source": "shipped",
+   "purpose": "one stage of plain Claude Code, no pipeline.",
+   "parameters": [
+    {
+     "name": "task",
+     "kind": "text",
+     "default": null
+    },
+    {
+     "name": "context",
+     "kind": "text",
+     "default": ""
+    }
+   ],
+   "optional": [],
+   "task": "task",
+   "context": "context",
+   "tree": "main"
+  }
+ ],
+ "agents": [
+  "claude",
+  "backend-engineer",
+  "code-reviewer",
+  "constraint-challenger",
+  "qa-engineer",
+  "react-engineer",
+  "software-architect"
+ ],
+ "archived": [
+  {
+   "name": "review-fix",
+   "file": ".tako/archive/review-fix.tako",
+   "purpose": "a builder, then QA on its diff, then you approve."
+  },
+  {
+   "name": "review-fix",
+   "file": ".tako/archive/review-fix.2.tako",
+   "purpose": "a builder, then QA on its diff, then you approve."
+  }
+ ]
+}

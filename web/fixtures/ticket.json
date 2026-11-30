@@ -1,0 +1,30 @@
+{
+  "setup": {
+    "linear": {
+      "key": true
+    },
+    "jira": [
+      {
+        "site": "example.atlassian.net",
+        "email": "you@example.com",
+        "token": true
+      }
+    ]
+  },
+  "known": [
+    {
+      "tracker": "linear",
+      "id": "SHOP-42",
+      "url": "https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart",
+      "title": "Add a discount field to the cart",
+      "state": "In Progress"
+    },
+    {
+      "tracker": "jira",
+      "id": "SHOP-42",
+      "url": "https://example.atlassian.net/browse/SHOP-42",
+      "title": "Add a discount field to the cart",
+      "state": "In Progress"
+    }
+  ]
+}

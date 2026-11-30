@@ -1,0 +1,9 @@
+{
+  "pipeline": "solo",
+  "line": 1,
+  "values": [
+    { "name": "task", "kind": "text", "value": "Add rate limiting to the login endpoint.", "line": 2 }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

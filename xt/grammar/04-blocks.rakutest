@@ -1,0 +1,88 @@
+# Lesson 4: run, loop, parallel, use, optional, interactive.
+# Run with:  raku -Ilib xt/grammar/04-blocks.rakutest
+use Test;
+use Tako::Grammar;
+
+sub accepts($text, $why = $text) { ok  Tako::Grammar.parse($text).defined, "accepts: $why" }
+sub rejects($text, $why = $text) { nok Tako::Grammar.parse($text).defined, "rejects: $why" }
+sub in-pipeline($body) { "pipeline p() \{ $body \}" }
+
+subtest 'run' => {
+    accepts in-pipeline($_) for
+        'run check: "make verify"',
+        'run check: verify',
+        'run gated: "scripts/gate-check" when build is not failed';
+    rejects in-pipeline($_) for
+        'run check',
+        'run "make verify"',
+        'run check: "make verify" <- build.diff';
+}
+
+subtest 'loop' => {
+    accepts in-pipeline($_) for
+        'loop until qa is clean, max 3 { stage qa: qa-engineer }',
+        'loop until qa is not blocking, max 10 { stage build: b <- qa?  stage qa: q <- build.diff }',
+        'loop until r is pass, max 2 { loop until q is clean, max 3 { stage q: x } stage r: y }';
+    rejects in-pipeline($_) for
+        'loop until qa is clean { stage qa: x }',
+        'loop until qa is clean, max 0 { stage qa: x }',
+        'loop max 3 { stage qa: x }',
+        'loop until qa is clean, max 3 { }',
+        'loop until qa is clean max 3 { stage qa: x }',
+        'loop until qa is clean, max 3 { stage qa: x } when a is b';
+}
+
+subtest 'parallel' => {
+    accepts in-pipeline($_) for
+        'parallel { stage a: x  stage b: y }',
+        'parallel { stage a: x  optional stage b: y }';
+    rejects in-pipeline($_) for
+        'parallel { }',
+        'parallel stage a: x';
+}
+
+subtest 'use' => {
+    accepts in-pipeline($_) for
+        'use fix: bugfix',
+        'use fix: bugfix <- ticket, context, builder',
+        'use fix: bugfix <- ticket when triage is bug';
+    rejects in-pipeline($_) for
+        'use bugfix',
+        'use fix: /bugfix',
+        'use fix: bugfix "a task"';
+}
+
+subtest 'optional and interactive' => {
+    accepts in-pipeline($_) for
+        'optional stage accept: po <- build.diff',
+        'optional gate check <- spec',
+        'optional run lint: "make lint"',
+        'optional parallel { stage a: x }',
+        'optional loop until q is clean, max 2 { stage q: x }',
+        'interactive stage explain: /walkthrough <- build.diff',
+        'optional interactive stage explain: /walkthrough';
+    rejects in-pipeline($_) for
+        'optional',
+        'optional optional stage a: x',
+        'interactive gate g',
+        'interactive run r: "x"',
+        'interactive optional stage a: x',
+        'optionalstage a: x',
+        'stage optional: x';
+
+    my $m = Tako::Grammar.parse(in-pipeline('optional interactive stage explain: /walkthrough'));
+    my $b = $m<declaration>[0]<block>[0];
+    ok $b<optional>, 'optional is captured on the block';
+    ok $b<step><interactive>, 'interactive is captured on the step';
+}
+
+subtest 'the pipelines in docs/examples.md' => {
+    my $doc = 'docs/examples.md'.IO.slurp;
+    my @code = $doc.match(/ ^^ '```' \n (.*?) \n '```' $$ /, :g).map(*[0].Str).grep(*.starts-with('pipeline'));
+    is @code.elems, 5, 'found the five example pipelines';
+    for @code -> $text {
+        ok Tako::Grammar.parse($text).defined, "parses: {$text.lines[0]}";
+    }
+}
+
+done-testing;

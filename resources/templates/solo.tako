@@ -1,0 +1,6 @@
+# solo: a chat with plain Claude Code, no pipeline. It starts with the task
+# and, if you like, more information; press Done when you are finished.
+
+pipeline solo(task: text, context: text = "") {
+  interactive stage work: claude <- task, context
+}

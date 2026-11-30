@@ -1,0 +1,20 @@
+{
+  "pipeline": "bugfix",
+  "line": 1,
+  "values": [
+    {
+      "name": "ticket",
+      "kind": "text",
+      "value": "TKT-1295: the export button shows twice",
+      "line": 2
+    },
+    {
+      "name": "builder",
+      "kind": "name",
+      "value": "backend-engineer",
+      "line": 3
+    }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

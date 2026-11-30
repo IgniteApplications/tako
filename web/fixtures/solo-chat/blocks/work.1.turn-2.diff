@@ -1,0 +1,12 @@
+diff --git a/src/auth/session.ts b/src/auth/session.ts
+index 3c1f2a0..8e9d4b1 100644
+--- a/src/auth/session.ts
++++ b/src/auth/session.ts
+@@ -12,7 +12,7 @@ export function createSession(user: User): Session {
+   return {
+     id: newSessionId(),
+     user: user.id,
+-    maxAge: SESSION_SECONDS,
++    maxAge: SESSION_SECONDS * 1000,
+   };
+ }

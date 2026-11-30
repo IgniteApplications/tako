@@ -1,0 +1,46 @@
+use Test;
+use lib $*PROGRAM.parent.add('lib');
+use TakoTest;
+use Tako::EventLog;
+
+my $dir = temp-dir('tako-log');
+my $path = $dir.add('events.jsonl');
+my $log = Tako::EventLog.new(:$path);
+
+is $log.events.elems, 0, 'a missing file has no events';
+
+my %e = $log.append({ type => 'run-started', pipeline => 'quick' });
+is %e<seq>, 1, 'the first event has seq 1';
+like %e<time>, /^ \d**4 '-' \d\d '-' \d\d 'T' \d\d ':' \d\d ':' \d\d [ <[+-]> \d\d ':' \d\d | 'Z' ] $/,
+    'time is ISO 8601 with a zone';
+
+$log.append({ type => 'block-started', block => 'build', exec => 1, session => 'abc' });
+$log.append({ type => 'block-finished', block => 'build', exec => 1, cost => 0.5 });
+is-deeply $log.events.map(*<seq>).List, (1, 2, 3), 'seq counts up without gaps';
+
+my @lines = $path.lines;
+is @lines.elems, 3, 'one line per event';
+ok @lines[1].starts-with('{"seq":2,"time":'), 'common fields come first';
+ok @lines[1].contains('"type":"block-started","block":"build","exec":1'), 'then type, block, exec';
+ok $path.slurp.ends-with("\n"), 'every line ends with a newline';
+
+# A crash in the middle of a write leaves a truncated last line.
+$path.spurt('{"seq":4,"time":"2026-11-25T10:0', :append);
+is $log.events.elems, 3, 'a truncated last line is ignored';
+my %next = $log.append({ type => 'run-paused' });
+is %next<seq>, 4, 'the next event takes the seq the truncated line never got';
+is $log.events.map(*<seq>).List, (1, 2, 3, 4), 'reads stay gapless after the truncation';
+is $path.lines.tail, event-line(%next), 'the new event is on a line of its own';
+
+# A write cut inside a multibyte character is not valid UTF-8.
+my $cut = event-line({ seq => 5, time => 'x', type => 'block-waiting', text => 'Größe' }).encode;
+$path.spurt($path.slurp(:bin) ~ $cut.subbuf(0, $cut.elems - 6), :bin);
+lives-ok { $log.events }, 'a line cut inside a character does not make the log unreadable';
+is $log.events.elems, 4, 'it is ignored like any truncated line';
+is $log.append({ type => 'recovered' })<seq>, 5, 'and the next event still gets the next seq';
+
+# Concurrent appends from several threads keep seq gapless.
+await (^10).map: { start { $log.append({ type => 'recovered' }) } };
+is-deeply $log.events.map(*<seq>).List, (1..15).List, 'concurrent appends stay gapless';
+
+done-testing;

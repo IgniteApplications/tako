@@ -1,0 +1,168 @@
+{
+  "daily_budget": {
+    "days": [
+      "mon",
+      "tue",
+      "wed",
+      "thu",
+      "fri"
+    ],
+    "mode": "warn"
+  },
+  "projects": [
+    {
+      "history": {
+        "pipelines": 0,
+        "runs": 0
+      },
+      "id": "-Users-you-dev-Tako",
+      "name": "Tako",
+      "path": "/Users/you/dev/Tako",
+      "runs": [
+        {
+          "archived": null,
+          "cost": 0.0,
+          "id": "2026-11-27-solo-later",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "solo",
+          "problems": 0,
+          "projects": [
+          ],
+          "started": null,
+          "state": "ready",
+          "ticket": null,
+          "updated": null,
+          "waits": [
+          ],
+          "worktree": null,
+          "worktrees": [
+          ]
+        },
+        {
+          "archived": null,
+          "cost": 0.84,
+          "id": "2026-11-27-feature-run-status",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "feature",
+          "problems": null,
+          "projects": [
+          ],
+          "started": "2026-11-27T10:02:11+01:00",
+          "state": "running",
+          "ticket": null,
+          "updated": "2026-11-27T10:09:40+01:00",
+          "waits": [
+          ],
+          "worktree": {
+            "branch": "tako/2026-11-27-feature-run-status",
+            "files": [
+            ],
+            "state": "open"
+          },
+          "worktrees": [
+            {
+              "branch": "tako/2026-11-27-feature-run-status",
+              "files": [
+              ],
+              "project": null,
+              "state": "open"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "history": {
+        "pipelines": 0,
+        "runs": 0
+      },
+      "id": "-Users-you-dev-blog",
+      "name": "blog",
+      "path": "/Users/you/dev/blog",
+      "runs": [
+        {
+          "archived": null,
+          "cost": 1.12,
+          "id": "2026-11-27-bugfix-tkt-1301",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "bugfix",
+          "problems": null,
+          "projects": [
+          ],
+          "started": "2026-11-27T09:14:02+01:00",
+          "state": "waiting",
+          "ticket": null,
+          "updated": "2026-11-27T09:44:30+01:00",
+          "waits": [
+            {
+              "block": "approve",
+              "reason": "gate",
+              "subagent_type": null,
+              "tool": null
+            }
+          ],
+          "worktree": {
+            "branch": "tako/2026-11-27-bugfix-tkt-1301",
+            "files": [
+            ],
+            "state": "open"
+          },
+          "worktrees": [
+            {
+              "branch": "tako/2026-11-27-bugfix-tkt-1301",
+              "files": [
+              ],
+              "project": null,
+              "state": "open"
+            }
+          ]
+        },
+        {
+          "archived": null,
+          "cost": 0.0,
+          "id": "2026-11-27-solo-plan",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "solo",
+          "problems": null,
+          "projects": [
+          ],
+          "started": "2026-11-27T11:50:00+01:00",
+          "state": "waiting",
+          "ticket": null,
+          "updated": "2026-11-27T12:00:00+01:00",
+          "waits": [
+            {
+              "block": "work",
+              "reason": "turn",
+              "subagent_type": null,
+              "tool": null
+            }
+          ],
+          "worktree": null,
+          "worktrees": [
+          ]
+        }
+      ]
+    },
+    {
+      "history": {
+        "pipelines": 1,
+        "runs": 2
+      },
+      "id": "-Users-you-dev-shop",
+      "name": "shop",
+      "path": "/Users/you/dev/shop",
+      "runs": [
+      ]
+    }
+  ],
+  "usage": null
+}

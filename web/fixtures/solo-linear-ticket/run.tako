@@ -1,0 +1,7 @@
+start solo {
+  task "Linear SHOP-42: Add a discount field to the cart. Read the ticket with the Linear tools (https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart), then plan the change."
+}
+
+pipeline solo(task: text, context: text = "") {
+  interactive stage work: claude <- task, context
+}

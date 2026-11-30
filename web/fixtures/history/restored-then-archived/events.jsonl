@@ -1,0 +1,10 @@
+{"seq":1,"time":"2026-11-26T14:00:02+01:00","type":"run-started","pipeline":"quick","parameters":{"task":"Fix the typo in the install section of README.md.","context":"","builder":"claude","verify":"make verify"},"skipped":[],"conductor":"tako"}
+{"seq":2,"time":"2026-11-26T14:00:02+01:00","type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-11-26-quick-fix-the-typo-in","branch":"tako/2026-11-26-quick-fix-the-typo-in","base":"5e0c41d9b2a7e4c18f3d6a90b1c2d3e4f5a6b7c8","head":"c2a8e7105d3f9b1e6a4c8d2f0b7e5a3c1d9f8e6b","setup":[]}
+{"seq":3,"time":"2026-11-26T14:00:09+01:00","type":"block-started","block":"build","exec":1,"performer":"claude","round":1}
+{"seq":4,"time":"2026-11-26T14:01:40+01:00","type":"block-finished","block":"build","exec":1,"cost":0.21,"duration":91,"files":[]}
+{"seq":5,"time":"2026-11-26T14:01:40+01:00","type":"block-started","block":"check","exec":1}
+{"seq":6,"time":"2026-11-26T14:02:21+01:00","type":"block-finished","block":"check","exec":1,"verdict":"ok","duration":41,"files":[]}
+{"seq":7,"time":"2026-11-26T14:02:21+01:00","type":"worktree-committed","commit":"5e0c41d9b2a7e4c18f3d6a90b1c2d3e4f5a6b7c8","files":[]}
+{"seq":8,"time":"2026-11-26T14:02:21+01:00","type":"run-finished","duration":139,"cost":0.21}
+{"seq":9,"time":"2026-11-27T09:10:00+01:00","type":"run-restored"}
+{"seq":10,"time":"2026-11-27T09:30:12+01:00","type":"run-archived"}

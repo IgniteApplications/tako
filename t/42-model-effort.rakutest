@@ -1,0 +1,511 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::State;
+use Tako::Claude;
+use Tako::Server;
+use TakoFixtures;
+
+# Model and effort per chat and per stage (docs/api.md §24, ADR-024): the
+# agent file's `model:` and `effort:`, this run's `stages` frozen in
+# `run-started`, a chat's choice per turn (its process closed and resumed
+# on a change), the requested and the real model in the events, an unknown
+# model as cannot-start, and the 400s. HOME is always a scratch folder;
+# Claude is always the fake, whose argv is checked.
+# TAKO_RECORD_FIXTURES=1 records web/fixtures/solo-model-switch/ and
+# web/fixtures/bugfix-stage-models/ from the real server.
+
+my $real-home = $*HOME.Str;                            # never in a fixture (checked below)
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+sub arg(@args, Str $flag) { my $i = @args.first($flag, :k); $i.defined ?? @args[$i + 1] !! Nil }
+sub has(@args, Str $flag --> Bool) { @args.first($flag).defined }
+sub ev($r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+
+#| An assistant line of the main thread that names the model Claude ran.
+sub said(Str $text, Str $model --> Hash) {
+    { type => 'assistant', parent_tool_use_id => Any,
+      message => { model => $model, content => [{ type => 'text', :$text },] } }
+}
+sub model-call(Str $text, Str $model, :$so = {}, :$cost = 0.1, *%more --> Hash) {
+    { lines => [init-line(), said($text, $model), result-line(:$so, :$cost)], |%more }
+}
+sub unknown-call(Str $model --> Hash) {
+    { lines => [init-line(),
+                { type => 'result', subtype => 'error_during_execution', is_error => True, total_cost_usd => 0,
+                  session_id => 'SESSION', permission_denials => [],
+                  errors => ["[claude-code:unrecognized_model] \{\"model\":\"$model\",\"query_source\":\"sdk\"\}"],
+                  usage => { input_tokens => 0, output_tokens => 0 } }] }
+}
+
+my $repo = make-repo();
+$repo.add('.claude/agents/thinker.md').spurt("---\nname: thinker\ndescription: Thinks\nmodel: opus\neffort: high\n---\nYou think.\n");
+$repo.add('.claude/agents/odd.md').spurt("---\nname: odd\ndescription: Odd effort\neffort: bogus\n---\nYou.\n");
+my %contracts = thinker => { verdicts => [<ok bad>] }, claude => {};
+
+# --- Pure parts ---------------------------------------------------------------------
+
+subtest 'the agent file, the validators, the real model, an unknown model' => {
+    is agent-file("---\nmodel: opus\neffort: high\n---\nx\n")<effort>, 'high', 'agent-file reads effort:';
+    is stage-effort('thinker', :$repo, home => temp-home()), 'high', "stage-effort: the file's effort";
+    nok stage-effort('builder', :$repo, home => temp-home()).defined, 'no effort: line: none';
+    nok stage-effort('odd', :$repo, home => temp-home()).defined, 'an effort Claude Code does not know: none';
+    nok stage-effort('/code-review', :$repo, home => temp-home()).defined, 'a skill: none';
+    nok from-json(agent-args('thinker', :$repo, home => temp-home())[1])<thinker><model>:exists,
+        "the inline agent carries no model: --model is the only source";
+    nok model-problem($_).defined, "model $_: fine" for <opus claude-opus-5-5 claude-sonnet-5-5[1m] us.anthropic.x:0>;
+    ok model-problem($_).defined, "model {$_.raku}: refused" for '', '5x', 'a b', 'x' x 101, Any, 3;
+    nok effort-problem($_).defined, "effort {$_.raku}: fine" for |@EFFORTS, Any;
+    is effort-problem('bogus'), "effort: one of low, medium, high, xhigh, max, or null for Claude Code's default.",
+        'a bad effort: the message of api.md §24.2';
+    my @lines = said('a', 'claude-haiku-5-5'), said('b', 'claude-opus-5-5'),
+                { type => 'assistant', parent_tool_use_id => 'tu-1',
+                  message => { model => 'claude-haiku-5-5', content => [] } };
+    is real-model(@lines), 'claude-opus-5-5', "real-model: the last main-thread assistant line, not a subagent's";
+    nok real-model((init-line(), text-line('x'))).defined, 'no model named: Nil';
+    my %c = classify({ lines => unknown-call('opsu')<lines> }, ());
+    is-deeply (%c<kind>, %c<class>, %c<detail>),
+        ('failed', 'cannot-start', 'Claude Code does not know the model "opsu". Pick another model.'),
+        'unrecognized_model: cannot-start with the name, not service';
+}
+
+subtest 'stages-problem: the 400s of api.md §24.2' => {
+    my %g = graph(stage('fix', 'builder'), gate('approve'), run-block('deploy', 'make'),
+                  loop-block('loop:1', test('fix', 'ok'), 2, stage('qa', 'reviewer')));
+    nok stages-problem(%g, { fix => { model => 'opus', effort => 'high' }, qa => { effort => Any } }).defined,
+        'stages and a null effort: fine';
+    is stages-problem(%g, { deploy => { model => 'opus' } }), 'stages: "deploy" is not a stage of test (it is a run block).',
+        'a run block';
+    like stages-problem(%g, { approve => { model => 'opus' } }), /'(it is a gate)'/, 'a gate';
+    like stages-problem(%g, { 'loop:1' => { model => 'opus' } }), /'(it is a loop)'/, 'a loop';
+    like stages-problem(%g, { nope => { model => 'opus' } }), /'"nope" is not a block of test'/, 'no such block';
+    like stages-problem(%g, { fix => {} }), /'fix: give model and/or effort'/, 'an empty value';
+    like stages-problem(%g, { fix => 'opus' }), /'fix: give model and/or effort'/, 'a value that is no object';
+    like stages-problem(%g, { fix => { temperature => 1 } }), /'"temperature" is not a field'/, 'an unknown key';
+    is stages-problem(%g, { fix => { effort => 'bogus' } }),
+        "stages: fix: effort: one of low, medium, high, xhigh, max, or null for Claude Code's default.", 'a bad effort';
+    like stages-problem(%g, { fix => { model => Any } }), /'stages: fix: model:'/, 'a null model';
+    like stages-problem(%g, ['fix']), /'stages must be an object'/, 'a list';
+}
+
+subtest 'fold: requested values from turn-starting events, the real model from the turn end' => {
+    my %g = graph(stage('work', 'claude', interactive => True));
+    my @e = %( seq => 1, type => 'run-started', pipeline => 'test', stages => { work => { model => 'haiku' } } ),
+            %( seq => 2, type => 'block-started', block => 'work', exec => 1, turn => 1, mode => 'manual',
+               model_requested => 'haiku', effort_requested => 'low' );
+    my %b = fold(%g, @e)<blocks><work>;
+    is-deeply (%b<model_requested>, %b<effort_requested>, %b<model>), ('haiku', 'low', Any), 'after block-started';
+    is-deeply fold(%g, @e)<stages>, { work => { model => 'haiku' } }, "the run's stages";
+    @e.push: %( seq => 3, type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1,
+                model => 'claude-haiku-5-5', choices => [<answer accept>] );
+    is fold(%g, @e)<blocks><work><model>, 'claude-haiku-5-5', 'the turn wait gives the real model';
+    @e.push: %( seq => 4, type => 'human-answered', block => 'work', exec => 1, waiting => 3, choice => 'answer',
+                text => 'x', model => 'opus', effort => 'max' ),
+             %( seq => 5, type => 'block-continued', block => 'work', exec => 1, reason => 'answer', turn => 2,
+                mode => 'manual', model_requested => 'opus', effort_requested => 'max', message => 'x', stream => 3 );
+    %b = fold(%g, @e)<blocks><work>;
+    is-deeply (%b<model_requested>, %b<effort_requested>, %b<model>), ('opus', 'max', Any),
+        'the next turn: its own values, the real model cleared';
+    @e.push: %( seq => 6, type => 'block-continued', block => 'work', exec => 1, reason => 'allow', message => 'y' );
+    is fold(%g, @e)<blocks><work><model_requested>, 'opus', 'a tool answer starts no turn: values kept';
+}
+
+# --- Stages through the runner ----------------------------------------------------------
+
+subtest "the agent file's model and effort; the inline agent without model; requested and real in the log" => {
+    my $log = fake-calls([model-call('Thought.', 'claude-opus-5-5', so => { verdict => 'ok' }), ok-call('Built.'),
+                          ok-call('Reviewed.')]);
+    my $r = fake-runner($repo, graph(stage('a', 'thinker'), stage('b', 'builder'), stage('c', 'reviewer')), :%contracts);
+    $r.start;
+    is $r.run, 'finished', 'the run finishes';
+    my @args = fake-args($log);
+    is-deeply (arg(@args[0], '--model'), arg(@args[0], '--effort')), ('opus', 'high'), "a: the file's model: opus, effort: high";
+    nok from-json(arg(@args[0], '--agents'))<thinker><model>:exists, 'a: the inline agent has no model';
+    is arg(@args[1], '--model'), 'sonnet', "b: the file's model: sonnet";
+    nok has(@args[1], '--effort'), 'b: no effort chosen: no --effort';
+    is arg(@args[2], '--model'), 'sonnet', 'c: no model: line: the fallback';
+    my @s = ev($r, 'block-started');
+    is-deeply @s.map({ .<model_requested>, .<effort_requested> }).List,
+        (('opus', 'high'), ('sonnet', Any), ('sonnet', Any)), 'block-started: model_requested, effort_requested (null)';
+    ok @s.all<effort_requested>:exists, 'effort_requested is always written';
+    my @f = ev($r, 'block-finished');
+    is @f[0]<model>, 'claude-opus-5-5', 'block-finished a: the real model from the stream';
+    ok (@f[1]<model>:exists) && !@f[1]<model>.defined, 'block-finished b: null when the stream named none';
+    nok ev($r, 'run-started')[0]<stages>:exists, 'no stages given: run-started has none';
+}
+
+subtest 'stages: the per-stage choice wins, for every launch, every loop round, --resume included' => {
+    my $log = fake-calls([ok-call('No verdict yet.'), ok-call('Round 1.', so => { verdict => 'bad' }), ok-call('Built.'),
+                          ok-call('Round 2.', so => { verdict => 'ok' }), ok-call('Built again.')]);
+    my %g = graph(loop-block('loop:1', test('a', 'ok'), 2, stage('a', 'thinker'), stage('b', 'builder')));
+    my $r = fake-runner($repo, %g, :%contracts);
+    my %stages = a => { model => 'haiku', effort => Any }, b => { effort => 'max' };
+    throws-like { $r.start(stages => { b => { effort => 'bogus' } }) }, X::Tako::Invalid,
+        message => /'stages: b: effort:'/, 'start refuses bad stages';
+    nok $r.log.events, '...with nothing written';
+    $r.start(:%stages);
+    is $r.run, 'finished', 'two rounds, then done';
+    is-deeply ev($r, 'run-started')[0]<stages>, { a => { model => 'haiku', effort => Any }, b => { effort => 'max' } },
+        'run-started freezes stages as given (a null effort kept)';
+    my @args = fake-args($log);
+    is @args.elems, 5, 'five calls: a (twice: missing verdict), b, a, b';
+    my @a = @args[0, 1, 3];
+    is-deeply @a.map({ arg($_, '--model') }).List, <haiku haiku haiku>, "a: haiku on every launch, not the file's opus";
+    nok @a.first({ has($_, '--effort') }), "a: effort null: no --effort, though the file says high";
+    ok has(@args[1], '--resume'), 'the second launch of a is a --resume';
+    is-deeply @args[2, 4].map({ arg($_, '--model'), arg($_, '--effort') }).List, (('sonnet', 'max'), ('sonnet', 'max')),
+        "b: the file's model, this run's effort, in both rounds";
+    is-deeply ev($r, 'block-started').map({ .<block>, .<round>, .<model_requested>, .<effort_requested> }).List,
+        (('a', 1, 'haiku', Any), ('b', 1, 'sonnet', 'max'), ('a', 2, 'haiku', Any), ('b', 2, 'sonnet', 'max')),
+        'each block-started records what it asked for';
+    nok ev($r, 'block-continued')[0]<model_requested>:exists, "a stage's block-continued carries none";
+}
+
+subtest 'a multi-repo stage: its agent file from that project, this run\'s choice over it' => {
+    my $web = make-repo();
+    $web.add('.claude/agents/designer.md').spurt("---\nname: designer\ndescription: Designs\nmodel: haiku\neffort: low\n---\nYou design.\n");
+    my $log = fake-calls([model-call('Designed.', 'claude-opus-5-5'), model-call('Designed.', 'claude-haiku-5-5')]);
+    my %node = stage('ui', 'designer', performer => { kind => 'agent', name => 'designer', project => 'shop-web' });
+    my $r = fake-runner($repo, graph(%node), :%contracts);
+    $r.start(handles => { 'shop-web' => $web.Str }, stages => { ui => { model => 'opus' } });
+    is $r.run, 'finished', 'the run finishes';
+    my @args = fake-args($log)[0].list;
+    is-deeply (arg(@args, '--model'), arg(@args, '--effort')), ('opus', 'low'),
+        "--model opus (this run), --effort low (shop-web's designer.md)";
+    my %s = ev($r, 'block-started')[0];
+    is-deeply (%s<project>, %s<performer>, %s<model_requested>, %s<effort_requested>),
+        ('shop-web', 'shop-web/designer', 'opus', 'low'), 'block-started in shop-web with both values';
+    is ev($r, 'block-finished')[0]<model>, 'claude-opus-5-5', 'the real model';
+
+    my $r2 = fake-runner($repo, graph(%node), :%contracts);
+    $r2.start(handles => { 'shop-web' => $web.Str });
+    $r2.run;
+    is-deeply (arg(fake-args($log)[1], '--model'), arg(fake-args($log)[1], '--effort')), ('haiku', 'low'),
+        "without stages: shop-web's file gives both";
+}
+
+subtest 'an unknown model is cannot-start: asked at once, no retries' => {
+    my $log = fake-calls([unknown-call('opsu'), ok-call('Never.')]);
+    my $r = fake-runner($repo, graph(stage('a', 'builder')), :%contracts);
+    $r.start(stages => { a => { model => 'opsu' } });
+    is $r.run, 'waiting', 'the run waits';
+    is fake-args($log).elems, 1, 'one call: never retried as service';
+    my %f = ev($r, 'block-failed')[0];
+    is-deeply (%f<class>, %f<detail>), ('cannot-start', 'Claude Code does not know the model "opsu". Pick another model.'),
+        'block-failed cannot-start with the plain detail';
+    my %w = ev($r, 'block-waiting').tail;
+    is-deeply (%w<reason>, %w<choices>), ('failure', [<retry afresh skip>]), 'a failure wait: ask the human';
+}
+
+# --- A chat through the runner -----------------------------------------------------------
+
+sub solo-graph() {
+    my %g = graph(stage('work', 'claude', interactive => True, inputs => [input('task'),]));
+    %g<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+    %g
+}
+sub turn-wait($r) { ev($r, 'block-waiting').tail }
+
+subtest 'a chat: the choice holds until changed; a change closes the process and resumes with the new flags' => {
+    my $log = fake-calls([{ chat => [] },]);
+    my $r = fake-runner($repo, solo-graph(), :%contracts);
+    $r.start(parameters => { task => 'Why?' });
+    is $r.run, 'waiting', 'turn 1 ends';
+    my %s = ev($r, 'block-started')[0];
+    is-deeply (%s<model_requested>, %s<effort_requested>), ('sonnet', Any), 'turn 1: the fallback, no effort';
+    is turn-wait($r)<model>, 'claude-sonnet-5-5', 'turn wait 1: the real model';
+    is fake-args($log).elems, 1, 'one process';
+
+    my $w = turn-wait($r)<seq>;
+    throws-like { $r.answer(waiting => $w, choice => 'accept', asked => { model => 'opus' }) }, X::Tako::Invalid,
+        message => 'model and effort go with a message: choice answer on a turn wait, or E16.', 'with accept: refused';
+    throws-like { $r.answer(waiting => $w, choice => 'answer', text => 'x', asked => { model => Any }) }, X::Tako::Invalid,
+        message => /^ 'model:'/, 'a null model: refused';
+    throws-like { $r.answer(waiting => $w, choice => 'answer', text => 'x', asked => { effort => 'hard' }) }, X::Tako::Invalid,
+        message => /^ 'effort:'/, 'a bad effort: refused';
+
+    my %a = $r.answer(waiting => $w, choice => 'answer', text => 'Think hard.', asked => { model => 'opus', effort => 'max' });
+    is-deeply (%a<model>, %a<effort>), ('opus', 'max'), 'human-answered carries them as sent';
+    is $r.run, 'waiting', 'turn 2 ends';
+    my %c = ev($r, 'block-continued').tail;
+    is-deeply (%c<turn>, %c<model_requested>, %c<effort_requested>), (2, 'opus', 'max'), 'block-continued: the new values';
+    my @args = fake-args($log);
+    is @args.elems, 2, 'a second process';
+    is-deeply (arg(@args[1], '--resume'), arg(@args[1], '--model'), arg(@args[1], '--effort')),
+        (%s<session>, 'opus', 'max'), '...resumes the session with --model opus --effort max';
+    is turn-wait($r)<model>, 'claude-opus-5-5', 'turn wait 2: the real model';
+
+    $r.answer(waiting => turn-wait($r)<seq>, choice => 'answer', text => 'Go on.');
+    is $r.run, 'waiting', 'turn 3 ends';
+    is fake-args($log).elems, 2, 'no change: the same process';
+    %c = ev($r, 'block-continued').tail;
+    is-deeply (%c<model_requested>, %c<effort_requested>), ('opus', 'max'), 'the choice holds';
+
+    %a = $r.answer(waiting => turn-wait($r)<seq>, choice => 'answer', text => 'Relax.', asked => { effort => Any });
+    ok (%a<effort>:exists) && !%a<effort>.defined && !(%a<model>:exists), 'human-answered: effort null kept, no model';
+    is $r.run, 'waiting', 'turn 4 ends';
+    @args = fake-args($log);
+    is @args.elems, 3, 'an effort change alone: a new process too';
+    is arg(@args[2], '--model'), 'opus', '...on the same model';
+    nok has(@args[2], '--effort'), '...with no --effort (back to none)';
+    %c = ev($r, 'block-continued').tail;
+    ok (%c<effort_requested>:exists) && !%c<effort_requested>.defined, 'block-continued: effort_requested null';
+    $r.close-chats;
+}
+
+subtest "a chat's unknown model: cannot-start, the turn wait says so, the next message picks another" => {
+    my $log = fake-calls([{ chat => [], unknown-model => 'opsu' },]);
+    my $r = fake-runner($repo, solo-graph(), :%contracts);
+    $r.start(parameters => { task => 'Why?' });
+    $r.run;
+    $r.answer(waiting => turn-wait($r)<seq>, choice => 'answer', text => 'Again.', asked => { model => 'opsu' });
+    is $r.run, 'waiting', 'the turn ends';
+    my %f = ev($r, 'block-failed').tail;
+    is-deeply (%f<class>, %f<detail>), ('cannot-start', 'Claude Code does not know the model "opsu". Pick another model.'),
+        'block-failed cannot-start';
+    is-deeply (turn-wait($r)<reason>, turn-wait($r)<text>), ('turn', %f<detail>), 'the turn wait carries that text';
+    $r.answer(waiting => turn-wait($r)<seq>, choice => 'answer', text => 'Again.', asked => { model => 'haiku' });
+    is $r.run, 'waiting', 'the next turn ends';
+    is arg(fake-args($log).tail, '--model'), 'haiku', 'resumed with --model haiku';
+    is turn-wait($r)<model>, 'claude-haiku-5-5', 'and it ran';
+    nok turn-wait($r)<text>:exists, 'no failure text';
+    $r.close-chats;
+}
+
+# --- Over HTTP --------------------------------------------------------------------------
+
+$repo.add('.tako').mkdir;
+$repo.add('.tako/templates.tako').spurt(q:to/END/);
+    pipeline review(task: text) {
+      stage build: thinker <- task
+      gate  approve
+    }
+    END
+$repo.add('.tako/agents.tako').spurt("agent thinker \{ verdict ok | bad }\n");
+my $home = temp-home();
+fake-calls([ok-call('x'),]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+my $pid = $repo.resolve.Str.subst(/<-[a..zA..Z0..9]>/, '-', :g);
+
+sub http(Str $method, Str $path, :$body, Int :$to = $port --> Hash) { http-request($to, $method, $path, :$body) }
+sub get(Str $path, Int :$to = $port) { http('GET', $path, :$to) }
+sub post(Str $path, $body = {}, Int :$to = $port) { http('POST', $path, :$body, :$to) }
+sub events(Str $id, Int :$to = $port) { get("/api/runs/$id", :$to)<json><events>.list }
+
+#| Waits until the run's last event is a `block-waiting` with `reason`.
+sub wait-until(Str $id, Str $reason, Int :$to = $port, Real :$seconds = 90) {
+    my $end = now + $seconds;
+    while now < $end {
+        my $last = events($id, :$to).tail;
+        return $last if $last && $last<type> eq 'block-waiting' && $last<reason> eq $reason;
+        sleep 0.1;
+    }
+    diag "no $reason wait in $id: {events($id, :$to).tail.raku}";
+    Nil
+}
+sub run-dirs(IO::Path $r = $repo) { $r.add('.tako/runs').d ?? $r.add('.tako/runs').dir.grep(*.d).elems !! 0 }
+
+subtest 'E11 and E4: stages checked before anything is written, frozen in run-started, never in run.tako' => {
+    my $before = run-dirs();
+    my $effort-msg = "stages: build: effort: one of low, medium, high, xhigh, max, or null for Claude Code's default.";
+    for ({ approve => { model => 'opus' } }) => /'"approve" is not a stage of review (it is a gate)'/,
+        ({ deploy => { model => 'opus' } })  => /'"deploy" is not a block of review'/,
+        ({ build => {} })                    => /'build: give model and/or effort'/,
+        ({ build => { temperature => 1 } })  => /'"temperature" is not a field'/,
+        ({ build => { model => Any } })      => /'build: model:'/,
+        ({ build => { effort => 'bogus' } }) => /^ "$effort-msg" $/,
+        (['build'])                          => /'stages must be an object'/ -> (:key($stages), :value($want)) {
+        my $r = post('/api/runs', { template => 'review', parameters => { task => 'x' }, :$stages });
+        is $r<status>, 400, "E11 stages {to-json($stages, :!pretty)}: 400";
+        like $r<json><error> // '', $want, '...saying why';
+    }
+    is run-dirs(), $before, 'E11: no run folder was written';
+
+    my $log = fake-calls([model-call('Built.', 'claude-haiku-5-5', so => { verdict => 'ok' }),]);
+    my $r = post('/api/runs', { template => 'review', parameters => { task => 'Check it.' },
+                                stages => { build => { model => 'haiku', effort => 'xhigh' } } });
+    is $r<status>, 200, 'E11 with stages: 200' or diag $r<json>;
+    my $id = $r<json><id>;
+    ok wait-until($id, 'gate'), 'the run reaches its gate';
+    my @e = events($id);
+    is-deeply @e.first(*<type> eq 'run-started')<stages>, { build => { model => 'haiku', effort => 'xhigh' } },
+        'run-started carries stages as given';
+    nok $repo.add(".tako/runs/$id/run.tako").slurp.contains('haiku'), 'run.tako does not';
+    my @args = fake-args($log)[0].list;
+    is-deeply (arg(@args, '--model'), arg(@args, '--effort')), ('haiku', 'xhigh'), "argv: this run's choice over thinker.md";
+    my %s = @e.first(*<type> eq 'block-started');
+    is-deeply (%s<model_requested>, %s<effort_requested>), ('haiku', 'xhigh'), 'block-started records them';
+    is @e.first(*<type> eq 'block-finished')<model>, 'claude-haiku-5-5', 'block-finished: the real model';
+
+    # E16 on the finished stage: starts from its block-started; the body changes the model only.
+    is post("/api/runs/$id/blocks/build/chat", { text => 'More.', effort => 'bogus' })<status>, 400, 'E16 bad effort: 400';
+    is post("/api/runs/$id/blocks/build/chat", { text => 'More.', model => Any })<status>, 400, 'E16 null model: 400';
+    fake-calls([{ chat => [] },]);
+    my $c = post("/api/runs/$id/blocks/build/chat", { text => 'More.', model => 'opus' });
+    is $c<status>, 200, 'E16 with a model: 200' or diag $c<json>;
+    ok wait-until($id, 'turn'), 'the chat turn ends';
+    my %c = events($id).first(*<type> eq 'block-continued');
+    is-deeply (%c<reason>, %c<model_requested>, %c<effort_requested>), ('chat', 'opus', 'xhigh'),
+        "E16: the body's model, the stage's effort";
+    is events($id).tail<model>, 'claude-opus-5-5', 'the turn wait: the real model';
+    post("/api/runs/$id/stop");
+
+    # E4 on a ready run.
+    my $ready = '2026-11-29-review-ready';
+    $repo.add(".tako/runs/$ready").mkdir(:p);
+    $repo.add(".tako/runs/$ready/run.tako").spurt("start review \{\n  task \"Check it.\"\n}\n");
+    my $e4 = post("/api/runs/$ready/start", { stages => { approve => { effort => 'low' } } });
+    is $e4<status>, 400, 'E4 stages on a gate: 400';
+    like $e4<json><error> // '', /'it is a gate'/, '...saying why';
+    nok $repo.add(".tako/runs/$ready/events.jsonl").s, 'E4: nothing written';
+    $log = fake-calls([model-call('Built.', 'claude-sonnet-5-5', so => { verdict => 'ok' }),]);
+    $e4 = post("/api/runs/$ready/start", { stages => { build => { model => 'sonnet', effort => Any } } });
+    is $e4<status>, 200, 'E4 with stages: 200' or diag $e4<json>;
+    ok wait-until($ready, 'gate'), 'it reaches its gate';
+    is-deeply events($ready).first(*<type> eq 'run-started')<stages>, { build => { model => 'sonnet', effort => Any } },
+        'E4: run-started carries stages';
+    @args = fake-args($log)[0].list;
+    is arg(@args, '--model'), 'sonnet', 'E4: --model sonnet';
+    nok has(@args, '--effort'), "E4: effort null: no --effort, though thinker.md says high";
+    post("/api/runs/$ready/stop");
+}
+
+subtest 'E5: model and effort with a message; the 400s' => {
+    fake-calls([{ chat => [] },]);
+    my $r = post('/api/runs', { template => 'solo', parameters => { task => 'Why?' },
+                                stages => { work => { model => 'haiku', effort => 'low' } } });
+    is $r<status>, 200, 'E11 solo with stages: 200' or diag $r<json>;
+    my $id = $r<json><id>;
+    my %w = wait-until($id, 'turn');
+    is %w<model>, 'claude-haiku-5-5', 'turn 1 ran on haiku';
+    my $msg = 'model and effort go with a message: choice answer on a turn wait, or E16.';
+    my $a = post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'accept', model => 'opus' });
+    is-deeply ($a<status>, $a<json><error>), (400, $msg), 'with accept: 400';
+    is post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'x', effort => 'hard' })<status>,
+        400, 'a bad effort: 400';
+    is post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'x', model => Any })<status>,
+        400, 'a null model: 400';
+    is post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'x', model => 'a b' })<status>,
+        400, 'a model that is no name: 400';
+    $a = post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'Think harder.',
+                                         model => 'opus', effort => 'max' });
+    is $a<status>, 200, 'E5 with model and effort: 200' or diag $a<json>;
+    my %w2 = wait-until($id, 'turn');
+    my @e = events($id);
+    is-deeply @e.grep({ .<type> eq 'human-answered' }).tail<model effort>.List, <opus max>, 'human-answered as sent';
+    is-deeply @e.first(*<type> eq 'block-continued')<model_requested effort_requested>.List, <opus max>,
+        'block-continued: the new values';
+    is %w2<model>, 'claude-opus-5-5', 'turn 2 ran on opus';
+    post("/api/runs/$id/stop");
+}
+
+subtest 'E25 agent rows and E38 stage rows carry the defaults' => {
+    my %t = get("/api/projects/$pid/agents")<json>.<agents>.first(*<name> eq 'thinker');
+    is-deeply (%t<model>, %t<effort>), ('opus', 'high'), 'E25 thinker: model and effort from the frontmatter';
+    my %b = get("/api/projects/$pid/agents")<json>.<agents>.first(*<name> eq 'builder');
+    ok (%b<effort>:exists) && !%b<effort>.defined, 'E25 builder: effort null';
+    my $e = post("/api/projects/$pid/estimate", { template => 'review' });
+    is $e<status>, 200, 'E38: 200';
+    is-deeply $e<json><stages>[0]<block performer model effort>.List, <build thinker opus high>,
+        "E38 build: thinker's model and effort";
+    $e = post("/api/projects/$pid/estimate", { template => 'solo' });
+    my %w = $e<json><stages>[0];
+    ok %w<model> eq 'sonnet' && (%w<effort>:exists) && !%w<effort>.defined, 'E38 solo work: the fallback, effort null';
+}
+
+$server.stop;
+
+# --- Fixtures from the real server (api.md §24.6) -----------------------------------------
+
+my $web = fixtures-dir();
+my $checkout = $?FILE.IO.parent.parent.resolve.Str;
+
+subtest 'scrub: no real HOME, no checkout, no temp path survives' => {
+    my $repo = $*TMPDIR.add('tako-repo-1');
+    my $home = $*TMPDIR.add('tako-home-2');
+    my $text = "# Frozen at start from $checkout/resources/templates/bugfix.tako\n"
+             ~ "{$home.absolute}/.tako/worktrees/{$repo.absolute.subst(/<-[a..zA..Z0..9]>/, '-', :g)}/run-1\n"
+             ~ "{$repo.absolute}/x {$*TMPDIR.absolute}/other $real-home/.claude/CLAUDE.md run-1";
+    my $out = scrub($text, :$repo, :$home, id => 'run-1', name => 'fixture');
+    is $out, "# Frozen at start from <tako>/resources/templates/bugfix.tako\n"
+           ~ "/Users/you/.tako/worktrees/-Users-you-dev-notes/fixture\n"
+           ~ "/Users/you/dev/notes/x /tmp/other /Users/you/.claude/CLAUDE.md fixture", 'each path replaced';
+    is-deeply leaks($out), (), 'leaks finds nothing';
+    ok leaks($text), '...and finds them before';
+}
+
+subtest 'solo-model-switch and bugfix-stage-models, from the real server with the fake' => {
+    my $shop = make-repo();
+    for <backend-engineer qa-engineer> {
+        $shop.add(".claude/agents/$_.md").spurt("---\nname: $_\ndescription: The $_\nmodel: sonnet\n---\nYou are the $_.\n");
+    }
+    my $shop-home = temp-home();
+    my $s = Tako::Server.new(repo => $shop, port => 0, home => $shop-home, claude => fake-command(), poll => 0.2).start;
+    my $to = $s.port;
+
+    fake-calls([{ chat => [] },]);
+    my $r = http-request($to, 'POST', '/api/runs', body => {
+        template => 'solo', parameters => { task => 'Why does login fail?' },
+        stages => { work => { model => 'haiku', effort => 'low' } } });
+    is $r<status>, 200, 'solo: 200' or diag $r<json>;
+    my $solo = $r<json><id>;
+    my %w = wait-until($solo, 'turn', :$to);
+    http-request($to, 'POST', "/api/runs/$solo/answer", body => {
+        waiting => %w<seq>, choice => 'answer', text => 'Now think hard about the race.', model => 'opus', effort => 'max' });
+    wait-until($solo, 'turn', :$to);
+    my @e = events($solo, :$to);
+    is-deeply @e.map(*<type>).List,
+        <run-started block-started block-waiting human-answered block-continued block-waiting>,
+        'solo: the five events of §24.3 after run-started';
+    is-deeply @e.map({ .<model_requested> // .<model> // '' }).List,
+        ('', 'haiku', 'claude-haiku-5-5', 'opus', 'opus', 'claude-opus-5-5'), '...with their models';
+
+    # Recorded while review works (the fake sleeps): fix done, review asked, nothing real yet.
+    my $log = fake-calls([model-call('Fixed the rounding.', 'claude-opus-5-5', cost => 0.84,
+                                     write => { 'totals.txt' => "fixed\n" }),
+                          { lines => [init-line()], sleep => 30 }]);
+    my %stages = fix => { model => 'opus', effort => 'high' }, review => { effort => Any };
+    $r = http-request($to, 'POST', '/api/runs', body => {
+        template => 'bugfix', skipped => ['explain'], :%stages,
+        parameters => { ticket => 'TKT-1310: totals off by a cent', builder => 'backend-engineer',
+                        context => 'Order totals round each line, then sum.' } });
+    is $r<status>, 200, 'bugfix: 200' or diag $r<json>;
+    my $bugfix = $r<json><id>;
+    my $end = now + 90;
+    sleep 0.1 until now > $end || (events($bugfix, :$to).tail // {})<block> eq 'review'
+                                  && fake-args($log).elems == 2;
+    @e = events($bugfix, :$to);
+    is-deeply (@e.tail<type>, @e.tail<block>), ('block-started', 'review'), 'bugfix: review works';
+    is-deeply @e.first(*<type> eq 'run-started')<stages>, { fix => { model => 'opus', effort => 'high' }, review => { effort => Any } },
+        'bugfix: run-started has the stages of §24.2';
+    is-deeply fake-args($log).map({ arg($_, '--model'), arg($_, '--effort') // '-' }).List,
+        (('opus', 'high'), ('sonnet', '-')), "fix: opus high; review: the fallback, effort null: no --effort";
+    is-deeply @e.grep(*<type> eq 'block-finished').map(*<model>).List, ('claude-opus-5-5',), 'fix: the real model';
+    is-deeply (@e.tail<model_requested>, @e.tail<effort_requested>), ('sonnet', Any), 'review: asked sonnet, no effort';
+
+    if %*ENV<TAKO_RECORD_FIXTURES> {
+        record($shop, $shop-home, $solo, $to, 'solo-model-switch');
+        record($shop, $shop-home, $bugfix, $to, 'bugfix-stage-models');
+    }
+    http-request($to, 'POST', "/api/runs/$_/stop", body => {}) for $solo, $bugfix;
+    $s.stop;
+
+    for <solo-model-switch bugfix-stage-models> -> $name {
+        my $dir = $web.add($name);
+        ok $dir.add($_).f, "$name/$_ is recorded" for <run.tako events.jsonl graph.json start.json>;
+    }
+    for <solo-model-switch bugfix-stage-models> X <run.tako events.jsonl graph.json start.json> -> ($name, $file) {
+        is-deeply leaks($web.add("$name/$file").slurp), (), "$name/$file: no real HOME, checkout or temp path";
+    }
+    my @fe = $web.add('solo-model-switch/events.jsonl').lines.map(&from-json);
+    is-deeply @fe.map({ .<model_requested> // .<model> // '' }).List,
+        ('', 'haiku', 'claude-haiku-5-5', 'opus', 'opus', 'claude-opus-5-5'), 'the solo fixture holds the switch';
+    is-deeply $web.add('bugfix-stage-models/events.jsonl').lines.map(&from-json).first(*<type> eq 'run-started')<stages>,
+        { fix => { model => 'opus', effort => 'high' }, review => { effort => Any } }, 'the bugfix fixture holds the stages';
+}
+
+done-testing;

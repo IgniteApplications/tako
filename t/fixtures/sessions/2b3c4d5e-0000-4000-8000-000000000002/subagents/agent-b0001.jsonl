@@ -1,0 +1,2 @@
+{"type":"assistant","timestamp":"2026-11-20T10:01:00.000Z","isSidechain":true,"message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_x","name":"Read","input":{}}]}}
+{"type":"assistant","timestamp":"2026-11-20T10:02:00.000Z","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"Halfway there."}]}}

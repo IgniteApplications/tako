@@ -1,0 +1,373 @@
+# The checks C1-C12 of docs/syntax.md section 7. Each check has at least one
+# failing pipeline and a passing neighbour that differs only in the fault.
+# The known agents and skills are passed in, so nothing is read from disk.
+use Test;
+use JSON::Fast;
+use Tako::Parse;
+use Tako::Check;
+
+my $root = $?FILE.IO.parent.parent;
+
+my %known =
+    'builder-agent' => (), 'qa-engineer' => <clean blocking>, 'code-reviewer' => <pass blocking>,
+    'backend-engineer' => (), 'business-analyst' => (), 'software-architect' => (),
+    'product-owner-validator' => <pass reject>, 'test-plan-author' => (), 'constraint-challenger' => (),
+    'performance-engineer' => (), 'ai-engineer' => (), 'x' => <ok bad>, 'y' => (),
+    '/code-review' => <pass blocking>, '/walkthrough' => ();
+
+sub problems($text, *%o) { parse-text($text, :%known, file => 'run.tako', |%o).problems }
+
+#| The text fails with exactly one problem of this check, on this line and
+#| block; the neighbour has no problems at all.
+sub fails($check, $wrong, $right, :$line, :$block, :$says, :$why = $check) {
+    subtest "$check: $why" => {
+        my @p = problems($wrong);
+        is @p».check.join(' '), $check, "fails with $check";
+        with @p[0] -> $p {
+            is $p.line, $line, "line $line" if $line.defined;
+            is $p.block, $block, "block $block" if $block.defined;
+            like $p.message, /^ 'line ' \d+ ', ' [ ['block' | 'pipeline' | 'start' | 'the loop'] ' "' | 'the parallel' ] /,
+                'message starts with the line and the place';
+            unlike $p.message, / [ 'loop' | 'parallel' ] ':' \d /, 'never an id the user did not write (loop:N)';
+            like $p.message, $says, 'message says what is wrong' if $says.defined;
+            is $p.file, 'run.tako', 'file';
+        }
+        is problems($right)».message.join("\n"), '', 'the neighbour passes';
+    }
+}
+
+sub p($body, $params = 't: text') { "pipeline p($params) \{\n$body\n\}\n" }
+
+# --- C1 ---------------------------------------------------------------------------
+fails 'C1', p("stage a: x\nstage a: x"), p("stage a: x\nstage b: x"),
+    line => 3, block => 'a', says => /'already used by the block on line 2'/, why => 'duplicate block';
+fails 'C1', p("loop until a is ok, max 2 \{ stage a: x \}\nparallel \{ gate a \}"),
+            p("loop until a is ok, max 2 \{ stage a: x \}\nparallel \{ gate b \}"),
+    line => 3, block => 'a', why => 'duplicate inside loop and parallel';
+fails 'C1', p("stage t: x"), p("stage u: x"), line => 2, block => 't', says => /'also a parameter'/,
+    why => 'block named like a parameter';
+
+# --- C2 ---------------------------------------------------------------------------
+fails 'C2', p("stage a: x <- nope"), p("stage a: x <- t"), line => 2, block => 'a',
+    says => /'"nope" names no parameter and no block'/, why => 'unknown reference';
+fails 'C2', p("stage a: x <- b\nstage b: x"), p("stage b: x\nstage a: x <- b"), line => 2, block => 'a',
+    says => /'comes later'/, why => 'reference to a later block';
+fails 'C2', p("stage a: x <- a"), p("stage a: x <- t"), says => /'the block itself'/, why => 'reference to itself';
+fails 'C2', p("run r: nope"), p("run r: t"), line => 2, block => 'r', says => /'not a parameter'/,
+    why => 'run with an unknown parameter';
+fails 'C2', p("stage a: x when b is ok\nstage b: x"), p("stage b: x\nstage a: x when b is ok"),
+    line => 2, block => 'a', says => /'comes later'/, why => 'when on a later block';
+is problems(p("loop until b is ok, max 2 \{ stage a: x when b is bad\n stage b: x \}")).elems, 0,
+    'C2: a when on a later block in the same loop is allowed (false in the first round)';
+
+# --- C3 ---------------------------------------------------------------------------
+fails 'C3', p("optional stage a: x\nstage b: x <- a"), p("optional stage a: x\nstage b: x <- a?"),
+    line => 3, block => 'b', says => /'"a" is optional' .* 'write "a?"'/, why => 'optional block';
+fails 'C3', p("stage z: x\nstage a: x when z is ok\nstage b: x <- a.diff"),
+            p("stage z: x\nstage a: x when z is ok\nstage b: x <- a.diff?"),
+    line => 4, says => /'has a when'/, why => 'block with a when';
+fails 'C3', p("loop until b is ok, max 2 \{ stage a: x <- b\n stage b: x \}"),
+            p("loop until b is ok, max 2 \{ stage a: x <- b?\n stage b: x \}"),
+    line => 2, block => 'a', says => /'in the same loop'/, why => 'later block in the same loop';
+fails 'C3', p("optional loop until a is ok, max 2 \{ stage a: x \}\nstage b: x <- a"),
+            p("optional loop until a is ok, max 2 \{ stage a: x \}\nstage b: x <- a?"),
+    says => /'inside an optional loop'/, why => 'block inside an optional loop';
+is problems(p("optional loop until b is ok, max 2 \{ stage a: x\n stage b: x <- a \}")).elems, 0,
+    'C3: no "?" needed inside the same optional loop';
+
+# --- C4 ---------------------------------------------------------------------------
+fails 'C4', p("stage a: x <- b?\nstage b: x"), p("loop until b is ok, max 2 \{ stage a: x <- b?\n stage b: x \}"),
+    line => 2, block => 'a', says => /'only inside the same loop'/, why => '"?" to a later block outside a loop';
+fails 'C4', p("loop until a is ok, max 2 \{ stage a: x <- b? \}\nstage b: x"),
+            p("loop until a is ok, max 2 \{ stage a: x <- b?\n stage b: x \}"),
+    why => 'the later block is after the loop';
+is problems(p("loop until b is ok, max 2 \{ loop until a is ok, max 2 \{ stage a: x <- b? \}\n stage b: x \}")).elems, 0,
+    'C4: an outer loop counts as the same loop';
+
+# --- C5 ---------------------------------------------------------------------------
+fails 'C5', p("run r: \"make\"\nstage a: x <- r.diff"), p("run r: \"make\"\nstage a: x <- r.output"),
+    line => 3, block => 'a', says => /'a run has output, verdict'/, why => 'run has no diff';
+fails 'C5', p("gate g\nstage a: x <- g.question"), p("gate g\nstage a: x <- g.verdict"), why => 'gate has no question';
+fails 'C5', p("stage a: x <- t.output"), p("stage a: x <- t"), says => /'is a parameter and has no results'/,
+    why => 'a parameter has no results';
+
+# --- C6 ---------------------------------------------------------------------------
+fails 'C6', p("stage a: x\nstage b: x when a is fine"), p("stage a: x\nstage b: x when a is ok"),
+    line => 3, block => 'b', says => /'"fine" is not a verdict of "a" — use one of: ok, bad'/, why => 'unknown value';
+fails 'C6', p("stage a: /walkthrough\nstage b: x when a is ok"), p("stage a: /code-review\nstage b: x when a is pass"),
+    says => /'skill "/walkthrough" declares no verdict values'/, why => 'a skill without verdicts gets none inferred';
+is problems(p("stage a: y\nstage b: x when a is ok")).elems, 0,
+    'C6: an agent without verdicts has the values it is tested on (ADR-010)';
+fails 'C6', p("run r: t\ngate g when r is approved"), p("run r: t\ngate g when r is failed"),
+    says => /'use one of: ok, failed'/, why => 'run verdicts';
+fails 'C6', p("loop until g is ok, max 2 \{ gate g \}"), p("loop until g is approved, max 2 \{ gate g \}"),
+    line => 2, block => 'loop:1', why => 'gate verdicts in a loop';
+fails 'C6', p("stage a: x when t is ok"), p("stage b: x\nstage a: x when b is ok"),
+    says => /'is a parameter, not a block'/, why => 'test on a parameter';
+fails 'C6', p("stage a: b\nstage c: x when a is ok", 'b: agent = qa-engineer'), p("stage a: b\nstage c: x when a is ok", 'b: agent = x'),
+    says => /'"ok" is not a verdict of "a" — use one of: clean, blocking'/, why => 'agent parameter: checked against its default';
+is problems(p("stage a: b\nstage c: x when a is anything", 'b: agent')).elems, 0,
+    'C6: an agent parameter without a default cannot be checked here';
+fails 'C6', "pipeline i() \{ stage s: x \}\n" ~ p("use u: i\nstage a: x when u is wrong"),
+            "pipeline i() \{ stage s: x \}\n" ~ p("use u: i\nstage a: x when u is bad"),
+    line => 4, says => /'use one of: ok, bad'/, why => 'a use has the verdict of its last block';
+
+# --- C7 ---------------------------------------------------------------------------
+fails 'C7', p("stage a: x\nloop until a is ok, max 2 \{ stage b: x \}"),
+            p("stage a: x\nloop until b is ok, max 2 \{ stage b: x \}"),
+    line => 3, block => 'loop:1',
+    says => /^ 'line 3, the loop "until a is ok": the loop tests "a", which is not inside the loop'/,
+    why => 'loop tests an outside block, the loop named as written';
+fails 'C6', p("loop until a is not wrong, max 2 \{ stage a: x \}", 'b: agent = qa-engineer').subst('stage a: x', 'stage a: b'),
+            p("loop until a is not blocking, max 2 \{ stage a: x \}", 'b: agent = qa-engineer').subst('stage a: x', 'stage a: b'),
+    line => 2, block => 'loop:1',
+    says => /^ 'line 2, the loop "until a is not wrong": "wrong" is not a verdict of "a"'/,
+    why => 'a loop\'s own test, the loop named with its "not"';
+
+# --- C8 ---------------------------------------------------------------------------
+fails 'C8', p("parallel \{ stage a: x\n stage b: x <- a \}"), p("parallel \{ stage a: x\n stage b: x <- t \}\nstage c: x <- a, b"),
+    line => 3, block => 'b', says => /'same time in the same parallel'/, why => 'siblings reference each other';
+fails 'C8', p("parallel \{ loop until a is ok, max 2 \{ stage a: x \}\n gate g when a is ok \}"),
+            p("parallel \{ loop until a is ok, max 2 \{ stage a: x \}\n gate g \}"),
+    line => 3, block => 'g', why => 'a test is a reference too';
+is problems(p("parallel \{ loop until b is ok, max 2 \{ stage a: x\n stage b: x <- a \} \}")).elems, 0,
+    'C8: references inside one branch of a parallel are fine';
+
+# --- C9 ---------------------------------------------------------------------------
+fails 'C9', p("parallel \{ interactive stage a: x \}"), p("parallel \{ stage a: x \}\ninteractive stage b: x"),
+    line => 2, block => 'a', says => /'interactive stage cannot run inside parallel'/, why => 'interactive in parallel';
+fails 'C9', "pipeline i() \{ interactive stage s: x \}\n" ~ p("parallel \{ use u: i \}"),
+            "pipeline i() \{ stage s: x \}\n" ~ p("parallel \{ use u: i \}"),
+    line => 3, block => 'u', says => /'"s"'/, why => 'interactive stage through a use';
+fails 'C9', p("parallel \{ parallel \{ interactive stage a: x \} \}"), p("parallel \{ parallel \{ stage a: x \} \}"),
+    line => 2, block => 'a', why => 'nested parallels report the stage once';
+
+# --- C10 --------------------------------------------------------------------------
+fails 'C10', p("stage a: nobody"), p("stage a: x"), line => 2, block => 'a',
+    says => /'"nobody" is no known agent' .* '.claude/agents/nobody.md'/, why => 'unknown agent';
+fails 'C10', p("stage a: /nothing"), p("stage a: /code-review"), says => /'skill "/nothing" is not known'/,
+    why => 'unknown skill';
+fails 'C10', p("stage a: t"), p("stage a: t", 't: agent'), says => /'parameter of kind text'/,
+    why => 'text parameter as performer';
+is problems("agent local \{ verdict ok \}\n" ~ p("stage a: local\nstage b: x when a is ok")).elems, 0,
+    'C10: an agent declared in the file is known, with its verdicts';
+
+# --- C11 --------------------------------------------------------------------------
+my $inner = "pipeline i(a: text, b: agent, c: text = \"d\") \{ stage s: b <- a, c \}\n";
+fails 'C11', p("use u: nope"), "pipeline nope() \{ \}\n" ~ p("use u: nope"), line => 2, block => 'u',
+    says => /'no pipeline "nope"'/, why => 'unknown pipeline';
+fails 'C11', $inner ~ p("use u: i <- t", 't: text, w: agent'), $inner ~ p("use u: i <- t, w", 't: text, w: agent'),
+    line => 3, block => 'u', says => /'takes 2 to 3 inputs (a, b, c), but 1 is given'/, why => 'too few inputs';
+fails 'C11', $inner ~ p("use u: i <- t, w, t, t", 't: text, w: agent'), $inner ~ p("use u: i <- t, w, t", 't: text, w: agent'),
+    why => 'too many inputs';
+fails 'C11', $inner ~ p("use u: i <- t, t", 't: text, w: agent'), $inner ~ p("use u: i <- t, w", 't: text, w: agent'),
+    says => /'"t" fills the parameter "b" of kind agent'/, why => 'text given for an agent';
+fails 'C11', $inner ~ p("stage z: x\nuse u: i <- w, w", 't: text, w: agent'), $inner ~ p("stage z: x\nuse u: i <- z.diff, w", 't: text, w: agent'),
+    says => /'is a parameter of kind agent — pass a text'/, why => 'agent given for a text';
+fails 'C11', p("use u: p <- t"), p("stage u: x"), says => /'uses itself directly'/, why => 'a pipeline uses itself';
+subtest 'C11: a cycle through others is reported in each pipeline' => {
+    my @p = problems("pipeline a() \{ use x: b \}\npipeline b() \{ parallel \{ use y: a \} \}\n");
+    is @p».check.join(' '), 'C11 C11', 'two problems';
+    like @p[0].message, /'line 1, block "x": pipeline "a" uses itself through a → b → a'/, 'the path is named';
+    is problems("pipeline a() \{ use x: b \}\npipeline b() \{ stage y: x \}\n").elems, 0, 'no cycle, no problem';
+}
+fails 'C11', "pipeline p() \{ \}\npipeline p() \{ \}\n", "pipeline p() \{ \}\npipeline q() \{ \}\n",
+    line => 2, says => /'line 2, pipeline "p": a pipeline with this name is already declared on line 1'/,
+    why => 'pipeline names are unique within a file';
+subtest 'C11: with two pipelines of one name, use and Parsed.pipeline agree on the first' => {
+    my $parsed = parse-text("pipeline i() \{ stage a: x \}\npipeline i() \{ stage b: x \}\npipeline o() \{ use u: i \}\n", :%known);
+    is $parsed.pipeline('i').blocks[0].name, 'a', 'pipeline() returns the first';
+    is $parsed.pipeline('o').blocks[0].children[0].id, 'u/a', 'use expands the first';
+}
+
+# --- C12 --------------------------------------------------------------------------
+my $tpl = "pipeline p(t: text, b: agent, v: text = \"make\") \{ stage s: b\n optional gate g \}\n";
+fails 'C12', "start nope \{ \}", "pipeline nope() \{ \}\nstart nope \{ \}", line => 1,
+    says => /'line 1, start "nope": there is no pipeline "nope"'/, why => 'unknown pipeline';
+fails 'C12', "start p \{ t \"x\" \}\n$tpl", "start p \{ t \"x\" b x \}\n$tpl", line => 1,
+    says => /'"b" has no default and is not given — add a line b agent-name'/, why => 'a parameter is missing';
+fails 'C12', "start p \{ t \"x\" b x\n  w \"y\" \}\n$tpl", "start p \{ t \"x\" b x\n  v \"y\" \}\n$tpl", line => 2,
+    says => /'"w" is not a parameter'/, why => 'a value for no parameter';
+fails 'C12', "start p \{ t \"x\" b x skip s \}\n$tpl", "start p \{ t \"x\" b x skip g \}\n$tpl", block => 's',
+    says => /'not optional'/, why => 'skip of a block that is not optional';
+fails 'C12', "start p \{ t \"x\" b x skip g, h \}\n$tpl", "start p \{ t \"x\" b x skip g \}\n$tpl", block => 'h',
+    says => /'no block "h"'/, why => 'skip of an unknown block';
+fails 'C12', p("stage a: x", 't: text = make'), p("stage a: x", 't: text = "make"'), line => 1,
+    says => /'line 1, pipeline "p": the default of "t" must be a text in quotes'/, why => 'text default without quotes';
+fails 'C12', p("stage a: t", 't: agent = "x"'), p("stage a: t", 't: agent = x'),
+    says => /'must be an agent name without quotes'/, why => 'agent default in quotes';
+
+fails 'C12', "start p \{ t x b x \}\n$tpl", "start p \{ t \"x\" b x \}\n$tpl", line => 1,
+    says => /'"t" is of kind text, so its value must be a text in quotes'/, why => 'text value without quotes';
+fails 'C12', "start p \{ t \"x\" b \"x\" \}\n$tpl", "start p \{ t \"x\" b x \}\n$tpl",
+    says => /'must be an agent name without quotes'/, why => 'agent value in quotes';
+fails 'C12', "start p \{ t \"x\"\n b nobody \}\n$tpl", "start p \{ t \"x\"\n b y \}\n$tpl", line => 2,
+    says => /'"nobody" given for "b" is no known agent'/, why => 'agent value is no known agent';
+my $with-default = "pipeline d(r: agent = nobody) \{ stage s: r \}\n";
+fails 'C12', "start d \{ \}\n$with-default", "start d \{ r y \}\n$with-default", line => 1,
+    says => /'line 1, start "d": the default r "nobody" is not an agent in this repo — give r a value'/,
+    why => 'an agent default that is no known agent, not overridden';
+fails 'C12', "\nstart d \{ \}\n$with-default", "start d \{ \}\n{$with-default.subst('nobody', 'y')}", line => 2,
+    says => /'start "d": the default r "nobody"'/, why => 'the problem points at the start line';
+fails 'C12', "start p \{ t \"x\" b x\n t \"y\" \}\n$tpl", "start p \{ t \"x\" b x\n v \"y\" \}\n$tpl", line => 2,
+    says => /'"t" is already given on line 1 — keep one of them'/, why => 'a value given twice';
+
+# A test on a stage run by an agent parameter is checked with the agent the start gives.
+my $by-param = "pipeline q(b: agent) \{ loop until s is clean, max 2 \{ stage s: b \} \}\n";
+fails 'C6', "start q \{\n b code-reviewer \}\n$by-param", "start q \{\n b qa-engineer \}\n$by-param",
+    line => 2, block => 'loop:1', says => /'line 2, start "q": the loop "until s is clean" on line 3 tests "s is clean", but "s" is run by "code-reviewer" (given for "b"), which has the verdicts pass, blocking'/,
+    why => 'the given agent lacks the tested verdict';
+is problems("start q \{ b y \}\n$by-param").elems, 0, 'C6: a given agent without verdicts has the tested ones (ADR-010)';
+is problems(p("stage a: b\nstage c: x when a is ok", 'b: agent = x') ~ "start p \{ b x \}").elems, 0,
+    'C6: a start giving the default agent is not reported twice';
+
+subtest 'C12: a start may name a template from another file' => {
+    my $library = parse-text($tpl, :%known).declarations;
+    is problems("start p \{ t \"x\" b x \}", :$library).elems, 0, 'the template is known';
+    my $own = problems("start p \{ t \"x\" \}\npipeline p(t: text) \{ \}", :$library);
+    is $own.elems, 0, 'a pipeline in the same file wins over the template';
+}
+
+# --- Verdicts inferred from the tests (ADR-010) -------------------------------------
+subtest 'inferred-verdicts: an agent with no verdicts gets the values tested on it, plus other' => {
+    my sub pipe($text) { parse-text($text, :%known).pipelines.head }
+    my sub inferred($text, *%o) { inferred-verdicts(pipe($text), %known, |%o) }
+    is-deeply inferred(p("loop until q is clean, max 2 \{ stage q: y \}\nstage r: y when q is not fixed")),
+        %( y => <clean fixed other> ), 'loop until and when, in the order tested; is not counts too';
+    is-deeply inferred(p("loop until q is clean, max 2 \{ stage q: qa-engineer \}")), %(), 'a declared contract wins';
+    is-deeply inferred(p("loop until q is ok, max 2 \{ stage q: /walkthrough \}")), %(), 'skills are left alone';
+    is-deeply inferred(p("loop until q is ok, max 2 \{ stage q: nobody \}")), %(), 'unknown agents are left alone (C10 says so)';
+    my $param = p("loop until q is clean, max 2 \{ stage q: b \}", 'b: agent = y');
+    is-deeply inferred($param), %( y => <clean other> ), 'an agent parameter counts as its default';
+    is-deeply inferred($param, given => %( b => 'backend-engineer' )), %( 'backend-engineer' => <clean other> ),
+        '... or as the agent a start gives';
+    my $two = "pipeline i(w: agent) \{ loop until s is done, max 2 \{ stage s: w \} \}\n"
+            ~ p("use u: i <- b\nstage t: y when u is ok", 'b: agent = y');
+    my $parsed = parse-text($two, :%known);
+    my %pipelines = $parsed.pipelines.map({ .name => $_ });
+    is-deeply inferred-verdicts($parsed.pipeline('p'), %known, :%pipelines), %( y => <done other> ),
+        'through use: the inner agent parameter is filled by the input';
+    is problems("start p \{ t \"x\" \}\n" ~ p("loop until q is clean, max 2 \{ stage q: y \}\nstage r: y when q is fixed")).elems, 0,
+        'one agent tested on two values passes C6 with both';
+}
+
+# --- Switched-off blocks are not checked ---------------------------------------------
+subtest 'a block named in skip has its own parts left unchecked' => {
+    my $tpl = p("stage a: x\noptional stage e: /nosuch <- a, ghost when a is never");
+    is problems("start p \{ t \"x\" skip e \}\n$tpl").elems, 0, 'skipped by the start in the file: no C2, C6, C10';
+    is problems($tpl, skip => ['e']).elems, 0, '... or by :skip';
+    is problems("start p \{ t \"x\" \}\n$tpl")».check.sort.join(' '), 'C10 C2 C6', 'switched on: all three found';
+    is problems("start p \{ t \"x\" skip e \}\n" ~ p("stage a: x\noptional stage e: x <- a\nstage f: x <- e")
+        )».check.join(' '), 'C3', 'a reference to a skipped block is still checked';
+    my $default = p("stage a: x\noptional stage e: b", 't: text, b: agent = nobody');
+    is problems("start p \{ t \"x\" skip e \}\n$default").elems, 0, 'a default agent only a skipped stage uses is not checked';
+    is problems("start p \{ t \"x\" \}\n$default")».check.sort.join(' '), 'C12', '... and is when the stage is on';
+}
+
+# --- Problem data, use file, known agents ------------------------------------------
+subtest 'Problem.data carries the check' => {
+    is-deeply from-json(to-json(problems(p("stage a: nobody"))[0].data)).keys.sort.List,
+        <block check file line message>, 'fields of docs/api.md E2';
+    is parse-text('pipeline P() { }').problems[0].check, 'parse', 'a syntax error is "parse"';
+    is parse-file('/nonexistent/tako.tako').problems[0].check, 'parse', 'an unreadable file is "parse"';
+}
+
+subtest 'a use block names the file of the used pipeline' => {
+    my $library = parse-text("pipeline t(a: text) \{ stage s: x <- a \}", file => 'templates.tako', :%known).declarations;
+    my $parsed  = parse-text(p("use u: t <- t\nuse own: q") ~ "pipeline q() \{ gate g \}", file => 'run.tako', :%known, :$library);
+    ok $parsed.ok, 'no problems';
+    my @b = $parsed.pipeline('p').blocks;
+    is @b[0].data<file>, 'templates.tako', 'a template: its own file';
+    is @b[0].children[0].line, 1, '... and the children\'s lines refer to it';
+    is @b[1].data<file>, 'run.tako', 'a pipeline of the same file: this file';
+    is parse-text(p("use u: nope"), :%known).pipeline('p').blocks[0].data<file>, Any, 'an unknown pipeline: null';
+}
+
+subtest 'known-contracts reads agent files and .tako/agents.tako' => {
+    my $base = $*TMPDIR.add("tako-known-{$*PID}");
+    my ($repo, $home) = $base.add('repo'), $base.add('home');
+    .add('.claude/agents').mkdir for $repo, $home;
+    .add('.tako').mkdir for $repo, $home;
+    $repo.add('.claude/agents/builder.md').spurt('x');
+    $home.add('.claude/agents/qa.md').spurt('x');
+    $home.add('.tako/agents.tako').spurt("agent qa \{ verdict clean | blocking \}\nskill /review \{ verdict pass \}");
+    $repo.add('.tako/agents.tako').spurt("agent qa \{ verdict ok \}");
+    my %k = known-contracts(:$repo, :$home);
+    is-deeply %k<builder>.List, (), 'an agent file alone: known, no verdicts';
+    is-deeply %k<qa>.List, ('ok',), 'the repository\'s agents.tako wins over ~ and over the agent file';
+    is-deeply %k</review>.List, ('pass',), 'skills from ~/.tako/agents.tako';
+    nok %k<nobody>:exists, 'nothing else';
+    $repo.add('.claude/skills/local-skill').mkdir;
+    $home.add('.claude/skills/home-skill').mkdir;
+    $repo.add('.claude/skills/not-a-folder.md').spurt('x');
+    %k = known-contracts(:$repo, :$home);
+    is-deeply %k</local-skill>.List, (), 'a skill folder in the repository: known, no verdicts';
+    ok %k</home-skill>:exists, 'a skill folder in ~/.claude/skills';
+    nok %k</not-a-folder.md>:exists, 'only folders are skills';
+    is-deeply %k</code-review>.List, <pass blocking>, 'built-in skills from Tako\'s own contracts';
+    is-deeply %k</security-review>.List, <pass blocking>, '... both of them';
+    $repo.add('.tako/agents.tako').spurt("skill /code-review \{ verdict ok \}");
+    is-deeply known-contracts(:$repo, :$home)</code-review>.List, ('ok',), '.tako/agents.tako overrides the built-in contract';
+    my $defaults = $base.add('defaults.tako');
+    $defaults.spurt("agent d \{ verdict yes \}");
+    is-deeply %(|known-contracts(repo => $base.add('none'), home => $base.add('none'), :$defaults)), %(d => ('yes',)),
+        'the defaults file can be replaced; no other files: only it';
+    run 'rm', '-rf', ~$base;
+}
+
+subtest 'a contracts file that does not parse is a problem, not a silent gap' => {
+    my $base = $*TMPDIR.add("tako-broken-{$*PID}");
+    my $repo = $base.add('repo');
+    $repo.add('.tako').mkdir;
+    my $agents = $repo.add('.tako/agents.tako');
+    $agents.spurt("agent qa \{\n  verdict clean |\n\}\nagent other \{ \}\n");
+    my %k := known-contracts(:$repo, home => Nil, defaults => Nil);
+    is %k.problems.elems, 1, 'known-contracts returns the problem';
+    my $parsed = parse-text(p("stage a: x"), known => %k, file => 'run.tako');
+    my $p = $parsed.problems[0];
+    is $p.check, 'parse', 'parse-text reports it as "parse"';
+    is $p.file, ~$agents, '... in the agents file';
+    is $p.line, 3, '... at its line';
+    like $p.message, /^ 'line 3: cannot read "}"'/, '... in the words of a syntax error';
+    is parse-text("pipeline P() \{ \}", known => %k).problems».check.join(' '), 'parse parse',
+        'also when the file itself does not parse';
+    $agents.spurt("agent qa \{ verdict clean \}");
+    ok parse-text(p("stage a: qa"), known => known-contracts(:$repo, home => Nil, defaults => Nil)).ok,
+        'fixed, the agent is known and nothing is reported';
+    run 'rm', '-rf', ~$base;
+}
+
+subtest 'known-contracts: odd folders and no HOME do not crash' => {
+    my $base = $*TMPDIR.add("tako-odd-{$*PID}");
+    my ($repo, $home) = $base.add('repo'), $base.add('home');
+    $repo.add('.claude/agents').mkdir;
+    $repo.add('.claude/agents/ok.md').spurt('x');
+    $home.add('.claude').mkdir;
+    $home.add('.claude/skills').spurt('a file, not a folder');
+    $home.add('.claude/agents').mkdir;
+    $home.add('.claude/agents/hidden.md').spurt('x');
+    $home.add('.claude/agents').chmod(0o000);
+    my %k = known-contracts(:$repo, :$home);
+    ok %k<ok>:exists, 'an unreadable or non-folder ~/.claude/... lists nothing, the repository still counts';
+    $home.add('.claude/agents').chmod(0o755);
+    %k = do { my $*HOME = Nil; known-contracts(:$repo) };
+    ok %k<ok>:exists, 'no HOME: only the repository';
+    run 'rm', '-rf', ~$base;
+}
+
+# --- Everything that must pass ---------------------------------------------------------
+for 'bugfix-tkt-1234', 'quick-readme-typo' -> $run {
+    my $parsed = parse-file($root.add("web/fixtures/$run/run.tako"), :%known);
+    is $parsed.problems».message.join("\n"), '', "fixture $run: no problems";
+}
+
+subtest 'the pipelines of docs/examples.md' => {
+    my @code = $root.add('docs/examples.md').slurp.match(/ ^^ '```' \n (.*?) \n '```' $$ /, :g).map(*[0].Str)
+        .grep(*.starts-with('pipeline' | 'start'));
+    is @code.elems, 6, 'six code blocks';
+    my $parsed = parse-text(@code.join("\n"), :%known);
+    is $parsed.problems».message.join("\n"), '', 'together: no problems';
+    is $parsed.pipelines.elems, 5, 'five pipelines';
+}
+
+done-testing;

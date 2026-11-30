@@ -1,0 +1,14 @@
+{
+  "pipeline": "solo",
+  "line": 1,
+  "values": [
+    {
+      "name": "task",
+      "kind": "text",
+      "value": "Linear SHOP-42: Add a discount field to the cart. Read the ticket with the Linear tools (https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart), then plan the change.",
+      "line": 2
+    }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

@@ -1,0 +1,9 @@
+start quick {
+  task     "Fix the typo in the install section of README.md."
+  builder  claude
+}
+
+pipeline quick(task: text, builder: agent, verify: text = "make verify") {
+  stage build: builder <- task
+  run   check: verify
+}

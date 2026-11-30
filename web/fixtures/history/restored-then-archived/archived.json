@@ -1,0 +1,28 @@
+[
+  {
+    "after": 7,
+    "state": "running",
+    "archived": null
+  },
+  {
+    "after": 8,
+    "state": "finished",
+    "archived": {
+      "at": "2026-11-26T14:02:21+01:00",
+      "by": "auto"
+    }
+  },
+  {
+    "after": 9,
+    "state": "finished",
+    "archived": null
+  },
+  {
+    "after": 10,
+    "state": "finished",
+    "archived": {
+      "at": "2026-11-27T09:30:12+01:00",
+      "by": "user"
+    }
+  }
+]

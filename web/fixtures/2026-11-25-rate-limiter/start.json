@@ -1,0 +1,9 @@
+{
+  "pipeline": "rate-limiter",
+  "line": 1,
+  "values": [
+    { "name": "task", "kind": "text", "value": "Add a rate limit to the public search endpoint.", "line": 2 }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

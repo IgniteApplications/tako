@@ -1,0 +1,7 @@
+start solo {
+  task "Use the repo agents: check the docs links and write the release note."
+}
+
+pipeline solo(task: text, context: text = "") {
+  interactive stage work: claude <- task, context
+}

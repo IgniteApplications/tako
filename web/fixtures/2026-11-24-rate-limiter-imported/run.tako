@@ -1,0 +1,14 @@
+start rate-limiter {
+  task       "Add a rate limit to the public search endpoint."
+  conductor  session
+}
+
+# Imported from Claude Code session 5d0c2e91 (2026-11-24). Edit freely.
+pipeline rate-limiter(task: text, context: text = "") {
+  stage plan-the-limit: software-architect <- task, context
+  parallel {
+    stage review-token-bucket: constraint-challenger <- task, context, plan-the-limit
+    stage sketch-limit-message: react-engineer <- task, context, plan-the-limit
+  }
+  stage write-limit-tests: backend-qa <- task, context, review-token-bucket, sketch-limit-message
+}

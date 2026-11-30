@@ -1,0 +1,421 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::State;
+use Tako::Usage;
+use Tako::EventLog;
+use Tako::Projects;
+use Tako::Server;
+use Tako::Claude;
+
+# Usage for free and the week's pace (docs/api.md §31, §32, ADR-031): the
+# `/usage` reply read, pace() on a fake clock, ~/.tako/daily-budget.json,
+# the daily check before a stage (pause mode), E7 on a daily pause, the
+# "new day" resume, E33's pace and daily_budget, E55, E35 polls, E11's 409.
+# HOME is always a scratch folder; Claude is always the fake.
+
+%*ENV<HOME> = temp-dir('tako-daily-home').absolute;
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $fixture = $*PROGRAM.parent.parent.add('web/fixtures/usage-report.jsonl');
+my $END  = '2027-01-09T22:00:00+01:00';          # a Saturday 22:00: the week's end
+sub at(Str $t --> DateTime) { DateTime.new($t) }
+sub week(Real $used, Str :$resets = $END, Real :$five = 0.1, Int :$five-resets = time + 3600,
+         Str :$seen = DateTime.now.truncated-to('second').Str --> Hash) {
+    %( five_hour => { used => $five, resets_at => DateTime.new($five-resets, timezone => $*TZ).Str },
+       seven_day => { used => $used, resets_at => $resets }, seen_at => $seen )
+}
+sub put-reading(IO::Path $home, %u) { $home.add('.tako').mkdir; usage-file($home).spurt(to-json(%u)) }
+sub ago(Int $s --> Str) { DateTime.now.earlier(seconds => $s).truncated-to('second').Str }
+my @MON-FRI = <mon tue wed thu fri>;
+my %contracts = builder => { verdicts => [<ok bad>] };
+
+# --- The /usage reply ------------------------------------------------------------
+
+subtest 'usage-of: the recorded /usage reply, session and weekly_all only' => {
+    my @lines = $fixture.lines.map({ from-json($_) });
+    my @r = @lines.map({ usage-of($_, seen => 'S') }).grep(*.defined);
+    is @r.elems, 1, 'one line carries a reading: the assistant line';
+    my %u = @r[0];
+    is-deeply (%u<five_hour><used>, %u<seven_day><used>), (0.31, 0.17), 'percent / 100';
+    is %u<five_hour><resets_at>, DateTime.new('2026-11-29T14:50:00Z').in-timezone($*TZ).Str, 'resets_at with the local offset';
+    is-deeply %u.keys.sort.List, <five_hour seen_at seven_day>, 'weekly_scoped and extra_usage ignored';
+    nok usage-of({ type => 'assistant', usage_report => { rate_limits => { limits => [] } } }).defined, 'no limits: Nil';
+    nok usage-of({ type => 'assistant', message => {} }).defined, 'a plain assistant line: Nil';
+    is usage-of({ type => 'assistant', usage_report => { rate_limits => { limits => [
+        { kind => 'weekly_all', percent => 42.4, resets_at => $END },] } } })<seven_day><used>, 0.42, 'two decimals';
+}
+
+# --- pace() --------------------------------------------------------------------------
+
+subtest 'pace: a Mon–Fri week' => {
+    my %r = seven_day => { used => 0.22, resets_at => $END };
+    my &p = -> $t { pace(%r, @MON-FRI, at($t)) };
+    is-deeply p('2027-01-02T23:00:00+01:00'), { allowed => 0.0, per_day => 0.2, next => '2027-01-04T00:00:00+01:00' },
+        'Saturday night after the start: 0, rises Monday 00:00';
+    is-deeply p('2027-01-03T12:00:00+01:00'), { allowed => 0.0, per_day => 0.2, next => '2027-01-04T00:00:00+01:00' },
+        'a reading on the day off: still 0';
+    is-deeply p('2027-01-04T16:20:00+01:00'), { allowed => 0.2, per_day => 0.2, next => '2027-01-05T00:00:00+01:00' },
+        'Monday: 0.20 all day';
+    is p('2027-01-05T00:00:00+01:00')<allowed>, 0.4, 'Tuesday from 00:00: 0.40';
+    is-deeply p('2027-01-08T09:00:00+01:00'), { allowed => 1, per_day => 0.2, next => $END }, 'Friday: 1, no working day left: next is the end';
+    is p('2027-01-09T21:00:00+01:00')<allowed>, 1, 'Saturday: where Friday left it';
+    ok pace-ahead(%r, p('2027-01-04T16:20:00+01:00')), 'Monday at 22%: ahead of 20%';
+    nok pace-ahead(%r, p('2027-01-05T08:00:00+01:00')), 'Tuesday at 22%: behind 40%';
+    ok pace-ahead({ seven_day => { used => 0.2, resets_at => $END } }, p('2027-01-04T10:00:00+01:00')), 'equal is ahead';
+}
+
+subtest 'pace: a 7-day week, odd day sets, stale and missing readings' => {
+    my %r = seven_day => { used => 0.1, resets_at => $END };
+    my $p = pace(%r, @WEEKDAYS, at('2027-01-04T10:00:00+01:00'));
+    is $p<allowed>, 0.3, '7 days, Monday night: 50 of 168 hours';
+    is $p<per_day>, 0.14, '14% a day';
+    is pace(%r, @WEEKDAYS, at('2027-01-02T23:00:00+01:00'))<allowed>, 0.01, 'the 2 hours of the first Saturday';
+    is pace(%r, ('sat',), at('2027-01-02T23:00:00+01:00'))<next>, '2027-01-09T00:00:00+01:00',
+        'Saturday only: the last Saturday 00:00 is still inside the week';
+    is pace(%r, <mon tue wed>, at('2027-01-04T10:00:00+01:00'))<allowed>, 0.33, 'three days: a third, two decimals';
+    nok pace(%r, @MON-FRI, at('2027-01-09T22:00:00+01:00')).defined, 'resets_at reached: Nil (stale)';
+    nok pace({ seven_day => { used => 0.1 } }, @MON-FRI, at('2027-01-04T10:00:00+01:00')).defined, 'no resets_at: Nil';
+    nok pace({ five_hour => {} }, @MON-FRI, at('2027-01-04T10:00:00+01:00')).defined, 'no seven_day: Nil';
+    nok pace(Hash, @MON-FRI, at('2027-01-04T10:00:00+01:00')).defined, 'no reading: Nil';
+    is when-words(pace-resumes({ next => '2027-01-05T00:00:00+01:00' }), at('2027-01-04T10:00:00+01:00')), 'Tue 00:01',
+        'words: the resume time, weekday and clock';
+    is when-words($END, at('2027-01-06T10:00:00+01:00')), 'Sat 22:00', 'words: a weekday';
+}
+
+subtest 'pace: the window start, the weekend at 0%, DST, no days, old readings, used past 1' => {
+    my %zero = seven_day => { used => 0, resets_at => $END };
+    my $start = pace(%zero, @MON-FRI, at('2027-01-02T22:00:00+01:00'));
+    is-deeply $start, { allowed => 0.0, per_day => 0.2, next => '2027-01-04T00:00:00+01:00' }, 'Saturday 22:00, the start: 0';
+    nok pace-ahead(%zero, $start), 'the start at 0%: not ahead';
+    my $sun = pace(%zero, @MON-FRI, at('2027-01-03T12:00:00+01:00'));
+    nok pace-ahead(%zero, $sun), 'Sunday at 0%: not ahead';
+    ok pace-ahead({ seven_day => { used => 0.01, resets_at => $END } }, $sun), 'Sunday at 1%: ahead';
+    my %dst = seven_day => { used => 0.1, resets_at => '2026-10-31T21:00:00Z' };    # the week summer time ends
+    is-deeply pace(%dst, @MON-FRI, at('2026-10-26T10:00:00+01:00')),
+        { allowed => 0.2, per_day => 0.2, next => '2026-10-27T00:00:00+01:00' }, 'DST week: Monday 0.20, resets_at in Z';
+    is pace(%dst, @MON-FRI, at('2026-10-30T23:59:00+01:00'))<allowed>, 1, 'DST week: Friday 1';
+    nok pace(%zero, (), at('2027-01-04T10:00:00+01:00')).defined, 'no days: Nil';
+    nok pace(%zero, <monday xyz>, at('2027-01-04T10:00:00+01:00')).defined, 'only unknown days: Nil';
+    nok pace({ seven_day => { used => 0.9, resets_at => '2027-01-02T22:00:00+01:00' } }, @MON-FRI,
+             at('2027-01-04T10:00:00+01:00')).defined, 'last week\'s reading (resets_at past): Nil, never ahead';
+    nok pace({ seven_day => Any }, @MON-FRI, at('2027-01-04T10:00:00+01:00')).defined, 'seven_day null: Nil';
+    my %over = seven_day => { used => 1.05, resets_at => $END };
+    my $fri = pace(%over, @MON-FRI, at('2027-01-08T09:00:00+01:00'));
+    ok pace-ahead(%over, $fri), 'used past 1: ahead';
+    is ahead-words(%over, $fri), 'The week is at 105%; the daily budget allows 100% by tonight.', 'in words';
+}
+
+# --- The setting ---------------------------------------------------------------------
+
+subtest '~/.tako/daily-budget.json: default, saved, read back' => {
+    my $home = temp-home();
+    is-deeply read-daily-budget(:$home), { days => [@MON-FRI], mode => 'warn' }, 'missing: Mon–Fri, warn';
+    is-deeply save-daily-budget({ days => [<sat mon mon>], mode => 'pause' }, :$home, saved => 'T'),
+        { days => [<mon sat>], mode => 'pause' }, 'saved: week order, each once';
+    is-deeply from-json(daily-budget-file($home).slurp), { days => [<mon sat>], mode => 'pause', saved => 'T' }, 'the file has saved';
+    is-deeply read-daily-budget(:$home), { days => [<mon sat>], mode => 'pause' }, 'read back';
+    nok $home.add('.tako').dir.first(*.basename.ends-with('.tmp')), 'no temp file left';
+    daily-budget-file($home).spurt('{ broken');
+    is read-daily-budget(:$home)<mode>, 'warn', 'unreadable: the default';
+    is daily-budget-problem({ days => [], mode => 'warn' }), 'days: pick at least one of mon, tue, wed, thu, fri, sat, sun.', 'no days';
+    ok daily-budget-problem({ days => ['monday'], mode => 'warn' }), 'an unknown day';
+    is daily-budget-problem({ days => ['mon'] }), 'mode: one of warn, pause, off.', 'no mode';
+    ok daily-budget-problem({ days => [Any], mode => 'warn' }), 'a null day';
+    ok daily-budget-problem({ days => ['mon', Any], mode => 'warn' }), 'a null among days';
+    ok daily-budget-problem({ days => 'mon', mode => 'warn' }), 'days not a list';
+    ok daily-budget-problem({ days => ['mon'], mode => ['warn'] }), 'mode not a string';
+    nok daily-budget-problem({ days => ['mon'], mode => 'off' }).defined, 'fine';
+}
+
+# --- The fold ------------------------------------------------------------------------
+
+subtest 'fold: daily_budget in force, the daily pause, needs-you' => {
+    my %g = graph(stage('a', 'builder'));
+    my @e = %( seq => 1, type => 'run-started', pipeline => 'test' ),;
+    ok fold(%g, @e)<daily_budget>, 'absent: checked';
+    @e = %( seq => 1, type => 'run-started', pipeline => 'test', daily_budget => False ),;
+    nok fold(%g, @e)<daily_budget>, 'run-started false: exempt';
+    @e.push: %( seq => 2, type => 'run-paused', reason => 'daily-budget', reached => { used => 0.21, allowed => 0.2, seen_at => 'S' },
+                next => 'a', resumes_at => 'R' );
+    my %s = fold(%g, @e);
+    is-deeply %s<pause>, { reason => 'daily-budget', reached => { used => 0.21, allowed => 0.2, seen_at => 'S' }, resumes_at => 'R' },
+        'pause: reason, reached, resumes_at';
+    ok needs-you('paused', [], Any, %s<pause>), 'a daily pause needs you';
+    @e.push: %( seq => 3, type => 'run-resumed', daily_budget => True );
+    ok fold(%g, @e)<daily_budget>, 'the last daily_budget wins';
+    @e.push: %( seq => 4, type => 'run-paused' ), %( seq => 5, type => 'run-resumed' );
+    ok fold(%g, @e)<daily_budget>, 'a resume without it keeps it';
+}
+
+# --- The check in the runner ---------------------------------------------------------
+
+my $NOW = at('2027-01-04T16:20:00+01:00');      # Monday: allowed 0.20
+
+#| A runner with stages a then b, its clock reading `$now` (a container).
+sub daily-run(@calls, IO::Path :$home!, :$now!, :%budget, Bool :$daily = True, :%graph) {
+    my $log = fake-calls(@calls);
+    my $r = fake-runner(make-repo(), %graph || graph(stage('a', 'builder'), stage('b', 'builder')),
+                        :%contracts, :$home, clock => { $now.() });
+    $r.start(|(:%budget if %budget), |(daily-budget => False unless $daily),
+             |(parameters => { task => 'Hi' } if %graph));
+    ($r, $log)
+}
+
+subtest 'pause mode, ahead: no stage starts; E7 {} refused; go on anyway' => {
+    my $home = temp-home();
+    put-reading($home, week(0.21));
+    save-daily-budget({ days => [@MON-FRI], mode => 'pause' }, :$home);
+    my $now = $NOW;
+    my ($r, $log) = daily-run([ok-call('A', so => { verdict => 'ok' }), ok-call('B', so => { verdict => 'ok' })],
+                              :$home, now => -> { $now });
+    is $r.run, 'paused', 'paused before a';
+    my %p = $r.log.events.tail;
+    is-deeply (%p<type>, %p<reason>, %p<next>, %p<resumes_at>), ('run-paused', 'daily-budget', 'a', '2027-01-05T00:01:00+01:00'),
+        'run-paused: reason, next, resumes_at = pace.next + 1 min';
+    is-deeply (%p<reached><used>, %p<reached><allowed>), (0.21, 0.2), 'reached: used and allowed';
+    ok %p<reached><seen_at>, 'reached: seen_at';
+    nok %p<budget>:exists, 'no budget key';
+    is fake-args($log).elems, 0, 'no call: the reading was fresh';
+    throws-like { $r.resume }, X::Tako::Conflict,
+        message => "The week is at 21%; the daily budget allows 20% by tonight. It resumes on its own Tue 00:01, or go on anyway.",
+        'E7 {} while ahead: 409 in words';
+    throws-like { $r.resume(daily_budget => 'no') }, X::Tako::Invalid, 'daily_budget not a Bool: invalid';
+    throws-like { $r.resume(daily_budget => True) }, X::Tako::Conflict, 'daily_budget true while ahead: 409, no churn';
+    throws-like { $r.resume(budget => { cost => 5 }) }, X::Tako::Conflict, 'a new budget while ahead: 409, no churn';
+    is $r.log.events.tail<type>, 'run-paused', 'nothing written';
+    $r.resume(daily_budget => False);
+    is-deeply ($r.log.events.tail<type>, $r.log.events.tail<daily_budget>), ('run-resumed', False), 'run-resumed carries it';
+    is $r.run, 'finished', 'exempt to its end';
+}
+
+subtest 'the new day: the timer resumes with "new day", the next check decides again' => {
+    my $home = temp-home();
+    put-reading($home, week(0.21));
+    save-daily-budget({ days => [@MON-FRI], mode => 'pause' }, :$home);
+    my $now = $NOW;
+    my ($r) = daily-run([ok-call('A', so => { verdict => 'ok' }), ok-call('B', so => { verdict => 'ok' })],
+                        :$home, now => -> { $now });
+    $r.run;
+    my %due = $r.reset-due;
+    is %due<at>, at('2027-01-05T00:01:00+01:00'), 'reset-due: Tuesday 00:01';
+    ok $r.window-reset(%due<seq>), 'the timer fires';
+    is-deeply ($r.log.events.tail<type>, $r.log.events.tail<reason>), ('run-resumed', 'new day'), 'reason: new day';
+    is $r.run, 'paused', 'same clock, still ahead: paused again';
+    $now = at('2027-01-05T00:01:00+01:00');
+    ok $r.window-reset($r.reset-due<seq>), 'Tuesday';
+    is $r.run, 'finished', 'allowed 40%: a and b run';
+}
+
+subtest 'a stopped run is never resumed by the new-day timer' => {
+    my $home = temp-home();
+    put-reading($home, week(0.21));
+    save-daily-budget({ days => [@MON-FRI], mode => 'pause' }, :$home);
+    my $now = $NOW;
+    my ($r) = daily-run([ok-call('A', so => { verdict => 'ok' })], :$home, now => -> { $now });
+    $r.run;
+    my %due = $r.reset-due;
+    $r.stop;
+    $now = at('2027-01-05T00:01:00+01:00');
+    nok $r.window-reset(%due<seq>).defined, 'the timer fires after Stop: nothing';
+    is $r.log.events.tail<type>, 'run-stopped', 'still stopped';
+}
+
+subtest 'not checked: warn mode, an exempt run, a chat; the setting changed resumes' => {
+    my $home = temp-home();
+    put-reading($home, week(0.5));
+    my $now = $NOW;
+    my ($w) = daily-run([ok-call('A', so => { verdict => 'ok' }), ok-call('B', so => { verdict => 'ok' })], :$home, now => -> { $now });
+    is $w.run, 'finished', 'no file (warn): runs on';
+
+    save-daily-budget({ days => [@MON-FRI], mode => 'pause' }, :$home);
+    my ($x) = daily-run([ok-call('A', so => { verdict => 'ok' }), ok-call('B', so => { verdict => 'ok' })],
+                        :$home, now => -> { $now }, :!daily);
+    is $x.log.events.head<daily_budget>, False, 'run-started carries daily_budget: false';
+    is $x.run, 'finished', 'exempt: runs on';
+
+    my %g = graph(stage('work', 'claude', interactive => True, inputs => [input('task'),]));
+    %g<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+    my ($c) = daily-run([{ chat => [[{ say => 'Hi.' }],] },], :$home, now => -> { $now }, graph => %g);
+    is $c.run, 'waiting', 'a chat starts: your turn';
+    nok $c.log.events.first(*<type> eq 'run-paused'), 'no pause';
+    $c.close-chats;
+
+    my ($y) = daily-run([ok-call('A', so => { verdict => 'ok' }), ok-call('B', so => { verdict => 'ok' })], :$home, now => -> { $now });
+    is $y.run, 'paused', 'pause mode: paused';
+    save-daily-budget({ days => [@MON-FRI], mode => 'warn' }, :$home);
+    $y.resume;
+    is $y.run, 'finished', 'the setting changed: E7 {} resumes, no more checks pause';
+}
+
+subtest 'a five_hour budget reached too: one run-paused, resumes at the later time' => {
+    my $home = temp-home();
+    my $five = time + 3600;
+    put-reading($home, week(0.21, five => 0.8, five-resets => $five));
+    save-daily-budget({ days => [@MON-FRI], mode => 'pause' }, :$home);
+    my $now = $NOW;
+    my ($r) = daily-run([ok-call('A', so => { verdict => 'ok' })], :$home, now => -> { $now }, budget => { five_hour => 0.7 });
+    is $r.run, 'paused', 'paused';
+    my @p = $r.log.events.grep(*<type> eq 'run-paused');
+    is @p.elems, 1, 'one run-paused';
+    is @p[0]<reason>, 'budget', 'the budget names it';
+    my @t = DateTime.new($five, timezone => $*TZ).later(:1minute), at('2027-01-05T00:01:00+01:00');
+    is @p[0]<resumes_at>, @t.max(*.Instant).Str, 'resumes_at: the later of the two';
+}
+
+# --- Over HTTP -----------------------------------------------------------------------
+
+my $home = temp-home();
+my $repo = make-repo();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/two.tako').spurt(q:to/END/);
+    pipeline two(task: text) {
+      stage a: builder <- task
+      stage b: builder <- task
+    }
+    END
+my $now = $NOW;
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2,
+                              dist => temp-dir('tako-dist'), clock => { $now },
+                              timer => -> $s, &then { Nil }).start;
+my $port = $server.port;
+END { $server.stop if $server }
+sub post(Str $path, $body = {}) { http-request($port, 'POST', $path, :$body) }
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub wait-for(&cond, Int :$tries = 300) { for ^$tries { return True if cond(); sleep 0.1 }; False }
+sub usage-log(IO::Path $log --> List) { my $f = "$log.usage".IO; $f.e ?? $f.lines.map({ from-json($_) }).List !! () }
+
+subtest 'E33: pace in usage, daily_budget always there' => {
+    my %a = get('/api/all-runs')<json>;
+    ok !%a<usage>.defined, 'no reading: usage null';
+    is-deeply %a<daily_budget>, { days => [@MON-FRI], mode => 'warn' }, 'daily_budget: the default';
+    put-reading($home, week(0.22));
+    my $u = get('/api/all-runs')<json><usage>;
+    is-deeply $u<pace>, { allowed => 0.2, per_day => 0.2, next => '2027-01-05T00:00:00+01:00' }, 'pace at the clock';
+    is $u<seven_day><used>, 0.22, 'the reading as before';
+}
+
+subtest 'E55: saves the setting; 400s in words; 405' => {
+    my $r = post('/api/usage/daily-budget', { days => [<sat mon tue wed thu fri>], mode => 'pause' });
+    is $r<status>, 200, '200';
+    is-deeply $r<json>, { daily_budget => { days => [<mon tue wed thu fri sat>], mode => 'pause' } }, 'the setting back';
+    ok from-json(daily-budget-file($home).slurp)<saved>, 'the file has saved';
+    is-deeply get('/api/all-runs')<json><daily_budget>, { days => [<mon tue wed thu fri sat>], mode => 'pause' }, 'E33 shows it';
+    is post('/api/usage/daily-budget', { days => [], mode => 'warn' })<json><error>,
+        'days: pick at least one of mon, tue, wed, thu, fri, sat, sun.', 'no days: 400';
+    is post('/api/usage/daily-budget', { days => ['mon'], mode => 'loud' })<json><error>, 'mode: one of warn, pause, off.', 'bad mode';
+    is post('/api/usage/daily-budget', { mode => 'warn' })<status>, 400, 'days missing: 400';
+    is post('/api/usage/daily-budget', { days => [Any], mode => 'warn' })<status>, 400, 'a null day: 400';
+    is http-request($port, 'POST', '/api/usage/daily-budget', body => '{ broken')<status>, 400, 'bad JSON: 400';
+    is-deeply get('/api/all-runs')<json><daily_budget>, { days => [<mon tue wed thu fri sat>], mode => 'pause' },
+        'a refused save keeps the file';
+    is get('/api/usage/daily-budget')<status>, 405, 'GET: 405';
+    post('/api/usage/daily-budget', { days => [@MON-FRI], mode => 'pause' });
+}
+
+subtest 'E11 and E4 while ahead in pause mode: 409; anyway; a chat never' => {
+    put-reading($home, week(0.21));
+    my $r = post('/api/runs', { template => 'two', parameters => { task => 'x' } });
+    is $r<status>, 409, '409';
+    is-deeply $r<json>, { error => "The week is at 21%; the daily budget allows 20% by tonight. New runs wait until Tue 00:01, or start anyway.",
+                          code => 'daily_budget' }, 'words and code';
+    nok ($repo.add('.tako/runs').e && $repo.add('.tako/runs').dir.first(*.basename.contains('two'))), 'nothing written';
+    is post('/api/runs', { template => 'two', parameters => { task => 'x' }, daily_budget => 'no' })<status>, 400, 'not a Bool: 400';
+    fake-calls([ok-call('A'), ok-call('B')]);
+    my $ok = post('/api/runs', { template => 'two', parameters => { task => 'x' }, daily_budget => False });
+    is $ok<status>, 200, 'daily_budget false: 200' or diag $ok<body>;
+    ok wait-for({ get("/api/runs/{$ok<json><id>}")<json><state> eq 'finished' }), 'runs to its end';
+    is read-events($repo.add(".tako/runs/{$ok<json><id>}/events.jsonl")).head<daily_budget>, False, 'run-started carries it';
+    fake-calls([{ chat => [] },]);
+    my $solo = post('/api/runs', { template => 'solo', parameters => { task => 'Hi' } });
+    is $solo<status>, 200, 'solo: never refused' or diag $solo<body>;
+    ok wait-for({ get("/api/runs/{$solo<json><id>}")<json><state> eq 'waiting' }), 'the chat waits for your turn';
+    post("/api/runs/{$solo<json><id>}/stop");
+    post('/api/usage/daily-budget', { days => [@MON-FRI], mode => 'warn' });
+    fake-calls([ok-call('A'), ok-call('B')]);
+    my $y = post('/api/runs', { template => 'two', parameters => { task => 'y' } });
+    is $y<status>, 200, 'warn mode: 200';
+    ok wait-for({ get("/api/runs/{$y<json><id>}")<json><state> eq 'finished' }), 'and it runs';
+}
+
+subtest 'E35 poll: fresh, free /usage read, failed then back-off; the button falls back' => {
+    is post('/api/usage/refresh', { max_age => 10 })<json><error>, 'max_age: seconds between 60 and 3600, e.g. 300.', 'too small: 400';
+    is post('/api/usage/refresh', { max_age => '300' })<status>, 400, 'a string: 400';
+    my $log = fake-calls([]);
+    put-reading($home, week(0.22));
+    my $fresh = post('/api/usage/refresh', { max_age => 300 });
+    is-deeply ($fresh<status>, $fresh<json><refreshed>, $fresh<json><why>), (200, False, 'fresh'), 'a fresh reading: no call';
+    ok $fresh<json><usage><pace>, 'with pace';
+    is usage-log($log).elems, 0, 'nothing asked';
+
+    put-reading($home, week(0.22, seen => ago(1200)));
+    %*ENV<TAKO_FAKE_USAGE> = $fixture.absolute;
+    my $before = read-history(:$home).elems;
+    my $r = post('/api/usage/refresh', { max_age => 300 });
+    is-deeply ($r<status>, $r<json><refreshed>), (200, True), 'an old reading: read, refreshed';
+    is-deeply ($r<json><usage><five_hour><used>, $r<json><usage><seven_day><used>), (0.31, 0.17), 'from usage_report';
+    my @args = usage-log($log)[0].list;
+    is-deeply @args, ['-p', '/usage', '--output-format', 'stream-json', '--verbose', '--no-session-persistence',
+                      '--setting-sources', 'project,local', '--strict-mcp-config'], 'the /usage call, no model';
+    is fake-args($log).elems, 0, 'no haiku call';
+    my @h = read-history(:$home).skip($before);
+    ok @h.tail<seven_day>, 'usage.jsonl: a reading line';
+    nok @h.first(*<cost>), 'no cost line: it was free';
+
+    %*ENV<TAKO_FAKE_USAGE>:delete;
+    put-reading($home, week(0.22, seen => ago(1200)));
+    my $f = post('/api/usage/refresh', { max_age => 300 });
+    is-deeply ($f<status>, $f<json><refreshed>, $f<json><why>), (200, False, 'failed'), 'no usage_report: failed, 200';
+    is fake-args($log).elems, 0, 'a poll never falls back';
+    my $b = post('/api/usage/refresh', { max_age => 300 });
+    is $b<json><why>, 'backoff', 'then: back-off';
+    my $retry = DateTime.new($b<json><retry_at>);
+    ok 1700 < $retry.Instant - now <= 1800, 'retry_at about 30 min ahead';
+
+    fake-calls([{ lines => [init-line(), rate-limit-line(five => 0.12, week => 0.34), result-line(cost => 0.002)] },]);
+    my $button = http-request($port, 'POST', '/api/usage/refresh');
+    is-deeply ($button<status>, $button<json><refreshed>, $button<json><usage><seven_day><used>), (200, True, 0.34),
+        'the button ignores the back-off and falls back to haiku';
+    put-reading($home, week(0.22, seen => ago(1200)));
+    %*ENV<TAKO_FAKE_USAGE> = $fixture.absolute;
+    my $after = post('/api/usage/refresh', { max_age => 300 });
+    %*ENV<TAKO_FAKE_USAGE>:delete;
+    is-deeply ($after<json><refreshed>, $after<json><why>), (True, Any), 'a button with numbers clears the back-off: the poll reads';
+}
+
+subtest 'one E35 read per home: a second caller waits for the first one\'s answer' => {
+    my $h = temp-home();
+    my $log = fake-calls([{ lines => [init-line(), rate-limit-line(five => 0.12, week => 0.34), result-line(cost => 0.002)],
+                            sleep => 2 },]);
+    my $first = start usage-refresh(fake-command(), home => $h);
+    sleep 0.1 until fake-args($log).elems || $first;
+    my %second = usage-refresh(fake-command(), home => $h, :!fallback);     # a runner's check or a poll meanwhile
+    is usage-log($log).elems, 1, 'one /usage process';
+    is fake-args($log).elems, 1, 'one fallback call';
+    is-deeply %second, await($first), 'the second caller gets the first one\'s answer';
+    is %second<usage><seven_day><used>, 0.34, 'with the numbers';
+    fake-calls([{ lines => [init-line(), rate-limit-line(five => 0.2, week => 0.4), result-line(cost => 0.002)] },]);
+    is usage-refresh(fake-command(), home => $h)<usage><seven_day><used>, 0.4, 'once it is done, the next call reads again';
+}
+
+subtest 'E35 poll while a refresh runs: busy, never 409' => {
+    my $h = temp-home();
+    my $s = Tako::Server.new(repo => temp-dir('tako-busy-repo'), port => 0, home => $h, claude => fake-command(),
+                             dist => temp-dir('tako-dist'), poll => 0.2).start;
+    LEAVE $s.stop;
+    my $log = fake-calls([{ lines => [init-line()], sleep => 2 },]);
+    my $first = start http-request($s.port, 'POST', '/api/usage/refresh');
+    sleep 0.1 until fake-args($log).elems || $first;
+    my $p = http-request($s.port, 'POST', '/api/usage/refresh', body => { max_age => 300 });
+    is-deeply ($p<status>, $p<json><why>), (200, 'busy'), 'busy';
+    is http-request($s.port, 'POST', '/api/usage/refresh')<status>, 409, 'a second button after the busy poll: 409';
+    is http-request($s.port, 'POST', '/api/usage/refresh')<status>, 409, 'and after that 409: still 409';
+    is http-request($s.port, 'POST', '/api/usage/refresh', body => { max_age => 300 })<json><why>, 'busy',
+        'a poll after them: still busy';
+    is (await $first)<status>, 500, 'the button: no numbers from either call, 500';
+    is fake-args($log).elems, 1, 'one fallback call: no second process started';
+}
+
+done-testing;

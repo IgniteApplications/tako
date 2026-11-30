@@ -1,0 +1,18 @@
+# analysis: a question to think through, not to build. Read-only agents
+# look at it side by side, one summary joins their views, then you can
+# question the summary in the chat panel.
+
+pipeline analysis(question: text, context: text = "",
+                  architect:  agent = software-architect,
+                  challenger: agent = constraint-challenger,
+                  summarizer: agent = ai-engineer) {
+
+  parallel {
+    stage architecture: architect  <- question, context
+    stage constraints:  challenger <- question, context
+  }
+
+  stage summary: summarizer <- question, architecture, constraints
+
+  optional interactive stage discuss: summarizer <- summary
+}

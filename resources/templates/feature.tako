@@ -1,0 +1,31 @@
+# feature: a ticket from spec to test plan. Spec and your approval first,
+# then build and QA until clean, code review until it passes, a product
+# check and your final approval.
+
+pipeline feature(ticket: text, context: text = "", builder: agent,
+                 analyst:       agent = business-analyst,
+                 architect:     agent = software-architect,
+                 tester:        agent = qa-engineer,
+                 reviewer:      agent = code-reviewer,
+                 product-owner: agent = product-owner-validator,
+                 test-planner:  agent = test-plan-author) {
+
+  stage spec: analyst <- ticket, context
+  gate  approve-spec <- spec
+
+  optional stage fit: architect <- spec, context
+
+  loop until review is pass, max 3 {
+    loop until qa is clean, max 3 {
+      stage build: builder <- spec, context, qa?, review?
+      stage qa:    tester  <- build.diff, spec
+    }
+    stage review: reviewer <- build.diff, spec
+  }
+
+  optional stage accept: product-owner <- build.diff, spec
+  gate final <- build.diff, review, accept?
+
+  optional interactive stage explain: /walkthrough <- build.diff
+  optional stage test-plan: test-planner <- build.diff
+}

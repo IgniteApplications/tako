@@ -1,0 +1,405 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Jira;
+use Tako::Linear;
+use Tako::Server;
+
+# A run from a Jira Cloud ticket on one ticket seam with Linear (docs/api.md
+# §28, ADR-028): parsing a Jira URL, which tracker a ref names (§28.2), the
+# sites in ~/.tako/jira.json (0600), the one GET through `curl` with
+# `user = "email:token"` on stdin, only ever to a saved site (a stub `curl`
+# on PATH: never a real call), E44, E45, E11/E41's frozen ticket with
+# `tracker`, the memo keyed by tracker, site and id. The token is in no
+# event, log, response, error or argv. HOME is always a scratch folder;
+# Claude is always the fake; sites are example.atlassian.net only.
+# web/fixtures/solo-jira-ticket/ and ticket.json are the UI's, made by hand.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $TOKEN = 'ATATT3x' ~ 'T0k' x 12 ~ '"\\q';           # a made-up token (a quote and a backslash too)
+my $EMAIL = 'you@example.com';
+my $SITE  = 'example.atlassian.net';
+my $SITE2 = 'example-two.atlassian.net';
+
+# --- Parsing (api.md §28.1, §28.2) -------------------------------------------------------
+
+subtest 'parse-jira: a Jira Cloud URL' => {
+    is-deeply parse-jira("https://$SITE/browse/SHOP-42"), { id => 'SHOP-42', site => $SITE, url => "https://$SITE/browse/SHOP-42" },
+        'a browse URL';
+    is-deeply parse-jira("https://Example.atlassian.net/browse/shop_x-7/?a=1#c"),
+        { id => 'SHOP_X-7', site => $SITE, url => "https://$SITE/browse/SHOP_X-7" },
+        'host and id case-folded, `_` in the key, trailing / ? # dropped; the link built by Tako';
+    is parse-jira("https://$SITE/jira/software/projects/SHOP/boards/1?selectedIssue=SHOP-9&x=1")<id>, 'SHOP-9', 'a board: selectedIssue';
+    is parse-jira("https://$SITE/jira/x?a=1&selectedIssue=shop-9")<url>, "https://$SITE/browse/SHOP-9", '...last in the query';
+    nok parse-jira($_).defined, "refused: $_"
+        for "https://$SITE/jira/x?notselectedIssue=SHOP-9", "https://$SITE/browse/SHOP-42x", "http://$SITE/browse/SHOP-42",
+            "$SITE/browse/SHOP-42", "https://$SITE:443/browse/SHOP-42", "https://evil.example\@$SITE/browse/SHOP-42",
+            "https://$SITE.evil.example/browse/SHOP-42", 'https://shop.jira.com/browse/SHOP-42', 'https://jira.example.com/browse/SHOP-42',
+            "https://{'a' x 64}.atlassian.net/browse/SHOP-42", "https://-x.atlassian.net/browse/SHOP-42",
+            "https://$SITE/browse/ABCDEFGHIJKLMNOPQRST-1", "https://$SITE/projects/SHOP", "https://$SITE/browse/123-4";
+    nok parse-jira($_).defined, "refused: {$_.raku}"
+        for Any, 3, "https://$SITE./browse/SHOP-42", "https://ex\x[E4]mple.atlassian.net/browse/SHOP-42";
+}
+
+subtest 'site, email and token shapes (E45)' => {
+    is site-of("https://$SITE/jira/your-work"), $SITE, 'a URL: its host';
+    is site-of(' EXAMPLE.atlassian.net '), $SITE, 'a host, lower-cased';
+    nok site-of($_).defined, "not a site: {$_.raku}" for "http://$SITE", 'evil.example', "$SITE.evil.example", "ftp://$SITE", '', Any,
+                                                      "$SITE.", "https://evil\@$SITE", "$SITE:443";
+    ok email-shape($EMAIL), 'an email';
+    nok email-shape($_), "not an email: {$_.raku}" for 'you', 'a:b@example.com', "you\@example.com\nx", 'a' x 250 ~ '@x.io', Any;
+    ok token-shape($TOKEN), 'a token, quote and backslash included';
+    nok token-shape($_), "not a token: {$_.raku}" for '', 'a b', "a\nb", 'ä', 'x' x 501, Any;
+}
+
+subtest 'which tracker a ref names (api.md §28.2)' => {
+    my @one = { site => $SITE },;
+    my @two = { site => $SITE }, { site => $SITE2 };
+    my $lin = 'https://linear.app/acme/issue/ABC-123/x';
+    is resolve-ref($lin, sites => @two)<tracker>, 'linear', 'a Linear URL: Linear, whatever is saved';
+    is resolve-ref("https://$SITE2/browse/SHOP-1", :linear)<site>, $SITE2, 'a Jira URL: Jira, on its own host';
+    is-deeply resolve-ref(' shop-42 ', sites => @one), { tracker => 'jira', id => 'SHOP-42', site => $SITE, url => "https://$SITE/browse/SHOP-42" },
+        'a bare id, only Jira, one site: that site';
+    is resolve-ref('SHOP-42', sites => @two)<error>, "Several Jira sites are set up. Paste the ticket's URL.", 'several sites: paste the URL';
+    is resolve-ref('SHOP-42', :linear, sites => @one)<error>, "Both Linear and Jira are set up. Paste the ticket's URL.", 'both: paste the URL';
+    is-deeply resolve-ref('ABC-123', :linear), { tracker => 'linear', id => 'ABC-123', url => Any }, 'only Linear: Linear';
+    is resolve-ref('ABC-123')<tracker>, 'linear', 'neither: Linear, as before §28';
+    is resolve-ref('SHOP_X-1', sites => @one)<id>, 'SHOP_X-1', "Jira's `_` with only Jira";
+    my $not = 'Not a ticket. Paste a Linear or Jira URL, or an id like ABC-123.';
+    is resolve-ref($_, sites => @one)<error>, $not, "refused: {$_.raku}"
+        for 'https://linear.app/acme/project/foo-1a2b3c', 'https://shop.jira.com/browse/SHOP-1', 'https://jira.example.com/browse/SHOP-1',
+            'nope', 'ABCDEFGHIJKLMNOPQRST-1', Any;
+    is resolve-ref('SHOP_X-1')<error>, $not, "`_` is no Linear id";
+}
+
+# --- The sites file ------------------------------------------------------------------------
+
+subtest '~/.tako/jira.json: one entry per site, 0600, no temp copy left' => {
+    my $home = temp-home();
+    is-deeply read-sites(:$home), (), 'no file: no site';
+    my $file = save-site($SITE, $EMAIL, $TOKEN, :$home);
+    is $file, $home.add('.tako/jira.json'), 'the file';
+    if $*DISTRO.is-win { skip 'file modes mean little on Windows', 1 }
+    else { is $file.mode.Str, '0600', 'mode 0600' }
+    save-site($SITE2, 'two@example.com', 'tok2', :$home);
+    save-site($SITE, 'new@example.com', 'tok3', :$home);
+    my @s = read-sites(:$home);
+    is-deeply @s.map(*<site email token>».Str.List).sort.List, (($SITE2, 'two@example.com', 'tok2'), ($SITE, 'new@example.com', 'tok3')),
+        'a second site added; the same host replaced';
+    is @s.grep({ .<saved> ~~ /^ \d**4 '-'/ }).elems, 2, '...each with when it was saved';
+    my $stray = $file.parent.add('jira.json.99-1.tmp');
+    $stray.spurt('{"sites":[]}');
+    save-site($SITE, $EMAIL, $TOKEN, :$home);
+    nok $stray.e, 'a leftover temp copy is removed on save';
+    is-deeply $file.parent.dir.map(*.basename).sort.List, ('jira.json',), 'no temp file left';
+    $stray.spurt('{}');
+    remove-site($SITE, :$home);
+    nok $stray.e, '...and on removal';
+    is-deeply read-sites(:$home).map(*<site>).List, ($SITE2,), 'removing one site keeps the other';
+    unless $*DISTRO.is-win {
+        $file.chmod(0o644);
+        save-site($SITE2, 'two@example.com', 'tok2', :$home);
+        is $file.mode.Str, '0600', 'a replace makes it 0600 again';
+    }
+    remove-site($SITE2, :$home);
+    nok $file.e, 'the last one removed deletes the file';
+    my @saves = (^12).map: -> $i { start { try { save-site("s$i.atlassian.net", $EMAIL, "tok$i", :$home); True } // False } };
+    is (await @saves).grep(!*).elems, 0, 'twelve sites saved at once: none fails';
+    is read-sites(:$home).elems, 12, '...and every one is kept';
+    my @keys = (^12).map: -> $i { start { try { save-key("lin_api_$i", :$home); True } // False } };
+    is (await @keys).grep(!*).elems, 0, 'twelve Linear keys saved at once: none removes another\'s temp file';
+    is-deeply $file.parent.dir.map(*.basename).sort.List, ('jira.json', 'linear.json'), '...and no temp file is left';
+    remove-key(:$home);
+    $file.unlink;
+    $file.spurt(to-json({ sites => [{ site => 'evil.example', email => $EMAIL, token => 't' }, { site => $SITE, email => 'x', token => 't' }, 7] }));
+    is-deeply read-sites(:$home), (), 'entries of another shape are left out';
+}
+
+subtest 'the call: email and token on stdin, only to the saved site' => {
+    my $config = jira-config($SITE, '/rest/api/3/myself', $EMAIL, $TOKEN);
+    like $config, /^^ 'url = "https://example.atlassian.net/rest/api/3/myself"' $$/, 'url on the saved site, https';
+    like $config, /^^ 'header = "Accept: application/json"' $$/, 'JSON accepted';
+    my $quoted = '"' ~ "$EMAIL:$TOKEN".trans(['\\', '"'] => ['\\\\', '\\"']) ~ '"';
+    ok $config.lines.grep("user = $quoted"), 'user = "email:token", quoted for curl (curl builds the Basic header)';
+    nok $config ~~ /:i location | 'data' | request/, 'GET, no redirect followed';
+    is-deeply curl-args(), ('-q', '--config', '-', '--proto', '=https', '--max-time', '5'), 'the same argv as Linear';
+    my %site = site => $SITE, email => $EMAIL, token => $TOKEN;
+    is jira-call(%site, '/rest/api/3/myself', curl => ('/no/such/dir/curl',))<fail>, 'curl', 'no curl: said so';
+    is jira-call(%( |%site, site => 'evil.example' ), '/x', curl => ('/no/such/dir/curl',))<fail>, 'odd',
+        'a host that is no Jira Cloud site is never called';
+    is jira-error('refused', 'SHOP-42'), 'Jira refused the email and token. Jira tokens expire after at most a year; add a new one.',
+        '401/403 in plain words, with the yearly expiry';
+}
+
+# --- The stub curl on PATH ----------------------------------------------------------------
+
+if $*DISTRO.is-win {
+    skip 'the stub curl on PATH is a shell script', 1;
+    done-testing;
+    exit;
+}
+
+subtest 'a curl in a relative PATH folder never runs' => {
+    my $dir = temp-dir('tako-planted-curl');
+    my $mark = $dir.add('ran');
+    $dir.add('curl').spurt("#!/bin/sh\ntouch '{$mark.absolute}'\n");
+    $dir.add('curl').chmod(0o755);
+    my $rel = $dir.relative($*CWD);
+    nok $rel.IO.is-absolute, 'the PATH folder is relative';
+    temp %*ENV<PATH> = $rel;
+    is Tako::Ticket::curl("url = \"https://example.invalid/\"\n")<fail>, 'curl', 'not found, as for no curl';
+    nok $mark.e, 'the planted curl never ran';
+}
+
+my $stub-dir = temp-dir('tako-curl-bin');
+my $fake-curl = $?FILE.IO.parent.add('bin/fake-curl.raku').absolute;
+$stub-dir.add('curl').spurt("#!/bin/sh\nexec '{$*EXECUTABLE.absolute}' '$fake-curl' \"\$@\"\n");
+$stub-dir.add('curl').chmod(0o755);
+%*ENV<PATH> = "{$stub-dir.absolute}:{%*ENV<PATH>}";
+my $curl-log = temp-dir('tako-curl-log').add('calls.jsonl');
+%*ENV<TAKO_FAKE_CURL_LOG> = $curl-log.absolute;
+my $answers = $curl-log.parent.add('answers.json');
+%*ENV<TAKO_FAKE_CURL> = $answers.absolute;
+
+my %ISSUE = key => 'SHOP-42', fields => { summary => 'Add a discount field to the cart', status => { name => 'In Progress' } };
+my %ME = displayName => 'You';
+sub answer(*%a) { $answers.spurt(to-json(%a)) }
+sub normal() { answer(myself => { body => %ME }, jira => { body => %ISSUE }) }
+normal();
+sub calls() { $curl-log.e ?? $curl-log.lines.map(&from-json).List !! () }
+sub url-of(Str $config --> Str) { ($config ~~ /^^ 'url = "' (<-["]>+) '"' $$/)[0].Str }
+
+my $repo = make-repo();
+my $home = temp-home();
+fake-calls([{ chat => [] },]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+my @bodies;                                          # every response body, searched for the token at the end
+sub get(Str $path) { my %r = http-request($port, 'GET', $path); @bodies.push: %r<body>; %r }
+sub post(Str $path, $body = {}) { my %r = http-request($port, 'POST', $path, :$body); @bodies.push: %r<body>; %r }
+sub events(Str $id) { get("/api/runs/$id")<json><events>.list }
+sub wait-turn(Str $id) {
+    my $end = now + 90;
+    sleep 0.1 until now > $end || ((events($id).tail // {})<reason> // '') eq 'turn' && !$server.driving($id);
+}
+sub enc(Str $s) { $s.subst(/<-[A..Za..z0..9_.~-]>/, { $/.Str.encode.list.map({ '%' ~ .fmt('%02X') }).join }, :g) }
+sub e44(Str $ref) { get("/api/ticket?ref={enc($ref)}") }
+
+subtest 'E44 and E45 before any site is saved' => {
+    is-deeply get('/api/ticket')<json>, { linear => { key => False }, jira => [] }, 'E44: nothing set up';
+    my $r = e44("https://$SITE/browse/SHOP-42");
+    is-deeply $r<json>, { tracker => 'jira', credentials => False, checked => Any, error => Any,
+                          ticket => { tracker => 'jira', id => 'SHOP-42', url => "https://$SITE/browse/SHOP-42" } },
+        'E44 with a Jira URL, no token: id and link';
+    is-deeply e44('abc-123')<json>, { tracker => 'linear', credentials => False, checked => Any, error => Any,
+                                      ticket => { tracker => 'linear', id => 'ABC-123', url => Any } },
+        'a bare id, nothing saved: Linear, in E44\'s shape';
+    is calls().elems, 0, '...and no call';
+    $r = e44('https://shop.jira.com/browse/SHOP-1');
+    is-deeply ($r<status>, $r<json><error>), (400, 'Not a ticket. Paste a Linear or Jira URL, or an id like ABC-123.'), 'E44: not a ticket, 400';
+    is get('/api/ticket?ref=')<status>, 400, 'E44: an empty ref, 400';
+    is post('/api/ticket')<status>, 405, 'E44 is GET only';
+    is get('/api/jira/key')<status>, 405, 'E45 is POST only';
+    is get('/api/jira')<status>, 404, 'no /api/jira';
+
+    $r = post('/api/jira/key', { site => 'evil.example', email => $EMAIL, token => $TOKEN });
+    is-deeply ($r<status>, $r<json><error>), (400, 'Not a Jira Cloud site. Use <name>.atlassian.net.'), 'E45: not a Jira Cloud site';
+    is post('/api/jira/key', { site => $SITE, email => 'a:b@example.com', token => $TOKEN })<status>, 400, 'E45: an email with a colon';
+    is post('/api/jira/key', { site => $SITE, email => $EMAIL, token => 'a b' })<status>, 400, 'E45: not a token';
+    is post('/api/jira/key', { site => $SITE, token => $TOKEN })<status>, 400, 'E45: no email';
+    is post('/api/jira/key', { email => $EMAIL, token => $TOKEN })<status>, 400, 'E45: no site';
+    is calls().elems, 0, '...none of them called anyone';
+
+    answer(myself => { body => { message => 'Client must be authenticated' }, code => 401 });
+    $r = post('/api/jira/key', { site => "https://$SITE/jira/your-work", email => $EMAIL, token => $TOKEN });
+    is-deeply ($r<status>, $r<json><error>), (400, 'Jira did not accept this email and token.'), 'E45: Jira answers 401, 400';
+    answer(myself => { body => {}, code => 403 });
+    is post('/api/jira/key', { site => $SITE, email => $EMAIL, token => $TOKEN })<status>, 400, 'E45: 403, 400';
+    answer(myself => { exit => 28 });
+    $r = post('/api/jira/key', { site => $SITE, email => $EMAIL, token => $TOKEN });
+    is-deeply ($r<status>, $r<json><error>), (502, 'Jira could not be reached; nothing was saved.'), 'E45: a timeout, 502';
+    answer(myself => { body => {}, code => 503 });
+    is post('/api/jira/key', { site => $SITE, email => $EMAIL, token => $TOKEN })<status>, 502, 'E45: a 5xx, 502';
+    answer(myself => { body => 'not json' });
+    is post('/api/jira/key', { site => $SITE, email => $EMAIL, token => $TOKEN })<status>, 502, 'E45: no JSON, 502';
+    nok sites-file($home).e, 'nothing saved';
+
+    normal();
+    my $before = calls().elems;
+    $r = post('/api/jira/key', { site => "https://$SITE/jira/your-work", email => $EMAIL, token => $TOKEN });
+    is-deeply $r<json>, { credentials => True, site => $SITE, name => 'You' }, 'E45: /myself answers 200: saved, with the name';
+    is calls().elems, $before + 1, '...one call';
+    my %c = calls().tail;
+    is url-of(%c<stdin>), "https://$SITE/rest/api/3/myself", 'to /rest/api/3/myself on that site';
+    is-deeply %c<args>, ['-q', '--config', '-', '--proto', '=https', '--max-time', '5'], 'curl argv: no token';
+    ok %c<stdin>.contains($TOKEN.trans(['\\', '"'] => ['\\\\', '\\"'])), 'the token went on stdin';
+    nok %c<env>.values.grep(*.contains($TOKEN)), "the token is in no variable of curl's environment";
+    is sites-file($home).mode.Str, '0600', 'jira.json is 0600';
+    is-deeply get('/api/ticket')<json>, { linear => { key => False }, jira => [{ site => $SITE, email => $EMAIL, token => True },] },
+        'E44: the site, its email, token true';
+}
+
+subtest 'E44 with a token: one call to the saved site, the memo, the errors' => {
+    my $before = calls().elems;
+    my $r = e44("https://$SITE/browse/SHOP-42");
+    is-deeply $r<json><tracker credentials>:v.List, ('jira', True), 'tracker and credentials';
+    is-deeply $r<json><ticket>, { tracker => 'jira', id => 'SHOP-42', url => "https://$SITE/browse/SHOP-42",
+                                  title => 'Add a discount field to the cart', state => 'In Progress' }, 'the summary and status name';
+    ok $r<json><checked> ~~ /^ \d**4 '-' .* <[+-]> \d\d ':' \d\d $/, 'checked: a time with zone';
+    is calls().elems, $before + 1, 'one call';
+    is url-of(calls().tail<stdin>), "https://$SITE/rest/api/3/issue/SHOP-42?fields=summary,status", 'GET the issue, two fields';
+    e44('SHOP-42');
+    is calls().elems, $before + 1, 'the bare id (one site) again within 5 minutes: from the memo';
+
+    $r = e44("https://$SITE2/browse/SHOP-42");
+    is-deeply $r<json><credentials ticket>:v.List, (False, { tracker => 'jira', id => 'SHOP-42', url => "https://$SITE2/browse/SHOP-42" }),
+        'a host that is no saved site: link only';
+    is calls().elems, $before + 1, '...its token never goes there: no call';
+
+    for (401, 'Jira refused the email and token. Jira tokens expire after at most a year; add a new one.'),
+        (403, 'Jira refused the email and token. Jira tokens expire after at most a year; add a new one.'),
+        (404, 'Jira has no ticket SHOP-9 this token can see.'), (429, 'Jira is busy; try again in a minute.'),
+        (500, 'Jira could not be reached.') -> ($code, $words) {
+        answer(jira => { body => { errorMessages => ['x'] }, :$code });
+        my %j = e44("https://$SITE/browse/SHOP-9")<json>;
+        is-deeply (%j<error>, %j<ticket><id>, %j<ticket><title>:exists), ($words, 'SHOP-9', False), "$code: in plain words, the id kept";
+    }
+    answer(jira => { exit => 28 });
+    is e44("https://$SITE/browse/SHOP-9")<json><error>, 'Jira could not be reached (timeout after 5 s).', 'a timeout';
+
+    my $memo = Tako::Jira::Memo.new(:$home, fresh => 0);
+    my %p = parse-jira("https://$SITE/browse/SHOP-42");
+    normal();
+    my %ok = $memo.lookup(%p);
+    answer(jira => { exit => 7 });
+    my %bad = $memo.lookup(%p);
+    is-deeply (%bad<ticket><title>, %bad<checked>, %bad<error>), ('Add a discount field to the cart', %ok<checked>, 'Jira could not be reached.'),
+        'a failed call: the last memo, its checked time, and the error';
+    is Tako::Jira::Memo.new(:$home, curl => ('/no/such/dir/curl',)).lookup(%p)<error>,
+        "curl not found; the ticket's title and state need it.", 'no curl: said so';
+    normal();
+}
+
+subtest 'an answer of another shape degrades to the id and its link' => {
+    my $memo = Tako::Jira::Memo.new(:$home, fresh => 0);
+    my %p = parse-jira("https://$SITE/browse/SHOP-50");
+    answer(jira => { body => { key => 'javascript:alert(1)', self => 'https://evil.example/x',
+                               fields => { summary => { type => 'doc' }, status => 'Done' } } });
+    is-deeply $memo.lookup(%p)<ticket>, { tracker => 'jira', id => 'SHOP-50', url => "https://$SITE/browse/SHOP-50" },
+        'a key of another shape, a summary that is no text, a status that is no object: left out; the link is Tako\'s';
+    answer(jira => { body => { key => 'SHOP-51', fields => { summary => "Line\none\e[31m" ~ 'x' x 300, status => { name => 'S' x 80 } } } });
+    my %t = $memo.lookup(%p)<ticket>;
+    is %t<id>, 'SHOP-51', "a moved ticket: Jira's new key shown";
+    is %t<url>, "https://$SITE/browse/SHOP-50", '...the link stays the pasted one';
+    ok %t<title>.starts-with('Lineone[31mxx') && %t<title>.chars == 255, 'control characters removed, at most 255';
+    is %t<state>.chars, 60, 'a status of at most 60';
+    for ({ body => 'not json' }, { body => [1, 2] }, { body => {}, code => 302 }) -> %a {
+        answer(jira => %a);
+        my %x = $memo.lookup(parse-jira("https://$SITE/browse/SHOP-52"));
+        ok %x<ticket><id> eq 'SHOP-52' && %x<error>.defined && !(%x<ticket><title>:exists), "{%a.raku.substr(0, 40)}: the id, an error";
+    }
+    normal();
+}
+
+subtest 'a bare id: one site, several sites, both trackers' => {
+    is e44('shop-42')<json><tracker>, 'jira', 'only Jira, one site: Jira';
+    normal();
+    is post('/api/jira/key', { site => $SITE2, email => $EMAIL, token => 'tok-two' })<status>, 200, 'a second site';
+    is-deeply get('/api/ticket')<json><jira>.map(*<site>).sort.List, ($SITE2, $SITE), 'E44: both sites';
+    my $r = e44('SHOP-42');
+    is-deeply ($r<status>, $r<json><error>), (400, "Several Jira sites are set up. Paste the ticket's URL."), 'several sites: 400';
+    my $before = calls().elems;
+    e44("https://$SITE2/browse/SHOP-77");
+    my $c = calls().tail<stdin>;
+    is url-of($c), "https://$SITE2/rest/api/3/issue/SHOP-77?fields=summary,status", 'a URL picks its site by host';
+    ok $c.contains('tok-two') && !$c.contains($TOKEN.substr(0, 20)), "...with that site's token only";
+    is post('/api/jira/key', { site => $SITE2, token => Any })<json><credentials>, False, 'removed the second site';
+    save-key('lin_api_' ~ 'K' x 30, :$home);
+    $r = e44('SHOP-42');
+    is-deeply ($r<status>, $r<json><error>), (400, "Both Linear and Jira are set up. Paste the ticket's URL."), 'both trackers: 400';
+    is post('/api/runs', { template => 'solo', ticket => 'SHOP-42', parameters => { task => 'x' } })<status>, 400, 'E11 too';
+    remove-key(:$home);
+}
+
+my $solo;
+subtest 'E11 freezes the Jira ticket in run-started, never calling Jira' => {
+    e44("https://$SITE/browse/SHOP-42");                 # the memo as E44 left it
+    my $before = calls().elems;
+    my $task = "Jira SHOP-42: Add a discount field to the cart. Read the ticket with the Atlassian tools "
+             ~ "(https://$SITE/browse/SHOP-42), then plan the change.";
+    my $r = post('/api/runs', { template => 'solo', ticket => "https://$SITE/browse/SHOP-42", parameters => { :$task } });
+    is $r<status>, 200, 'E11 with a Jira ticket: 200' or diag $r<json>;
+    $solo = $r<json><id>;
+    ok $solo.ends-with('-solo-shop-42-add-a-discount'), "the run's name: the ticket id, then the title's words" or diag $solo;
+    is-deeply events($solo).first(*<type> eq 'run-started')<ticket>,
+        { tracker => 'jira', id => 'SHOP-42', url => "https://$SITE/browse/SHOP-42",
+          title => 'Add a discount field to the cart', state => 'In Progress' }, 'run-started.ticket: tracker, the parse, the memo';
+    is calls().elems, $before, 'E11 made no call to Jira';
+    wait-turn($solo);
+}
+
+subtest 'E41 pins a Jira ticket; the memo is keyed by tracker, site and id' => {
+    my $r = post("/api/runs/$solo/ticket", { ticket => "https://$SITE2/browse/ABC-123" });
+    is $r<status>, 200, 'E41 with a Jira URL: 200' or diag $r<json>;
+    is-deeply events($solo).tail<ticket>, { tracker => 'jira', id => 'ABC-123', url => "https://$SITE2/browse/ABC-123" },
+        'run-ticket: no saved site, no memo: id and link';
+    # Linear knows an ABC-123 with another title; the Jira ticket must not take it.
+    save-key('lin_api_' ~ 'K' x 30, :$home);
+    answer(issue => { body => { data => { issue => { identifier => 'ABC-123', title => 'A Linear title', url => 'https://linear.app/a/issue/ABC-123',
+                                                     state => { name => 'Todo' } } } } });
+    is get('/api/linear?ticket=ABC-123')<json><ticket><title>, 'A Linear title', "Linear's memo has ABC-123";
+    my $row = get('/api/runs')<json><runs>.first(*<id> eq $solo);
+    nok $row<ticket><title>:exists, "E1: the Jira ABC-123 gets no title from Linear's memo";
+    normal();
+    post('/api/jira/key', { site => $SITE2, email => $EMAIL, token => 'tok-two' });
+    answer(jira => { body => { key => 'ABC-123', fields => { summary => 'A Jira title', status => { name => 'Done' } } } });
+    e44("https://$SITE2/browse/ABC-123");
+    $row = get('/api/runs')<json><runs>.first(*<id> eq $solo);
+    is-deeply $row<ticket><title state>:v.List, ('A Jira title', 'Done'), "E1: title and state from Jira's memo";
+    is get('/api/all-runs')<json><projects>.map(*<runs>.list).flat.first(*<id> eq $solo)<ticket><title>, 'A Jira title', 'E33 too';
+    my $calls = calls().elems;
+    get('/api/all-runs') for ^2;
+    is calls().elems, $calls, 'E33 never calls Jira';
+    is post("/api/runs/$solo/ticket", { ticket => 'https://shop.jira.com/browse/X-1' })<status>, 400, 'E41: not a ticket, 400';
+    post('/api/jira/key', { site => $SITE2, token => Any });
+    remove-key(:$home);
+    normal();
+    post("/api/runs/$solo/stop");
+}
+
+subtest 'E45 null removes the site; the token is nowhere else' => {
+    my $stray = sites-file($home).parent.add('jira.json.4321-1.tmp');
+    $stray.spurt(to-json({ sites => [{ token => $TOKEN },] }));
+    is-deeply post('/api/jira/key', { site => "https://$SITE/browse/SHOP-1", token => Any })<json>, { credentials => False, site => $SITE },
+        'E45 null: 200, credentials false';
+    nok sites-file($home).e, 'the last site removed deletes the file';
+    nok $stray.e, '...and the temp copy a crash left';
+    is-deeply e44("https://$SITE/browse/SHOP-42")<json><credentials ticket>:v.List,
+        (False, { tracker => 'jira', id => 'SHOP-42', url => "https://$SITE/browse/SHOP-42" }), "E44: no token, and that site's memo was cleared";
+    is post('/api/jira/key', { site => 'evil.example', token => Any })<status>, 400, 'E45 null on no Jira site: 400';
+
+    my $needle = $TOKEN.substr(0, 30);
+    nok @bodies.first(*.contains($needle)), 'in no response body';
+    my @seen;
+    my sub walk(IO::Path $p) {
+        return if $p.l;
+        if $p.d { walk($_) for $p.dir } elsif $p.f { @seen.push: $p if $p.slurp(:enc<utf8-c8>).contains($needle) }
+    }
+    walk($_) for $repo.add('.tako'), $home;
+    is-deeply @seen.List, (), 'in no file of the runs or of the scratch HOME (logs, events, streams)';
+    ok calls().elems > 5, 'curl was called';
+    nok calls().map({ |.<args> }).grep(*.contains($needle)), 'in no curl argument';
+    ok fake-args(%*ENV<TAKO_FAKE_LOG>.IO).elems, 'Claude Code was started';
+    nok fake-args(%*ENV<TAKO_FAKE_LOG>.IO).map({ |$_ }).grep(*.contains($needle)), 'in no Claude Code argument';
+    my @jira = calls().grep(*<stdin>.contains('user = '));
+    ok @jira > 5, 'Jira was called';
+    nok @jira.map({ url-of(.<stdin>) }).grep({ !.starts-with("https://$SITE/" | "https://$SITE2/") }),
+        'every Jira call went to a saved site';
+}
+
+$server.stop;
+
+done-testing;

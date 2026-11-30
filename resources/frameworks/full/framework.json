@@ -1,0 +1,7 @@
+{
+  "prompt": "~/.claude/CLAUDE.md",
+  "user_claude_md": false,
+  "user_skills": true,
+  "auto_memory": true,
+  "templates": "all"
+}

@@ -1,0 +1,10 @@
+{
+  "pipeline": "quick",
+  "line": 1,
+  "values": [
+    { "name": "task",    "kind": "text", "value": "Fix the typo in the install section of README.md.", "line": 2 },
+    { "name": "builder", "kind": "name", "value": "claude", "line": 3 }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

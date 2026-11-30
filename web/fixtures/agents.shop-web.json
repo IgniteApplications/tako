@@ -1,0 +1,20 @@
+{
+ "agents": [
+  {
+   "name": "frontend-engineer", "source": "repository", "file": ".claude/agents/frontend-engineer.md",
+   "description": "Builds the storefront's screens and their tests.",
+   "tools": ["Read", "Edit", "Write", "Bash", "Grep", "Glob"], "model": "opus", "color": "green",
+   "task": null, "verdicts": [],
+   "prompt": "## Identity\n\nYou build the storefront's screens. Small changes, each with a test.",
+   "problem": null
+  },
+  {
+   "name": "e2e-tester", "source": "repository", "file": ".claude/agents/e2e-tester.md",
+   "description": "Tests the storefront in the browser.",
+   "tools": ["Read", "Bash", "Grep", "Glob"], "model": "sonnet", "color": "yellow",
+   "task": null, "verdicts": ["pass", "fail"],
+   "prompt": "## Identity\n\nYou test the storefront. You never edit code.",
+   "problem": null
+  }
+ ]
+}

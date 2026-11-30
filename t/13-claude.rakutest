@@ -1,0 +1,336 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Claude;
+
+like new-session-id(), /^ <xdigit>**8 '-' <xdigit>**4 '-4' <xdigit>**3 '-' <[89ab]> <xdigit>**3 '-' <xdigit>**12 $/,
+    'session ids are version 4 UUIDs';
+isnt new-session-id(), new-session-id(), 'and differ';
+
+subtest 'agent files' => {
+    my %a = agent-file("---\nname: x\ndescription: \"Does x\"\ntools: Read, Grep\nmodel: opus\n---\nBody text.\n");
+    is %a<description>, 'Does x', 'description, quotes removed';
+    is-deeply %a<tools>, [<Read Grep>], 'tools as a comma list';
+    is %a<model>, 'opus', 'model';
+    is %a<body>, "Body text.\n", 'body';
+    is-deeply agent-file("---\nname: y\ntools:\n  - Read\n  - Bash\n---\nB\n")<tools>, [<Read Bash>],
+        'tools as a YAML list';
+    nok agent-file("---\nname: z\n---\nB\n")<tools>.defined, 'no tools line: none';
+    my %crlf = agent-file("---\r\nname: c\r\ndescription: Fixes: things\r\ntools: Read, Edit\r\n---\r\nBody\r\n");
+    is-deeply (%crlf<description>, %crlf<tools>, %crlf<body>), ('Fixes: things', [<Read Edit>], "Body\n"),
+        'CRLF, a colon in the description';
+    is agent-file("---\ndescription: Say \"hi\"\n---\nB\n")<description>, 'Say "hi"',
+        'quotes inside the text stay';
+    is-deeply agent-file("---\ntools: [Read, Edit]\n---\nB\n")<tools>, [<Read Edit>], 'tools as a flow list';
+    is-deeply agent-file("---\ntools:\n  - \"Read\"\n  - 'Bash'\n---\nB\n")<tools>, [<Read Bash>],
+        'quoted YAML list items';
+    is-deeply agent-file("\x[FEFF]---\ntools: Read\n---\nB\n")<tools>, ['Read'], 'a byte order mark';
+}
+
+subtest 'agent-args passes the agent inline with StructuredOutput' => {
+    my $repo = make-repo();
+    my @args = agent-args('builder', :$repo, home => temp-dir());
+    is @args[0], '--agents', '--agents first';
+    my %inline = from-json(@args[1])<builder>;
+    is-deeply %inline<tools>, [<Read Edit Write Bash StructuredOutput>], 'StructuredOutput added to the tools';
+    nok %inline<model>:exists, 'no model: --model is the only source (api.md §24.4)';
+    like %inline<prompt>, /'You build'/, 'body is the prompt';
+    is-deeply @args[2, 3], ('--agent', 'builder'), 'then --agent NAME';
+    nok from-json(agent-args('reviewer', :$repo, home => temp-dir())[1])<reviewer><tools>.defined,
+        'no tools line: inherits all tools, StructuredOutput included';
+    my @ro = agent-args('builder', :$repo, home => temp-dir(), :read-only);
+    is-deeply @ro[4, 5], ('--disallowedTools', 'Edit,Write,NotebookEdit'), 'read-only switches editing off';
+    my $home = temp-dir();
+    $home.add('.claude/agents').mkdir;
+    $home.add('.claude/agents/global.md').spurt("---\ndescription: g\n---\nG\n");
+    is agent-args('global', :$repo, :$home)[3], 'global', 'found in ~/.claude/agents';
+    my $missing = agent-args('nobody', :$repo, home => temp-dir());
+    ok $missing ~~ Failure, 'a missing agent fails';
+    like $missing.exception.message, /'Agent nobody not found'/, 'with a message';
+}
+
+subtest 'the built-in agent claude: plain Claude Code (ADR-009)' => {
+    my $repo = temp-dir();
+    is-deeply agent-args('claude', :$repo, home => temp-dir()), (), 'no --agents, no --agent, no file needed';
+    is-deeply agent-args('claude', :$repo, home => temp-dir(), :read-only),
+        ('--disallowedTools', 'Edit,Write,NotebookEdit'), 'read-only still switches editing off';
+    is stage-model('claude', default => 'sonnet', :$repo, home => temp-dir()), 'sonnet', 'the default model';
+
+    # syntax.md §2: a `.claude/agents/claude.md` replaces the built-in agent.
+    $repo.add('.claude/agents').mkdir;
+    $repo.add('.claude/agents/claude.md').spurt("---\nname: claude\nmodel: opus\n---\nMy own claude.\n");
+    my @args = agent-args('claude', :$repo, home => temp-dir());
+    is-deeply @args[*-2, *-1], ('--agent', 'claude'), 'with a claude.md: run as that agent';
+    ok @args[1].contains('My own claude.'), '...with its prompt';
+    is stage-model('claude', default => 'sonnet', :$repo, home => temp-dir()), 'opus', '...and its model';
+}
+
+subtest 'cli-args' => {
+    my %must = model => 'sonnet', plugin-dir => '/p/tako-user';
+    my @a = cli-args(message => 'do it', session => 'S', mode => 'fresh', schema => '{}', max-turns => 2, |%must);
+    is-deeply @a[^2], ('-p', 'do it'), 'message right after -p';
+    ok @a.join(' ').contains('--session-id S'), 'fresh: --session-id';
+    ok @a.join(' ').contains('--output-format stream-json --verbose'), 'stream-json';
+    ok @a.join(' ').contains('--permission-prompts none'), 'unattended';
+    ok @a.join(' ').contains('--max-turns 2'), 'max turns';
+    ok @a.join(' ').contains('--setting-sources project,local --plugin-dir /p/tako-user'),
+        'isolated from user settings, user skills through the plugin (ADR-006)';
+    ok @a.join(' ').contains('--model sonnet'), 'an explicit model';
+    my $resume = cli-args(message => 'm', session => 'S', mode => 'resume', schema => '{}', |%must).join(' ');
+    ok $resume.contains('--resume S'), 'resume: --resume';
+    ok $resume.contains('--setting-sources project,local') && $resume.contains('--model sonnet'),
+        'resume: isolated, same model';
+    my %s = from-json(ending-schema(<clean blocking>, :verdict-required));
+    is-deeply %s<properties><verdict><enum>, [<clean blocking>], 'schema: verdict values';
+    is-deeply %s<required>, ['verdict'], 'schema: verdict required on request';
+    nok from-json(ending-schema(<clean blocking>))<required>, 'not required by default';
+    nok from-json(ending-schema(()))<properties><verdict>, 'no values: no verdict property';
+}
+
+subtest 'stage-model' => {
+    my $repo = make-repo();
+    my $home = temp-dir();
+    is stage-model('builder', default => 'haiku', :$repo, :$home), 'sonnet', "the agent file's model";
+    is stage-model('reviewer', default => 'haiku', :$repo, :$home), 'haiku', 'no model line: the default';
+    is stage-model('/review', default => 'haiku', :$repo, :$home), 'haiku', 'a skill: the default';
+    is stage-model('nobody', default => 'haiku', :$repo, :$home), 'haiku', 'no agent file: the default';
+    $repo.add('.claude/agents/full.md').spurt("---\nmodel: claude-opus-4-1-20250805\n---\nB\n");
+    is stage-model('full', default => 'haiku', :$repo, :$home), 'claude-opus-4-1-20250805', 'a full id';
+    $repo.add('.claude/agents/inh.md').spurt("---\nmodel: inherit\n---\nB\n");
+    is stage-model('inh', default => 'haiku', :$repo, :$home), 'haiku', 'inherit: the default';
+}
+
+subtest "stage-model: the user's own model from ~/.claude/settings.json when the agent names none" => {
+    my $repo = make-repo();
+    my $home = temp-dir();
+    $home.add('.claude').mkdir;
+    $home.add('.claude/settings.json').spurt('{"model": "opus", "permissions": {"allow": ["Bash"]}, "env": {"X": "1"}}');
+    is user-model(:$home), 'opus', 'user-model reads the model key';
+    is stage-model('claude', default => 'sonnet', :$repo, :$home), 'opus', 'plain Claude Code: their model';
+    is stage-model('reviewer', default => 'sonnet', :$repo, :$home), 'opus', 'an agent without a model line: their model';
+    is stage-model('/review', default => 'sonnet', :$repo, :$home), 'opus', 'a skill: their model';
+    is stage-model('builder', default => 'haiku', :$repo, :$home), 'sonnet', "an agent's own model still wins";
+    $repo.add('.claude/agents/inh.md').spurt("---\nmodel: inherit\n---\nB\n");
+    is stage-model('inh', default => 'sonnet', :$repo, :$home), 'opus', 'inherit: their model';
+
+    $home.add('.claude/settings.json').spurt('{"permissions": {}}');
+    nok user-model(:$home), 'no model key: none';
+    is stage-model('claude', default => 'sonnet', :$repo, :$home), 'sonnet', "...then Tako's default";
+    $home.add('.claude/settings.json').spurt('{"model": ');
+    is stage-model('claude', default => 'sonnet', :$repo, :$home), 'sonnet', 'a broken file: the default';
+    $home.add('.claude/settings.json').spurt('{"model": 5}');
+    is stage-model('claude', default => 'sonnet', :$repo, :$home), 'sonnet', 'a model that is no text: the default';
+}
+
+subtest "user-plugin: Tako's plugin links the user's skills (ADR-006, route A)" => {
+    my $home = temp-dir();
+    $home.add('.claude/skills/walkthrough').mkdir;
+    $home.add('.claude/skills/walkthrough/SKILL.md').spurt("---\nname: walkthrough\n---\nW\n");
+    my %p = user-plugin(:$home);
+    my $dir = $home.add('.tako/plugins/tako-user');
+    is %p<dir>, $dir, 'in ~/.tako/plugins/tako-user';
+    is-deeply from-json($dir.add('.claude-plugin/plugin.json').slurp), { name => 'tako-user', version => '0.0.1' },
+        'plugin.json';
+    nok %p<note>, 'no note';
+    ok $dir.add('skills').l, 'skills is a link';
+    is $dir.add('skills/walkthrough/SKILL.md').slurp, $home.add('.claude/skills/walkthrough/SKILL.md').slurp,
+        "it shows ~/.claude/skills";
+    $home.add('.claude/skills/later').mkdir;
+    ok $dir.add('skills/later').d, 'skills added later show at once (one link, not copies)';
+    is-deeply user-plugin(:$home), %p, 'a second call changes nothing';
+
+    my $bare = temp-dir();
+    my %b = user-plugin(home => $bare);
+    ok %b<dir>.add('.claude-plugin/plugin.json').e, 'no user skills: the plugin is still made';
+    nok %b<dir>.add('skills').l || %b<note>, 'without a skills link and without a note';
+
+    if $*DISTRO.is-win || run('id', '-u', :out).out.slurp(:close).trim eq '0' {
+        skip 'needs a folder this user cannot write to';
+    }
+    else {
+        my $locked = temp-dir();
+        $locked.add('.claude/skills').mkdir;
+        $locked.add('.tako/plugins/tako-user/.claude-plugin').mkdir;
+        $locked.add('.tako/plugins/tako-user/.claude-plugin/plugin.json').spurt('{}');
+        $locked.add('.tako/plugins/tako-user').chmod(0o555);
+        my %l = user-plugin(home => $locked, :!windows);
+        $locked.add('.tako/plugins/tako-user').chmod(0o755);
+        like %l<note>, /'User skills are not available to stages: symlink'/, 'a link that cannot be made: a note saying why';
+    }
+}
+
+subtest 'AskUserQuestion helpers (api.md §10.7, V19)' => {
+    my %input = questions => [
+        { question => 'Which lanes?', header => 'Lanes', multiSelect => True,
+          options => [{ label => 'Backend' }, { label => 'Frontend' }, { label => 'QA, tests' }] },
+        { question => 'How big?', header => 'Size', multiSelect => False, options => [{ label => 'Small' },] },
+    ];
+    ok asks-user({ tool_name => 'AskUserQuestion' }), 'AskUserQuestion asks the user';
+    ok asks-user({ tool_name => 'Other', requires_user_interaction => True }), 'so does requires_user_interaction';
+    nok asks-user({ tool_name => 'Write' }), 'a Write does not';
+    is question-texts(%input), ('Which lanes?', 'How big?'), 'the question texts';
+    nok answers-problem(%input, { 'Which lanes?' => 'Backend' }), 'one label; a question left out is allowed';
+    nok answers-problem(%input, { 'Which lanes?' => ['Backend', 'QA, tests'] }), 'a list of labels';
+    like answers-problem(%input, Any), /^ 'This question needs answers' /, 'missing';
+    like answers-problem(%input, {}), /^ 'This question needs answers' /, 'empty';
+    like answers-problem(%input, ['Backend']), /^ 'This question needs answers' /, 'not an object';
+    is answers-problem(%input, { 'Which colour?' => 'Red' }), '"Which colour?" is not one of the questions.',
+        'an unknown question';
+    is answers-problem(%input, { 'How big?' => 3 }), 'The answer to "How big?" must be a text or a list of texts.',
+        'a number';
+    is answers-problem(%input, { 'How big?' => [] }), 'The answer to "How big?" must be a text or a list of texts.',
+        'an empty list';
+    my %u = answered-input(%input, { 'Which lanes?' => ['Backend', 'Frontend'], 'How big?' => 'Medium, with docs' });
+    is-deeply %u<answers>, { 'Which lanes?' => 'Backend, Frontend', 'How big?' => 'Medium, with docs' },
+        'labels joined by ", "; "Other" text as is';
+    is-deeply %u<questions>, %input<questions>, 'the input is kept';
+    is-deeply answered-input(%input, { 'Which lanes?' => ['Backend', 'QA, tests'] })<answers>,
+        { 'Which lanes?' => ['Backend', 'QA, tests'] }, 'a label holding ", ": the list stays a list';
+    my %line = from-json(permission-line('r1', True, updated-input => %u));
+    is-deeply %line<response><response>, { behavior => 'allow', updatedInput => %u }, 'allow with updatedInput';
+    is-deeply from-json(permission-line('r1', True))<response><response>, { behavior => 'allow' }, 'a plain allow';
+    nok from-json(permission-line('r1', False, updated-input => %u))<response><response><updatedInput>,
+        'never on a deny';
+}
+
+subtest 'windows-fallback: claude.cmd' => {
+    is-deeply windows-fallback(('claude',), :windows), ('claude.cmd',), 'claude -> claude.cmd on Windows';
+    is-deeply windows-fallback(<claude --x>, :windows), ('claude.cmd', '--x'), 'keeps the rest';
+    is-deeply windows-fallback(('claude.exe',), :windows), (), 'an extension: nothing to try';
+    is-deeply windows-fallback(('claude',), :!windows), (), 'not on Windows';
+}
+
+subtest 'command-found: a path, or a name on PATH (PATHEXT on Windows)' => {
+    my $bin = temp-dir('tako-path');
+    my $exe = $bin.add('claude');
+    $exe.spurt("#!/bin/sh\n");
+    $exe.chmod(0o755);
+    $bin.add('claude.cmd').spurt("\@echo off\n");
+    ok  command-found('claude', env => { PATH => $bin.absolute }, :!windows), 'a name in a PATH folder';
+    nok command-found('tako-no-such-claude', env => { PATH => $bin.absolute }, :!windows), 'a name nowhere';
+    nok command-found('claude', env => {}, :!windows), 'no PATH';
+    nok command-found('', env => { PATH => $bin.absolute }, :!windows), 'nothing';
+    ok  command-found($exe.absolute, env => {}, :!windows), 'a path to the file';
+    nok command-found($bin.add('nope').absolute, env => {}, :!windows), 'a path to nothing';
+    ok  command-found('claude', env => { PATH => "C:\\none;{$bin.absolute}", PATHEXT => '.EXE;.CMD' }, :windows),
+        'Windows: ; between folders, claude.cmd by PATHEXT';
+    $exe.unlink;
+    ok  command-found('claude', env => { PATH => $bin.absolute }, :windows), 'Windows: PATHEXT defaults to .CMD too';
+    nok command-found('claude', env => { PATH => $bin.absolute }, :!windows), 'elsewhere claude.cmd is not claude';
+    ok  command-found($*EXECUTABLE.absolute), 'the running raku';
+}
+
+subtest 'a claude in a relative PATH folder never runs (POSIX)' => {
+    plan :skip-all('POSIX only') if $*DISTRO.is-win;
+    my $dir = temp-dir('tako-planted');
+    my $mark = $dir.add('ran');
+    my $fake = $dir.add('claude');
+    $fake.spurt("#!/bin/sh\ntouch '{$mark.absolute}'\n");
+    $fake.chmod(0o755);
+    my $bin = temp-dir('tako-abs');
+    my $real = $bin.add('claude');
+    $real.spurt("#!/bin/sh\n");
+    $real.chmod(0o755);
+    {
+        temp %*ENV<PATH> = '.';
+        is-deeply start-command(<claude -p>), (), 'only in "." : not started';
+        nok command-found('claude'), 'and not found';
+        my %c = invoke(('claude',), (), cwd => $dir, stream => $dir.add('s.jsonl'));
+        like %c<spawn-error>, /'Claude Code is not installed'/, 'invoke: the usual words';
+        my $chat = Chat.new(command => ('claude',), args => (), cwd => $dir, stream => $dir.add('c.jsonl'));
+        like $chat.start, /'cannot start claude'/, 'a chat does not start either';
+        nok $mark.e, 'the planted claude never ran';
+    }
+    {
+        temp %*ENV<PATH> = ".:{$bin.absolute}";
+        is-deeply start-command(<claude -p>), ($real.absolute, '-p'), 'a bare name: the absolute folder wins';
+    }
+    is-deeply start-command(($fake.absolute, '-p')), ($fake.absolute, '-p'), 'a path is used as given';
+    is-deeply start-command(('claude',), :windows), ('claude',), 'Windows: unchanged';
+    {
+        use Tako::Git :on-path;
+        temp %*ENV<PATH> = ".:{$bin.absolute}";
+        is tool-path('claude'), $real.absolute, 'tool-path: the absolute folder';
+        %*ENV<PATH> = '.';
+        is tool-path('claude'), '/dev/null/claude', 'tool-path: only "." gives a path that cannot start';
+        is tool-path($fake.absolute), $fake.absolute, 'tool-path: a path as given';
+    }
+}
+
+subtest 'claude-env: subagents stay in the turn (api.md §10.1, V18)' => {
+    my %e = claude-env({ PATH => '/bin', HOME => '/h' });
+    is %e<CLAUDE_CODE_DISABLE_BACKGROUND_TASKS>, '1', 'the variable is set';
+    is-deeply (%e<PATH>, %e<HOME>), ('/bin', '/h'), 'the rest of the environment is kept';
+    is claude-env({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS => '0' })<CLAUDE_CODE_DISABLE_BACKGROUND_TASKS>, '1',
+        'an inherited 0 is overridden';
+    is claude-env()<PATH>, %*ENV<PATH>, "default: Tako's own environment";
+}
+
+subtest 'invoke: a stage process starts with the variable, PATH kept' => {
+    my $log = fake-calls([ok-call(),]);
+    my $dir = temp-dir('tako-invoke');
+    my %c = invoke(fake-command(), cli-args(message => 'x', session => new-session-id(), mode => 'fresh',
+                                            schema => '{}', model => 'sonnet', plugin-dir => $dir),
+                   cwd => $dir, stream => $dir.add('s.jsonl'));
+    is %c<exit>, 0, 'the fake ran';
+    is-deeply from-json("$log.env".IO.lines.tail), { background => '1', path => True }, 'env as the fake saw it';
+}
+
+sub call(**@lines, *%more) { %( lines => @lines.Array, |%more ) }
+my @v = <clean blocking>;
+
+subtest 'classify' => {
+    is-deeply classify(call(init-line(), result-line(so => { verdict => 'clean' })), @v),
+        { kind => 'finished', verdict => 'clean' }, 'success with a verdict';
+    is classify(call(init-line(), result-line(so => {})), @v)<class>, 'missing-verdict', 'no verdict';
+    like classify(call(init-line(), result-line(so => { verdict => 'meh' })), @v)<detail>, /'meh'/,
+        'a verdict not among the values';
+    is classify(call(init-line(), result-line(so => {})), ())<kind>, 'finished', 'no values needed: finished';
+    is-deeply classify(call(init-line(), result-line(so => { question => 'Which one?' })), @v),
+        { kind => 'question', text => 'Which one?' }, 'a question';
+    is classify(call(init-line(), result-line(subtype => 'error_max_turns', :is-error)), @v)<class>,
+        'turn-limit', 'error_max_turns';
+    is classify(call(init-line(), result-line(subtype => 'error_during_execution', :is-error,
+        errors => ['No conversation found with session ID: x'])), @v)<kind>, 'no-conversation', 'no conversation';
+    is classify(call(init-line(), result-line(subtype => 'error_during_execution', :is-error,
+        errors => ['API Error: 529 overloaded'])), @v)<class>, 'service', 'an API error';
+    is classify(call(init-line(), text-line('half'), exit => 1), @v)<class>, 'process-died', 'no result line';
+    is classify(call(exit => 1, stderr => "Error: Session ID x is already in use.\n"), @v)<kind>,
+        'session-conflict', 'exit 1, plain stderr, no JSON';
+    is classify(call(spawn-error => 'nope'), @v)<class>, 'cannot-start', 'cannot spawn';
+    is classify(call(init-line(), no-progress => True), @v)<class>, 'no-progress', 'no progress';
+    my %denied = classify(call(init-line(), result-line(so => { verdict => 'clean' },
+        denials => [{ tool_name => 'Bash' },])), @v);
+    is %denied<kind>, 'permission', 'refused permissions';
+    is %denied<verdict>, 'clean', 'keep the verdict';
+    my %limit = type => 'rate_limit_event', rate_limit_info => { status => 'rejected', resetsAt => 1795611600 };
+    is-deeply classify(call(init-line(), %limit, exit => 1), @v), { kind => 'limit', resets => 1795611600 },
+        'a rate limit with a reset time';
+    my %allowed = type => 'rate_limit_event', rate_limit_info => { status => 'allowed', resetsAt => 1795611600 };
+    is classify(call(init-line(), %allowed, exit => 1), @v)<class>, 'process-died', '"allowed" is no limit';
+    my %nores = type => 'rate_limit_event', rate_limit_info => { status => 'rejected' };
+    is classify(call(init-line(), %nores, exit => 1), @v)<class>, 'process-died',
+        'an unknown status without a reset time is "process died"';
+}
+
+subtest 'reply text, totals, last call' => {
+    my %o = outcome-of([init-line(), text-line('Reading.'),
+        { type => 'assistant', message => { content => [{ type => 'tool_use', name => 'Read' },] } },
+        text-line('The answer.'),
+        { type => 'assistant', message => { content => [{ type => 'tool_use', name => 'StructuredOutput' },] } },
+        result-line(so => { verdict => 'clean' })]);
+    is reply-text(%o), 'The answer.', 'the text after the last real tool call';
+    is reply-text(outcome-of([result-line(text => 'plain'),])), 'plain', 'else the result text';
+    is reply-text(outcome-of([result-line(so => { verdict => 'x' }),])), '', 'never the structured output JSON';
+    my %t = exec-totals([result-line(cost => 0.47), result-line(cost => 1.19), result-line(cost => 1.25)]);
+    is-approx %t<cost>, 1.25, 'running totals: cost of the session is the last total';
+    is-deeply %t<usage>, { input => 45, output => 9 }, 'tokens are per call and add up';
+    is-approx exec-totals([result-line(cost => 0.5), result-line(cost => 0.2)])<cost>, 0.7,
+        'a lower total means a new session: counted in full';
+    my @lines = init-line(), text-line('one'), result-line(), init-line(), text-line('two'), result-line();
+    is split-calls(@lines).elems, 2, 'split-calls cuts at each init';
+    is reply-text(outcome-of(split-calls(@lines).tail)), 'two', 'the last call';
+}
+
+done-testing;

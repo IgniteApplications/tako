@@ -1,0 +1,190 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::EventLog;
+use Tako::Projects;
+use Tako::Server;
+
+# Project list hygiene (docs/api.md §9.1, E34): E13 and E33 leave out
+# Claude Code's projects under a temp folder, folders that are gone and
+# projects removed from the list; same names get a `label`. HOME is always
+# a scratch folder. The scratch repositories all live in the system temp
+# folder, so a fake temp folder stands in for it: `<base>/tmp`.
+
+sub git-init(IO::Path $dir --> IO::Path) {
+    $dir.mkdir(:p);
+    my $p = run 'git', 'init', '-q', :cwd($dir), :out, :err;
+    $p.out.slurp(:close); $p.err.slurp(:close);
+    $dir
+}
+sub real(IO::Path $p --> Str) { $p.resolve.Str }
+
+#| A Claude Code session folder for `cwd` with one session file.
+sub session-for(IO::Path $home, Str $cwd) {
+    my $dir = $home.add(".claude/projects/{project-id($cwd)}");
+    $dir.mkdir(:p);
+    $dir.add("{(^1_000_000).pick}.jsonl").spurt(
+        to-json({ type => 'summary' }, :!pretty) ~ "\n" ~ to-json({ type => 'user', :$cwd }, :!pretty) ~ "\n");
+}
+
+# --- Pure parts ----------------------------------------------------------------------
+
+subtest 'system-temp-roots and under-temp' => {
+    my @roots = do { temp %*ENV<TMPDIR> = '/scratch/given/'; system-temp-roots() };
+    ok '/tmp' ∈ @roots && '/private/tmp' ∈ @roots && '/var/folders' ∈ @roots, '/tmp, /private/tmp, /var/folders';
+    ok $*TMPDIR.Str.subst(/<[/\\]>+ $/, '') ∈ @roots, '$*TMPDIR';
+    ok '/scratch/given' ∈ @roots, 'TMPDIR, without its trailing /';
+    ok @roots.none eq '' | '/', 'never the root folder';
+    ok  under-temp('/tmp', ['/tmp']), 'the temp folder itself';
+    ok  under-temp('/tmp/x/repo', ['/tmp']), 'inside it';
+    nok under-temp('/tmpfiles/repo', ['/tmp']), 'a sibling with the same start is not inside';
+    ok  under-temp('C:\\Temp\\repo', ['C:\\Temp']), 'a Windows path';
+    nok under-temp('/Users/you/dev/repo', ['/tmp', '/var/folders']), 'a normal folder';
+}
+
+# --- The scenario ----------------------------------------------------------------------
+
+my $home = temp-home();
+my $base = temp-dir('tako-hygiene');
+my $tmp  = $base.add('tmp');
+$tmp.mkdir;
+set-temp-roots((real($tmp),));
+
+my $serve  = git-init($base.add('dev/Tako'));
+my $keep   = git-init($base.add('dev/keep'));
+my $live16 = git-init($base.add('dev/live16/repo'));
+my $live17 = git-init($base.add('dev/live17/repo'));
+my $probe  = git-init($tmp.add('chat-probe2'));          # Claude Code history only: hidden
+my $mine   = git-init($tmp.add('mine'));                 # under temp, but added by path: shown
+my $hidden = git-init($base.add('dev/old'));             # hidden in projects.json
+my $gone   = $base.add('dev/gone');                      # in the history, folder deleted
+
+session-for($home, real($_)) for $keep, $live16, $live17, $probe, $mine, $hidden;
+session-for($home, $gone.absolute);
+$home.add('.tako').mkdir;
+$home.add('.tako/projects.json').spurt(to-json({
+    projects => [real($mine)], hidden => [project-id(real($hidden))], frameworks => { real($keep) => 'full' } }));
+my $history-before = $home.add('.claude/projects').dir.map(*.basename).sort.List;
+
+subtest 'list-projects: left out, kept, labels' => {
+    my @p = list-projects(serve => $serve, :$home);
+    my %by = @p.map({ .<path> => $_ });
+    is-deeply @p.map(*<path>).sort.List, (real($serve), real($keep), real($live16), real($live17), real($mine)).sort.List,
+        'temp-folder, hidden and gone projects are left out';
+    is %by{real($mine)}<source>, 'added', 'under temp but added by path: listed';
+    is %by{real($live16)}<label>, 'repo · live16', 'same name: the parent folder after it';
+    is %by{real($live17)}<label>, 'repo · live17', '...for each of the two';
+    is %by{real($live16)}<name>, 'repo', 'name stays the folder name';
+    is %by{real($keep)}<label>, 'keep', 'a unique name: label is the name';
+    is %by{real($serve)}<label>, 'Tako', '...the serve folder too';
+    is-deeply list-projects(serve => $serve, :$home, :brief).map(*<path>).List, @p.map(*<path>).List,
+        'the brief list (E33) leaves out the same';
+    is-deeply $home.add('.claude/projects').dir.map(*.basename).sort.List, $history-before,
+        "Claude Code's history is not touched";
+}
+
+subtest 'hide-project and add-project' => {
+    my $h = temp-home();
+    my $a = git-init(temp-dir('tako-hyg-a').add('a'));
+    session-for($h, real($a));
+    $h.add('.tako').mkdir;
+    $h.add('.tako/projects.json').spurt(to-json({ frameworks => { x => 'full' } }));
+    nok hide-project(project-id(real($a)), home => $h), 'hide: no error';
+    nok hide-project(project-id(real($a)), home => $h), 'hide again: no error';
+    is-deeply from-json($h.add('.tako/projects.json').slurp),
+        { frameworks => { x => 'full' }, hidden => [project-id(real($a))] }, 'recorded once; frameworks kept';
+    is list-projects(:home($h)).elems, 0, 'no longer listed';
+    my %r = add-project(real($a), home => $h);
+    ok %r<added>, 'added by path again';
+    is %r<project><label>, 'a', 'the answer is the E13 entry, with label';
+    is-deeply from-json($h.add('.tako/projects.json').slurp),
+        { frameworks => { x => 'full' }, hidden => [], projects => [real($a)] }, 'un-hidden, listed once';
+    is list-projects(:home($h)).map(*<source>).List, ('added',), 'listed again, as added';
+    nok hide-project(project-id(real($a)), home => $h), 'hidden again';
+    %r = add-project(real($a), home => $h);
+    is from-json($h.add('.tako/projects.json').slurp)<projects>.elems, 1, 'adding again does not list the path twice';
+    $h.add('.tako/projects.json').spurt('{"hidden": "x"}');
+    like hide-project('y', home => $h), /'"hidden" is not a list'/, 'a broken hidden: refused, plain words';
+}
+
+# --- The server ------------------------------------------------------------------------
+
+fake-calls([]);
+my $server = Tako::Server.new(repo => $serve, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+
+sub http(Str $method, Str $path, Str $body = '' --> Hash) { http-request($port, $method, $path, :$body) }
+sub e13-paths { http('GET', '/api/projects')<json><projects>.map(*<path>).sort.List }
+sub e33-paths { http('GET', '/api/all-runs')<json><projects>.map(*<path>).sort.List }
+
+# A `.tako/` makes a project show in E33.
+.add('.tako/runs').mkdir(:p) for $serve, $keep, $live16, $live17, $mine;
+
+subtest 'E13 and E33: left out; E13 labels' => {
+    my $r = http('GET', '/api/projects');
+    is $r<status>, 200, 'E13: 200';
+    is e13-paths(), (real($serve), real($keep), real($live16), real($live17), real($mine)).sort.List, 'E13 leaves them out';
+    is-deeply $r<json><projects>.map(*<label>).sort.List, ('Tako', 'keep', 'repo · live16', 'repo · live17', 'mine').sort.List,
+        'every row has a label';
+    is e33-paths(), e13-paths(), 'E33 leaves out the same';
+}
+
+subtest 'E34 POST /api/projects/{p}/hide' => {
+    my $id = project-id(real($live17));
+    my $r = http('POST', "/api/projects/$id/hide");
+    is $r<status>, 200, '200';
+    is-deeply $r<json>, { hidden => $id }, '{"hidden": id}';
+    ok $id ∈ from-json($home.add('.tako/projects.json').slurp)<hidden>.list, 'recorded in projects.json';
+    nok real($live17) ∈ e33-paths(), 'E33 leaves it out (the memo follows projects.json)';
+    nok real($live17) ∈ e13-paths(), 'E13 leaves it out';
+    is http('GET', '/api/projects')<json><projects>.first(*<path> eq real($live16))<label>, 'repo',
+        'the other "repo" is unique now: label is the name';
+    is http('POST', "/api/projects/$id/hide")<status>, 404, 'hidden: no longer a project (404)';
+    is http('GET', "/api/projects/{project-id(real($keep))}/hide")<status>, 405, 'GET: 405';
+    is http('POST', "/api/projects/{project-id(real($keep))}/hide/x")<status>, 404, 'nothing below it';
+    my $s = http('POST', "/api/projects/{project-id(real($serve))}/hide");
+    is $s<status>, 409, 'the --repo folder: 409';
+    like $s<json><error>, /'Tako was started on Tako'/, '...in plain words';
+
+    $r = http('POST', '/api/projects', to-json({ path => real($live17) }));
+    is $r<status>, 200, 'E14 adds it by path again';
+    is $r<json><project><label>, 'repo · live17', '...with its label';
+    ok real($live17) ∈ e13-paths(), 'E13 lists it again';
+    ok real($live17) ∈ e33-paths(), 'E33 too';
+    nok $id ∈ from-json($home.add('.tako/projects.json').slurp)<hidden>.list, 'off the hidden list';
+}
+
+subtest 'E34 refuses a project with a running, waiting or paused run' => {
+    my $id = project-id(real($keep));
+    my sub run-with(Str $run, **@events) {
+        my $dir = $keep.add(".tako/runs/$run");
+        $dir.mkdir(:p);
+        $dir.add('run.tako').spurt("pipeline p() \{\n  gate approve \"Ok?\"\n}\n");
+        my $seq = 0;
+        $dir.add('events.jsonl').spurt(@events.map({
+            event-line(%( seq => ++$seq, time => '2026-11-28T10:00:00+01:00', |$_ )) ~ "\n" }).join);
+    }
+    my %start = type => 'run-started', pipeline => 'p', parameters => {}, skipped => [], conductor => 'tako';
+    run-with('2026-11-28-p-waits', %start,
+             %( type => 'block-started', block => 'approve', exec => 1 ),
+             %( type => 'block-waiting', block => 'approve', exec => 1, reason => 'gate', choices => [<approve reject>] ));
+    run-with('2026-11-28-p-done', %start, %( type => 'run-finished' ));
+    my $r = http('POST', "/api/projects/$id/hide");
+    is $r<status>, 409, 'a waiting run: 409';
+    like $r<json><error>, /'keep has runs that are running, waiting or paused (2026-11-28-p-waits)'/, 'names the run, plain words';
+    ok real($keep) ∈ e13-paths(), 'still listed';
+
+    my $log = $keep.add('.tako/runs/2026-11-28-p-waits/events.jsonl');
+    $log.spurt(event-line(%( seq => 4, time => '2026-11-28T10:01:00+01:00', type => 'run-paused' )) ~ "\n", :append);
+    $r = http('POST', "/api/projects/$id/hide");
+    is $r<status>, 409, 'a paused run: 409 too';
+    like $r<json><error>, /'(2026-11-28-p-waits)'/, '...naming it';
+    ok real($keep) ∈ e13-paths(), 'still listed';
+    $log.spurt(event-line(%( seq => 5, time => '2026-11-28T10:02:00+01:00', type => 'run-stopped' )) ~ "\n", :append);
+    is http('POST', "/api/projects/$id/hide")<status>, 200, 'stopped and finished runs only: 200';
+    nok real($keep) ∈ e13-paths(), 'left out';
+}
+
+$server.stop;
+done-testing;

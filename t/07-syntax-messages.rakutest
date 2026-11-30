@@ -1,0 +1,74 @@
+# The frequent syntax mistakes each get their own message, on the line of
+# the mistake; anything else keeps the generic one.
+use Test;
+use Tako::Parse;
+
+sub problem($text) { parse-text($text, known => %()).problems[0] }
+
+sub says($why, $text, $line, $message) {
+    subtest $why => {
+        my $p = problem($text);
+        is $p.line, $line, "line $line";
+        is $p.message, "line $line: $message", 'message';
+    }
+}
+
+says 'skip without commas',
+    "pipeline p(ticket: text) \{\n  optional stage explain: x\n  optional stage review: x\n\}\nstart p \{\n  ticket \"t\"\n  skip explain review\n\}\n",
+    7, 'separate names with commas: "skip explain, review".';
+says 'inputs without commas',
+    "pipeline p() \{\n  stage a: x\n  stage b: x\n  stage c: x <- a b\n\}\n",
+    4, 'separate names with commas: "<- a, b".';
+says 'parameters without commas, over two lines',
+    "pipeline p(a: text\n           b: text) \{\n  stage s: x\n\}\n",
+    1, 'separate parameters with commas: "a: text, b".';
+says 'a loop without max',
+    "pipeline p() \{\n  stage a: x\n  loop until qa is clean \{\n    stage qa: x\n  \}\n\}\n",
+    3, 'a loop needs a limit: add ", max 3" after the test, as in "loop until qa is clean, max 3 {".';
+says 'max without its comma',
+    "pipeline p() \{\n  loop until qa is not clean max 5 \{\n    stage qa: x\n  \}\n\}\n",
+    2, 'a comma goes before "max": "loop until qa is not clean, max 5".';
+says '"and" in a loop test',
+    "pipeline p() \{\n  loop until qa is clean and review is passed, max 3 \{\n    stage qa: x\n  \}\n\}\n",
+    2, 'a condition takes one test, there is no "and" — nest two loops instead, one per test.';
+says '"or" in a when test',
+    "pipeline p() \{\n  stage a: x\n  stage b: x\n    when a is ok or a is fine\n\}\n",
+    4, 'a condition takes one test, there is no "or" — keep the one test the block depends on.';
+says 'a reserved word as a name',
+    "pipeline p() \{\n  stage a: x\n  stage loop: x\n\}\n",
+    3, '"loop" is a reserved word — pick another name.';
+says 'a reserved word as a performer',
+    "pipeline p() \{\n  stage a: run\n\}\n",
+    2, '"run" is a reserved word — pick another name.';
+says 'stge',     "pipeline p() \{\n  stage a: x\n  stge b: x\n\}\n", 3, '"stge" is not a keyword — did you mean "stage"?';
+says 'gat',      "pipeline p() \{\n  gat b\n\}\n",                   2, '"gat" is not a keyword — did you mean "gate"?';
+says 'paralel',  "pipeline p() \{\n  paralel \{\n    stage b: x\n  \}\n\}\n", 2, '"paralel" is not a keyword — did you mean "parallel"?';
+says 'pipline',  "# a comment\npipline p() \{ \}\n",             2, '"pipline" is not a keyword — did you mean "pipeline"?';
+says 'an unclosed {',
+    "pipeline p() \{\n  stage a: x\n  parallel \{\n    stage b: x\n    stage c: x\n\n\}\n",
+    1, 'this "{" is never closed — the file ends too early; add a "}" where it should end.';
+says 'an unclosed (',
+    "pipeline p(a: text \{\n  stage b: x\n\}\n",
+    1, 'this "(" is never closed — add ")" after the parameters, before the "{".';
+says 'inputs on run',
+    "pipeline p() \{\n  stage a: x\n  run r: \"make\" <- a, b\n\}\n",
+    3, '"run" takes no inputs — remove "<- a, b".';
+says 'a name with capitals and underscore',
+    "pipeline p() \{\n  stage a: x\n  gate Approve_Spec <- a\n\}\n",
+    3, '"Approve_Spec" is not a name — names use lower-case letters, digits and single hyphens: "approve-spec".';
+says 'a name ending in a hyphen',
+    "pipeline p() \{\n  stage a-: x\n\}\n",
+    2, '"a-" is not a name — names use lower-case letters, digits and single hyphens: "a".';
+
+subtest 'anything else keeps the generic message' => {
+    like problem("pipeline p() \{\n  stage a: x <- b,\n  stage c: y\n\}\n").message,
+        /^ 'line 3: cannot read "stage" here' /, 'a trailing comma: no wrong guess about a reserved word';
+    like problem("pipeline p() \{\n  stage a: x <- b c d\n\}\n").message,
+        /^ 'line 2: cannot read "c" here' /, 'two commas missing: one comma would not fix it';
+    like problem("pipeline p() \{\n  stage a: x\n  stage b: x <-\n").message,
+        /^ 'line 4: the file ends too early' /, 'a closing brace alone would not fix it';
+    like problem("start p \{ ticket \"x\" builder \}").message,
+        /^ 'line 1: cannot read "}" here' /, 'a setting without its value is not a missing comma';
+}
+
+done-testing;

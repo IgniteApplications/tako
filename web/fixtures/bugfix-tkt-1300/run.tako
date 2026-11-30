@@ -1,0 +1,4 @@
+start bugfix {
+  ticket "TKT-1300: the CSV export drops the last row"
+  builder
+}

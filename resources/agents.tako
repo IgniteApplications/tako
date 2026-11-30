@@ -1,0 +1,17 @@
+# Contracts for the agent and the skills built into Claude Code, which have
+# no file of their own. Shipped with Tako and read first, so
+# ~/.tako/agents.tako and a repository's .tako/agents.tako can override them.
+
+agent claude {
+  task     "Work on the task as plain Claude Code, with no agent file."
+}
+
+skill /code-review {
+  task     "Review the change for correctness bugs."
+  verdict  pass | blocking
+}
+
+skill /security-review {
+  task     "Review the change for security problems."
+  verdict  pass | blocking
+}

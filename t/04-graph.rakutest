@@ -1,0 +1,180 @@
+# Parsed text becomes the stage graph of docs/api.md section 4.
+# The fixtures' graph.json files are the expected output (api.md section 7).
+use Test;
+use JSON::Fast;
+use Tako::Parse;
+use Tako::Actions :text;
+
+my $root = $?FILE.IO.parent.parent;
+
+sub as-json($data) { from-json(to-json($data)) }
+
+# The agents and skills the fixtures name, as their contracts would declare them.
+my %known = 'qa-engineer' => <clean blocking>, 'backend-engineer' => (),
+            '/code-review' => <pass blocking>, '/walkthrough' => ();
+
+#| A fixture's graph with `project: null` on every performer (api.md §19.9,
+#| ADR-020 phase 2). The fixtures belong to web/ and were recorded before
+#| the field; they gain it when web/ next records them.
+sub with-project($x) {
+    given $x {
+        when Associative { %( $x.pairs.map({ .key => (.key eq 'performer' ?? %( project => Any, |.value ) !! with-project(.value)) }) ) }
+        when Positional  { [ $x.map(&with-project) ] }
+        default          { $x }
+    }
+}
+
+for 'bugfix-tkt-1234' => 'bugfix', 'quick-readme-typo' => 'quick' -> (:key($run), :value($name)) {
+    my $dir    = $root.add("web/fixtures/$run");
+    my $parsed = parse-text($dir.add('run.tako').slurp, file => ".tako/runs/$run/run.tako", :%known);
+    ok $parsed.ok, "$run parses";
+    is-deeply as-json($parsed.pipeline($name).data), as-json(with-project(from-json($dir.add('graph.json').slurp))),
+        "$run: the graph equals graph.json";
+}
+
+subtest 'parse-file reads the file and records its path' => {
+    my $path   = $root.add('web/fixtures/quick-readme-typo/run.tako').Str;
+    my $parsed = parse-file($path);
+    is $parsed.pipeline('quick').file, $path, 'file is the path given';
+    is $parsed.starts[0].pipeline, 'quick', 'the start is there too';
+}
+
+subtest 'ids, flags and parts' => {
+    my $p = parse-text(q:to/END/).pipeline('p');
+        pipeline p(t: text = "make  verify", b: agent = backend-engineer) {
+          parallel { stage x: b }
+          loop until y is not done, max 2 {
+            loop until y is ok, max 1 { interactive stage y: y-agent "do it" }
+          }
+          parallel { gate g <- x.verdict, y? "Look." when y is ok }
+          run r: "make test" when g is approved
+          optional run s: t
+        }
+        END
+    my @b = $p.blocks;
+    is-deeply @b».id.List, <parallel:1 loop:1 parallel:2 r s>, 'loops and parallels numbered per kind';
+    is @b[1].children[0].id, 'loop:2', 'an outer loop is numbered before the loop inside it';
+    is-deeply as-json($p.parameters».data), [
+        { name => 't', kind => 'text',  default => 'make  verify',     line => 1 },
+        { name => 'b', kind => 'agent', default => 'backend-engineer', line => 1 },
+    ], 'parameter defaults as text';
+    is-deeply as-json(@b[0].children[0].performer.data), { kind => 'parameter', name => 'b', project => Any },
+        'a performer that is a parameter';
+    my $y = @b[1].children[0].children[0];
+    is-deeply as-json(($y.interactive, $y.task, $y.performer.kind, $y.line)), [True, 'do it', 'agent', 4],
+        'interactive stage with task text';
+    is-deeply as-json(@b[1].until.data), { block => 'y', not => True, value => 'done' }, 'until with not';
+    is-deeply as-json(@b[2].children[0].data), {
+        id => 'g', kind => 'gate', name => 'g', line => 6, optional => False,
+        inputs  => [{ ref => 'x', result => 'verdict', maybe => False },
+                    { ref => 'y', result => Any,       maybe => True }],
+        message => 'Look.', when => { block => 'y', not => False, value => 'ok' },
+    }, 'gate with inputs, message and when';
+    is-deeply as-json(@b[3].command.data), { kind => 'text', value => 'make test' }, 'run with text';
+    is-deeply as-json((@b[4].optional, @b[4].line, @b[4].command.data)),
+        [True, 8, { kind => 'parameter', name => 't' }], 'optional run with a parameter';
+}
+
+subtest 'use blocks carry the used pipeline, ids prefixed' => {
+    my $parsed = parse-text(q:to/END/);
+        pipeline inner(x: text) { stage a: y <- x  loop until a is ok, max 2 { stage b: z } }
+        pipeline outer(t: text) { use fix: inner <- t when q is ok  use self: outer }
+        END
+    my @b = $parsed.pipeline('outer').blocks;
+    is @b[0].pipeline, 'inner', 'the pipeline it uses';
+    is-deeply @b[0].children».id.List, <fix/a fix/loop:1>, 'children with prefixed ids';
+    is @b[0].children[1].children[0].id, 'fix/b', 'nested children prefixed too';
+    is $parsed.pipeline('inner').blocks[0].id, 'a', 'the used pipeline itself is unchanged';
+    is @b[1].children.elems, 0, 'a pipeline using itself gets no children (C11 reports it)';
+}
+
+subtest 'start, agent and skill' => {
+    my $parsed = parse-text(q:to/END/);
+        start p { ticket "TKT-1" builder qa-engineer skip a, b skip c conductor session }
+        agent qa-engineer { task "Test it." verdict clean | blocking }
+        skill /walkthrough { }
+        END
+    is-deeply as-json($parsed.starts[0].data), {
+        pipeline => 'p', line => 1, conductor => 'session',
+        values => [{ name => 'ticket',  kind => 'text', value => 'TKT-1',        line => 1 },
+                   { name => 'builder', kind => 'name', value => 'qa-engineer', line => 1 }],
+        skip   => [{ name => 'a', line => 1 }, { name => 'b', line => 1 }, { name => 'c', line => 1 }],
+    }, 'start';
+    is-deeply as-json($parsed.agents[0].data),
+        { name => 'qa-engineer', line => 2, task => 'Test it.', verdicts => ['clean', 'blocking'] }, 'agent';
+    is-deeply as-json($parsed.skills[0].data),
+        { name => '/walkthrough', line => 3, task => Any, verdicts => [] }, 'skill without lines';
+    is parse-text('start p { }').starts[0].conductor, 'tako', 'conductor defaults to tako';
+}
+
+subtest 'text: line breaks, common indentation, escapes, CRLF' => {
+    is text-value(qq{"one\n     two\n       three"}), "one\ntwo\n  three", 'common indentation of continuation lines removed';
+    is text-value(qq{"one\n    two\n\n    three"}), "one\ntwo\n\nthree", 'a blank line does not count';
+    is text-value(qq{"one\n\t\ttwo"}), "one\ntwo", 'tabs are indentation too';
+    is text-value(q{"say \"hi\" \\\\ \\\\n"}), 'say "hi" \\ \\n', '\" and \\\\ unescaped, nothing else';
+    is text-value(q{"  lead  "}), '  lead  ', 'a one-line text is kept as written';
+    is text-value("\"Trace:\\n\tat a()\\n\tat b()\""), "Trace:\n\tat a()\n\tat b()", '\\n is a line break the indentation rule never touches';
+    is text-value(qq{"one\n    two\\n    three"}), "one\ntwo\n    three", '... also next to real line breaks';
+    like parse-text("agent a \{ task \"x\\ny\\tz\" \}", known => %()).problems[0].message,
+        /'must be followed by ", \\ or n'/, 'a bad escape after \\n is named as the bad one';
+    like parse-text("agent a \{ task \"x\\ny", known => %()).problems[0].message,
+        /'no closing quote'/, 'a text with \\n and no end has no closing quote';
+    my $crlf = parse-text("agent a \{\r\n  task \"one\r\n        two\"\r\n  verdict ok\r\n\}\r\n");
+    is $crlf.agents[0].task, "one\ntwo", 'CRLF becomes LF before dedent';
+    is $crlf.agents[0].line, 1, '... and lines still count right';
+}
+
+subtest 'a syntax error is a problem with file, line and plain words' => {
+    my $parsed = parse-text(qq{pipeline p() \{\n  stage a: x\n  stage b: x when c is d and e is f\n\}\n}, file => 'run.tako');
+    nok $parsed.ok, 'not ok';
+    is $parsed.declarations.elems, 0, 'no declarations';
+    my $problem = $parsed.problems[0];
+    is $problem.file, 'run.tako', 'file';
+    is $problem.line, 3, 'line of the "and"';
+    like $problem.message, /^ 'line 3: a condition takes one test, there is no "and"' /, 'message names the line and the mistake';
+    is parse-text("pipeline p() \{\n  stage a: x <-\n").problems[0].line, 3, 'line at the end of the file';
+    like parse-text("pipeline p() \{\n  stage a: x\n").problems[0].message, /'ends too early'/, 'an unclosed brace';
+    is parse-text("\n\nstage Build: x").problems[0].line, 3, 'nothing parsed: line of the first word';
+    is parse-text("pipeline P() \{ \}").problems[0].line, 1, 'an error on line 1';
+}
+
+subtest 'a syntax error inside a text points into the text' => {
+    my $bad-escape = parse-text(qq{pipeline p() \{\r\n  stage a: x "one\r\n  two \\q three"\r\n\}\r\n});
+    is $bad-escape.problems[0].line, 3, 'a bad backslash: its own line, not the quote\'s (CRLF input)';
+    like $bad-escape.problems[0].message, /'backslash'/, '... and the message says why';
+    my $open = parse-text(qq{pipeline p() \{\n  stage a: x "one\n  two\n\}\n});
+    is $open.problems[0].line, 2, 'an unclosed text: the line of its opening quote';
+    like $open.problems[0].message, /'no closing quote'/, '... and the message says so';
+    like parse-text(q{pipeline p() { run r: x "misplaced" }}).problems[0].message, /'cannot read ""misplaced""'/,
+        'a complete text in the wrong place is an ordinary syntax error';
+}
+
+subtest 'a file that cannot be read is a problem, not an exception' => {
+    my $path = $*TMPDIR.add("tako-missing-{$*PID}.tako").Str;
+    my $parsed = parse-file($path);
+    nok $parsed.ok, 'not ok';
+    is $parsed.problems[0].file, $path, 'the problem names the file';
+    like $parsed.problems[0].message, /^ 'cannot read the file' /, 'in plain words';
+    nok parse-file($*TMPDIR.Str).ok, 'a directory is a problem too';
+}
+
+subtest 'edges: empty files, cycles, later pipelines, shadowing' => {
+    for '', "# only\n  # comments\n" -> $text {
+        my $parsed = parse-text($text);
+        ok $parsed.ok && !$parsed.declarations, "{$text.raku} parses to nothing";
+    }
+    my $parsed = parse-text(q:to/END/);
+        agent qa { verdict ok }
+        pipeline a(qa: agent) { use tob: b  stage s: qa }
+        pipeline b() { parallel { use toc: c } }
+        pipeline c() { loop until z is ok, max 1 { stage z: qa }  use toa: a }
+        END
+    my $tob = $parsed.pipeline('a').blocks[0];
+    is-deeply $tob.children[0].children[0].children».id.List, <tob/toc/loop:1 tob/toc/toa>,
+        'a pipeline defined later is used; ids prefixed at every level';
+    is $tob.children[0].children[0].children[1].children.elems, 0, 'a cycle through others stops';
+    is $parsed.pipeline('a').blocks[1].performer.kind, 'parameter', 'a parameter shadows an agent of the same name';
+    is $tob.children[0].children[0].children[0].children[0].performer.kind, 'agent', '... only in its own pipeline';
+}
+
+done-testing;

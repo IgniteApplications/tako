@@ -1,0 +1,27 @@
+{
+  "pipeline": "quick",
+  "file": ".tako/runs/quick-readme-typo/run.tako",
+  "line": 6,
+  "parameters": [
+    { "name": "task",    "kind": "text",  "default": null,          "line": 6 },
+    { "name": "builder", "kind": "agent", "default": null,          "line": 6 },
+    { "name": "verify",  "kind": "text",  "default": "make verify", "line": 6 }
+  ],
+  "blocks": [
+    {
+      "id": "build", "kind": "stage", "name": "build", "line": 7, "optional": false,
+      "interactive": false,
+      "performer": { "kind": "parameter", "name": "builder" },
+      "inputs": [
+        { "ref": "task", "result": null, "maybe": false }
+      ],
+      "task": null,
+      "when": null
+    },
+    {
+      "id": "check", "kind": "run", "name": "check", "line": 8, "optional": false,
+      "command": { "kind": "parameter", "name": "verify" },
+      "when": null
+    }
+  ]
+}

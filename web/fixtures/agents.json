@@ -1,0 +1,65 @@
+{
+ "agents": [
+  {
+   "name": "claude", "source": "builtin", "file": null,
+   "description": "Plain Claude Code, no agent file.",
+   "tools": null, "model": null, "color": null,
+   "task": "Work on the task as plain Claude Code, with no agent file.",
+   "verdicts": [], "prompt": null, "problem": null
+  },
+  {
+   "name": "backend-engineer", "source": "repository", "file": ".claude/agents/backend-engineer.md",
+   "description": "Builds the backend: handlers, services and their tests.",
+   "tools": ["Read", "Edit", "Write", "Bash", "Grep", "Glob"], "model": "opus", "effort": "high", "color": "blue",
+   "task": null, "verdicts": [],
+   "prompt": "## Identity\n\nYou build the backend. Small changes, each with a test.\n\n## How you work\n\n1. Read the handler and its tests.\n2. Change the code.\n3. Run the tests.",
+   "problem": null
+  },
+  {
+   "name": "code-reviewer", "source": "home", "file": "/Users/you/.claude/agents/code-reviewer.md",
+   "description": "Reviews a diff for bugs and missing tests.",
+   "tools": ["Read", "Grep", "Glob"], "model": "sonnet", "color": "purple",
+   "task": null, "verdicts": ["clean", "blocking"],
+   "prompt": "## Identity\n\nYou review a diff. You never edit code.\n\nSay **clean** or **blocking**, then why.",
+   "problem": null
+  },
+  {
+   "name": "constraint-challenger", "source": "repository", "file": ".claude/agents/constraint-challenger.md",
+   "description": "Attacks the constraints behind a design proposal.",
+   "tools": ["Read", "Write", "Bash", "Grep", "Glob"], "model": "opus", "color": "orange",
+   "task": null, "verdicts": [],
+   "prompt": "## Identity\n\nYou separate real limits from accidental ones.",
+   "problem": null
+  },
+  {
+   "name": "qa-engineer", "source": "repository", "file": ".claude/agents/qa-engineer.md",
+   "description": "Hardens a change: missing tests, unhandled failures.",
+   "tools": ["Read", "Edit", "Write", "Bash", "Grep", "Glob"], "model": "opus", "effort": "medium", "color": "green",
+   "task": null, "verdicts": ["clean", "blocking"],
+   "prompt": "## Identity\n\nYou find what the change forgot and add the tests.",
+   "problem": null
+  },
+  {
+   "name": "react-engineer", "source": "repository", "file": ".claude/agents/react-engineer.md",
+   "description": "Builds the web UI in web/.",
+   "tools": null, "model": "opus", "color": "cyan",
+   "task": null, "verdicts": [],
+   "prompt": "## Identity\n\nYou build the one screen a developer keeps open while agents work.",
+   "problem": null
+  },
+  {
+   "name": "software-architect", "source": "repository", "file": ".claude/agents/software-architect.md",
+   "description": "Designs the contracts the parts meet at.",
+   "tools": ["Read", "Edit", "Write", "Bash", "Grep", "Glob"], "model": "opus", "color": "yellow",
+   "task": null, "verdicts": [],
+   "prompt": "## Identity\n\nYou write down the contracts before they are built.",
+   "problem": null
+  },
+  {
+   "name": "old-helper", "source": "home", "file": "/Users/you/.claude/agents/old-helper.md",
+   "description": null, "tools": null, "model": null, "color": null,
+   "task": null, "verdicts": [], "prompt": null,
+   "problem": "The frontmatter has no closing ---."
+  }
+ ]
+}

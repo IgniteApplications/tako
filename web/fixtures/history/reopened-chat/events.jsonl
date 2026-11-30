@@ -1,0 +1,11 @@
+{"seq":1,"time":"2026-11-22T10:00:00+01:00","type":"run-started","pipeline":"solo","conductor":"tako","parameters":{"task":"Explain how the run list is ordered.","context":""}}
+{"seq":2,"time":"2026-11-22T10:00:01+01:00","type":"block-started","block":"work","exec":1,"performer":"claude","round":1,"turn":1,"mode":"manual","stream":0}
+{"seq":3,"time":"2026-11-22T10:00:40+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":1,"cost":0.031,"duration":39,"choices":["answer","accept"]}
+{"seq":4,"time":"2026-11-22T10:02:12+01:00","type":"human-answered","block":"work","exec":1,"waiting":3,"choice":"accept"}
+{"seq":5,"time":"2026-11-22T10:02:12+01:00","type":"block-finished","block":"work","exec":1}
+{"seq":6,"time":"2026-11-22T10:02:12+01:00","type":"run-finished","duration":132,"cost":0.031}
+{"seq":7,"time":"2026-11-27T11:00:00+01:00","type":"block-continued","block":"work","exec":1,"reason":"chat","message":"And the History list?","turn":2,"mode":"manual","stream":0}
+{"seq":8,"time":"2026-11-27T11:00:30+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":2,"cost":0.02,"duration":30,"choices":["answer","accept"]}
+{"seq":9,"time":"2026-11-27T11:01:00+01:00","type":"human-answered","block":"work","exec":1,"waiting":8,"choice":"accept"}
+{"seq":10,"time":"2026-11-27T11:01:00+01:00","type":"block-finished","block":"work","exec":1}
+{"seq":11,"time":"2026-11-27T11:01:00+01:00","type":"run-finished","duration":30,"cost":0.02}

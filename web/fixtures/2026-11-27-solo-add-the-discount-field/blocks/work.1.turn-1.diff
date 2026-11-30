@@ -1,0 +1,8 @@
+diff --git a/src/main/kotlin/Order.kt b/src/main/kotlin/Order.kt
+--- a/src/main/kotlin/Order.kt
++++ b/src/main/kotlin/Order.kt
+@@ -3,4 +3,5 @@ data class Order(
+     val id: String,
+     val total: BigDecimal,
++    val discount: BigDecimal = BigDecimal.ZERO,
+ )

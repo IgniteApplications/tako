@@ -1,0 +1,379 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use TakoFixtures;
+use JSON::Fast;
+use Tako::Linear;
+use Tako::Claude;
+use Tako::EventLog;
+use Tako::Server;
+
+# A run from a Linear ticket (docs/api.md §26, ADR-026): parsing a URL or
+# id, the key in ~/.tako/linear.json (0600), the one call through `curl`
+# with the key on stdin (a stub `curl` on PATH: never a real call), E39's
+# 5-minute memo, E40, E11/E4's frozen `ticket`, E41's `run-ticket`, the
+# fold and the rows. The key is in no event, log, response, error or argv.
+# Since api.md §28 a frozen ticket carries `tracker` and E11, E4, E41 read
+# a ref by §28.2 (t/46-jira.rakutest); E39 and E40 are unchanged.
+# HOME is always a scratch folder; Claude is always the fake.
+# TAKO_RECORD_FIXTURES=1 records web/fixtures/solo-linear-ticket/ and
+# web/fixtures/linear.json from the real server.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $KEY = 'lin_api_' ~ 'K3y' x 12;                    # a made-up key, searched for everywhere below
+
+# --- Parsing (api.md §26.1, probe finding 8) -------------------------------------------
+
+subtest 'parse-ticket: a URL or an id' => {
+    is-deeply parse-ticket('https://linear.app/acme/issue/ABC-123/add-discount-field'),
+        { id => 'ABC-123', url => 'https://linear.app/acme/issue/ABC-123/add-discount-field' }, 'a ticket URL';
+    is-deeply parse-ticket('https://linear.app/acme/issue/ENG2-7'), { id => 'ENG2-7', url => 'https://linear.app/acme/issue/ENG2-7' },
+        'a team key with a digit, no slug';
+    is parse-ticket('linear.app/acme/issue/abc-123/x')<id>, 'ABC-123', 'no https://, lower case: upper-cased';
+    is parse-ticket('linear.app/acme/issue/abc-123/x')<url>, 'https://linear.app/acme/issue/abc-123/x', '...the link gets https://';
+    is parse-ticket('https://linear.app/acme/issue/ABC-123/x?utm=1#comment-9')<url>, 'https://linear.app/acme/issue/ABC-123/x',
+        'query and fragment dropped';
+    is-deeply parse-ticket(' ABC-123 '), { id => 'ABC-123', url => Any }, 'a bare id: no url';
+    is parse-ticket('abc-123')<id>, 'ABC-123', 'a bare id in lower case';
+    nok parse-ticket($_).defined, "refused: {$_.raku}"
+        for 'https://linear.app/acme/project/foo-1a2b3c', '123-4', 'ABC', 'ABC-', 'A_B-1', 'ÄBC-1', 'ABC-１２',
+            'ABCDEFGHIJKLMNOPQRST-1', 'https://linear.app/acme/issue/ABC-123x', 'http://evil.example/linear.app/a/issue/A-1',
+            '', Any, 3;
+}
+
+# --- The key file -----------------------------------------------------------------------
+
+subtest 'the key: ~/.tako/linear.json, 0600 before a byte, renamed into place' => {
+    my $home = temp-home();
+    nok read-key(:$home).defined, 'no file: no key';
+    my $file = save-key($KEY, :$home);
+    is $file, $home.add('.tako/linear.json'), 'the file';
+    is from-json($file.slurp)<key>, $KEY, 'holds the key';
+    ok from-json($file.slurp)<saved> ~~ /^ \d**4 '-'/, '...and when it was saved';
+    if $*DISTRO.is-win { skip 'file modes mean little on Windows', 1 }
+    else { is $file.mode.Str, '0600', 'mode 0600' }
+    is-deeply $file.parent.dir.map(*.basename).sort.List, ('linear.json',), 'no temp file left';
+    is read-key(:$home), $KEY, 'read back';
+    ok remove-key(:$home), 'removed';
+    nok $file.e, '...the file is gone';
+    ok key-shape($KEY), 'a key';
+    nok key-shape($_), "not a key: {$_.raku}" for '', 'a b', "a\nb", 'a"b', Any;
+}
+
+subtest 'the call: the key on stdin, never on the command line' => {
+    my $config = curl-config('{ viewer { name } }', $KEY);
+    like $config, /'url = "https://api.linear.app/graphql"'/, 'only to api.linear.app/graphql';
+    like $config, /"header = \"Authorization: $KEY\""/, 'Authorization: the key, no Bearer';
+    like $config, /'data-binary = "{\"query\":\"{ viewer { name } }\"}"'/, 'the query, quoted for curl';
+    is-deeply curl-args(), ('-q', '--config', '-', '--proto', '=https', '--max-time', '5'),
+        'argv: -q first (no ~/.curlrc), config from stdin, https only, 5 s';
+    my %r = linear-call('{ viewer { name } }', $KEY, curl => ('/no/such/dir/curl',));
+    is %r<fail>, 'curl', 'no curl: said so';
+    is ticket-error('curl', 'ABC-1'), "curl not found; the ticket's title and state need it.", '...in plain words';
+}
+
+# --- The stub curl on PATH --------------------------------------------------------------
+
+if $*DISTRO.is-win {
+    skip 'the stub curl on PATH is a shell script', 1;
+    done-testing;
+    exit;
+}
+
+my $stub-dir = temp-dir('tako-curl-bin');
+my $fake-curl = $?FILE.IO.parent.add('bin/fake-curl.raku').absolute;
+$stub-dir.add('curl').spurt("#!/bin/sh\nexec '{$*EXECUTABLE.absolute}' '$fake-curl' \"\$@\"\n");
+$stub-dir.add('curl').chmod(0o755);
+%*ENV<PATH> = "{$stub-dir.absolute}:{%*ENV<PATH>}";
+my $curl-log = temp-dir('tako-curl-log').add('calls.jsonl');
+%*ENV<TAKO_FAKE_CURL_LOG> = $curl-log.absolute;
+my $answers = $curl-log.parent.add('answers.json');
+%*ENV<TAKO_FAKE_CURL> = $answers.absolute;
+
+my %ISSUE = data => { issue => { identifier => 'ABC-123', title => 'Add a discount field to the cart',
+                                 url => 'https://linear.app/acme/issue/ABC-123/add-a-discount-field-to-the-cart',
+                                 state => { name => 'In Progress', type => 'started' } } };
+sub answer(*%a) { $answers.spurt(to-json(%a)) }
+answer(viewer => { body => { data => { viewer => { name => 'You' } } } }, issue => { body => %ISSUE });
+#| The GraphQL query in a curl config: its data-binary value, unquoted.
+sub query-of(Str $config --> Str) {
+    my $v = ($config ~~ /^^ 'data-binary = "' (\N*) '"' $$/)[0].Str;
+    from-json($v.subst(/'\\' (.)/, { ~$0 }, :g))<query>
+}
+sub calls() { $curl-log.e ?? $curl-log.lines.map(&from-json).List !! () }
+
+my $repo = make-repo();
+my $home = temp-home();
+fake-calls([{ chat => [] },]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+my @bodies;                                          # every response body, searched for the key at the end
+sub get(Str $path) { my %r = http-request($port, 'GET', $path); @bodies.push: %r<body>; %r }
+sub post(Str $path, $body = {}) { my %r = http-request($port, 'POST', $path, :$body); @bodies.push: %r<body>; %r }
+sub events(Str $id) { get("/api/runs/$id")<json><events>.list }
+sub wait-turn(Str $id) {
+    my $end = now + 90;
+    sleep 0.1 until now > $end || ((events($id).tail // {})<reason> // '') eq 'turn' && !$server.driving($id);
+}
+
+subtest 'E39 and E40 without a key, then saving it' => {
+    is-deeply get('/api/linear')<json>, { key => False }, 'E39: no key';
+    my $r = get('/api/linear?ticket=https%3A%2F%2Flinear.app%2Facme%2Fissue%2FABC-123%2Fadd-discount-field');
+    is-deeply $r<json>, { key => False, ticket => { id => 'ABC-123', url => 'https://linear.app/acme/issue/ABC-123/add-discount-field' },
+                          checked => Any, error => Any }, 'E39 with a URL, no key: the parse';
+    is calls().elems, 0, '...and no call';
+    $r = get('/api/linear?ticket=nope');
+    is-deeply ($r<status>, $r<json><error>), (400, 'Not a Linear ticket. Paste its URL or an id like ABC-123.'), 'E39: a bad ref, 400';
+
+    answer(viewer => { body => { errors => [{ message => 'Authentication required', extensions => { code => 'AUTHENTICATION_ERROR' } }] },
+                       code => 400 }, issue => { body => %ISSUE });
+    $r = post('/api/linear/key', { key => $KEY });
+    is-deeply ($r<status>, $r<json><error>), (400, 'Linear did not accept this key.'), 'E40: Linear refuses it, 400';
+    nok key-file($home).e, '...nothing saved';
+    answer(viewer => { exit => 28 });
+    $r = post('/api/linear/key', { key => $KEY });
+    is-deeply ($r<status>, $r<json><error>), (502, 'Linear could not be reached; the key was not saved.'), 'E40: a timeout, 502';
+    answer(viewer => { exit => 7 });
+    is post('/api/linear/key', { key => $KEY })<status>, 502, 'E40: cannot connect, 502';
+    nok key-file($home).e, '...nothing saved';
+    is post('/api/linear/key', { key => 'a b' })<status>, 400, 'E40: not a key at all: 400, no call';
+    is post('/api/linear/key', { nokey => 1 })<status>, 400, 'E40: no key field: 400';
+
+    answer(viewer => { body => { data => { viewer => { name => 'You' } } } }, issue => { body => %ISSUE });
+    my $before = calls().elems;
+    $r = post('/api/linear/key', { key => $KEY });
+    is-deeply $r<json>, { key => True, name => 'You' }, 'E40: Linear accepts it: 200 with the name';
+    is calls().elems, $before + 1, '...one call';
+    my %c = calls().tail;
+    is-deeply %c<args>, ['-q', '--config', '-', '--proto', '=https', '--max-time', '5'], 'curl argv: no key';
+    ok %c<stdin>.contains("Authorization: $KEY"), 'the key went on stdin';
+    ok %c<stdin>.contains('{ viewer { name } }'), '...with the viewer query';
+    nok %c<env>.values.grep(*.contains($KEY)), "the key is in no variable of curl's environment";
+    is read-key(:$home), $KEY, 'saved';
+    is key-file($home).mode.Str, '0600', 'mode 0600';
+    is-deeply get('/api/linear')<json>, { key => True }, 'E39: a key';
+}
+
+subtest 'E39 with a key: one call, the memo, the errors' => {
+    my $before = calls().elems;
+    my $r = get('/api/linear?ticket=ABC-123');
+    is $r<status>, 200, '200';
+    is-deeply $r<json><ticket>, { id => 'ABC-123', url => 'https://linear.app/acme/issue/ABC-123/add-a-discount-field-to-the-cart',
+                                  title => 'Add a discount field to the cart', state => 'In Progress' },
+        "the ticket as Linear has it: its identifier, url, title, state name";
+    ok $r<json><checked> ~~ /^ \d**4 '-' .* <[+-]> \d\d ':' \d\d $/, 'checked: a time with zone';
+    nok $r<json><error>.defined, 'no error';
+    is calls().elems, $before + 1, 'one call';
+    is query-of(calls().tail<stdin>), '{ issue(id: "ABC-123") { identifier title url state { name type } } }',
+        "the query: V25's field names";
+    get('/api/linear?ticket=https%3A%2F%2Flinear.app%2Facme%2Fissue%2FABC-123');
+    is calls().elems, $before + 1, 'again within 5 minutes: from the memo, no call';
+
+    answer(issue => { body => { data => Any, errors => [{ message => 'Entity not found: Issue' }] } });
+    $r = get('/api/linear?ticket=ABC-999');
+    is-deeply $r<json><ticket error checked>:v.List, ({ id => 'ABC-999', url => Any }, 'Linear has no ticket ABC-999 this key can see.', Any),
+        'no such ticket: said so, the parse kept';
+    answer(issue => { body => { errors => [{ message => 'x', extensions => { type => 'authentication error' } }] }, code => 400 });
+    is get('/api/linear?ticket=ABC-998')<json><error>, 'Linear refused the key. Add a new one.', 'a refused key';
+    answer(issue => { exit => 28 });
+    is get('/api/linear?ticket=ABC-997')<json><error>, 'Linear could not be reached (timeout after 5 s).', 'a timeout';
+
+    # A failed call keeps the last memo (fresh 0: every lookup calls).
+    my $memo = Tako::Linear::Memo.new(:$home, fresh => 0);
+    answer(issue => { body => %ISSUE });
+    my %ok = $memo.lookup(parse-ticket('ABC-123'));
+    answer(issue => { exit => 7 });
+    my %bad = $memo.lookup(parse-ticket('ABC-123'));
+    is-deeply (%bad<ticket><title>, %bad<checked>, %bad<error>), ('Add a discount field to the cart', %ok<checked>, 'Linear could not be reached.'),
+        'a failed call: the last memo, its checked time, and the error';
+    is Tako::Linear::Memo.new(:$home, curl => ('/no/such/dir/curl',)).lookup(parse-ticket('ABC-1'))<error>,
+        "curl not found; the ticket's title and state need it.", 'no curl: said so';
+    answer(viewer => { body => { data => { viewer => { name => 'You' } } } }, issue => { body => %ISSUE });
+}
+
+subtest 'an answer of another shape degrades to the id and its link' => {
+    my $memo = Tako::Linear::Memo.new(:$home, fresh => 0);
+    my $p = parse-ticket('https://linear.app/acme/issue/ABC-321/x');
+    answer(issue => { body => { data => { issue => { identifier => 'ABC-321', title => { a => 1 }, url => 'javascript:alert(1)',
+                                                     state => 'Done' } } } });
+    my %r = $memo.lookup($p);
+    is-deeply %r<ticket>, { id => 'ABC-321', url => 'https://linear.app/acme/issue/ABC-321/x', title => Any, state => Any },
+        'a title that is no text, a state that is no object, a url not on linear.app: left out, the pasted url kept';
+    for ({ body => 'not json at all' }, { body => [1, 2] }, { body => { data => { issue => [] } } }, { body => {}, code => 500 }) -> %a {
+        answer(issue => %a);
+        my %x = $memo.lookup(parse-ticket('ABC-322'));
+        ok %x<ticket><id> eq 'ABC-322' && %x<error>.defined, "{%a.raku.substr(0, 40)}: the id, and an error in words";
+    }
+    is get('/api/linear?ticket=ABC-323')<status>, 200, 'E39 stays 200';
+    answer(viewer => { body => { data => { viewer => { name => 'You' } } } }, issue => { body => %ISSUE });
+}
+
+subtest 'E40 null also removes a temp copy a crash left' => {
+    my $stray = key-file($home).parent.add('linear.json.1234-5.tmp');
+    $stray.spurt(to-json({ key => $KEY }));
+    post('/api/linear/key', { key => Any });
+    nok $stray.e, 'gone';
+    is post('/api/linear/key', { key => $KEY })<status>, 200, 'saved again';
+    is-deeply key-file($home).parent.dir.grep(*.basename.ends-with('.tmp')).List, (), 'no temp file left after a save';
+    get('/api/linear?ticket=ABC-123');              # the memo as the tests below expect it
+}
+
+my $solo;
+subtest 'E11 freezes the ticket in run-started, never calling Linear' => {
+    my $before = calls().elems;
+    my $task = 'Linear ABC-123: Add a discount field to the cart. Read the ticket with the Linear tools '
+             ~ '(https://linear.app/acme/issue/ABC-123/add-discount-field), then plan the change.';
+    my $r = post('/api/runs', { template => 'solo', ticket => 'https://linear.app/acme/issue/ABC-123/add-discount-field',
+                                parameters => { :$task } });
+    is $r<status>, 200, 'E11 with ticket: 200' or diag $r<json>;
+    $solo = $r<json><id>;
+    ok $solo.ends-with('-solo-abc-123-add-a-discount'), "the run's name: the ticket id, then the title's words" or diag $solo;
+    my %s = events($solo).first(*<type> eq 'run-started');
+    is-deeply %s<ticket>, { tracker => 'linear', id => 'ABC-123', url => 'https://linear.app/acme/issue/ABC-123/add-a-discount-field-to-the-cart',
+                            title => 'Add a discount field to the cart', state => 'In Progress' },
+        'run-started.ticket: the parse plus the memo';
+    is calls().elems, $before, 'E11 made no call to Linear';
+    nok $repo.add(".tako/runs/$solo/run.tako").slurp.contains('In Progress'), 'the ticket is not in run.tako';
+    wait-turn($solo);
+
+    my $n = $repo.add('.tako/runs').dir.elems;
+    $r = post('/api/runs', { template => 'solo', ticket => 'https://linear.app/acme/project/foo-1a2b3c', parameters => { :$task } });
+    is-deeply ($r<status>, $r<json><error>), (400, 'Not a ticket. Paste a Linear or Jira URL, or an id like ABC-123.'),
+        'a project URL: 400 (api.md §28.2)';
+    is $repo.add('.tako/runs').dir.elems, $n, '...nothing written';
+    is post('/api/runs', { template => 'solo', ticket => 7, parameters => { :$task } })<status>, 400, 'a number: 400';
+
+    my $plain = post('/api/runs', { template => 'solo', ticket => 'XYZ-9', parameters => { task => 'Why does login fail?' } });
+    my $pid = $plain<json><id> // '';
+    diag $plain<json> unless $pid;
+    ok $pid.ends-with('-solo-xyz-9-why-does-login'), 'no title in the memo: the task\'s words' or diag $pid;
+    is-deeply events($pid).first(*<type> eq 'run-started')<ticket>, { tracker => 'linear', id => 'XYZ-9', url => Any },
+        'a bare id, no memo: id only';
+    wait-turn($pid);
+    post("/api/runs/$pid/stop");
+}
+
+subtest 'E41 pins, changes and unpins; the fold, E1 and E33' => {
+    my $r = post("/api/runs/$solo/ticket", { ticket => 'ABC-124' });
+    is $r<status>, 200, 'E41: 200' or diag $r<json>;
+    my %e = events($solo).first(*<seq> == $r<json><seq>);
+    is-deeply (%e<type>, %e<ticket>), ('run-ticket', { tracker => 'linear', id => 'ABC-124', url => Any }), 'run-ticket with the new ticket';
+    nok %e<block>:exists, '...about the run, no block';
+    my $row = get('/api/runs')<json><runs>.first(*<id> eq $solo);
+    is $row<ticket><id>, 'ABC-124', 'E1: the last run-ticket';
+    get('/api/linear?ticket=ABC-124');                 # the memo learns its title
+    $row = get('/api/runs')<json><runs>.first(*<id> eq $solo);
+    is-deeply ($row<ticket><title>, $row<ticket><state>), ('Add a discount field to the cart', 'In Progress'),
+        'E1: title and state from the memo';
+    my $all = get('/api/all-runs')<json><projects>.map(*<runs>.list).flat.first(*<id> eq $solo);
+    is $all<ticket><title>, 'Add a discount field to the cart', 'E33: from the memo too';
+    is-deeply events($solo).grep(*<type> eq 'run-ticket').tail<ticket>, { tracker => 'linear', id => 'ABC-124', url => Any },
+        "the log keeps what was pinned; the memo's title is shown, not written";
+
+    my $calls = calls().elems;
+    get('/api/all-runs') for ^3;
+    is calls().elems, $calls, 'E33 never calls Linear';
+
+    $r = post("/api/runs/$solo/ticket", { ticket => Any });
+    is $r<status>, 200, 'E41 null: 200';
+    is-deeply events($solo).tail<type ticket>:v.List, ('run-ticket', Any), 'run-ticket null';
+    ok (get('/api/runs')<json><runs>.first(*<id> eq $solo)<ticket>:exists), 'E1 row has ticket...';
+    nok get('/api/runs')<json><runs>.first(*<id> eq $solo)<ticket>.defined, '...null: unpinned';
+    is post("/api/runs/$solo/ticket", { ticket => 'nope' })<status>, 400, 'a bad ref: 400';
+    is post("/api/runs/$solo/ticket", {})<status>, 400, 'no ticket field: 400';
+    is post("/api/runs/$solo/ticket", { ticket => 'ABC-123' })<status>, 200, 'pinned again';
+
+    post("/api/runs/$solo/stop");
+    is post("/api/runs/$solo/ticket", { ticket => 'ABC-125' })<status>, 200, 'a stopped run: 200 as well';
+    is events($solo).tail<ticket><id>, 'ABC-125', '...written after run-stopped';
+}
+
+subtest 'E4 takes ticket; a ready run refuses E41' => {
+    my $id = '2026-11-29-solo-ready';
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir;
+    $dir.add('run.tako').spurt("start solo \{\n  task \"Fix the login.\"\n}\n");
+    my $r = post("/api/runs/$id/ticket", { ticket => 'ABC-123' });
+    is-deeply ($r<status>, $r<json><error>), (409, "Run $id has not started. Pick the ticket in the Start panel."), 'E41 on a ready run: 409';
+    nok $dir.add('events.jsonl').e, '...nothing written';
+    is post("/api/runs/$id/start", { ticket => 'nope' })<status>, 400, 'E4 with a bad ticket: 400';
+    $r = post("/api/runs/$id/start", { ticket => 'ABC-123' });
+    is $r<status>, 200, 'E4 with ticket: 200' or diag $r<json>;
+    is events($id).first(*<type> eq 'run-started')<ticket><title>, 'Add a discount field to the cart', 'frozen from the memo';
+    post("/api/runs/$id/stop");
+}
+
+subtest 'unattended stages get no Linear permission (api.md §26.12 #3)' => {
+    my @args = cli-args(message => 'm', session => 's', mode => 'fresh', schema => '{}', model => 'sonnet', plugin-dir => '/tmp/p');
+    nok @args.first(*.contains('inear')), 'a stage launch names no Linear tool';
+    is-deeply @args[@args.first('--permission-prompts', :k) + 1], 'none', '...and asks for no permission';
+}
+
+subtest 'E40 null removes the key; the key is nowhere else' => {
+    is-deeply post('/api/linear/key', { key => Any })<json>, { key => False }, 'E40 null: 200, key false';
+    nok key-file($home).e, 'the file is gone';
+    is-deeply get('/api/linear?ticket=ABC-123')<json><key ticket>:v.List, (False, { id => 'ABC-123', url => Any }),
+        'E39: no key, and the memo was cleared';
+
+    nok @bodies.first(*.contains($KEY)), 'in no response body';
+    my @files = |$repo.add('.tako').dir, |$home.dir;
+    my @seen;
+    my sub walk(IO::Path $p) {
+        return if $p.l;
+        if $p.d { walk($_) for $p.dir } elsif $p.f { @seen.push: $p if $p.slurp(:enc<utf8-c8>).contains($KEY) }
+    }
+    walk($_) for $repo.add('.tako'), $home;
+    is-deeply @seen.List, (), 'in no file of the runs or of the scratch HOME (logs, events, streams)';
+    ok calls().elems > 5, 'curl was called';
+    nok calls().map({ |.<args> }).grep(*.contains($KEY)), "in no curl argument";
+    ok fake-args(%*ENV<TAKO_FAKE_LOG>.IO).elems, 'Claude Code was started';
+    nok fake-args(%*ENV<TAKO_FAKE_LOG>.IO).map({ |$_ }).grep(*.contains($KEY)), "in no Claude Code argument";
+}
+
+$server.stop;
+
+# --- Fixtures from the real server (api.md §26.9) ---------------------------------------
+
+subtest 'solo-linear-ticket and linear.json, from the real server with the stub curl' => sub {
+    plan :skip-all('set TAKO_RECORD_FIXTURES=1 to record') unless %*ENV<TAKO_RECORD_FIXTURES>;
+    my $shop = make-repo();
+    my $shop-home = temp-home();
+    save-key($KEY, home => $shop-home);
+    my $s = Tako::Server.new(repo => $shop, port => 0, home => $shop-home, claude => fake-command(), poll => 0.2).start;
+    my $to = $s.port;
+    my %issue2 = data => { issue => { identifier => 'ABC-124', title => 'Login fails after reset',
+                                      url => 'https://linear.app/acme/issue/ABC-124/login-fails-after-reset',
+                                      state => { name => 'Todo', type => 'unstarted' } } };
+    answer(issue => { body => %ISSUE });
+    my %e39 = http-request($to, 'GET', '/api/linear?ticket=https%3A%2F%2Flinear.app%2Facme%2Fissue%2FABC-123%2Fadd-discount-field')<json>;
+    fake-calls([{ chat => [[{ say => 'I read ABC-123 with the Linear tools. Plan: add a discount field to the cart.' },],] },]);
+    my $r = http-request($to, 'POST', '/api/runs', body => {
+        template => 'solo', ticket => 'https://linear.app/acme/issue/ABC-123/add-discount-field',
+        parameters => { task => 'Linear ABC-123: Add a discount field to the cart. Read the ticket with the Linear tools '
+                                ~ '(https://linear.app/acme/issue/ABC-123/add-discount-field), then plan the change.' } });
+    my $id = $r<json><id>;
+    my $end = now + 90;
+    sleep 0.1 until now > $end || ((http-request($to, "GET", "/api/runs/$id")<json><events>.tail // {})<reason> // "") eq "turn";
+    answer(issue => { body => %issue2 });
+    http-request($to, 'GET', '/api/linear?ticket=ABC-124');
+    http-request($to, 'POST', "/api/runs/$id/ticket", body => { ticket => 'ABC-124' });
+    http-request($to, 'POST', "/api/runs/$id/ticket", body => { ticket => Any });
+    record($shop, $shop-home, $id, $to, 'solo-linear-ticket');
+    my $web = fixtures-dir();
+    $web.add('linear.json').spurt(to-json(%e39, :sorted-keys) ~ "\n");
+    http-request($to, 'POST', "/api/runs/$id/stop");
+    $s.stop;
+    for <run.tako events.jsonl graph.json start.json> {
+        is-deeply leaks($web.add("solo-linear-ticket/$_").slurp), (), "solo-linear-ticket/$_: no machine path";
+        nok $web.add("solo-linear-ticket/$_").slurp.contains($KEY), "solo-linear-ticket/$_: no key";
+    }
+    my @fe = $web.add('solo-linear-ticket/events.jsonl').lines.map(&from-json);
+    is @fe.first(*<type> eq 'run-started')<ticket><title>, 'Add a discount field to the cart', 'the fixture: run-started.ticket';
+    is-deeply @fe.grep(*<type> eq 'run-ticket').map({ (.<ticket> // {})<id> // 'null' }).List, <ABC-124 null>,
+        '...then the two run-ticket events';
+    is from-json($web.add('linear.json').slurp)<key>, True, 'linear.json: key true, one ticket';
+}
+
+done-testing;

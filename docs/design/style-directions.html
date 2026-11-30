@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tako style directions</title>
+<style>
+  :root { --page: #0e0e10; --pageText: #c9c9cf; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--pageText); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; padding: 24px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; color: #fff; }
+  .lead { margin: 0 0 24px; max-width: 900px; color: #9a9aa2; }
+  section { margin: 0 0 40px; }
+  section > h2 { font-size: 16px; margin: 0 0 4px; color: #fff; }
+  section > p { margin: 0 0 12px; max-width: 900px; color: #9a9aa2; }
+  .frame { display: grid; grid-template-columns: 44px 300px 1fr; height: 470px; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-family: var(--font); font-size: var(--size); max-width: 1200px; }
+  @media (max-width: 860px) { .frame { grid-template-columns: 44px 1fr; } .main { display: none; } }
+  .rail { background: var(--rail); border-right: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; gap: 14px; padding-top: 14px; }
+  .rail i { width: 18px; height: 18px; border-radius: 4px; border: 1.5px solid var(--muted); opacity: .7; }
+  .rail i.on { border-color: var(--accent); opacity: 1; }
+  .side { background: var(--side); border-right: 1px solid var(--line); padding: 10px 8px; overflow: hidden; }
+  .sideHead { display: flex; justify-content: space-between; align-items: center; padding: 2px 6px 8px; font-weight: 600; }
+  .btn { border: 1px solid var(--line); background: var(--raised); color: var(--text); border-radius: var(--r); padding: 3px 9px; font-size: .92em; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--onAccent); }
+  .elsewhere { margin: 2px 4px 8px; padding: 5px 8px; border-radius: var(--r); background: var(--needBg); color: var(--need); font-weight: 600; font-size: .92em; }
+  .proj { display: flex; align-items: center; gap: 8px; padding: 8px 6px 4px; font-weight: 600; }
+  .badge { width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #111; }
+  .row { display: grid; grid-template-columns: 16px 1fr auto auto; gap: 8px; align-items: center; padding: 5px 6px 5px 10px; border-radius: var(--r); white-space: nowrap; }
+  .row .t { overflow: hidden; text-overflow: ellipsis; }
+  .row.sel { background: var(--sel); }
+  .row .age, .row .cost { color: var(--muted); font-size: .88em; }
+  .ic { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--muted); }
+  .ic.run { border-color: var(--run); border-top-color: transparent; }
+  .ic.need { background: var(--need); border-color: var(--need); }
+  .ic.done { background: var(--muted); border-color: var(--muted); opacity: .5; }
+  .pill { font-size: .8em; padding: 1px 7px; border-radius: 999px; background: var(--needBg); color: var(--need); font-weight: 600; }
+  .pill.quiet { background: transparent; color: var(--muted); font-weight: 400; padding: 0; }
+  .sub { color: var(--muted); font-size: .85em; padding: 10px 6px 2px; text-transform: var(--caps); letter-spacing: var(--track); }
+  .main { display: grid; grid-template-rows: 34px 30px 1fr; min-width: 0; }
+  .tabs { display: flex; align-items: stretch; background: var(--side); border-bottom: 1px solid var(--line); }
+  .tab { padding: 0 14px; display: flex; align-items: center; gap: 6px; border-right: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .tab.on { color: var(--text); background: var(--bg); box-shadow: inset 0 -2px 0 var(--accent); }
+  .crumb { display: flex; gap: 14px; align-items: center; padding: 0 14px; color: var(--muted); border-bottom: 1px solid var(--line); font-size: .9em; }
+  .crumb b { color: var(--text); font-weight: 600; }
+  .crumb .right { margin-left: auto; }
+  .canvas { position: relative; background: var(--canvas); background-image: radial-gradient(var(--dot) 1px, transparent 1px); background-size: 18px 18px; padding: 28px; overflow: hidden; }
+  .cards { display: flex; gap: 34px; align-items: center; }
+  .card { position: relative; width: 190px; padding: 9px 11px; border-radius: var(--cardR); background: var(--raised); border: 1px solid var(--line); box-shadow: var(--shadow); }
+  .card .n { font-weight: 600; }
+  .card .a { color: var(--muted); font-size: .85em; }
+  .card .g { color: var(--muted); font-size: .82em; margin-top: 4px; }
+  .card .st { position: absolute; top: 9px; right: 10px; }
+  .card.need { border-color: var(--need); box-shadow: 0 0 0 1px var(--need), var(--shadow); }
+  .card.done { opacity: .75; }
+  .card + .card::before { content: ""; position: absolute; left: -35px; top: 50%; width: 34px; border-top: 1.5px solid var(--edge); }
+  .gate { margin-top: 26px; max-width: 460px; padding: 12px 14px; border-radius: var(--cardR); background: var(--raised); border: 1px solid var(--need); }
+  .gate p { margin: 0 0 10px; }
+  .gate .btns { display: flex; gap: 8px; }
+  .work { margin-top: 18px; color: var(--muted); font-size: .9em; }
+
+  /* A — Quiet IDE */
+  .a { --bg:#1e1f22; --side:#2b2d30; --rail:#2b2d30; --raised:#2b2d30; --canvas:#1e1f22; --dot:#2f3135; --line:#393b40; --text:#dfe1e5; --muted:#8c8f96; --sel:#2e436e; --accent:#3574f0; --onAccent:#fff; --need:#f0a732; --needBg:rgba(240,167,50,.14); --run:#56a8f5; --edge:#6f737a; --r:5px; --cardR:6px; --shadow:none; --font:-apple-system,BlinkMacSystemFont,"Inter",sans-serif; --size:13px; --caps:none; --track:0; }
+  /* B — Ink & Signal */
+  .b { --bg:#0b0b0c; --side:#0b0b0c; --rail:#0b0b0c; --raised:#141416; --canvas:#0b0b0c; --dot:#1c1c1f; --line:#232327; --text:#ededef; --muted:#6e6e76; --sel:#18181b; --accent:#ededef; --onAccent:#0b0b0c; --need:#ffb020; --needBg:transparent; --run:#ededef; --edge:#3a3a40; --r:3px; --cardR:3px; --shadow:none; --font:"Inter",-apple-system,sans-serif; --size:13px; --caps:uppercase; --track:.08em; }
+  .b .badge { background: transparent !important; color: var(--muted); border: 1px solid var(--line); }
+  .b .pill { padding: 0; border-radius: 0; text-transform: uppercase; letter-spacing: .06em; font-size: .72em; }
+  .b .row.sel { box-shadow: inset 2px 0 0 var(--text); }
+  .b .card .n { font-family: ui-monospace, "JetBrains Mono", Menlo, monospace; font-weight: 500; }
+  /* C — Warm Studio */
+  .c { --bg:#1a1917; --side:#211f1c; --rail:#181715; --raised:#2a2724; --canvas:#1a1917; --dot:#2a2723; --line:#34312c; --text:#ece6dc; --muted:#9b9387; --sel:#33302a; --accent:#e8775a; --onAccent:#1a1917; --need:#e8775a; --needBg:rgba(232,119,90,.16); --run:#7cc4b2; --edge:#5a544b; --r:8px; --cardR:12px; --shadow:0 4px 14px rgba(0,0,0,.35); --font:"Inter",-apple-system,sans-serif; --size:13.5px; --caps:none; --track:0; }
+  .c .card.need { box-shadow: 0 0 0 2px var(--need), var(--shadow); border-color: transparent; }
+</style>
+</head>
+<body>
+<h1>Tako: three style directions</h1>
+<p class="lead">The same screen three times: the left list with a project, runs and status, the run tabs, and a pipeline waiting at a gate. Pick one direction, or mix elements ("A's layout with C's warmth"). After that we write a short style guide (colours, type, spacing, the status language) and restyle screen by screen.</p>
+
+<section>
+  <h2>A · Quiet IDE</h2>
+  <p>Closest to your JetBrains screenshot: graphite greys, dense rows, a letter badge per project, a status pill on the right, open runs as tabs, a thin icon rail. Blue for selection, amber only for "needs you". Feels like a tool you live in all day.</p>
+  <div class="frame a">
+    <div class="rail"><i class="on"></i><i></i><i></i><i></i></div>
+    <div class="side">
+      <div class="sideHead">Runs <span><span class="btn primary">New run</span></span></div>
+      <div class="elsewhere">! 1 waiting in blog</div>
+      <div class="proj"><span class="badge" style="background:#5fb865">TA</span>Tako</div>
+      <div class="row sel"><span class="ic need"></span><span class="t">bugfix-tkt-1295</span><span class="pill">Needs you</span><span class="age">now</span></div>
+      <div class="row"><span class="ic run"></span><span class="t">feature-run-status</span><span class="cost">$0.84</span><span class="age">4m</span></div>
+      <div class="row"><span class="ic"></span><span class="t">Fix README typo</span><span class="pill quiet">your turn</span><span class="age">1h</span></div>
+      <div class="row"><span class="ic done"></span><span class="t">quick-merged</span><span class="cost">$2.19</span><span class="age">1d</span></div>
+      <div class="sub">Pipelines</div>
+      <div class="row"><span class="ic"></span><span class="t">big</span><span></span><span class="age">▶</span></div>
+      <div class="row"><span class="ic"></span><span class="t">review-fix</span><span></span><span class="age">✎</span></div>
+      <div class="sub">▸ History (12)</div>
+    </div>
+    <div class="main">
+      <div class="tabs"><div class="tab on">bugfix-tkt-1295</div><div class="tab">feature-run-status</div><div class="tab">Fix README typo</div></div>
+      <div class="crumb"><b>Tako</b><span>bugfix · worktree tako/bugfix-tkt-1295</span><span class="right">$1.12 · 6m</span></div>
+      <div class="canvas">
+        <div class="cards">
+          <div class="card done"><div class="n">fix</div><div class="a">backend-engineer</div><div class="g">gets: ticket, context</div><span class="st ic done"></span></div>
+          <div class="card done"><div class="n">review</div><div class="a">/code-review</div><div class="g">gets: fix's diff</div><span class="st ic done"></span></div>
+          <div class="card need"><div class="n">approve</div><div class="a">gate</div><div class="g">gets: fix's diff, review</div><span class="st ic need"></span></div>
+        </div>
+        <div class="gate"><p><b>approve</b> · Review found no blocking issue. Merge the fix?</p><div class="btns"><span class="btn primary">Approve</span><span class="btn">Reject</span><span class="btn">Open diff</span></div></div>
+        <div class="work">◌ review · working for 27s</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>B · Ink &amp; Signal</h2>
+  <p>Near-black and monochrome; colour is a signal, never decoration. Only "needs you" is amber, and it reads as a word ("NEEDS YOU"), not a coloured blob. Small caps for section heads, monospace for stage names. The calmest and most "pro tool" of the three; the least friendly.</p>
+  <div class="frame b">
+    <div class="rail"><i class="on"></i><i></i><i></i><i></i></div>
+    <div class="side">
+      <div class="sideHead">Runs <span><span class="btn primary">New run</span></span></div>
+      <div class="elsewhere">! 1 waiting in blog</div>
+      <div class="proj"><span class="badge">TA</span>Tako</div>
+      <div class="row sel"><span class="ic need"></span><span class="t">bugfix-tkt-1295</span><span class="pill">Needs you</span><span class="age">now</span></div>
+      <div class="row"><span class="ic run"></span><span class="t">feature-run-status</span><span class="cost">$0.84</span><span class="age">4m</span></div>
+      <div class="row"><span class="ic"></span><span class="t">Fix README typo</span><span class="pill quiet">your turn</span><span class="age">1h</span></div>
+      <div class="row"><span class="ic done"></span><span class="t">quick-merged</span><span class="cost">$2.19</span><span class="age">1d</span></div>
+      <div class="sub">Pipelines</div>
+      <div class="row"><span class="ic"></span><span class="t">big</span><span></span><span class="age">▶</span></div>
+      <div class="row"><span class="ic"></span><span class="t">review-fix</span><span></span><span class="age">✎</span></div>
+      <div class="sub">▸ History (12)</div>
+    </div>
+    <div class="main">
+      <div class="tabs"><div class="tab on">bugfix-tkt-1295</div><div class="tab">feature-run-status</div><div class="tab">Fix README typo</div></div>
+      <div class="crumb"><b>Tako</b><span>bugfix · worktree tako/bugfix-tkt-1295</span><span class="right">$1.12 · 6m</span></div>
+      <div class="canvas">
+        <div class="cards">
+          <div class="card done"><div class="n">fix</div><div class="a">backend-engineer</div><div class="g">gets: ticket, context</div><span class="st ic done"></span></div>
+          <div class="card done"><div class="n">review</div><div class="a">/code-review</div><div class="g">gets: fix's diff</div><span class="st ic done"></span></div>
+          <div class="card need"><div class="n">approve</div><div class="a">gate</div><div class="g">gets: fix's diff, review</div><span class="st ic need"></span></div>
+        </div>
+        <div class="gate"><p><b>approve</b> · Review found no blocking issue. Merge the fix?</p><div class="btns"><span class="btn primary">Approve</span><span class="btn">Reject</span><span class="btn">Open diff</span></div></div>
+        <div class="work">◌ review · working for 27s</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>C · Warm Studio</h2>
+  <p>A warm dark (brown-grey instead of blue-grey), rounder cards with soft shadows, a coral accent that is Tako's own colour, teal for "running". The friendliest and most recognisable as "Tako, not an IDE"; slightly less dense.</p>
+  <div class="frame c">
+    <div class="rail"><i class="on"></i><i></i><i></i><i></i></div>
+    <div class="side">
+      <div class="sideHead">Runs <span><span class="btn primary">New run</span></span></div>
+      <div class="elsewhere">! 1 waiting in blog</div>
+      <div class="proj"><span class="badge" style="background:#7cc4b2">TA</span>Tako</div>
+      <div class="row sel"><span class="ic need"></span><span class="t">bugfix-tkt-1295</span><span class="pill">Needs you</span><span class="age">now</span></div>
+      <div class="row"><span class="ic run"></span><span class="t">feature-run-status</span><span class="cost">$0.84</span><span class="age">4m</span></div>
+      <div class="row"><span class="ic"></span><span class="t">Fix README typo</span><span class="pill quiet">your turn</span><span class="age">1h</span></div>
+      <div class="row"><span class="ic done"></span><span class="t">quick-merged</span><span class="cost">$2.19</span><span class="age">1d</span></div>
+      <div class="sub">Pipelines</div>
+      <div class="row"><span class="ic"></span><span class="t">big</span><span></span><span class="age">▶</span></div>
+      <div class="row"><span class="ic"></span><span class="t">review-fix</span><span></span><span class="age">✎</span></div>
+      <div class="sub">▸ History (12)</div>
+    </div>
+    <div class="main">
+      <div class="tabs"><div class="tab on">bugfix-tkt-1295</div><div class="tab">feature-run-status</div><div class="tab">Fix README typo</div></div>
+      <div class="crumb"><b>Tako</b><span>bugfix · worktree tako/bugfix-tkt-1295</span><span class="right">$1.12 · 6m</span></div>
+      <div class="canvas">
+        <div class="cards">
+          <div class="card done"><div class="n">fix</div><div class="a">backend-engineer</div><div class="g">gets: ticket, context</div><span class="st ic done"></span></div>
+          <div class="card done"><div class="n">review</div><div class="a">/code-review</div><div class="g">gets: fix's diff</div><span class="st ic done"></span></div>
+          <div class="card need"><div class="n">approve</div><div class="a">gate</div><div class="g">gets: fix's diff, review</div><span class="st ic need"></span></div>
+        </div>
+        <div class="gate"><p><b>approve</b> · Review found no blocking issue. Merge the fix?</p><div class="btns"><span class="btn primary">Approve</span><span class="btn">Reject</span><span class="btn">Open diff</span></div></div>
+        <div class="work">◌ review · working for 27s</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Shared by all three (whichever you pick)</h2>
+  <p>Runs grouped under their project with a badge. One row: status icon · name · status pill (only when it needs you) · cost · age. Open runs as tabs on top, so switching between a chat and a pipeline is one click. A thin icon rail (Runs, Pipelines, History, Settings) instead of stacked sections. Quiet progress lines ("working for 27s"). Status always readable without colour: icon shape + word.</p>
+</section>
+</body>
+</html>

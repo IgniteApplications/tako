@@ -1,0 +1,6 @@
+start bugfix {
+  ticket   "TKT-1288: the weekly digest lists archived teams"
+  context  "DigestService.collectTeams reads every team of the account,
+            archived ones included. TeamRepository already has findActive."
+  builder  backend-engineer
+}

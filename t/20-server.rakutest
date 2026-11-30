@@ -1,0 +1,514 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Server;
+
+# The API (docs/api.md) over real HTTP on a socket, with the fake claude.
+
+# --- A repository with templates and three runs ----------------------------------
+
+my $repo = make-repo();
+$repo.add('.tako/runs').mkdir;
+$repo.add('.tako/.gitignore').spurt("*\n");
+$repo.add('.tako/templates.tako').spurt(q:to/END/);
+    pipeline quick(task: text, builder: agent) {
+      stage build: builder <- task
+      use   fix: inner
+      gate  approve "Merge it?"
+    }
+
+    pipeline inner() {
+      stage review: reviewer "Review it."
+    }
+
+    pipeline opt(task: text, builder: agent = builder, note: text = "none") {
+      stage build: builder <- task
+      optional stage extra: reviewer
+      gate approve
+    }
+
+    pipeline unused() {
+      stage other: reviewer
+    }
+    END
+sub new-run(Str $id, Str $text) { $repo.add(".tako/runs/$id").mkdir; $repo.add(".tako/runs/$id/run.tako").spurt($text) }
+my $start-text = qq:to/END/;
+    start quick \{
+      task    "Fix the typo."
+      builder builder
+    }
+    END
+new-run('one', $start-text);
+new-run('two', $start-text);
+new-run('broken', "start nosuch \{\n  task \"x\"\n}\n");
+
+fake-calls([ok-call('All done.', so => {}),]);
+my $dist = temp-dir('tako-dist');
+$dist.add('assets').mkdir;
+$dist.add('index.html').spurt('<html>tako</html>');
+$dist.add('assets/app.js').spurt('console.log(1)');
+
+# HOME is a scratch folder: no test reads the real ~/.claude or ~/.tako.
+my $home = temp-home();
+my $server = Tako::Server.new(:$repo, port => 0, :$home,
+                              claude => fake-command(), :$dist, poll => 0.2).start;
+my $port = $server.port;
+
+# --- A small HTTP client ---------------------------------------------------------------
+
+sub raw(Str $request, Int :$to = $port --> Str) { http-raw($to, $request).decode('utf8') }
+
+sub http(Str $method, Str $path, :$body, :$host = "127.0.0.1:$port",
+         :$type = 'application/json', :%headers --> Hash) {
+    http-request($port, $method, $path, :$body, :$host, :$type, :%headers)
+}
+
+sub post(Str $path, $body = {}) { http('POST', $path, :$body) }
+
+#| An SSE client: collects what the server sends until `until` holds for
+#| the received text or the time is up, then disconnects.
+sub sse(Str $path, :%headers, :&until = { False }, Real :$wait = 10 --> Str) {
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $got = '';
+    my $enough = Promise.new;
+    $conn.Supply.tap({ $got ~= $_; $enough.keep if !$enough && until($got) },
+                     done => { $enough.keep unless $enough }, quit => { $enough.keep unless $enough });
+    await $conn.print("GET $path HTTP/1.1\r\nHost: localhost:$port\r\n"
+                      ~ %headers.map({ "{.key}: {.value}\r\n" }).join ~ "\r\n");
+    await Promise.anyof($enough, Promise.in($wait));
+    $conn.close;
+    $got
+}
+
+sub ids(Str $text --> List) { $text.lines.grep(*.starts-with('id: ')).map(*.substr(4).Int).List }
+
+sub wait-for(Str $id, Str $state, Real :$seconds = 30 --> Bool) {
+    my $end = now + $seconds;
+    while now < $end {
+        return True if http('GET', "/api/runs/$id")<json><state> eq $state && !$server.driving($id);
+        sleep 0.1;
+    }
+    False
+}
+
+# --- Basics ----------------------------------------------------------------------------
+
+subtest 'host header, methods, content type, body' => {
+    is http('GET', '/api/runs', host => "evil.example:$port")<status>, 403, 'another host: 403';
+    is http('GET', '/api/runs', host => "127.0.0.1:1")<status>, 403, 'another port: 403';
+    is http('GET', '/api/runs', host => "localhost:$port")<status>, 200, 'localhost: 200';
+    my $r = http('POST', '/api/runs/one/pause', body => {}, type => 'text/plain');
+    is $r<status>, 400, 'POST without JSON content type: 400';
+    ok $r<json><error>, 'error text';
+    is http('POST', '/api/runs/one/pause', body => 'not json')<status>, 400, 'bad JSON: 400';
+    is http('POST', '/api/runs/one/pause', body => '[1]')<status>, 400, 'not an object: 400';
+    is http('GET', '/api/runs/one/start')<status>, 405, 'GET on a command: 405';
+    is http('GET', '/api/nothing')<status>, 404, 'unknown endpoint: 404';
+    ok !http('GET', '/api/runs')<headers><access-control-allow-origin>, 'no CORS headers';
+}
+
+subtest 'E1 list and E2 show of ready runs' => {
+    my @runs = http('GET', '/api/runs')<json><runs>.list;
+    is-deeply @runs.map(*<id>).sort.List, <broken one two>, 'every run folder';
+    my %one = @runs.first(*<id> eq 'one');
+    is %one<state>, 'ready', 'ready';
+    is %one<pipeline>, 'quick', 'pipeline from the start';
+    is %one<problems>, 0, 'no problems';
+    ok !%one<started>.defined && !%one<updated>.defined, 'started and updated are null';
+    is @runs.first(*<id> eq 'broken')<problems>, 1, 'the broken run has a problem';
+
+    my %r = http('GET', '/api/runs/one')<json>;
+    is %r<source>, $start-text, 'source is run.tako unchanged';
+    is %r<graph><pipeline>, 'quick', 'graph of the template';
+    is %r<graph><file>, '.tako/templates.tako', 'graph file is the template';
+    is-deeply %r<graph><blocks>.map(*<id>).List, <build fix approve>, 'blocks';
+    is %r<graph><blocks>[1]<children>[0]<id>, 'fix/review', 'use is expanded';
+    is %r<start><values>[0]<value>, 'Fix the typo.', 'start values as written';
+    is-deeply %r<events>, [], 'no events';
+
+    my %b = http('GET', '/api/runs/broken')<json>;
+    is %b<problems>[0]<check>, 'C12', 'problem from the checks';
+    ok !%b<graph>.defined, 'graph is null';
+    is http('GET', '/api/runs/nosuch')<status>, 404, 'unknown run: 404';
+    is http('GET', '/api/runs/..')<status>, 404, 'no way out of .tako/runs';
+    is post('/api/runs/broken/start')<status>, 400, 'a run with problems does not start';
+}
+
+# --- A run from start to finish ---------------------------------------------------
+
+my $waiting;
+subtest 'E4 start: freeze, run-started, the run goes on in the background' => {
+    my $r = post('/api/runs/one/start');
+    is $r<status>, 200, 'started';
+    is-deeply $r<json>, { seq => 1 }, 'names run-started';
+    is post('/api/runs/one/start')<status>, 409, 'second start: 409';
+    my $frozen = $repo.add('.tako/runs/one/run.tako').slurp;
+    ok $frozen.starts-with($start-text), 'run.tako keeps the start';
+    ok $frozen.contains('pipeline quick') && $frozen.contains('pipeline inner'), 'and gets quick and what it uses';
+    nok $frozen.contains('pipeline unused'), 'but no other pipeline';
+    ok wait-for('one', 'waiting'), 'the run reaches the gate';
+    my %r = http('GET', '/api/runs/one')<json>;
+    is %r<graph><file>, '.tako/runs/one/run.tako', 'graph now from the frozen run.tako';
+    my %w = %r<events>.first(*<type> eq 'block-waiting');
+    is %w<block>, 'approve', 'the gate waits';
+    $waiting = %w<seq>;
+    is-deeply http('GET', '/api/runs')<json><runs>.first(*<id> eq 'one')<waiting>, ['approve'], 'E1 waiting';
+}
+
+subtest 'E3 SSE: from 0, resume after Last-Event-ID, several clients' => {
+    my $all = sse('/api/runs/one/events?after=0', until => { (ids($_).tail // 0) == $waiting });
+    like $all, /'Content-Type: text/event-stream'/, 'event stream';
+    is-deeply ids($all), (1..$waiting).List, 'every event in order, id = seq';
+    my $line = $repo.add('.tako/runs/one/events.jsonl').lines[0];
+    ok $all.contains("data: $line\n"), 'data is the log line unchanged';
+    my $again = sse('/api/runs/one/events', headers => { 'Last-Event-ID' => $waiting - 2 },
+                    until => { ids($_).elems >= 2 }, wait => 2);
+    is-deeply ids($again), ($waiting - 1, $waiting), 'reconnect gets only newer events';
+    is-deeply ids(sse('/api/runs/one/events?after=3', headers => { 'Last-Event-ID' => $waiting - 1 },
+                      until => { ids($_).elems >= 1 }, wait => 2)), ($waiting,),
+        'Last-Event-ID wins over after';
+
+    # Two clients stay open while the human answers.
+    my @streams = (^2).map({
+        start sse("/api/runs/one/events?after=$waiting", until => { .contains('"run-finished"') })
+    });
+    my $end = now + 5;
+    sleep 0.1 until $server.streams == 2 || now > $end;
+    is $server.streams, 2, 'two streams open';
+
+    my $r = post('/api/runs/one/answer', { waiting => $waiting, choice => 'nope' });
+    is $r<status>, 400, 'a choice not offered: 400';
+    $r = post('/api/runs/one/answer', { :$waiting, choice => 'approve' });
+    is $r<status>, 200, 'answered';
+    is-deeply $r<json>, { seq => $waiting + 1 }, 'names human-answered';
+    my $twice = post('/api/runs/one/answer', { :$waiting, choice => 'approve' });
+    is $twice<status>, 409, 'double answer: 409';
+    like $twice<json><error>, /^ 'Block approve is no longer waiting'/, 'says which block';
+
+    for @streams.map({ await $_ }) -> $text {
+        ok $text.contains('"human-answered"') && $text.contains('"run-finished"'), 'each client sees the end';
+        is ids($text).head, $waiting + 1, '...starting after the seq it gave';
+    }
+    $end = now + 5;
+    sleep 0.1 until $server.streams == 0 || now > $end;
+    is $server.streams, 0, 'disconnected clients are cleaned up';
+    ok wait-for('one', 'finished'), 'run finished';
+
+    my $last = $repo.add('.tako/runs/one/events.jsonl').lines.elems;
+    my $r204 = http('GET', '/api/runs/one/events', headers => { 'Last-Event-ID' => $last });
+    is $r204<status>, 204, 'finished run with nothing new: 204';
+    is http('GET', '/api/runs/one/events?after=x')<status>, 400, 'after must be a number';
+}
+
+subtest 'E9, E10 output and diff' => {
+    my $r = http('GET', '/api/runs/one/blocks/build/1/output');
+    is $r<status>, 200, 'output';
+    is $r<headers><content-type>, 'text/markdown; charset=utf-8', 'markdown';
+    is $r<body>, 'All done.', 'the file as it is';
+    $r = http('GET', '/api/runs/one/blocks/fix%2Freview/1/output');
+    is $r<status>, 200, 'percent-encoded block id inside a use';
+    is $r<body>, 'All done.', 'its output';
+    $r = http('GET', '/api/runs/one/blocks/build/1/diff');
+    is $r<status>, 200, 'diff';
+    is $r<headers><content-type>, 'text/plain; charset=utf-8', 'plain text';
+    $r = http('GET', '/api/runs/one/blocks/build/3/diff');
+    is $r<status>, 404, 'no such execution: 404';
+    is $r<json><error>, 'Block build has no diff for execution 3.', 'says what is missing';
+    is http('GET', '/api/runs/one/blocks/approve/1/diff')<status>, 404, 'a gate has no diff';
+    is http('GET', '/api/runs/one/blocks/..%2F..%2Fx/1/diff')<status>, 404, 'no way out of blocks/';
+    is http('GET', '/api/runs/nosuch/blocks/build/1/diff')<status>, 404, 'unknown run';
+}
+
+subtest 'E6 to E8 pause, resume, stop' => {
+    is post('/api/runs/two/pause')<status>, 409, 'a ready run cannot pause';
+    is post('/api/runs/two/start')<status>, 200, 'start two';
+    ok wait-for('two', 'waiting'), 'two waits at the gate';
+    my $r = post('/api/runs/two/pause');
+    is $r<status>, 200, 'pause';
+    is http('GET', '/api/runs/two')<json><state>, 'paused', 'paused';
+    is post('/api/runs/two/pause')<status>, 409, 'pause twice: 409';
+    is post('/api/runs/two/resume')<status>, 200, 'resume';
+    is post('/api/runs/two/resume')<status>, 409, 'resume a run that is not paused: 409';
+    is post('/api/runs/two/stop')<status>, 200, 'stop';
+    is http('GET', '/api/runs/two')<json><state>, 'stopped', 'stopped';
+    is post('/api/runs/two/stop')<status>, 409, 'stop twice: 409';
+    my $w = http('GET', '/api/runs/two')<json><events>.first(*<type> eq 'block-waiting')<seq>;
+    is post('/api/runs/two/answer', { waiting => $w, choice => 'approve' })<status>, 409,
+        'no answer after stop';
+    my @types = http('GET', '/api/runs/two')<json><events>.map(*<type>).grep(!*.starts-with('worktree-')).tail(4);
+    is-deeply @types.List, <block-waiting run-paused run-resumed run-stopped>, 'one event per command';
+    is http('GET', '/api/runs/two')<json><events>.tail<type>, 'worktree-committed',
+        'after run-stopped only the end commit of its worktree (runner.md §12)';
+}
+
+subtest 'E4 with parameters and skipped' => {
+    my $before = "start opt \{\n  task \"Old task.\"\n}\n";
+    new-run('four', $before);
+    new-run('five', "start opt \{\n}\n");
+    my $file = $repo.add('.tako/runs/four/run.tako');
+    sub refused($body, $status, $why, $what) {
+        my $r = post('/api/runs/four/start', $body);
+        is $r<status>, $status, "$what: $status";
+        like $r<json><error>, $why, '...with the reason';
+    }
+    refused({ parameters => 3 }, 400, /'parameters'/, 'parameters not an object');
+    refused({ parameters => { task => 1 } }, 400, /'parameters'/, 'a value not a text');
+    refused({ skipped => 'extra' }, 400, /'skipped'/, 'skipped not a list');
+    refused({ parameters => { builder => 'nosuch' } }, 400, /'"nosuch"' .* 'no known agent'/, 'unknown agent (C12)');
+    refused({ parameters => { colour => 'red' } }, 400, /'"colour" is not a parameter'/, 'unknown parameter (C12)');
+    refused({ skipped => ['build'] }, 400, /'"build" cannot be skipped'/, 'skip a block that is not optional');
+    refused({ skipped => ['fix/review'] }, 400, /'cannot be skipped'/, 'skip something that is no name');
+    is $file.slurp, $before, 'a refused start leaves run.tako as it was';
+    is http('GET', '/api/runs/four')<json><state>, 'ready', 'and the run ready';
+
+    my $r = post('/api/runs/five/start');
+    is $r<status>, 400, 'a parameter without default, given nowhere: 400';
+    like $r<json><error>, /'"task" has no default'/, 'names it';
+
+    $r = post('/api/runs/four/start', { parameters => { task => 'New "quoted" task.', note => 'n' },
+                                         skipped => ['extra'] });
+    is $r<status>, 200, 'started with the body';
+    ok $file.slurp.starts-with(
+        "start opt \{\n  task \"New \\\"quoted\\\" task.\"\n  note \"n\"\n  skip extra\n}\n"),
+        'run.tako holds the start as run, still linked to its template';
+    ok $file.slurp.contains('pipeline opt('), 'and the frozen pipeline';
+    my @events = http('GET', '/api/runs/four')<json><events>.list;
+    is-deeply @events[0]<parameters>, { task => 'New "quoted" task.', builder => 'builder', note => 'n' },
+        'run-started has the merged values and the default';
+    is-deeply @events[0]<skipped>, ['extra'], 'and the skip';
+    is @events[1]<type> ~ ' ' ~ @events[1]<block>, 'block-skipped extra', 'extra is switched off';
+    ok wait-for('four', 'waiting'), 'four runs to its gate';
+    is post('/api/runs/four/stop')<status>, 200, 'stop four';
+}
+
+subtest 'E8 stop ends the running Claude process' => {
+    new-run('three', $start-text);
+    fake-calls([{ lines => [init-line(),], sleep => 60 }, ok-call('All done.', so => {})]);
+    is post('/api/runs/three/start')<status>, 200, 'start three';
+    my $events = $repo.add('.tako/runs/three/events.jsonl');
+    my $end = now + 20;
+    sleep 0.1 until ($events.e && $events.slurp.contains('"block-started"')) || now > $end;
+    my %s = http('GET', '/api/runs/three')<json>;
+    my $session = %s<events>.first(*<type> eq 'block-started')<session>;
+    sub alive() { so run('ps', '-ww', '-A', '-o', 'args=', :out).out.slurp(:close).contains($session) }
+    $end = now + 10;
+    sleep 0.1 until alive() || now > $end;
+    ok alive(), 'the stage process runs';
+    my $t = now;
+    is post('/api/runs/three/stop')<status>, 200, 'stop';
+    nok alive(), 'its process is gone when stop answers';
+    ok now - $t < 8, 'within the TERM/KILL time';
+    is http('GET', '/api/runs/three')<json><state>, 'stopped', 'the run stays stopped';
+    $end = now + 20;
+    sleep 0.1 while $server.driving('three') && now < $end;
+    is $events.lines.map({ from-json($_)<type> }).grep(!*.starts-with('worktree-')).tail, 'run-stopped',
+        'no block event is written after run-stopped';
+    fake-calls([ok-call('All done.', so => {}),]);
+} unless $*DISTRO.is-win;
+
+subtest 'the web app' => {
+    my $r = http('GET', '/');
+    is $r<status>, 200, '/';
+    is $r<body>, '<html>tako</html>', 'index.html';
+    is http('GET', '/runs/one')<body>, '<html>tako</html>', 'unknown path: index.html';
+    $r = http('GET', '/assets/app.js');
+    is $r<headers><content-type>, 'text/javascript; charset=utf-8', 'assets with their type';
+    is http('GET', '/../../etc/passwd')<body>, '<html>tako</html>', 'no way out of dist';
+    is http('GET', '/', host => 'evil.example')<status>, 403, 'host check here too';
+
+    my $bare = Tako::Server.new(:$repo, port => 0, :$home, dist => temp-dir('tako-nodist')).start;
+    my $text = raw("GET / HTTP/1.1\r\nHost: 127.0.0.1:{$bare.port}\r\n\r\n", to => $bare.port);
+    like $text, /'there is no ' .* 'index.html' .* '--web <dir>'/, 'without a build: says to use --web';
+    $bare.stop;
+
+    my $web = temp-dir('tako-web');
+    $web.add('package.json').spurt('{}');
+    my $unbuilt = Tako::Server.new(:$repo, port => 0, :$home, dist => $web.add('dist')).start;
+    $text = raw("GET / HTTP/1.1\r\nHost: 127.0.0.1:{$unbuilt.port}\r\n\r\n", to => $unbuilt.port);
+    ok $text.contains("cd {$web.absolute} && npm install && npm run build"), 'with the source: the full build command';
+    $unbuilt.stop;
+
+    my $other = temp-dir('tako-web');
+    $other.add('dist').mkdir;
+    $other.add('dist/index.html').spurt('<html>other</html>');
+    my $env = do { temp %*ENV<TAKO_WEB> = $other.absolute; Tako::Server.new(:$repo, port => 0, :$home).start };
+    $text = raw("GET / HTTP/1.1\r\nHost: 127.0.0.1:{$env.port}\r\n\r\n", to => $env.port);
+    ok $text.contains('<html>other</html>'), 'TAKO_WEB names the web app; its dist/ is found';
+    $env.stop;
+}
+
+subtest 'E1, E2: a run.tako that does not parse is still listed' => {
+    new-run('garbled', "start quick \{\n  task \"x\n}\n");
+    new-run('noise', "\{\{\{\n");
+    my @runs = http('GET', '/api/runs')<json><runs>.list;
+    my %g = @runs.first(*<id> eq 'garbled');
+    is-deeply (%g<state>, %g<pipeline>), ('ready', 'quick'), 'with the template name from the start line';
+    ok %g<problems> >= 1, 'and its problems counted';
+    my %n = @runs.first(*<id> eq 'noise');
+    ok %n && !%n<pipeline>.defined, 'no readable start: pipeline null';
+    my %r = http('GET', '/api/runs/garbled')<json>;
+    is %r<pipeline>, 'quick', 'E2 pipeline';
+    ok !%r<graph>.defined, 'graph null';
+    is %r<problems>[0]<file>, '.tako/runs/garbled/run.tako', 'problem names the file';
+    is %r<problems>[0]<line>, 2, 'and the line';
+    ok !http('GET', '/api/runs/noise')<json><pipeline>.defined, 'E2 pipeline null';
+    for <garbled noise> { $repo.add(".tako/runs/$_/run.tako").unlink; $repo.add(".tako/runs/$_").rmdir }
+}
+
+subtest 'R6: only the run folders are ignored; an old "*" is replaced' => {
+    is $repo.add('.tako/.gitignore').slurp, "runs/\ntmp/\n", 'the "*" an earlier Tako wrote is now runs/ and tmp/';
+    $repo.add('.tako/agents.tako').spurt("agent helper \{ \}\n");
+    LEAVE $repo.add('.tako/agents.tako').unlink;
+    sub ignored(Str $path) { run('git', 'check-ignore', '-q', $path, :cwd($repo)).exitcode == 0 }
+    nok ignored('.tako/agents.tako'), '.tako/agents.tako is committable';
+    nok ignored('.tako/templates.tako'), 'a repository template is committable';
+    ok ignored('.tako/runs/one/events.jsonl'), 'run folders are ignored';
+}
+
+subtest 'E4 refuses conductor session (not built yet)' => {
+    my $text = "start opt \{\n  task \"x\"\n  conductor session\n}\n";
+    new-run('session', $text);
+    my $r = post('/api/runs/session/start');
+    is $r<status>, 400, '400';
+    is $r<json><error>, 'conductor session is not built yet — remove the line to let Tako conduct',
+        'with the plain reason';
+    is $repo.add('.tako/runs/session/run.tako').slurp, $text, 'run.tako as it was';
+    is http('GET', '/api/runs/session')<json><state>, 'ready', 'the run stays ready';
+}
+
+subtest 'bin/tako run refuses conductor session' => {
+    my $root = $*PROGRAM.parent.parent.absolute;
+    my $dir = make-repo();
+    $dir.add('s.tako').spurt("start p \{\n  conductor session\n}\n\npipeline p() \{\n  stage a: reviewer\n}\n");
+    my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'run', 's.tako', :cwd($dir), :out, :err,
+                :env(%*ENV, TAKO_CLAUDE => 'no-such-claude');
+    my $err = $p.err.slurp(:close);
+    $p.out.slurp(:close);
+    is $p.exitcode, 1, 'exit 1';
+    like $err, /'conductor session is not built yet — remove the line to let Tako conduct'/, 'says why';
+    nok $dir.add('.tako/runs').e, 'no run folder made';
+}
+
+subtest 'bin/tako run starts a repository template; serve on a busy port' => {
+    my $root = $*PROGRAM.parent.parent.absolute;
+    my $dir = make-repo();
+    $dir.add('.tako').mkdir;
+    $dir.add('.tako/mine.tako').spurt("pipeline mine(word: text) \{\n  run say: \"echo hi\"\n}\n");
+    $dir.add('m.tako').spurt("start mine \{\n  word \"x\"\n}\n");
+    # A scratch HOME: the run's worktree goes to ~/.tako/worktrees/.
+    my $h = temp-home();
+    my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'run', 'm.tako', :cwd($dir), :out, :err,
+                :env(%*ENV, HOME => $h.absolute);
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    is $p.exitcode, 0, 'exit 0' or diag $err;
+    like $out, /'finished'/, 'the run finishes';
+    my $frozen = $dir.add('.tako/runs').dir.head.add('run.tako').slurp;
+    ok $frozen.contains('pipeline mine('), 'run.tako holds the template it started';
+    is $h.add('.tako/worktrees').dir.elems, 1, 'tako run works in a worktree under ~/.tako/worktrees/';
+
+    my $busy = IO::Socket::Async.listen('127.0.0.1', 0).tap;
+    my $taken = await $busy.socket-port;
+    my $nogit = temp-dir('tako-nogit');
+    $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'serve', '--port', $taken, '--repo', $nogit.absolute,
+             :out, :err, :env(%*ENV, HOME => $home.absolute);
+    $p.out.slurp(:close);
+    $err = $p.err.slurp(:close);
+    $busy.close;
+    is $p.exitcode, 1, 'busy port: exit 1';
+    like $err, /"port $taken is in use — use --port N"/, 'one line that says what to do';
+    nok $err.contains('in block'), 'no backtrace';
+    like $err, /'is not a git repository'/, 'outside a git repository: a warning';
+}
+
+subtest 'bin/tako run: inferred verdicts, and its switched-off blocks are not checked (ADR-010)' => {
+    my $root = $*PROGRAM.parent.parent.absolute;
+    my $dir = make-repo();
+    $dir.add('.tako').mkdir;
+    $dir.add('.tako/lp.tako').spurt(q:to/END/);
+        pipeline lp(word: text) {
+          loop until q is ok, max 2 { stage q: reviewer <- word }
+          optional interactive stage e: /nosuch
+        }
+        END
+    $dir.add('m.tako').spurt("start lp \{\n  word \"x\"\n}\n");
+    my $log = fake-calls([ok-call('Fine.', so => { verdict => 'ok' }),]);
+    my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'run', 'm.tako', :cwd($dir), :out, :err,
+                :env(%*ENV, HOME => temp-home().absolute, TAKO_CLAUDE => fake-command().join(' '));
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    is $p.exitcode, 0, 'exit 0: /nosuch is in an interactive optional stage, which tako run switches off' or diag $err;
+    like $out, /'finished'/, 'the run finishes';
+    my @args = fake-args($log).head.list;
+    is-deeply from-json(@args[@args.first('--json-schema', :k) + 1])<properties><verdict><enum>, [<ok other>],
+        'reviewer declares no verdicts: the runner gets the tested one plus other';
+    like $dir.add('.tako/runs').dir.head.add('run.tako').slurp, /'skip e'/, 'run.tako says e was off';
+    $dir.add('n.tako').spurt("start lp \{\n  word \"x\"\n}\n\npipeline lp(word: text) \{\n  stage e: /nosuch\n}\n");
+    $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'run', 'n.tako', :cwd($dir), :out, :err,
+             :env(%*ENV, HOME => temp-home().absolute, TAKO_CLAUDE => fake-command().join(' '));
+    $p.out.slurp(:close);
+    is $p.exitcode, 1, 'a stage that is on with an unknown skill: exit 1';
+    like $p.err.slurp(:close), /'the skill "/nosuch" is not known'/, 'says why';
+}
+
+subtest 'bin/tako serve' => {
+    my $probe = IO::Socket::Async.listen('127.0.0.1', 0).tap;
+    my $free = await $probe.socket-port;
+    $probe.close;
+    my $proc = Proc::Async.new($*EXECUTABLE, '-I.', 'bin/tako', 'serve', '--port', $free, '--repo', $repo.absolute,
+                               :ENV(%*ENV, HOME => $home.absolute));
+    my $ready = Promise.new;
+    $proc.stdout.tap({ $ready.keep if !$ready && .contains('http://127.0.0.1') });
+    my $err = '';
+    $proc.stderr.tap({ $err ~= $_ });
+    my $done = $proc.start;
+    await Promise.anyof($ready, Promise.in(120));    # the first start may precompile
+    unless ok $ready, 'serve says where it listens' {
+        diag $err;
+        $proc.kill(SIGKILL);
+        return;
+    }
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $free);
+    my $got = '';
+    my $closed = Promise.new;
+    $conn.Supply.tap({ $got ~= $_ }, done => { $closed.keep });
+    await $conn.print("GET /api/runs HTTP/1.1\r\nHost: localhost:$free\r\n\r\n");
+    await Promise.anyof($closed, Promise.in(10));
+    like $got, /^ 'HTTP/1.1 200'/, 'answers /api/runs';
+    $proc.kill(SIGINT);
+    await Promise.anyof($done, Promise.in(10));
+}
+
+subtest 'bin/tako serve without Claude Code: a warning, and it still starts' => {
+    my $probe = IO::Socket::Async.listen('127.0.0.1', 0).tap;
+    my $free = await $probe.socket-port;
+    $probe.close;
+    my $proc = Proc::Async.new($*EXECUTABLE, '-I.', 'bin/tako', 'serve', '--port', $free, '--repo', $repo.absolute,
+                               '--claude', 'tako-no-such-claude --flag', :ENV(%*ENV, HOME => $home.absolute));
+    my $ready = Promise.new;
+    $proc.stdout.tap({ $ready.keep if !$ready && .contains('http://127.0.0.1') });
+    my $err = '';
+    $proc.stderr.tap({ $err ~= $_ });
+    my $done = $proc.start;
+    await Promise.anyof($ready, Promise.in(120));
+    ok $ready, 'it still starts' or diag $err;
+    like $err, /"Claude Code not found: chats and stages can't start. Install it, or pass --claude."/,
+        'says Claude Code is missing and what to do';
+    $proc.kill(SIGINT);
+    await Promise.anyof($done, Promise.in(10));
+    $proc.kill(SIGKILL) unless $done;
+
+    my $busy = IO::Socket::Async.listen('127.0.0.1', 0).tap;      # it stops at once on a busy port
+    my $taken = await $busy.socket-port;
+    my $p = run $*EXECUTABLE, '-I.', 'bin/tako', 'serve', '--port', $taken, '--repo', $repo.absolute,
+                '--claude', fake-command().join(' '), :out, :err, :env(%*ENV, HOME => $home.absolute);
+    $p.out.slurp(:close);
+    $err = $p.err.slurp(:close);
+    $busy.close;
+    like $err, /'is in use'/, 'a busy port, so it stops';
+    nok $err.contains('Claude Code not found'), 'a --claude that exists: no warning';
+}
+
+$server.stop;
+done-testing;

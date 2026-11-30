@@ -1,0 +1,508 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Builder;
+use Tako::Parse;
+use Tako::Worktree;
+use Tako::Framework;
+use Tako::Server;
+use Tako::Projects;
+
+# The pipeline builder (ADR-014, api.md §13, syntax.md §9): graph edits
+# spliced into the text, the order rule, comment ownership, and E25 to
+# E28 over HTTP. HOME is always a scratch folder; no Claude is called.
+
+my $root = $?FILE.IO.parent.parent;
+
+sub ops-text(Str $text, Str $p, **@ops) {
+    my %r = apply-ops($text, $p, @ops);
+    %r<error> ?? %r !! %r<text>
+}
+
+#| A block's data without lines, recursively, to compare graphs.
+sub no-lines($x) {
+    given $x {
+        when Associative { %( $x.pairs.grep(*.key ne 'line').map({ .key => no-lines(.value) }) ) }
+        when Positional  { [ $x.map(&no-lines) ] }
+        default          { $x }
+    }
+}
+sub blocks(Str $text, Str $p) { no-lines(parse-text($text, known => %()).pipeline($p).data<blocks>) }
+sub order(Str $text, Str $p) {
+    my sub walk(@b) { @b.map({ .<children> ?? "{.<id>}[{walk(.<children>.list).join(' ')}]" !! .<id> }) }
+    walk(parse-text($text, known => %()).pipeline($p).data<blocks>.list).join(' ')
+}
+
+# --- Every shipped template and example keeps its untouched bytes ------------------
+
+my @files;
+@files.push: ($_.basename => $_.slurp) for $root.add('resources/templates').dir(test => *.ends-with('.tako')).sort;
+for $root.add('docs/examples.md').slurp.match(/ ^^ '```' \n (.*?) \n '```' $$ /, :g).map(*[0].Str ~ "\n")
+        .grep(*.contains('pipeline')).kv -> $i, $t {
+    @files.push: ("examples.md #{$i + 1}" => $t);
+}
+
+subtest 'untouched text stays byte for byte (shipped templates, docs/examples.md)' => {
+    is @files.elems, 12, '6 templates, 6 example pipelines';
+    for @files -> (:key($label), :value($text)) {
+        my $parsed = parse-text($text, known => %());
+        my $p = $parsed.pipelines.head;
+        my $name = $p.name;
+        is ops-text($text, $name), $text, "$label: no ops, same bytes";
+        my $param = $p.parameters.head.name;
+        my $added = ops-text($text, $name, { op => 'add-stage', name => 'extra', agent => 'some-agent', inputs => [$param] });
+        my @lines = $added.lines;
+        my $at = @lines.first(*.contains('stage extra: some-agent'), :k);
+        ok $at.defined, "$label: the new stage is one line";
+        is (|@lines[^$at], |@lines[$at + 1 .. *]).join("\n") ~ "\n", $text, "$label: everything else unchanged";
+        is-deeply blocks($added, $name), [|blocks($text, $name),
+            { id => 'extra', kind => 'stage', name => 'extra', optional => False, interactive => False,
+              performer => { kind => 'agent', name => 'some-agent', project => Any },
+              inputs => [{ ref => $param, result => Any, maybe => False },], task => Any, when => Any }],
+            "$label: the graph is the old one plus the stage";
+        is ops-text($text, $name, { op => 'add-stage', name => 'extra', agent => 'builder' },
+                                  { op => 'remove', block => 'extra' }), $text, "$label: add then remove gives the same bytes";
+        # Re-write one stage: only its own lines change. A stage whose task
+        # text starts on the next line is written anew in canonical form,
+        # so it may take fewer lines; everything before and after it stays.
+        my @blocks = parse-text($text, known => %()).pipeline($name).data<blocks>.list;
+        my $stage = @blocks.map({ .<kind> eq 'stage' ?? $_ !! |(.<children> // []).list }).first(*<kind> eq 'stage');
+        my sub lines-of(@b) { @b.map({ .<line>, |lines-of((.<children> // []).list) }) }
+        my $after = lines-of(@blocks).grep(* > $stage<line>).min;       # the next block's line, or Inf
+        my $set = ops-text($text, $name, { op => 'set-agent', block => $stage<name>, agent => 'other-agent' });
+        my @old = $text.lines;
+        my @new = $set.lines;
+        my $i = $stage<line> - 1;
+        my $tail = $after == Inf ?? 0 !! @old - ($after - 1);
+        is-deeply (|@new[^$i], |@new.tail($tail)), (|@old[^$i], |@old.tail($tail)),
+            "$label: set-agent on \"$stage<name>\" changes only its lines";
+        like @new[$i], / "stage $stage<name>: other-agent" /, "$label: in canonical form";
+    }
+}
+
+# --- Each op ---------------------------------------------------------------------------
+
+my $small = q:to/END/;
+# small: a test pipeline.
+
+pipeline small(task: text, context: text = "", who: agent = builder) {
+  stage build:  builder  <- task, context
+  stage review: reviewer <- build.diff
+  gate  approve <- build.diff, review "Ship it?"
+}
+END
+
+subtest 'add-stage and add-gate' => {
+    is ops-text($small, 'small', { op => 'add-stage', name => 'qa', agent => 'tester', inputs => ['build.diff', 'task'] }),
+        $small.subst("\"Ship it?\"\n", "\"Ship it?\"\n  stage qa: tester <- build.diff, task\n"), 'at the end, its inputs';
+    is ops-text($small, 'small', { op => 'add-stage', name => 'lint', agent => '/code-review', after => 'build' }),
+        $small.subst("context\n", "context\n  stage lint: /code-review\n"), 'after a block, a skill, no inputs';
+    is ops-text($small, 'small', { op => 'add-stage', name => 'plan', agent => 'who', before => 'build' }),
+        $small.subst("  stage build:", "  stage plan: who\n  stage build:"), 'before a block, an agent parameter';
+    is ops-text($small, 'small', { op => 'add-gate', name => 'check', message => "Look \"here\"\nplease", inputs => ['review'] }),
+        $small.subst("\"Ship it?\"\n", "\"Ship it?\"\n  gate check <- review \"Look \\\"here\\\"\\nplease\"\n"),
+        'a gate, the message on one line, escaped';
+    my $empty = "pipeline e(task: text, context: text = \"\") \{\n}\n";
+    is ops-text($empty, 'e', { op => 'add-stage', name => 'build', agent => 'builder', inputs => ['task', 'context'] },
+                             { op => 'add-gate', name => 'approve', inputs => ['build'] }),
+        "pipeline e(task: text, context: text = \"\") \{\n  stage build: builder <- task, context\n  gate approve <- build\n}\n",
+        'into an empty pipeline: two spaces';
+    is ops-text("pipeline e() \{ }\n", 'e', { op => 'add-gate', name => 'g' }), "pipeline e() \{ \n  gate g\n}\n",
+        'into "{ }" on one line';
+    is ops-text("pipeline e() \{\n}  # the end }\n\n# q: runs \{x}\npipeline q() \{\n}\n", 'e', { op => 'add-gate', name => 'g' }),
+        "pipeline e() \{\n  gate g\n}  # the end }\n\n# q: runs \{x}\npipeline q() \{\n}\n",
+        'into an empty pipeline: a "}" in a comment after it is not its end';
+}
+
+subtest 'odd layouts keep every byte outside the edited blocks' => {
+    is ops-text("pipeline p(t: text) \{ stage a: x <- t stage b: y <- t }", 'p', { op => 'remove', block => 'a' }),
+        "pipeline p(t: text) \{  stage b: y <- t }", 'two blocks on one line, no final line break: remove one';
+    is ops-text("pipeline p(t: text) \{\n  loop until a is ok, max 2 \{ stage a: x <- t } # loop\n}\n", 'p',
+                { op => 'rename', block => 'a', name => 'aa' }),
+        "pipeline p(t: text) \{\n  loop until aa is ok, max 2 \{ stage aa: x <- t } # loop\n}\n", 'a loop on one line: rename';
+    is ops-text("pipeline p(t: text) \{\n  stage a: x <- t\n  stage b: y <- t}", 'p', { op => 'remove', block => 'b' }),
+        "pipeline p(t: text) \{\n  stage a: x <- t\n}", 'the last block on the "}" line, no final line break';
+    is ops-text("pipeline p(t: text) \{\n\tstage a: x <- t\t# c\n\tstage b: y <- t\n}\n", 'p', { op => 'connect', from => 'b', to => 'a' }),
+        "pipeline p(t: text) \{\n\tstage b: y <- t\n\tstage a: x <- t, b\t# c\n}\n", 'tabs: kept, the end comment moves with its block';
+    my $u = "# ünïcödé 🐙\npipeline p(t: text) \{\n  # 日本 about a\n  stage a: x <- t \"Grüße 🐙\"  # ✓ end\n  stage b: y <- t\n}\n# after ✓\n";
+    is ops-text($u, 'p', { op => 'connect', from => 'b', to => 'a' }, { op => 'rename', block => 'b', name => 'bb' }),
+        "# ünïcödé 🐙\npipeline p(t: text) \{\n  stage bb: y <- t\n  # 日本 about a\n  stage a: x <- t, bb \"Grüße 🐙\"  # ✓ end\n}\n# after ✓\n",
+        'unicode in comments and texts';
+    is ops-text("pipeline p(t: text) \{ stage a: x <- t } pipeline q(t: text) \{ stage a: x <- t }", 'q', { op => 'add-gate', name => 'g' }),
+        "pipeline p(t: text) \{ stage a: x <- t } pipeline q(t: text) \{ stage a: x <- t\n  gate g\n }",
+        'two pipelines on one line: only the named one changes';
+}
+
+subtest 'remove, connect, disconnect, set-agent, rename' => {
+    is ops-text($small, 'small', { op => 'remove', block => 'review' }),
+        $small.subst("  stage review: reviewer <- build.diff\n", '').subst('gate  approve <- build.diff, review "', 'gate approve <- build.diff "'),
+        'remove: the block and every input naming it';
+    is ops-text($small, 'small', { op => 'connect', from => 'task', to => 'review' }),
+        $small.subst('stage review: reviewer <- build.diff', 'stage review: reviewer <- build.diff, task'), 'connect a parameter';
+    is ops-text($small, 'small', { op => 'connect', from => 'build.diff', to => 'review' }), $small, 'connect: already there, nothing changes';
+    is ops-text($small, 'small', { op => 'disconnect', from => 'build', to => 'approve' }),
+        $small.subst('gate  approve <- build.diff, review "Ship it?"', 'gate approve <- review "Ship it?"'),
+        'disconnect: every input naming it, whatever its result; re-written in canonical form';
+    is ops-text($small, 'small', { op => 'set-agent', block => 'review', agent => '/security-review' }),
+        $small.subst('stage review: reviewer <- build.diff', 'stage review: /security-review <- build.diff'), 'set-agent';
+    is ops-text($small, 'small', { op => 'rename', block => 'build', name => 'make' }),
+        $small.subst('stage build:  builder  <-', 'stage make: builder <-').subst('build.diff', 'make.diff', :g)
+              .subst('gate  approve', 'gate approve'),
+        'rename: every input follows';
+    my $loop = "pipeline l(t: text) \{\n  loop until qa is clean, max 3 \{\n    stage fix: b <- t, qa?\n    stage qa:  q <- fix\n  }\n  stage after: c <- qa when qa is clean\n}\n";
+    is ops-text($loop, 'l', { op => 'rename', block => 'qa', name => 'check' }),
+        "pipeline l(t: text) \{\n  loop until check is clean, max 3 \{\n    stage fix: b <- t, check?\n    stage check: q <- fix\n  }\n  stage after: c <- check when check is clean\n}\n",
+        'rename: the `until` and the `when` follow, the `?` stays';
+}
+
+subtest 'refused ops: 400 with the index, nothing applied' => {
+    my $loop = "pipeline l(t: text) \{\n  loop until a is ok, max 2 \{\n    stage a: x <- t\n  }\n  use u: other <- t\n}\n";
+    my @cases =
+        [{ op => 'connect', from => 'bild', to => 'review' },], 'Op 1: there is no block or parameter "bild".',
+        [{ op => 'remove', block => 'nope' },], 'Op 1: there is no block "nope".',
+        [{ op => 'add-stage', name => 'review', agent => 'x' },], 'Op 1: the name "review" is already used — pick another.',
+        [{ op => 'add-stage', name => 'task', agent => 'x' },], 'Op 1: the name "task" is already used — pick another.',
+        [{ op => 'add-stage', name => 'Bad_Name', agent => 'x' },], 'Op 1: "Bad_Name" is not a name — use lower-case letters, digits and single hyphens.',
+        [{ op => 'add-stage', name => 'stage', agent => 'x' },], 'Op 1: "stage" is not a name — use lower-case letters, digits and single hyphens.',
+        [{ op => 'connect', from => 'review', to => 'review' },], 'Op 1: "review" cannot take its own result.',
+        [{ op => 'connect', from => 'review?', to => 'approve' },], 'Op 1: write "review" without "?" — Tako adds it where it is needed.',
+        [{ op => 'add-stage', name => 'x', agent => 'y', after => 'build', before => 'review' },], 'Op 1: give "after" or "before", not both.',
+        [{ op => 'set-agent', block => 'approve', agent => 'x' },], 'Op 1: "approve" is a gate — only a stage has an agent.',
+        [{ op => 'set-agent', block => 'build', agent => 'Not Agent' },], 'Op 1: "Not Agent" is not an agent, an agent parameter or a skill.',
+        [{ op => 'explode' },], 'Op 1: there is no op "explode" — use add-stage, add-gate, remove, connect, disconnect, set-agent, rename, set-text, move, duplicate, wrap-loop, set-loop or unwrap.',
+        [{ op => 'add-gate', name => 'ok' }, { op => 'add-gate', name => 'ok' }], 'Op 2: the name "ok" is already used — pick another.';
+    for @cases -> @ops, $error {
+        is-deeply apply-ops($small, 'small', @ops), %( :$error, op => +$error.match(/\d+/) ), $error;
+    }
+    # ADR-022 (api.md §21.1): removing a loop's last block takes the loop
+    # along; ops that name blocks only still refuse loop and parallel ids.
+    is ops-text($loop, 'l', { op => 'remove', block => 'a' }), "pipeline l(t: text) \{\n  use u: other <- t\n}\n",
+        'the last block of a loop: the loop goes too';
+    is apply-ops($loop, 'l', [{ op => 'set-agent', block => 'loop:1', agent => 'x' },])<error>,
+        'Op 1: the loop "until a is ok" (line 2) — only a stage, gate, run or use can be named here.',
+        'loop ids are refused where a block is needed, the loop named as written';
+    is apply-ops("pipeline q(t: text) \{\n  parallel \{\n    stage a: x <- t\n  }\n}\n", 'q',
+                 [{ op => 'rename', block => 'parallel:1', name => 'p' },])<error>,
+        'Op 1: the parallel on line 2 — only a stage, gate, run or use can be named here.', 'a parallel by its line';
+    is apply-ops($loop, 'l', [{ op => 'remove', block => 'loop:7' },])<error>,
+        'Op 1: there is no block "loop:7".', 'an unknown loop id';
+    is apply-ops($loop, 'l', [{ op => 'remove', block => 'u/review' },])<error>,
+        'Op 1: "u/review" is inside a use — edit the pipeline it uses.', 'ids inside a use are refused';
+    is apply-ops("pipeline x( \{\n}\n", 'x', [{ op => 'add-gate', name => 'g' },])<error>,
+        'Op 1: the file does not parse — fix the text first.', 'a file that does not parse is never written';
+}
+
+subtest '`?` where C3 needs it' => {
+    my $t = "pipeline q(t: text) \{\n  optional stage a: x <- t\n  stage b: x <- t when a is ok\n  stage c: x <- t\n}\n";
+    is ops-text($t, 'q', { op => 'connect', from => 'a', to => 'c' }, { op => 'connect', from => 'b.output', to => 'c' },
+                         { op => 'connect', from => 't', to => 'c' }),
+        $t.subst('stage c: x <- t', 'stage c: x <- t, a?, b.output?'), 'optional source, source with a when; not a parameter';
+    my $opt = "pipeline q(t: text) \{\n  optional loop until a is ok, max 2 \{\n    stage a: x <- t\n    stage b: x <- t\n  }\n  stage c: x <- t\n}\n";
+    is ops-text($opt, 'q', { op => 'connect', from => 'a', to => 'b' }, { op => 'connect', from => 'a', to => 'c' }),
+        $opt.subst('stage b: x <- t', 'stage b: x <- t, a').subst('stage c: x <- t', 'stage c: x <- t, a?'),
+        'inside an optional loop: `?` only from outside it';
+}
+
+# --- Order: the taker moves down (api.md §13.3) -----------------------------------------
+
+subtest 'order: the taker moves down, with what depends on it (pinned)' => {
+    my $t = "pipeline o(t: text) \{\n  stage a: x <- t\n  stage b: x <- a\n  stage d: x <- t\n  stage c: x <- t\n}\n";
+    my $r = ops-text($t, 'o', { op => 'connect', from => 'c', to => 'a' });
+    is order($r, 'o'), 'd c a b', 'a moves to just after c; b, which depends on a, moves with it; d stays';
+    is $r, "pipeline o(t: text) \{\n  stage d: x <- t\n  stage c: x <- t\n  stage a: x <- t, c\n  stage b: x <- a\n}\n",
+        'the text: whole lines moved';
+    is ops-text($t, 'o', { op => 'add-stage', name => 'n', agent => 'x', inputs => ['c'], before => 'a' }).&order('o'),
+        'a b d c n', 'add-stage before a block, input later: the new block moves down';
+    is apply-ops($t, 'o', [{ op => 'connect', from => 'b', to => 'a' },])<error>,
+        'Op 1: the reference "b" points to a block that comes later — move "b" before "a"; it cannot move there, because "b" depends on "a".',
+        'a cycle is refused';
+    is apply-ops($t, 'o', [{ op => 'connect', from => 'c', to => 'a' }, { op => 'connect', from => 'b', to => 'd' }])<text>.&order('o'),
+        'c a b d', 'ops in order, each fixes the order';
+}
+
+subtest 'order across loops: units within the innermost container' => {
+    my $t = q:to/END/;
+    pipeline o(t: text) {
+      stage a: x <- t
+      loop until q is ok, max 3 {
+        stage f: x <- t, q?
+        stage q: x <- f
+      }
+      stage z: x <- t
+    }
+    END
+    my $r = ops-text($t, 'o', { op => 'connect', from => 'f', to => 'a' });
+    is order($r, 'o'), 'loop:1[f q] a z', 'a top-level block reads a block in a later loop: it moves below the loop';
+    $r = ops-text($r, 'o', { op => 'connect', from => 'z', to => 'f' });
+    is order($r, 'o'), 'z loop:1[f q] a', 'a loop child reads a later top-level block: the whole loop moves, a with it';
+    nok parse-text($r, known => %()).problems.grep(*.check eq any <C2 C3 C4 C8>), 'and the order passes the checks';
+    is ops-text($t, 'o', { op => 'add-stage', name => 'g', agent => 'x', after => 'q' },
+                         { op => 'connect', from => 'g', to => 'f' }).&order('o'),
+        'a loop:1[g f q] z', 'inside one loop: q depends on f and moves with it; the `q?` feedback is ignored';
+    my $two = q:to/END/;
+    pipeline w(t: text) {
+      loop until a is ok, max 2 {
+        stage a: x <- t
+      }
+      # the second loop
+      loop until b is ok, max 2 {
+        stage b: x <- t
+      }
+    }
+    END
+    my $swapped = ops-text($two, 'w', { op => 'connect', from => 'b', to => 'a' });
+    is order($swapped, 'w'), 'loop:1[b] loop:2[a]', 'a child of loop 1 reads a child of loop 2: the loops swap';
+    ok $swapped.contains("  # the second loop\n  loop until b is ok"), 'a loop moves with its comment';
+    my $par = "pipeline p(t: text) \{\n  parallel \{\n    stage a: x <- t\n    stage b: x <- t\n  }\n}\n";
+    is apply-ops($par, 'p', [{ op => 'connect', from => 'b', to => 'a' },])<error>,
+        'Op 1: the reference "b" points to a block that runs at the same time in the same parallel — move one of them out of the parallel.',
+        'two siblings of one parallel: 400';
+}
+
+# --- Comments (syntax.md §9) -----------------------------------------------------------
+
+my $commented = q:to/END/;
+# commented: the purpose, never moved.
+
+pipeline commented(t: text) {
+  # about a
+  stage a: w <- t   # end of a
+
+  # free comment
+
+  # about b
+  stage b: w <- t, # why t
+    a "use # as a sign"
+  # before close
+}
+END
+
+subtest 'comment ownership' => {
+    is ops-text($commented, 'commented', { op => 'remove', block => 'a' }), q:to/END/, 'remove: its comments above and at its end go; the others stay';
+        # commented: the purpose, never moved.
+
+        pipeline commented(t: text) {
+
+          # free comment
+
+          # about b
+          # why t
+          stage b: w <- t "use # as a sign"
+          # before close
+        }
+        END
+    my $moved = ops-text($commented, 'commented', { op => 'rename', block => 'b', name => 'bb' },
+                                                  { op => 'disconnect', from => 'a', to => 'bb' },
+                                                  { op => 'connect', from => 'bb', to => 'a' });
+    is $moved, q:to/END/, 'move: a block moves with its comments; a comment inside a re-written block goes above it; `#` in a text is no comment';
+        # commented: the purpose, never moved.
+
+        pipeline commented(t: text) {
+
+          # free comment
+
+          # about b
+          # why t
+          stage bb: w <- t "use # as a sign"
+          # about a
+          stage a: w <- t, bb   # end of a
+          # before close
+        }
+        END
+    my $multi = qq:to/END/;
+    pipeline m(t: text) \{
+      stage a: w <- t "Fix the handler.
+                        Keep the scheduler.
+                          - indented"
+    }
+    END
+    my $r = ops-text($multi, 'm', { op => 'add-stage', name => 'b', agent => 'w', inputs => ['t'], before => 'a' },
+                                  { op => 'rename', block => 'a', name => 'aa' }, { op => 'connect', from => 'b', to => 'aa' });
+    ok $r.contains("stage aa: w <- t, b \"Fix the handler.\n                    Keep the scheduler.\n                      - indented\""),
+        'a multi-line text is copied quote to quote, never re-indented';
+    is parse-text($r, known => %()).pipeline('m').blocks.tail.task, "Fix the handler.\nKeep the scheduler.\n  - indented",
+        'and keeps its value';
+    is ops-text($commented.subst("\n", "\r\n", :g), 'commented'), $commented, 'CRLF comes back as LF';
+}
+
+# --- E11 and the worktree rule for an empty pipeline ------------------------------------
+
+subtest 'an empty pipeline gets no worktree' => {
+    nok wants-worktree({ blocks => [] }), 'zero blocks: no worktree';
+    ok wants-worktree({ blocks => [{ kind => 'gate' },] }), 'a gate alone: a worktree, as before';
+}
+
+# --- The write: tmp file, re-hash, rename (api.md §13.2 E28 steps 3 and 4) ----------------
+
+subtest 'write-template: re-hashed before the rename, the tmp file never stays' => {
+    my $r = temp-dir('tako-write');
+    $r.add('.tako').mkdir;
+    my $path = $r.add('.tako/w.tako');
+    $path.spurt("old\n");
+    my $seen = 'sha256:' ~ sha256-hex("old\n".encode);
+    $path.spurt("edited by hand\n");               # between E28's first read and its rename
+    nok write-template($r, 'w', $path, "new\n", $seen), 'changed since the version: False';
+    is $path.slurp, "edited by hand\n", 'the hand edit stays';
+    nok $r.add('.tako/tmp').e, 'no tmp file, no tmp folder';
+    ok write-template($r, 'w', $path, "new\n", 'sha256:' ~ sha256-hex("edited by hand\n".encode)), 'the version matches: True';
+    is $path.slurp, "new\n", 'written';
+    nok write-template($r, 'w', $path, "other\n"), 'a new file whose path appeared meanwhile: False';
+    is $path.slurp, "new\n", 'never overwritten';
+    my $dir = $r.add('.tako/d.tako');
+    $dir.add('x').mkdir;                            # the rename cannot replace a folder
+    dies-ok { write-template($r, 'd', $dir, "x\n", 'sha256:' ~ sha256-hex(Blob.new)) }, 'a failing rename dies';
+    nok $r.add('.tako/tmp').e, 'and leaves no tmp file';
+}
+
+# --- Over HTTP: E25 to E28, E11 ----------------------------------------------------------
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+my $repo = make-repo();
+my $home = temp-home();
+$home.add('.claude/agents').mkdir;
+$home.add('.claude/agents/reviewer.md').spurt("---\ndescription: The home reviewer\n---\nHome.\n");
+$home.add('.claude/agents/helper.md').spurt("---\nname: helper\ndescription: \"Helps\"\ntools: [Read, Grep]\nmodel: haiku\ncolor: blue\n---\nI help.\n");
+$repo.add('.claude/agents/broken.md').spurt(Blob.new(0xFF, 0xFE, 0x00, 0xC3));
+$repo.add('.tako').mkdir;
+$repo.add('.tako/agents.tako').spurt("agent reviewer \{\n  task \"Review it.\"\n  verdict pass | blocking\n}\n");
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+my $pid = project-id($repo.resolve.Str);
+
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+sub get(Str $path) { http('GET', "/api/projects/$pid$path") }
+sub post(Str $path, $body) { http('POST', "/api/projects/$pid$path", :$body) }
+
+subtest 'E25: the agents with their details' => {
+    my $r = get('/agents');
+    is $r<status>, 200, '200' or diag $r<body>;
+    my @a = $r<json><agents>.list;
+    is @a».<name>, <claude broken builder helper reviewer>, 'claude first, then sorted, one per name';
+    is-deeply @a[0], %( name => 'claude', source => 'builtin', file => Any, description => 'Plain Claude Code, no agent file.',
+                        tools => Any, model => Any, effort => Any, color => Any, prompt => Any, problem => Any, verdicts => [],
+                        task => 'Work on the task as plain Claude Code, with no agent file.' ), 'claude: built in, its contract';
+    my %by = @a.map({ .<name> => $_ });
+    is-deeply %by<builder>{<source file tools model prompt problem>}:p.Hash,
+        %( source => 'repository', file => '.claude/agents/builder.md', tools => [<Read Edit Write Bash>], model => 'sonnet',
+           prompt => "You build what you are asked to build.\n", problem => Any ), 'a project agent';
+    is-deeply %by<reviewer>{<source description tools task verdicts>}:p.Hash,
+        %( source => 'repository', description => 'Reviews things', tools => Any, task => 'Review it.',
+           verdicts => [<pass blocking>] ), 'the project wins over home; no tools line is null; Tako contract';
+    is-deeply %by<helper>{<source file description tools model color>}:p.Hash,
+        %( source => 'home', file => $home.add('.claude/agents/helper.md').absolute, description => 'Helps',
+           tools => [<Read Grep>], model => 'haiku', color => 'blue' ), 'a home agent: absolute file, frontmatter';
+    like %by<broken><problem>, /^ 'cannot read the file' /, 'an unreadable file is listed with its problem';
+}
+
+subtest 'E26 and E27: create, copy, read' => {
+    my $r = post('/templates', { name => 'review-fix', purpose => 'a builder, then QA.' });
+    is $r<status>, 200, 'E26: 200' or diag $r<body>;
+    my $text = "# review-fix: a builder, then QA.\n\npipeline review-fix(task: text, context: text = \"\") \{\n}\n";
+    is $repo.add('.tako/review-fix.tako').slurp, $text, 'the canonical new file';
+    is-deeply $r<json>{<name file source editable text problems>}:p.Hash,
+        %( name => 'review-fix', file => '.tako/review-fix.tako', source => 'repository', editable => True,
+           :$text, problems => [] ), 'answered like E27';
+    is $r<json><version>, 'sha256:' ~ sha256-hex($text.encode), 'version: the sha256 of the bytes';
+    is-deeply $r<json><graph><blocks>, [], 'no blocks';
+    nok $repo.add('.tako/tmp').e, 'the tmp folder is gone';
+    is post('/templates', { name => 'bugfix' })<status>, 409, 'a shipped name is taken';
+    like post('/templates', { name => 'bugfix' })<json><error>, / 'There is already a template "bugfix" (shipped)' /, 'and says so';
+    is post('/templates', { name => 'review-fix' })<status>, 409, 'a repository name is taken';
+    is post('/templates', { name => '../evil' })<status>, 400, 'a path is not a name';
+    is post('/templates', { name => 'agents' })<status>, 400, '"agents" is the contracts file';
+    is post('/templates', { name => 'x', purpose => "two\nlines" })<status>, 400, 'purpose: one line';
+    is post('/templates', { name => 'x', purpose => "one\x[2028]line" })<status>, 400, 'purpose: no Unicode line break either (the file would not parse)';
+    is post('/templates', { name => 'x', from => 'nope' })<status>, 404, 'unknown from';
+    $r = post('/templates', { name => 'my-fix', from => 'bugfix' });
+    is $r<status>, 200, 'a copy under a new name' or diag $r<body>;
+    my $shipped = $root.add('resources/templates/bugfix.tako').slurp;
+    is $r<json><text>, $shipped.subst('# bugfix:', '# my-fix:').subst('pipeline bugfix(', 'pipeline my-fix('),
+        'purpose comment and declaration as written, the name replaced';
+    $r = post('/templates', { name => 'bugfix', from => 'bugfix' });
+    is $r<status>, 200, 'make it mine: a copy of itself' or diag $r<body>;
+    is-deeply $r<json>{<source file editable>}:p.Hash, %( source => 'repository', file => '.tako/bugfix.tako', editable => True ),
+        'the copy wins the lookup';
+    is $r<json><text>, $shipped, 'byte for byte';
+    is get('/templates/quick')<json><source>, 'shipped', 'E27: a shipped template';
+    nok get('/templates/quick')<json><editable>, 'not editable';
+    is get('/templates/nope')<status>, 404, 'E27: unknown';
+    is get('/templates/..%2F..%2Fetc')<status>, 404, 'E27: no paths';
+    is http('GET', "/api/projects/$pid/templates/../agents")<status>, 404, 'E27: no dot segments';
+}
+
+subtest 'E28: graph edits, all or none, with the version' => {
+    my $v = get('/templates/review-fix')<json><version>;
+    my $r = post('/templates/review-fix/edit', { version => $v, ops => [
+        { op => 'add-stage', name => 'build', agent => 'builder', inputs => ['task', 'context'] },
+        { op => 'add-stage', name => 'qa', agent => 'reviewer', inputs => ['build.diff', 'task'] },
+        { op => 'add-gate', name => 'approve', inputs => ['build.diff', 'qa'] }] });
+    is $r<status>, 200, '200' or diag $r<body>;
+    my $text = "# review-fix: a builder, then QA.\n\npipeline review-fix(task: text, context: text = \"\") \{\n"
+             ~ "  stage build: builder <- task, context\n  stage qa: reviewer <- build.diff, task\n  gate approve <- build.diff, qa\n}\n";
+    is $r<json><text>, $text, 'the text of api.md §13.2';
+    is $repo.add('.tako/review-fix.tako').slurp, $text, 'written';
+    is $r<json><graph><blocks>».<id>, <build qa approve>, 'the graph';
+    my $v2 = $r<json><version>;
+    $r = post('/templates/review-fix/edit', { version => $v2, ops => [{ op => 'remove', block => 'qa' }, { op => 'connect', from => 'bild', to => 'approve' }] });
+    is-deeply ($r<status>, $r<json>), (400, %( error => 'Op 2: there is no block or parameter "bild".', op => 2 )), '400 names the op';
+    is $repo.add('.tako/review-fix.tako').slurp, $text, 'all or none: nothing written';
+    $r = post('/templates/review-fix/edit', { version => $v2, ops => [{ op => 'set-agent', block => 'qa', agent => 'ghost' },] });
+    is $r<status>, 200, 'problems never block a save' or diag $r<body>;
+    ok $r<json><problems>.first(*<check> eq 'C10'), 'the problem is shown';
+    $repo.add('.tako/review-fix.tako').spurt($r<json><text> ~ "# The user's edit\n");
+    $r = post('/templates/review-fix/edit', { version => $r<json><version>, ops => [{ op => 'remove', block => 'qa' },] });
+    is $r<status>, 409, 'the file changed on disk: 409';
+    is $r<json><error>, 'The file changed on disk; your edit was not applied. The canvas now shows the file.', 'says so';
+    ok $r<json><text>.ends-with("# The user's edit\n"), 'with the file as it is now';
+    ok $repo.add('.tako/review-fix.tako').slurp.contains('stage qa'), 'never overwritten';
+    is post('/templates/quick/edit', { version => get('/templates/quick')<json><version>, ops => [] })<status>, 409,
+        'a shipped template: copy it first';
+    $repo.add('.tako/broken.tako').spurt("pipeline broken(task: text) \{\n  stage a: x <- task\n");
+    $r = get('/templates/broken');
+    is-deeply ($r<status>, $r<json><graph>, $r<json><editable>, $r<json><problems>[0]<check>), (200, Any, True, 'parse'),
+        'E27: a file that does not parse: graph null, its problem, editable in Text (api.md §16.1)';
+    $r = post('/templates/broken/edit', { version => $r<json><version>, ops => [] });
+    is-deeply ($r<status>, $r<json><error>), (409, 'The file .tako/broken.tako does not parse — fix it in Text first.'),
+        'E28: fix it in Text first';
+    is post('/templates/review-fix/edit', { version => 'abc', ops => [] })<status>, 400, 'a bad version';
+    is post('/templates/review-fix/edit', { version => $v, ops => 'x' })<status>, 400, 'ops not a list';
+    is post('/templates/nope/edit', { version => $v, ops => [] })<status>, 404, 'unknown template';
+}
+
+subtest 'E28: an edit that changes nothing is not written; two at once, one wins' => {
+    my $crlf = "pipeline crlf(task: text) \{\r\n  stage a: builder <- task\r\n  stage b: builder <- a\r\n}\r\n";
+    $repo.add('.tako/crlf.tako').spurt($crlf);
+    my $r = post('/templates/crlf/edit', { version => get('/templates/crlf')<json><version>,
+                                           ops => [{ op => 'connect', from => 'a', to => 'b' },] });
+    is $r<status>, 200, 'connect, already there: 200' or diag $r<body>;
+    is $repo.add('.tako/crlf.tako').slurp(:bin), $crlf.encode, 'the file keeps every byte, CRLF too';
+    my $v = $r<json><version>;
+    my @r = await (^2).map(-> $i { start post('/templates/crlf/edit', { version => $v,
+                                       ops => [{ op => 'add-gate', name => "g$i" },] }) });
+    is @r».<status>.sort, (200, 409), 'the same version twice at once: one 200, one 409';
+    my $text = $repo.add('.tako/crlf.tako').slurp;
+    is (<g0 g1>.grep({ $text.contains("gate $_") })).elems, 1, 'exactly one edit on disk';
+    nok $repo.add('.tako/tmp').e, 'no tmp file left';
+}
+
+subtest 'E26: a copy of a home template keeps its comments' => {
+    my $mine = "# mine: from home.\n\npipeline mine(task: text) \{\n  # the builder\n  stage a: builder <- task  # why\n}\n";
+    $home.add('.tako').mkdir;
+    $home.add('.tako/mine.tako').spurt("pipeline other() \{\n}\n\n$mine");
+    my $r = post('/templates', { name => 'my-mine', from => 'mine' });
+    is $r<status>, 200, '200' or diag $r<body>;
+    is $repo.add('.tako/my-mine.tako').slurp, $mine.subst('mine', 'my-mine', :g),
+        'purpose, inner and end comments kept; the other pipeline of the file not copied';
+}
+
+subtest 'E11: a template with no blocks is not started' => {
+    is post('/templates', { name => 'empty' })<status>, 200, 'created';
+    my $r = http('POST', '/api/runs', body => { template => 'empty', parameters => { task => 'hello' } });
+    is-deeply ($r<status>, $r<json><error>), (400, 'The template "empty" has no blocks yet.'), '400, its words';
+    nok $repo.add('.tako/runs').e && $repo.add('.tako/runs').dir.elems, 'no run folder';
+}
+
+$server.stop;
+done-testing;

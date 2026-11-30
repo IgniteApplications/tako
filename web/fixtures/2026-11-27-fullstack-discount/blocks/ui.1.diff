@@ -1,0 +1,10 @@
+diff --git a/src/Cart.tsx b/src/Cart.tsx
+index 2b3c4d5..6e7f8a9 100644
+--- a/src/Cart.tsx
++++ b/src/Cart.tsx
+@@ -18,6 +18,9 @@ export function Cart({ order }: { order: Order }) {
+       <ul>{order.items.map((i) => <CartItem key={i.id} item={i} />)}</ul>
++      {order.discount > 0 && (
++        <p className="discount">Discount: {formatCents(order.discount)}</p>
++      )}
+       <p className="total">Total: {formatCents(order.total)}</p>

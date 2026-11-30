@@ -1,0 +1,19 @@
+diff --git a/src/main/kotlin/reminder/ReminderJob.kt b/src/main/kotlin/reminder/ReminderJob.kt
+index 3b1c2e0..9f4a7d1 100644
+--- a/src/main/kotlin/reminder/ReminderJob.kt
++++ b/src/main/kotlin/reminder/ReminderJob.kt
+@@ -8,9 +8,18 @@ class ReminderJob(
+     private val notes: NoteRepository,
++    private val clock: Clock,
+ ) {
+     fun send(noteId: NoteId) {
+-        mails.sendReminder(notes.get(noteId))
++        val note = notes.find(noteId) ?: return
++        if (note.reminderAt == null) return
++        if (note.reminderSentAt != null) return
++
++        mails.sendReminder(note)
++        notes.save(note.copy(reminderSentAt = clock.now()))
++        log.info("Reminder mail sent for {}", note.id)
+     }
+ }

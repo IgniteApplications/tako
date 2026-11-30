@@ -1,0 +1,49 @@
+# Lesson 2: ref, inputs, test, condition.
+# Run with:  raku -Ilib xt/grammar/02-references.rakutest
+use Test;
+use Tako::Grammar;
+
+sub accepts($rule, $text) { ok  Tako::Grammar.parse($text, :$rule).defined, "$rule accepts {$text.raku}" }
+sub rejects($rule, $text) { nok Tako::Grammar.parse($text, :$rule).defined, "$rule rejects {$text.raku}" }
+
+subtest 'ref' => {
+    accepts 'ref', $_ for <ticket spec.output build.diff qa.verdict fix.question qa? build.diff?>;
+    rejects 'ref', $_ for 'b.summary', 'build.', '.diff', 'qa ?', 'build .diff', 'a.b.diff', 'loop';
+}
+
+subtest 'ref captures' => {
+    my $m = Tako::Grammar.parse('build.diff?', :rule<ref>);
+    is ~$m<name>,   'build', 'the block name is captured as <name>';
+    is ~$m<result>, 'diff',  'the result is captured as <result>';
+    ok  $m<maybe>,           'the question mark is captured as <maybe>';
+
+    $m = Tako::Grammar.parse('spec', :rule<ref>);
+    nok $m<result>, 'no <result> when none is written';
+    nok $m<maybe>,  'no <maybe> when none is written';
+}
+
+subtest 'inputs' => {
+    accepts 'inputs', $_ for '<- a', '<- a, b.diff, c?', '<- a , b', '<-a,b', "<- a,\n   b";
+    rejects 'inputs', $_ for '<-', '<- a,', '<- a b', '< - a', 'a, b';
+
+    my $m = Tako::Grammar.parse('<- ticket, fix.diff, qa?', :rule<inputs>);
+    is $m<ref>.elems, 3, 'three references are captured as a list in <ref>';
+}
+
+subtest 'test' => {
+    accepts 'test', $_ for 'qa is clean', 'qa is not clean', 'review is pass', "qa  is\n clean";
+    rejects 'test', $_ for 'qa clean', 'qa is', 'qa is not', 'is clean',
+                           'qa is clean and review is pass', 'qa is clean or x is y', 'qa.verdict is clean';
+
+    my $m = Tako::Grammar.parse('qa is not clean', :rule<test>);
+    is ~$m<name>,  'qa',    'the block is captured as <name>';
+    is ~$m<value>, 'clean', 'the value is captured as <value>';
+    ok  $m<not>,            'the negation is captured as <not>';
+}
+
+subtest 'condition' => {
+    accepts 'condition', $_ for 'when gated is failed', 'when qa is not clean';
+    rejects 'condition', $_ for 'when', 'if qa is clean', 'whenqa is clean';
+}
+
+done-testing;

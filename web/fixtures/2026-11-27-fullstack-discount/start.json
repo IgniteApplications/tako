@@ -1,0 +1,9 @@
+{
+  "pipeline": "fullstack",
+  "line": 1,
+  "values": [
+    { "name": "task", "kind": "text", "value": "Add a discount field to the order and show it in the cart.", "line": 2 }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

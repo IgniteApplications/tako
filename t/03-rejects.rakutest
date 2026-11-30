@@ -1,0 +1,46 @@
+# The reject table of docs/syntax.md section 6, plus cases from bugs fixed.
+# Each wrong input is paired with a corrected one, so a rejection cannot
+# come from some other mistake in the text.
+use Test;
+use Tako::Grammar;
+
+sub in-pipeline($body) { "pipeline p() \{ $body \}" }
+sub parses($text) { Tako::Grammar.parse($text).defined }
+
+my @table =
+    'max is mandatory'                     => ('loop until qa is clean { stage qa: x }',
+                                               'loop until qa is clean, max 3 { stage qa: x }'),
+    'reserved word as a name'              => ('stage loop: x',            'stage looping: x'),
+    'no such result'                       => ('stage a: x <- b.summary',  'stage a: x <- b.output'),
+    'no "and" in a condition'              => ('stage a: x when c is d and e is f', 'stage a: x when c is d'),
+    'only a stage can be interactive'      => ('interactive gate g',       'interactive stage g: x'),
+    'name form: upper case'                => ('stage Build: x',           'stage build: x'),
+    'name form: trailing hyphen'           => ('stage a-: x',              'stage a-b: x');
+
+for @table -> (:key($why), :value(($wrong, $right))) {
+    nok parses(in-pipeline($wrong)), "rejects ($why): $wrong";
+    ok  parses(in-pipeline($right)), "accepts the fix: $right";
+}
+
+subtest 'cases from bugs fixed while writing the grammar' => {
+    ok  parses('start f { conductor tako ticket "x" }'), 'a setting may follow conductor';
+    ok  parses(in-pipeline('stage a: x when qa is not-ready')), 'a value may begin with "not"';
+    nok Tako::Grammar.parse('qa is not-ready', :rule<test>)<not>, '... and is then not a negation';
+    ok  parses('start f { skip-x "v" }'), 'a parameter may begin with "skip"';
+    nok Tako::Grammar.parse('"a\b"', :rule<string>).defined, 'a lone backslash is not text';
+
+    my $m = Tako::Grammar.parse("start f \{ skip a, b\n ticket \"x\" \}");
+    ok $m.defined, 'a text setting may follow skip';
+    is $m<declaration>[0]<setting>[0]<name>».Str, <a b>, '... and is not swallowed by skip';
+    is ~Tako::Grammar.parse("start f \{ conductor   session   \}")<declaration>[0]<setting>[0]<conductor>,
+        'session', 'the conductor capture holds no whitespace';
+}
+
+subtest 'Windows line endings (CRLF)' => {
+    my $text = "# c\r\npipeline p(a: text) \{\r\n  stage s: x <- a # c\r\n  \"one\r\n   two\"\r\n  gate g\r\n\}\r\nstart p \{\r\n  a \"v\"\r\n  skip g\r\n\}\r\n";
+    my $m = Tako::Grammar.parse($text);
+    ok $m.defined, 'a CRLF file parses';
+    is $m<declaration>.elems, 2, 'both declarations are captured';
+}
+
+done-testing;

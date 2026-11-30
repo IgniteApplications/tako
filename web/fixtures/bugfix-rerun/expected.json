@@ -1,0 +1,50 @@
+{
+  "about": "The fold after a run again from a stage (api.md §30.8). Each entry: the state after the events up to `after`. `exec`: the block's latest execution, 0 for none (containers have none). `round`: loops only, null before the loop has begun. `cost`: the run's, over every execution. Raku: t/ on State.rakumod; web: src/rerun.test.ts on fold.ts, worktree.ts, archive.ts. Both sides assert this file.",
+  "after": [
+    {
+      "seq": 30,
+      "run": "stopped",
+      "blocks": {
+        "loop:1":  { "state": "done",    "exec": 0, "round": 2 },
+        "fix":     { "state": "done",    "exec": 2 },
+        "review":  { "state": "done",    "exec": 2 },
+        "qa":      { "state": "done",    "exec": 2 },
+        "approve": { "state": "done",    "exec": 1 },
+        "explain": { "state": "skipped", "exec": 0 }
+      },
+      "cost": 3.71,
+      "worktree": "committed",
+      "archived": null
+    },
+    {
+      "seq": 31,
+      "run": "running",
+      "blocks": {
+        "loop:1":  { "state": "pending", "exec": 0, "round": null },
+        "fix":     { "state": "done",    "exec": 2 },
+        "review":  { "state": "pending", "exec": 2 },
+        "qa":      { "state": "pending", "exec": 2 },
+        "approve": { "state": "pending", "exec": 1 },
+        "explain": { "state": "skipped", "exec": 0 }
+      },
+      "cost": 3.71,
+      "worktree": "open",
+      "archived": null
+    },
+    {
+      "seq": 37,
+      "run": "waiting",
+      "blocks": {
+        "loop:1":  { "state": "done",    "exec": 0, "round": 1 },
+        "fix":     { "state": "done",    "exec": 2 },
+        "review":  { "state": "done",    "exec": 3 },
+        "qa":      { "state": "done",    "exec": 3 },
+        "approve": { "state": "waiting", "exec": 2 },
+        "explain": { "state": "skipped", "exec": 0 }
+      },
+      "cost": 4.52,
+      "worktree": "open",
+      "archived": null
+    }
+  ]
+}

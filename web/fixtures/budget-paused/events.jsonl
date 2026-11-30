@@ -1,0 +1,7 @@
+{"seq":1,"time":"2026-11-28T11:20:04+01:00","type":"run-started","pipeline":"bugfix","parameters":{"ticket":"TKT-1234: reminder mail sent twice","context":"Reminders go out from the nightly ReminderJob and from the\nREMINDER_RETRY queue. The retry queue does not check\nwhether ReminderJob already sent the mail.","builder":"backend-engineer","tester":"qa-engineer"},"skipped":["explain"],"conductor":"tako","budget":{"five_hour":0.7}}
+{"seq":2,"time":"2026-11-28T11:20:04+01:00","type":"block-skipped","block":"explain","reason":"switched off"}
+{"seq":3,"time":"2026-11-28T11:20:04+01:00","type":"block-started","block":"fix","exec":1,"performer":"backend-engineer","inputs":["ticket","context"],"round":1}
+{"seq":4,"time":"2026-11-28T11:47:22+01:00","type":"block-finished","block":"fix","exec":1,"usage":{"input":48210,"output":4120},"cost":1.12,"duration":1638,"files":["src/main/kotlin/reminder/ReminderJob.kt"]}
+{"seq":5,"time":"2026-11-28T11:47:22+01:00","type":"block-started","block":"review","exec":1,"performer":"/code-review","inputs":["fix.diff"],"round":1}
+{"seq":6,"time":"2026-11-28T11:58:40+01:00","type":"block-finished","block":"review","exec":1,"verdict":"pass","usage":{"input":15340,"output":1210},"cost":0.31,"duration":678,"files":[]}
+{"seq":7,"time":"2026-11-28T11:58:40+01:00","type":"run-paused","reason":"budget","budget":{"five_hour":0.7},"reached":{"five_hour":0.72,"seen_at":"2026-11-28T11:58:12+01:00"},"next":"qa","resumes_at":"2026-11-28T12:51:00+01:00"}

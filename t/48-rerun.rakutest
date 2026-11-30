@@ -1,0 +1,497 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Runner;
+use Tako::State;
+use Tako::Worktree;
+use Tako::Server;
+
+# Run again from a stage (api.md §30, ADR-030): the fold of `run-rewound`
+# against the shared fixture web/fixtures/bugfix-rerun/ (the web suite
+# asserts the same expected.json), the one "has the run ended" rule, E54's
+# checks, the pinned trees, putting the worktree back, the note, recovery
+# and the clean-up. Scratch repositories, a scratch HOME, the fake claude.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+sub git(IO::Path $dir, *@args --> Str) {
+    my $p = run 'git', |@args, :cwd($dir), :out, :err;
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    die "git {@args}: $err" unless $p.exitcode == 0;
+    $out
+}
+
+sub ev(Tako::Runner $r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+
+# --- The fold against the shared fixture --------------------------------------------
+
+my $fx = $?FILE.IO.parent.parent.add('web/fixtures/bugfix-rerun');
+my %fx-graph = from-json($fx.add('graph.json').slurp);
+my @fx-events = $fx.add('events.jsonl').lines.map({ from-json($_) });
+
+subtest 'the fold matches web/fixtures/bugfix-rerun/expected.json' => {
+    for from-json($fx.add('expected.json').slurp)<after>.list -> %x {
+        my %s = fold(%fx-graph, @fx-events.grep(*<seq> <= %x<seq>).List);
+        is %s<run>, %x<run>, "after seq %x<seq>: run %x<run>";
+        is-approx %s<cost>, %x<cost>, "...cost %x<cost>";
+        is %s<worktree><state>, %x<worktree>, "...worktree %x<worktree>";
+        is %s<archived>, %x<archived>, '...archived';
+        for %x<blocks>.sort(*.key) -> (:key($id), :value(%want)) {
+            my $b = %s<blocks>{$id};
+            my %got = state => $b<state>, exec => $b<exec>;
+            %got<round> = $b<round> // Any if %want<round>:exists;
+            is-deeply %got, %want.Hash, "...$id";
+        }
+    }
+}
+
+subtest 'one rule for "has the run ended" (run-ending)' => {
+    my @e = @fx-events;
+    is run-ending(@e.head(30).List), 'stopped', 'stopped after run-stopped';
+    is run-ending(@e.head(31).List), Str, 'open again after run-rewound';
+    is run-ending(@e), Str, 'still open: no run-finished or run-stopped since';
+    my @f = { type => 'run-finished' }, { type => 'block-continued' };
+    is run-ending((@f[0],)), 'finished', 'finished';
+    is run-ending(@f), Str, 'E16 opens a finished run';
+    is run-ending(({ type => 'run-stopped' }, { type => 'block-continued' })), 'stopped',
+        'a block-continued does not open a stopped run';
+    is run-ending((|@e, { type => 'run-stopped' })), 'stopped', 'the last of the three decides';
+}
+
+subtest 'which blocks go back to pending (api.md §30.2)' => {
+    my $off = set('explain');
+    is-deeply rerun-blocks(%fx-graph, 'review', $off), <loop:1 review qa approve>.List, 'from review in the loop';
+    is-deeply rerun-blocks(%fx-graph, 'fix', $off), <loop:1 fix review qa approve>.List, 'from the loop\'s first stage';
+    is-deeply rerun-blocks(%fx-graph, 'explain', set()), ('explain',), 'the last block alone';
+}
+
+# --- E54 on a real run in a worktree --------------------------------------------------
+
+my %contracts = reviewer => { verdicts => [<clean blocking>] };
+my %graph = graph(
+    loop-block('loop:1', test('qa', 'clean'), 3,
+        stage('fix', 'builder', inputs => [input('task'),]),
+        stage('review', 'reviewer', inputs => [input('fix', 'diff'),]),
+        stage('qa', 'reviewer', inputs => [input('fix', 'diff'), input('review')])),
+    gate('approve'));
+%graph<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+
+#| A repository with an ignored `.env` the worktree setup copies.
+sub rerun-repo(--> IO::Path) {
+    my $repo = make-repo();
+    $repo.add('.gitignore').spurt(".env\ndist/\n");
+    $repo.add('.worktreeinclude').spurt(".env\n");
+    git($repo, 'add', '-A'); git($repo, 'commit', '-q', '-m', 'ignores');
+    $repo.add('.env').spurt("SECRET=1\n");
+    $repo
+}
+
+#| fix writes s1.txt; review writes r.txt; qa changes s1.txt and adds q.txt and an
+#| ignored dist/out.js; later calls change nothing. All verdicts clean.
+sub calls() {
+    fake-calls([ok-call('Fixed.', so => {}, write => { 's1.txt' => "one\n" }),
+                ok-call('Reviewed.', so => { verdict => 'clean' }, write => { 'r.txt' => "review\n" }),
+                ok-call('Tested.', so => { verdict => 'clean' },
+                        write => { 's1.txt' => "qa\n", 'q.txt' => "q\n", 'dist/out.js' => "built\n" }),
+                ok-call('Again.', so => { verdict => 'clean' })])
+}
+
+#| A run stopped at its rejected gate, its end committed.
+sub stopped-run(IO::Path $repo --> Tako::Runner) {
+    my $r = fake-runner($repo, %graph, :worktrees, :%contracts);
+    $r.start(parameters => { task => "Fix the reminder\nsent twice" });
+    $r.run;
+    $r.answer(waiting => ev($r, 'block-waiting').tail<seq>, choice => 'reject', text => 'Not yet.');
+    $r.run;
+    $r
+}
+
+sub refs(IO::Path $repo, Str $id --> List) {
+    git($repo, 'for-each-ref', '--format=%(refname)', "refs/tako/$id/").lines.List
+}
+
+my ($repo, $r, $log, $id, $wt);
+
+subtest 'a rejected gate stops the run and commits its end; every stage tree is pinned' => {
+    $repo = rerun-repo();
+    $log = calls();
+    $r = stopped-run($repo);
+    $id = $r.dir.basename;
+    $wt = $r.repo;
+    is $r.state<run>, 'stopped', 'stopped';
+    is $r.log.events.map(*<type>).tail(2).List, <run-stopped worktree-committed>,
+        'R1\'s run-stopped, then the end commit (it was missing before)';
+    is $r.state<worktree><state>, 'committed', 'the worktree is committed';
+    is-deeply refs($repo, $id).sort.List, ("refs/tako/$id/fix.1", "refs/tako/$id/qa.1", "refs/tako/$id/review.1"),
+        'refs/tako/<id>/<block>.<exec> for each stage';
+    for ev($r, 'block-started').grep(*<tree>) -> %e {
+        is git($repo, 'rev-parse', "refs/tako/$id/%e<block>.%e<exec>").trim, %e<tree>, "...pointing at %e<block>'s tree";
+    }
+    nok refs($repo, $id).first(*.contains('approve')), 'a gate has no tree and no ref';
+}
+
+sub no(&code, Str $want, Str $what) {
+    my $err;
+    try { code(); CATCH { default { $err = $_ } } }
+    isa-ok $err, X::Tako::Conflict, "$what: 409";
+    is $err.message, $want, "...$want" if $err;
+    $err
+}
+
+subtest 'E54 refusals write nothing' => {
+    my $n = $r.log.events.elems;
+    throws-like { $r.rerun(block => 'approve') }, X::Tako::Invalid, message => 'approve is not a stage of test.',
+        'a gate: 400';
+    throws-like { $r.rerun(block => 'nope') }, X::Tako::Invalid, 'an unknown block: 400';
+    $wt.add('README.md').spurt("hand edit\n");
+    my $e = no({ $r.rerun(block => 'review') },
+        'You changed files in the worktree after the run ended: README.md. They are lost if you run again. '
+        ~ 'Merge to keep them, or run again anyway.', 'hand edits');
+    is-deeply $e.extra<dirty_worktree>, ['README.md'], '...dirty_worktree';
+    is $r.log.events.elems, $n, 'nothing written';
+}
+
+subtest 'E54 from review: run-rewound, the tree put back, a fresh session with the note' => {
+    my $before = ev($r, 'block-started').first(*<block> eq 'review')<tree>;
+    my %e = $r.rerun(block => 'review', text => 'Check the retry queue too.', :force);
+    is-deeply %e<type from blocks tree text>:v.List,
+        ('run-rewound', 'review', [<loop:1 review qa approve>], $before, 'Check the retry queue too.'),
+        'run-rewound: from, blocks, the tree of review\'s first start, the note';
+    is $r.state<run>, 'running', 'the run is open again';
+    is $r.state<worktree><state>, 'open', 'the worktree is open again';
+    is $wt.add('README.md').slurp, "Hello\n", 'force: the hand edit is gone';
+    is $wt.add('s1.txt').slurp, "one\n", 'fix\'s file as it was before review';
+    nok $wt.add('r.txt').e || $wt.add('q.txt').e, 'review\'s and qa\'s files are gone';
+    is $wt.add('.env').slurp, "SECRET=1\n", 'ignored .env kept';
+    ok $wt.add('dist/out.js').e, 'ignored build output of a later stage stays';
+    is snapshot-of($wt), $before, 'the worktree\'s tree is exactly the snapshot';
+
+    my $old = ev($r, 'block-started').grep(*<block> eq 'review').tail<session>;
+    is $r.run, 'waiting', 'it runs again up to the gate';
+    my @new = ev($r, 'block-started').grep({ .<seq> > %e<seq> });
+    is @new.map({ "{.<block>}.{.<exec>}" }).List, <review.2 qa.2 approve.2>, 'review.2, qa.2, the gate asks again';
+    isnt @new[0]<session>, $old, 'review.2 has a fresh session';
+    is @new[0]<tree>, $before, 'its tree is the one put back';
+    is @new[0]<round>, 1, 'the loop starts at round 1';
+    my @msgs = fake-args($log).map({ .first(*.contains('# How to end')) }).grep(*.defined);
+    like @msgs[*-2], /'## Your note for this run again' \s+ 'Check the retry queue too.' \s+ '# How to end'/,
+        'review.2 gets the note as its last input';
+    unlike @msgs[*-1], /'Your note'/, 'qa.2 does not';
+    ok refs($repo, $id).first(* eq "refs/tako/$id/review.2"), 'review.2 is pinned too';
+    is $r.state<cost>, ev($r, 'block-finished').map({ .<cost> // 0 }).sum, 'the cost counts every execution';
+}
+
+sub snapshot-of(IO::Path $dir --> Str) {
+    my $tmp = temp-dir('tako-idx').add('index');
+    my %env = GIT_INDEX_FILE => $tmp.absolute;
+    my $p = run 'git', 'add', '-A', :cwd($dir), :%env, :out, :err; $p.out.slurp(:close); $p.err.slurp(:close);
+    $p = run 'git', 'write-tree', :cwd($dir), :%env, :out, :err;
+    my $t = $p.out.slurp(:close).trim; $p.err.slurp(:close);
+    $t
+}
+
+subtest 'E54 on a waiting run, from a stage that never ran, after a rejected gate' => {
+    no({ $r.rerun(block => 'review') }, 'Run is waiting. Stop it first, then run again from a stage.', 'waiting');
+    $r.stop;
+    is $r.state<run>, 'stopped', 'stopped by the human';
+    is ev($r, 'worktree-committed').elems, 2, 'its end committed again';
+    # A stage after a rejected gate that ran: only a hand-made log has one.
+    my $g = graph(stage('a', 'builder'), gate('g'), stage('b', 'builder'));
+    my $t = ev($r, 'block-started').head<tree>;
+    my sub hand-run(**@events) {
+        my $h = fake-runner($repo, $g, :worktrees);
+        $h.log.append($_) for
+            { type => 'run-started', pipeline => 'test', parameters => {}, skipped => [], conductor => 'tako' },
+            { type => 'worktree-created', path => $wt.absolute, branch => "tako/$id", base => 'x', setup => [] },
+            { type => 'block-started', block => 'a', exec => 1, session => 's', tree => $t },
+            { type => 'block-finished', block => 'a', exec => 1, files => [] },
+            { type => 'block-started', block => 'g', exec => 1 },
+            { type => 'block-finished', block => 'g', exec => 1, verdict => 'rejected' },
+            |@events,
+            { type => 'run-stopped', reason => 'gate rejected' },
+            { type => 'worktree-committed', commit => 'y', files => [] };
+        $h
+    }
+    my sub b-ran($tree) {
+        ({ type => 'block-started', block => 'b', exec => 1, session => 't', :$tree },
+         { type => 'block-finished', block => 'b', exec => 1, files => [] })
+    }
+    for (hand-run(|b-ran('f' x 40)), 'The snapshot from before b is gone (git removed it). Start a new run instead.',
+            'a tree git does not have'),
+        (hand-run(|b-ran($t)), 'The gate g was rejected. Run again from a stage before it.', 'a rejected gate before it'),
+        (hand-run(), 'The stage b never started here. Run again from a stage that ran.', 'never ran') -> ($h, $want, $what) {
+        my $n = $h.log.events.elems;
+        no({ $h.rerun(block => 'b') }, $want, $what);
+        is $h.log.events.elems, $n, '...nothing written';
+        $h.release;
+    }
+}
+
+#| Removes the loose object of `text` from `repo` (git gc pruning it).
+sub prune-blob(IO::Path $repo, Str $text) {
+    my $p = run 'git', 'hash-object', '--stdin', :cwd($repo), :in, :out, :err;
+    $p.in.spurt($text, :close);
+    my $hash = $p.out.slurp(:close).trim; $p.err.slurp(:close);
+    my $obj = $repo.add(".git/objects/{$hash.substr(0, 2)}/{$hash.substr(2)}");
+    ok $obj.e, 'the blob is a loose object';
+    $obj.chmod(0o644); $obj.unlink;
+}
+
+#| The tree of commit `c`.
+sub tree-of(IO::Path $repo, Str $c --> Str) { git($repo, 'rev-parse', "$c^\{tree\}").trim }
+
+subtest 'a pruned blob: E54 refuses with 409, nothing written' => {
+    my $repo2 = rerun-repo();
+    calls();
+    my $s = stopped-run($repo2);
+    prune-blob($repo2, "one\n");     # review's tree holds s1.txt "one\n", which qa overwrote
+    my $n = $s.log.events.elems;
+    no({ $s.rerun(block => 'review') }, 'The snapshot from before review is gone (git removed it). Start a new run instead.',
+       'the tree is there, a blob of it is not');
+    is $s.log.events.elems, $n, '...nothing written';
+    $s.release;
+}
+
+subtest 'a blob pruned before recovery: run-stopped "rewind failed", the worktree and the end untouched' => {
+    my $repo2 = rerun-repo();
+    calls();
+    my $s = stopped-run($repo2);
+    my $tree = ev($s, 'block-started').first(*<block> eq 'review')<tree>;
+    $s.log.append({ type => 'run-rewound', from => 'review', blocks => [<loop:1 review qa approve>], :$tree });
+    prune-blob($repo2, "one\n");
+    my $t = restarted($s, $repo2);
+    $t.recover-worktree;
+    my @after = $t.log.events.grep(*<type> eq any <run-stopped worktree-committed>).tail(2);
+    is @after.map(*<type>).List, <run-stopped worktree-committed>, 'run-stopped, then the end commit';
+    is @after[0]<reason>, 'rewind failed', '...reason: rewind failed';
+    like @after[0]<detail>, /'missing blob'/, '...detail: git\'s message';
+    my @ends = ev($t, 'worktree-committed').map(*<commit>);
+    is tree-of($repo2, @ends[*-1]), tree-of($repo2, @ends[*-2]), 'the new end holds the old end';
+    is $t.state<run>, 'stopped', 'stopped';
+    $t.release;
+}
+
+subtest 'a read-tree that fails halfway is undone: the end stays the old end' => {
+    if $*DISTRO.is-win { skip 'a read-only folder needs POSIX permissions', 1; return }
+    my $repo2 = rerun-repo();
+    calls();
+    my $s = stopped-run($repo2);
+    my $w = $s.repo;
+    # Hand edits: two files of review's tree deleted; git cannot write the
+    # first back (a read-only folder), writes the second, and fails.
+    $w.add('.claude/agents/reviewer.md').unlink;
+    $w.add('README.md').unlink;
+    my $now = snapshot-of($w);
+    $w.add('.claude/agents').chmod(0o555);
+    LEAVE { $w.add('.claude/agents').chmod(0o755) if $w.add('.claude/agents').d }
+    my %e = $s.rerun(block => 'review', :force);
+    my @after = $s.log.events.grep({ .<seq> > %e<seq> });
+    is @after.map(*<type>).List, <run-stopped worktree-committed>, 'run-stopped "rewind failed", then the end commit';
+    like @after[0]<detail>, /'read-tree'/, '...detail: git\'s message';
+    $w.add('.claude/agents').chmod(0o755);
+    is snapshot-of($w), $now, 'the worktree is back as it was before E54';
+    nok $w.add('README.md').e, '...the file git wrote back is removed again';
+    is $w.add('s1.txt').slurp, "qa\n", '...the file git changed is back';
+    ok $w.add('q.txt').e && $w.add('r.txt').e, '...the files git removed are back';
+    is $w.add('.env').slurp, "SECRET=1\n", '...the ignored .env untouched';
+    is tree-of($repo2, @after[1]<commit>), $now, 'the end commits that worktree, never a half put-back one';
+    $s.release;
+}
+
+subtest 'recovery: a rewind with no block-started is put back again; the last run-stopped gets its end' => {
+    my $repo3 = rerun-repo();
+    calls();
+    my $s = stopped-run($repo3);
+    my $w = $s.repo;
+    my $tree = ev($s, 'block-started').first(*<block> eq 'review')<tree>;
+    # Tako died right after writing run-rewound.
+    $s.log.append({ type => 'run-rewound', from => 'review', blocks => [<loop:1 review qa approve>], :$tree });
+    $s.release;
+    my $t = Tako::Runner.new(dir => $s.dir, repo => $repo3, graph => %graph, :%contracts, :worktrees,
+                             claude => fake-command(), sleep => -> $ { }, home => $s.home);
+    ok $w.add('q.txt').e, 'before: qa\'s file is there';
+    is $t.recover-worktree.elems, 0, 'recover-worktree writes no event for it';
+    nok $w.add('q.txt').e, 'after: put back';
+    is $w.add('s1.txt').slurp, "one\n", '...to review\'s tree';
+    $t.recover;
+    is $t.run, 'waiting', 'the run goes on to the gate';
+    # Stopped again, and Tako died before the end commit.
+    $t.log.append({ type => 'run-stopped' });
+    my $n = ev($t, 'worktree-committed').elems;
+    $t.recover-worktree;
+    is ev($t, 'worktree-committed').elems, $n + 1, 'the last run-stopped gets its end commit';
+    $t.release;
+}
+
+#| A runner for the run of `s` after Tako died (the lock released first).
+sub restarted(Tako::Runner $s, IO::Path $repo --> Tako::Runner) {
+    $s.release;
+    Tako::Runner.new(dir => $s.dir, :$repo, graph => %graph, :%contracts, :worktrees,
+                     claude => fake-command(), sleep => -> $ { }, home => $s.home)
+}
+
+subtest 'crash points of E54: recovery converges on the tree, .env kept' => {
+    my $repo4 = rerun-repo();
+    calls();
+    my $s = stopped-run($repo4);
+    my $w = $s.repo;
+    my $tree = ev($s, 'block-started').first(*<block> eq 'review')<tree>;
+    # Killed during read-tree: some files put back, some not, one half written.
+    $s.log.append({ type => 'run-rewound', from => 'review', blocks => [<loop:1 review qa approve>], :$tree });
+    $w.add('r.txt').unlink;
+    $w.add('s1.txt').spurt("o");
+    my $t = restarted($s, $repo4);
+    $t.recover-worktree;
+    is snapshot-of($w), $tree, 'during read-tree: the worktree is exactly the tree after recovery';
+    is $w.add('.env').slurp, "SECRET=1\n", '...the ignored .env kept';
+
+    # Killed after the put-back, before the stage started: the redo changes nothing.
+    $t = restarted($t, $repo4);
+    $w.add('.env').unlink;
+    is $t.recover-worktree.elems, 0, 'after the put-back: no event';
+    is snapshot-of($w), $tree, '...still the tree';
+    is $w.add('.env').slurp, "SECRET=1\n", '...the setup ran again (a missing .env is copied)';
+    $t.recover;
+    is $t.run, 'waiting', 'the run goes on to the gate';
+    my @new = ev($t, 'block-started').grep({ .<block> eq 'review' && .<exec> == 2 });
+    is @new.elems, 1, 'review.2 started once';
+    is @new[0]<tree>, $tree, '...on the tree put back';
+    $t.release;
+}
+
+subtest 'recovery never puts back a rewind the run already ended after' => {
+    my $repo5 = rerun-repo();
+    calls();
+    my $s = stopped-run($repo5);
+    my $w = $s.repo;
+    my $tree = ev($s, 'block-started').first(*<block> eq 'review')<tree>;
+    # Every block after the rewind skipped (a `when`), then the run's end.
+    $s.log.append($_) for
+        { type => 'run-rewound', from => 'review', blocks => [<loop:1 review qa approve>], :$tree },
+        { type => 'run-finished' };
+    $w.add('mine.txt').spurt("hand edit\n");
+    my $t = restarted($s, $repo5);
+    $t.recover-worktree;
+    ok $w.add('mine.txt').e, 'a hand edit made after the end survives the server start';
+    ok $w.add('q.txt').e, 'the worktree is not put back';
+    nok ev($t, 'run-stopped').first({ (.<reason> // '') eq 'rewind failed' }), 'no "rewind failed"';
+    $t.release;
+}
+
+subtest 'a worktree folder that is gone is made again before the put-back' => {
+    my $repo6 = rerun-repo();
+    calls();
+    my $s = stopped-run($repo6);
+    my $w = $s.repo;
+    my $tree = ev($s, 'block-started').first(*<block> eq 'review')<tree>;
+    run 'git', 'worktree', 'remove', '--force', $w.absolute, :cwd($repo6), :out, :err;
+    nok $w.e, 'the folder is gone';
+    my %e = $s.rerun(block => 'review');
+    is %e<type>, 'run-rewound', 'E54 passes (no hand edits in a folder that is gone)';
+    is snapshot-of($w), $tree, 'made again from the branch and put back';
+    is $w.add('.env').slurp, "SECRET=1\n", '...the setup copied .env';
+    nok ev($s, 'run-stopped').first({ .<seq> > %e<seq> }), 'no run-stopped after it';
+    $s.release;
+}
+
+subtest 'the pinned trees go with the merge (E21), never another run\'s' => {
+    my $repo7 = rerun-repo();
+    calls();
+    my $a = stopped-run($repo7);
+    my $b = stopped-run($repo7);
+    my ($ia, $ib) = $a.dir.basename, $b.dir.basename;
+    ok $ib.starts-with($ia), "two runs whose ids share a prefix ($ia, $ib)";
+    ok refs($repo7, $ia).elems && refs($repo7, $ib).elems, 'both pinned';
+    $a.merge;
+    is refs($repo7, $ia).elems, 0, 'the merged run\'s refs are gone';
+    is refs($repo7, $ib).elems, 3, 'the other run\'s stay';
+    $a.release; $b.release;
+}
+
+subtest 'E54 refusals that clear by themselves carry code: busy' => {
+    my $repo9 = rerun-repo();
+    calls();
+    my $s = stopped-run($repo9);
+    $s.release;
+    # Another runner holds runner.lock (a `tako run` in a terminal).
+    my $other = restarted($s, $repo9);
+    $other.recover-worktree;                                  # takes the lock
+    my $n = $s.log.events.elems;
+    my $e = no({ $s.rerun(block => 'review') },
+               "Another Tako runner is already running {$s.dir}. Only one runner may run a run at a time.", 'lock held');
+    is-deeply $e.extra, { code => 'busy' }, '...code: busy';
+    is $s.log.events.elems, $n, '...nothing written';
+    $other.release;
+    # The stop still ending: a block event after the end commit, then run-stopped.
+    $s.log.append($_) for { type => 'block-skipped', block => 'approve' }, { type => 'run-stopped' };
+    $n = $s.log.events.elems;
+    $e = no({ $s.rerun(block => 'review') },
+            'The worktree of this run is not committed yet. Wait for the stop to end, then run again.', 'not committed');
+    is-deeply $e.extra, { code => 'busy' }, '...code: busy';
+    is $s.log.events.elems, $n, 'nothing written';
+    $s.log.append({ type => 'run-rewound', from => 'review', blocks => [], tree => 'x' });
+    $e = no({ $s.rerun(block => 'review') }, 'Run is running. Stop it first, then run again from a stage.', 'running');
+    nok $e.extra<code>:exists, 'a refusal that needs the user has no code';
+    $s.release;
+}
+
+subtest 'a pin git refuses: the stage runs, the user\'s ref is not touched' => {
+    my $repo8 = rerun-repo();
+    calls();
+    my $s = fake-runner($repo8, %graph, :worktrees, :%contracts);
+    my $rid = $s.dir.basename;
+    git($repo8, 'update-ref', "refs/tako/$rid", 'HEAD');    # refs/tako/<id>/… cannot be made under it
+    $s.start(parameters => { task => 'Fix it' });
+    is $s.run, 'waiting', 'every stage ran up to the gate';
+    ok ev($s, 'block-started').first(*<block> eq 'fix')<tree>, 'block-started still names its tree';
+    is refs($repo8, $rid).elems, 0, 'nothing pinned';
+    $s.answer(waiting => ev($s, 'block-waiting').tail<seq>, choice => 'reject', text => 'No.');
+    $s.run;
+    $s.discard(:force);
+    ok git($repo8, 'rev-parse', '--verify', "refs/tako/$rid").trim, 'the clean-up leaves refs/tako/<id> itself';
+    $s.release;
+}
+
+subtest 'the pinned trees go with the clean-up (E22)' => {
+    ok refs($repo, $id).elems, 'refs before';
+    $r.discard(:force);
+    is refs($repo, $id).elems, 0, 'none after the discard';
+    is ev($r, 'worktree-removed').elems, 1, 'worktree-removed';
+    no({ $r.rerun(block => 'review') }, 'The worktree of this run is gone: it was discarded.', 'after the discard');
+}
+
+subtest 'E54 over HTTP' => {
+    my $hrepo = rerun-repo();
+    $hrepo.add('.tako').mkdir;
+    $hrepo.add('.tako/templates.tako').spurt(q:to/END/);
+        pipeline gated(task: text) {
+          stage build: builder <- task
+          gate approve "Ok?"
+        }
+        END
+    fake-calls([ok-call('Built.', so => {}, write => { 'out.txt' => "run\n" }),]);
+    my $server = Tako::Server.new(repo => $hrepo, port => 0, home => temp-home(), claude => fake-command(),
+                                  poll => 0.2).start;
+    my $port = $server.port;
+    my sub post(Str $path, $body) { http-request($port, 'POST', $path, :$body) }
+    my sub run-json(Str $rid) { http-request($port, 'GET', "/api/runs/$rid")<json> }
+    my sub wait-for(Str $rid, &ok) { for ^200 { my $j = run-json($rid); return $j if ok($j); sleep 0.1 }; run-json($rid) }
+    my $rid = post('/api/runs', { template => 'gated', parameters => { task => 'Add out.txt' } })<json><id>;
+    my $j = wait-for($rid, { .<state> eq 'waiting' });
+    is post("/api/runs/$rid/rerun", { block => 'build' })<json><error>,
+        'Run is waiting. Stop it first, then run again from a stage.', 'waiting: 409';
+    is post("/api/runs/$rid/rerun", { block => 3 })<status>, 400, 'a block that is not a text: 400';
+    post("/api/runs/$rid/stop", {});
+    wait-for($rid, { (.<worktree> // {})<state> eq 'committed' });
+    my $res = post("/api/runs/$rid/rerun", { block => 'build', text => 'Again, please.' });
+    is $res<status>, 200, 'stopped: 200' or diag $res<body>;
+    ok $res<json><seq> ~~ Int, '...naming the seq';
+    $j = wait-for($rid, { .<state> eq 'waiting' });
+    is $j<state>, 'waiting', 'it ran again up to the gate';
+    $server.stop;
+}
+
+done-testing;

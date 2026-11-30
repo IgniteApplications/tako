@@ -1,0 +1,10 @@
+{"seq":1,"time":"2026-11-24T09:02:11+01:00","type":"run-started","pipeline":"rate-limiter","conductor":"session","parameters":{"task":"Add a rate limit to the public search endpoint.","context":""},"imported":{"session":"5d0c2e91-7a4b-4c3e-9f10-2b6a8e4d1c07","file":"~/.claude/projects/-Users-dev-search-service/5d0c2e91-7a4b-4c3e-9f10-2b6a8e4d1c07.jsonl","at":"2026-11-25T15:40:00+01:00"}}
+{"seq":2,"time":"2026-11-24T09:02:15+01:00","type":"block-started","block":"plan-the-limit","exec":1,"performer":"software-architect","session":"a1f0c3e7b2d94e015","round":1,"message":"Design how the public search endpoint limits requests per client.\nOne limit per API key; anonymous callers share one limit per IP."}
+{"seq":3,"time":"2026-11-24T09:14:40+01:00","type":"block-finished","block":"plan-the-limit","exec":1,"duration":745}
+{"seq":4,"time":"2026-11-24T09:15:02+01:00","type":"block-started","block":"review-token-bucket","exec":1,"performer":"constraint-challenger","session":"b7e2d9a0c4f15a382","round":1,"message":"Check the token bucket plan: which limits are real and which are only how the code works today?"}
+{"seq":5,"time":"2026-11-24T09:15:02+01:00","type":"block-started","block":"sketch-limit-message","exec":1,"performer":"react-engineer","session":"c3a8f1b6e0d27c904","round":1,"message":"Sketch the message the search page shows when a client hits the limit."}
+{"seq":6,"time":"2026-11-24T09:21:10+01:00","type":"block-finished","block":"review-token-bucket","exec":1,"duration":368}
+{"seq":7,"time":"2026-11-24T09:24:30+01:00","type":"block-finished","block":"sketch-limit-message","exec":1,"duration":568}
+{"seq":8,"time":"2026-11-24T09:25:01+01:00","type":"block-started","block":"write-limit-tests","exec":1,"performer":"backend-qa","session":"d9b4e2c7a1f06b513","round":1,"message":"Write tests for the limiter: burst, refill, and the 429 answer."}
+{"seq":9,"time":"2026-11-24T09:31:55+01:00","type":"block-failed","block":"write-limit-tests","exec":1,"class":"process-died","detail":"imported: the session holds no result for this call"}
+{"seq":10,"time":"2026-11-24T09:31:55+01:00","type":"run-stopped"}
