@@ -34,3 +34,4 @@
 | [030](ADR-030-run-again-from-a-stage.md) | A run can run again from a stage, in the same log, by one `run-rewound` event; stopped is no longer final | Accepted 2026-11-29 |
 | [031](ADR-031-usage-polling-and-daily-budget.md) | Usage numbers come free from `/usage`, polled while the page is visible; a pace line shows the week against a daily share | Accepted 2026-11-30 |
 | [032](ADR-032-own-order-in-the-browser.md) | Your own order of tabs, runs, pipelines and projects lives in the browser's saved workspace; needs-you still comes first | Accepted 2026-11-30 |
+| [033](ADR-033-conductor-session-and-flow.md) | A chat's agent calls are drawn as a flow folded from its stream; a run Claude conducts is one chat with one inline agent per stage, stage states inferred, never events | Accepted 2026-11-30 |

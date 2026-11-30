@@ -366,12 +366,12 @@ subtest 'R6: only the run folders are ignored; an old "*" is replaced' => {
     ok ignored('.tako/runs/one/events.jsonl'), 'run folders are ignored';
 }
 
-subtest 'E4 refuses conductor session (not built yet)' => {
+subtest 'E4 refuses conductor session with a budget (api.md §34.4)' => {
     my $text = "start opt \{\n  task \"x\"\n  conductor session\n}\n";
     new-run('session', $text);
-    my $r = post('/api/runs/session/start');
+    my $r = post('/api/runs/session/start', { budget => { cost => 1 } });
     is $r<status>, 400, '400';
-    is $r<json><error>, 'conductor session is not built yet — remove the line to let Tako conduct',
+    is $r<json><error>, "A budget needs Tako as conductor; the session's cost shows live.",
         'with the plain reason';
     is $repo.add('.tako/runs/session/run.tako').slurp, $text, 'run.tako as it was';
     is http('GET', '/api/runs/session')<json><state>, 'ready', 'the run stays ready';
@@ -386,7 +386,7 @@ subtest 'bin/tako run refuses conductor session' => {
     my $err = $p.err.slurp(:close);
     $p.out.slurp(:close);
     is $p.exitcode, 1, 'exit 1';
-    like $err, /'conductor session is not built yet — remove the line to let Tako conduct'/, 'says why';
+    like $err, /'Claude conducts from the UI only (`tako serve`).'/, 'says why';
     nok $dir.add('.tako/runs').e, 'no run folder made';
 }
 

@@ -19,7 +19,7 @@ describe('E12 subagent messages (api.md §25.2)', () => {
     expect(live({ id: 41, turn: 2, parts: [{ tool: 'Agent', about: 'echoer — Echo alpha', call: 'toolu_01' }] }))
       .toEqual({ id: 41, turn: 2, parts: [{ tool: 'Agent', about: 'echoer — Echo alpha', call: 'toolu_01' }] });
     expect(live({ id: 42, subagent: 'a8', started: { call: 'toolu_01', agent: 'echoer', job: 'Echo alpha', prompt: 'alpha' } }))
-      .toEqual({ id: 42, subagent: 'a8', started: { call: 'toolu_01', agent: 'echoer', job: 'Echo alpha', prompt: 'alpha' } });
+      .toEqual({ id: 42, subagent: 'a8', started: { call: 'toolu_01', agent: 'echoer', job: 'Echo alpha', prompt: 'alpha', parent: null, depth: 1 } });
     expect(live({ id: 44, subagent: 'a8', parts: [{ tool: 'Bash', about: 'echo alpha' }] }))
       .toEqual({ id: 44, subagent: 'a8', parts: [{ tool: 'Bash', about: 'echo alpha' }] });
     expect(live({ id: 46, subagent: 'a8', progress: { doing: 'Running', tokens: 26413, tools: 1, ms: 1251 } }))
@@ -106,6 +106,21 @@ describe('subagentsOf: one card per subagent (api.md §25.3)', () => {
   });
 });
 
+describe('subagentsOf on a long session (api.md §34.9)', () => {
+  it('40,000 lines of one subagent fold in linear time, every part kept in order', () => {
+    const LINES = 40_000;
+    const lines: LiveMessage[] = [
+      { id: 1, turn: 1, subagent: 'a1', started: { call: null, agent: 'explorer', job: null, prompt: null, parent: null, depth: 1 } },
+      ...Array.from({ length: LINES }, (_, i): LiveMessage => ({ id: i + 2, turn: 1, subagent: 'a1', parts: [{ tool: 'Read', about: `f${i}` }] })),
+    ];
+    const t = performance.now();
+    const [card] = subagentsOf(lines, { working: true, endedTurns: new Set(), wait: null });
+    expect(performance.now() - t).toBeLessThan(1000); // copying the parts on every line took seconds here
+    expect(card.parts).toHaveLength(LINES);
+    expect([card.parts[0], card.parts.at(-1)]).toEqual([{ tool: 'Read', about: 'f0' }, { tool: 'Read', about: `f${LINES - 1}` }]);
+  });
+});
+
 describe('execState (api.md §25.3, §25.7)', () => {
   it('a chat on a subagent\'s tool wait still works, and the wait is open; on its turn wait it does not', () => {
     const { events } = recorded('solo-subagents');
@@ -120,6 +135,7 @@ describe('childLines: the canvas cap (api.md §25.7)', () => {
   const card = (key: string, status: SubagentCard['status'], first: number, last = first): SubagentCard => ({
     key, call: null, agent: key, job: null, prompt: null, status, endedAs: null, doing: null, parts: [], summary: null,
     tokens: null, tools: null, ms: null, ask: null, first, last, order: first, turn: undefined,
+    parent: null, depth: 1, startedAt: first, endedAt: null,
   });
 
   it('asks you first, then running, then the latest finished, each group in start order; at most 3 and +N more', () => {

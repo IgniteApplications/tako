@@ -140,8 +140,9 @@ describe('a run paused at the daily budget (api.md §32.5)', () => {
   const daily: DailyPause = {
     reason: 'daily-budget', reached: { used: 0.21, allowed: 0.2, seenAt: '2026-11-30T16:19:40+01:00' }, next: 'test', resumesAt: '2026-12-01T00:01:00+01:00',
   };
+  // Monday 16:30 and Tuesday 00:01 in the machine's own time zone, so the card reads "Tue 00:01" wherever it runs.
   const monday = new Date(2026, 10, 30, 16, 30);
-  const tue = localWhen('2026-12-01T00:01:00+01:00', monday);
+  const tonight: DailyPause = { ...daily, resumesAt: new Date(2026, 11, 1, 0, 1).toISOString() };
 
   it('is folded from the log, gone after run-resumed', () => {
     const paused = ev({
@@ -153,11 +154,13 @@ describe('a run paused at the daily budget (api.md §32.5)', () => {
   });
 
   it('needs you: "waiting for you · daily budget reached · resumes Tue 00:01"; the card says why and when', () => {
-    expect(runStatus({ state: 'paused', waits: [], worktrees: [], problems: null, pause: daily }, undefined, monday))
-      .toEqual({ icon: '!', words: `waiting for you · daily budget reached · resumes ${tue}`, needsYou: true, problem: false });
-    expect(needsYou({ state: 'paused', waits: [], worktrees: [], pause: daily })).toBe(true);
-    expect(dailyPauseText(daily, 'test', monday))
-      .toBe(`The week is at 21%; the daily budget allows 20% by tonight. The next stage, test, has not started. It resumes on its own ${tue}.`);
+    expect(runStatus({ state: 'paused', waits: [], worktrees: [], problems: null, pause: tonight }, undefined, monday))
+      .toEqual({ icon: '!', words: 'waiting for you · daily budget reached · resumes Tue 00:01', needsYou: true, problem: false });
+    expect(needsYou({ state: 'paused', waits: [], worktrees: [], pause: tonight })).toBe(true);
+    expect(dailyPauseText(tonight, 'test', monday))
+      .toBe('The week is at 21%; the daily budget allows 20% by tonight. The next stage, test, has not started. It resumes on its own Tue 00:01.');
+    const later = { ...daily, resumesAt: new Date(2026, 10, 30, 23, 1).toISOString() };
+    expect(dailyPauseText(later, 'test', monday)).toMatch(/ It resumes on its own at 23:01\.$/);
   });
 });
 

@@ -10,6 +10,8 @@ export interface RunControlsProps {
   status: RunStatus;
   /** False on a run paused at its budget: E7 needs a budget there, and the card under the header offers it (api.md §23.4). */
   resume?: boolean;
+  /** False on a run Claude conducts: E6 is refused there, no block is left to hold back (api.md §34.8). */
+  pause?: boolean;
   /** E6 to E8; rejects with the server's words. */
   onCommand: (command: RunCommand) => Promise<void>;
 }
@@ -17,7 +19,7 @@ export interface RunControlsProps {
 /** Pause or Resume, and Stop with a confirm step on the same button, in the run header.
  *  A command sent keeps the buttons disabled: the state comes from its event, as with answers.
  *  The header remounts this when the run pauses or resumes, which enables them again. */
-export function RunControls({ status, resume = true, onCommand }: RunControlsProps) {
+export function RunControls({ status, resume = true, pause = true, onCommand }: RunControlsProps) {
   const [sent, setSent] = useState(false);
   const sentRef = useRef(false);
   const [confirming, setConfirming] = useState(false);
@@ -29,7 +31,7 @@ export function RunControls({ status, resume = true, onCommand }: RunControlsPro
     return () => clearTimeout(timer);
   }, [confirming]);
 
-  const commands = runCommands(status).filter((c) => resume || c !== 'resume');
+  const commands = runCommands(status).filter((c) => (resume || c !== 'resume') && (pause || c !== 'pause'));
   if (commands.length === 0) return null;
 
   const send = (command: RunCommand) => {

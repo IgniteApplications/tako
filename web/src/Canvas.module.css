@@ -180,3 +180,155 @@
   color: var(--waiting);
   font-weight: 600;
 }
+
+/* A run Claude conducts (api.md §34.6): a state inferred from the session's stream is drawn dashed, and its status line
+   says "inferred". Its colour stays the state's. */
+.inferred { border-style: dashed; }
+
+/* "Show flow" / "Hide flow" under a stage's child lines (api.md §34.2): one child line, indented as they are. */
+.flowToggle {
+  margin-left: 14px;
+  width: auto;
+  color: var(--text-muted);
+}
+.flowToggle:hover,
+.flowToggle:focus-visible { text-decoration: underline; }
+
+/* Draw what happened (api.md §34.1): calls in columns, side by side when they overlapped. flow.ts sizes it:
+   16px lines, 6px padding, 8px between calls, 28px between columns, 18px for "turn N". */
+.flowUnder {
+  flex: none;
+  margin: 8px 0 0 14px;
+}
+
+.flowArea {
+  position: relative;
+}
+
+.flowLines {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+}
+
+.flowLines path {
+  fill: none;
+  stroke: var(--edge);
+  stroke-width: 1px;
+}
+
+.flowLabel {
+  position: absolute;
+  line-height: 18px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* Status by shape, as the cards: running 2px solid, asks you double, stopped a heavy left bar, the rest thin. */
+.flowNode {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-card);
+  background: var(--raised);
+}
+.flowNode[data-status='running'],
+.flowNode[data-status='starting'] { border: 2px solid var(--running); }
+.flowNode[data-status='stopped'] { border-left: 5px solid var(--text-muted); }
+.flowAsks { border: 3px double var(--need); }
+/* Not in the pipeline: the quiet background of a group; its line says so. */
+.flowExtra { background: var(--group); }
+
+.flowCall {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.flowCall:hover .flowName,
+.flowCall:focus-visible .flowName { text-decoration: underline; }
+
+.flowName,
+.flowStatus {
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flowName {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.flowStatus {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.flowAsks .flowStatus { color: var(--waiting); font-weight: 600; }
+
+.flowInner {
+  position: absolute;
+}
+
+/* Approve / Reject on a conducted run's waiting gate (api.md §34.6): GATE_ROW (28px) in Canvas.tsx. */
+.gateActions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+.gateAction {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.gateAction:disabled { cursor: default; opacity: 0.6; }
+
+/* The flow as a band above the full-width chat (api.md §34.2): at most a third of the height, scrolled inside. */
+.band {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  max-height: 34vh;
+  padding: 4px 16px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.bandToggle {
+  align-self: flex-start;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.bandToggle:hover,
+.bandToggle:focus-visible { color: var(--text); text-decoration: underline; }
+.flowScroll {
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 2px;
+}
+
+/* A conducted run's `run` block that ran: no pass or fail is known, so no done colour. */
+.neutral .status { color: var(--text-muted); }

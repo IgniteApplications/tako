@@ -4,7 +4,11 @@ import type {
   RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
-import { appendEvents, fold, foldName, movesRun, waitingBlocks } from './fold';
+import { appendEvents, fold, foldName, movesRun, waitingBlocks, type RunView } from './fold';
+import { CONDUCTOR, CONDUCTS_WORDS, hasStageAgents, inPipeline, inferStates, isConducted, withConductor } from './conduct';
+import { flowOf, placeFlow } from './flow';
+import { FlowBand, FlowDrawing, FlowScroller } from './FlowDrawing';
+import { keepClosedBands, keepOpenFlows, readClosedBands, readOpenFlows } from './remember';
 import { archivable, foldArchived } from './archive';
 import { HistoryList } from './HistoryList';
 import { RunName, runLabel, runName } from './RunName';
@@ -524,7 +528,10 @@ export function App({
   useEffect(() => {
     lastSeq.current = events.at(-1)?.seq ?? 0;
   }, [events]);
-  const graph = loaded?.graph ?? null;
+  /** Claude conducts the run (api.md §34.4): its one chat, `conductor`, folds as a stage; the canvas draws the pipeline. */
+  const conducted = useMemo(() => isConducted(events), [events]);
+  const pipelineGraph = loaded?.graph ?? null;
+  const graph = useMemo(() => (pipelineGraph && conducted ? withConductor(pipelineGraph) : pipelineGraph), [pipelineGraph, conducted]);
   const run = useMemo(() => (graph ? fold(graph, events) : null), [graph, events]);
   const values = useMemo(() => (graph ? parameterValues(graph, loaded?.start ?? null) : new Map<string, string>()), [graph, loaded]);
   const waits = useMemo(() => (graph && run ? waitingBlocks(graph, run) : []), [graph, run]);
@@ -1177,8 +1184,77 @@ export function App({
   // Each stage's subagents under its card on the canvas (api.md §25.7); the open stage's from its view's live text.
   const subagents = useSubagentLines({
     source, runId: foldedId === undefined ? null : runId, graph, run, events, panel: selected && liveExec !== null ? { block: selected, exec: liveExec } : null,
-    enabled: !building && !focus,
+    enabled: !building && !focus, full: conducted ? CONDUCTOR : null,
   });
+  // A conducted run (api.md §34.6): each pipeline block's state inferred from the conductor's calls, and its calls to
+  // agents not in the pipeline.
+  const conductorCards = useMemo(() => (conducted ? subagents.children.get(CONDUCTOR) ?? [] : []), [conducted, subagents.children]);
+  const inPipe = useMemo(
+    () => (pipelineGraph ? inPipeline(pipelineGraph, values, hasStageAgents(events)) : () => true),
+    [pipelineGraph, values, events],
+  );
+  const inferred = useMemo(() => (conducted && pipelineGraph && run ? inferStates({
+    graph: pipelineGraph, events, cards: conductorCards, messages: subagents.fullMessages, values, wait: run.blocks.get(CONDUCTOR)?.wait ?? null,
+  }) : null), [conducted, pipelineGraph, run, events, conductorCards, subagents.fullMessages, values]);
+  /** The pipeline's blocks as drawn: a conducted run's inferred, else as folded. */
+  const shownRun = useMemo((): RunView | null => (run && inferred ? {
+    status: run.status,
+    blocks: new Map([...run.blocks].map(([id, v]) => {
+      const i = inferred.get(id);
+      return [id, i ? { ...v, status: i.status, wait: null, answered: null } : v];
+    })),
+  } : run), [run, inferred]);
+  const extras = conductorCards.filter((c) => c.parent === null && !inPipe(c.agent)).length;
+  /** The conductor's flow, placed once per change of its calls, not on every render. */
+  const happenedFlow = useMemo(() => (conducted ? placeFlow(flowOf(conductorCards, inPipe)) : null), [conducted, conductorCards, inPipe]);
+  /** A conducted run's two sides (api.md §34.6): the pipeline, or what happened; per run, the pipeline first. */
+  const [side, setSide] = useState<{ run: string | null; happened: boolean }>({ run: null, happened: false });
+  const happened = conducted && side.happened && side.run === runId;
+  /** A side shown takes the main area: the full-width chat gives way to it, its panel at the side. */
+  const showSide = (h: boolean) => {
+    setSide({ run: runId, happened: h });
+    if (focus) setExpanded(false);
+  };
+  /** Asked to bring the conductor's open question into view: a gate's chip or card clicked. */
+  const [askAt, setAskAt] = useState<number | undefined>(undefined);
+  /** Opens the conductor's chat at a call's card (null: at its open question, if any, else its newest line). */
+  const openConductor = useCallback((key: string | null, byKey = false) => {
+    select(CONDUCTOR, byKey);
+    if (key !== null) subagents.show(CONDUCTOR, key);
+    else setAskAt(Date.now());
+  }, [select, subagents.show]);
+  // The full-width chat's flow band (api.md §34.2): its stage's calls, open unless closed for this tab.
+  const [closedBands, setClosedBands] = useState<ReadonlySet<string>>(() => readClosedBands());
+  const bandCards = useMemo(() => (selected ? subagents.children.get(selected) ?? [] : []), [selected, subagents.children]);
+  const bandFlow = useMemo(
+    () => (bandCards.length > 0 ? placeFlow(flowOf(bandCards, selected === CONDUCTOR && conducted ? inPipe : undefined)) : null),
+    [bandCards, selected, conducted, inPipe],
+  );
+  const bandKey = `${loaded?.id ?? ''}#${selected ?? ''}`;
+  const openBand = useCallback((open: boolean) => setClosedBands((was) => {
+    const next = new Set(was);
+    if (open) next.delete(bandKey);
+    else next.add(bandKey);
+    keepClosedBands(next);
+    return next;
+  }), [bandKey]);
+  // Show flow (api.md §34.2): open or closed per stage, a per-tab choice like open groups.
+  const [openFlows, setOpenFlows] = useState<ReadonlySet<string>>(() => readOpenFlows());
+  const toggleFlow = useCallback((id: string, open: boolean) => {
+    const key = `${loaded?.id ?? ''}#${id}`;
+    setOpenFlows((was) => {
+      const next = new Set(was);
+      if (open) next.add(key);
+      else next.delete(key);
+      keepOpenFlows(next);
+      return next;
+    });
+  }, [loaded]);
+  const runFlows = useMemo(() => {
+    if (!loaded) return new Set<string>();
+    if (pipelineGraph?.pipeline === 'solo') return new Set(leafBlocks(pipelineGraph.blocks).map((b) => b.id));
+    return new Set([...openFlows].flatMap((k) => (k.startsWith(`${loaded.id}#`) ? [k.slice(loaded.id.length + 1)] : [])));
+  }, [loaded, pipelineGraph, openFlows]);
 
   const chosenProject = projectOf(project);
   const pipeline = graph?.pipeline ?? loaded?.start?.pipeline ?? null;
@@ -1336,11 +1412,13 @@ export function App({
         },
         onMessages: (m) => subagents.fromPanel(block.id, liveExec, m),
         showCard: subagents.showCard?.block === block.id ? subagents.showCard : null,
+        showAsk: block.id === CONDUCTOR ? askAt : undefined,
+        gates: conducted && block.id === CONDUCTOR && pipelineGraph ? leafBlocks(pipelineGraph.blocks).filter((b) => b.kind === 'gate').map((b) => b.id) : undefined,
         gone: goneState(worktrees.find((w) => w.project === (blockView.project ?? null))),
       }}
       commentsKey={unsentKey}
       rejectStops={block.kind === 'gate' && !rejectRetries(graph, block.id)}
-      onRunAgain={run && offersRunAgain(graph, events, block, run.status, imported !== null) ? (text, force) => runAgain(block.id, text, force) : null}
+      onRunAgain={run && !conducted && offersRunAgain(graph, events, block, run.status, imported !== null) ? (text, force) => runAgain(block.id, text, force) : null}
       attachmentUrl={attachmentUrl}
       layout={focus ? 'focus' : 'side'}
       loadFile={loadFile}
@@ -1746,6 +1824,22 @@ export function App({
                 {pipeline === 'solo' ? templateLabel({ name: pipeline }) : `pipeline ${pipeline}`}
               </span>
             )}
+            {/* Claude conducts (api.md §34.6): its chat one click away; the pipeline or what happened; calls outside it counted. */}
+            {conducted && (
+              <>
+                <button type="button" className={styles.control} onClick={() => openConductor(null)}>Claude conducts</button>
+                <span className={styles.conductsWords}>{CONDUCTS_WORDS}</span>
+                <span className={styles.sides} role="group" aria-label="Show">
+                  <button type="button" className={styles.control} aria-pressed={!happened} onClick={() => showSide(false)}>Pipeline</button>
+                  <button type="button" className={styles.control} aria-pressed={happened} onClick={() => showSide(true)}>What happened</button>
+                </span>
+                {!happened && extras > 0 && (
+                  <button type="button" className={styles.control} onClick={() => showSide(true)}>
+                    {extras} {extras === 1 ? 'call' : 'calls'} not in the pipeline
+                  </button>
+                )}
+              </>
+            )}
             {/* The ticket and its menu (api.md §26.8, §28.8); E41 writes run-ticket, which an ended run's stream needs reopened for. */}
             {server && source && (
               <RunTicket
@@ -1848,6 +1942,7 @@ export function App({
                 key={`${loaded.id}:${run.status === 'paused' ? 'paused' : 'on'}`}
                 status={run.status}
                 resume={yourPause === null}
+                pause={!conducted}
                 onCommand={(command) => {
                   keepRun();
                   return source.control(loaded.id, command);
@@ -1889,32 +1984,59 @@ export function App({
           <>
             <StageStrip
               graph={graph}
-              run={run}
+              run={shownRun ?? run}
+              inferred={inferred}
               selectedId={selected}
               onSelect={(id) => {
-                select(id);
+                // A conducted run's block opens the conductor's chat at its call; its gate, at the question.
+                if (inferred && id !== CONDUCTOR) openConductor(inferred.get(id)?.card?.key ?? null);
+                else select(id);
                 setExpanded(true); // a chip keeps the focus layout
               }}
             />
+            {bandFlow && selected && (
+              <FlowBand
+                placed={bandFlow}
+                calls={bandCards.length}
+                open={!closedBands.has(bandKey)}
+                onOpen={openBand}
+                onCall={(key) => subagents.show(selected, key)}
+              />
+            )}
             {panel}
           </>
         )}
-        {!building && !focus && graph && run && (
+        {!building && !focus && happened && happenedFlow && (
+          <FlowScroller width={happenedFlow.width} className={`${styles.canvas} ${styles.happened}`}>
+            <FlowDrawing placed={happenedFlow} onCall={(key) => openConductor(key)} label="What happened" />
+          </FlowScroller>
+        )}
+        {!building && !focus && !happened && pipelineGraph && shownRun && (
           <div className={styles.canvas}>
             <Canvas
               key={loaded?.id}
-              graph={graph}
-              run={run}
+              graph={pipelineGraph}
+              run={shownRun}
               values={values}
               projectName={repoName}
               selectedId={selected}
               panel={selected ?? (showResult ? '#result' : showStart ? '#start' : newRunOpen ? '#new-run' : null)}
-              onSelect={select}
+              // A conducted run's blocks have no panel of their own: a click opens the conductor's chat at the block's call.
+              onSelect={inferred ? (id, byKey) => (id === null ? select(null) : openConductor(inferred.get(id)?.card?.key ?? null, byKey)) : select}
               subagents={subagents.children}
               onChild={(id, subagent) => {
                 select(id);
                 subagents.show(id, subagent);
               }}
+              inferred={inferred ?? undefined}
+              // Approve / Reject on the gate card (api.md §34.6): E5 allow with that option; the chat shows the same question.
+              onGate={inferred ? (id, label) => {
+                const ask = inferred.get(id)?.ask;
+                if (ask) void answer('allow', ask.wait, { answers: { [ask.question]: label } });
+              } : undefined}
+              sentFor={sentFor}
+              flows={runFlows}
+              onFlow={pipelineGraph.pipeline === 'solo' ? undefined : toggleFlow}
             />
           </div>
         )}

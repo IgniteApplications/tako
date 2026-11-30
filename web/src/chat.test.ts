@@ -122,3 +122,16 @@ describe('stageMode: the mode a stage is continued in from outside its chat (E16
   });
 });
 
+
+describe('a nested call\'s card (api.md §34.3)', () => {
+  it('sits under its caller\'s card in stream order, never after Claude\'s last message', async () => {
+    const { default: text } = await import('../fixtures/solo-flow/blocks/work.1.live.jsonl?raw');
+    const lines = text.split('\n').filter((l) => l.trim()).map((l) => parseRecordedLive(JSON.parse(l)));
+    const flow = recorded('solo-flow');
+    const order = chatOf(flow.events, 'work', 1, lines, null).items
+      .flatMap((i) => (i.kind === 'subagent' ? [i.card.agent ?? ''] : i.kind === 'claude' ? ['Claude'] : []));
+    expect(order.slice(-8)).toEqual([
+      'Claude', 'react-engineer', 'explorer', 'frontend-qa', 'Claude', 'react-engineer', 'frontend-qa', 'Claude',
+    ]);
+  });
+});

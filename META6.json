@@ -18,6 +18,7 @@
     "Tako::Builder": "lib/Tako/Builder.rakumod",
     "Tako::Check": "lib/Tako/Check.rakumod",
     "Tako::Claude": "lib/Tako/Claude.rakumod",
+    "Tako::Conductor": "lib/Tako/Conductor.rakumod",
     "Tako::Estimate": "lib/Tako/Estimate.rakumod",
     "Tako::EventLog": "lib/Tako/EventLog.rakumod",
     "Tako::Framework": "lib/Tako/Framework.rakumod",
@@ -42,6 +43,7 @@
   },
   "resources": [
     "agents.tako",
+    "conductor-role.md",
     "templates/analysis.tako",
     "templates/bugfix.tako",
     "templates/feature.tako",

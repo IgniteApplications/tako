@@ -96,7 +96,7 @@ subtest 'E42: the rule for a name' => {
     is post("/api/runs/$ready/rename", { name => $combining })<status>, 200, '80 graphemes: 200';
     is post("/api/runs/$ready/rename", { name => $long ~ 'x' })<json><error>, "A run's name is one line of at most 80 characters.",
         '81 characters: 400 with the message';
-    is post("/api/runs/$ready/rename", %( name => $_ ))<status>, 400, "a control character: 400 ({.raku})"
+    is post("/api/runs/$ready/rename", %( name => $_ ))<status>, 400, "a control character: 400 ({.raku.subst("\x2028", '\x[2028]')})"   # a raw U+2028 breaks prove6's TAP
         for "two\nlines", "a\ttab", "nul\x0", "line\x[2028]sep";
     is post("/api/runs/$ready/rename", { name => 7 })<status>, 400, 'a number: 400';
     is post("/api/runs/$ready/rename", {})<status>, 400, 'no name field: 400';

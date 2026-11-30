@@ -1,0 +1,182 @@
+{
+  "blocks": [
+    {
+      "children": [
+        {
+          "id": "fix",
+          "inputs": [
+            {
+              "maybe": false,
+              "ref": "ticket",
+              "result": null
+            },
+            {
+              "maybe": false,
+              "ref": "context",
+              "result": null
+            },
+            {
+              "maybe": true,
+              "ref": "review",
+              "result": null
+            },
+            {
+              "maybe": true,
+              "ref": "qa",
+              "result": null
+            }
+          ],
+          "interactive": false,
+          "kind": "stage",
+          "line": 13,
+          "name": "fix",
+          "optional": false,
+          "performer": {
+            "kind": "parameter",
+            "name": "builder",
+            "project": null
+          },
+          "task": null,
+          "when": null
+        },
+        {
+          "id": "review",
+          "inputs": [
+            {
+              "maybe": false,
+              "ref": "fix",
+              "result": "diff"
+            }
+          ],
+          "interactive": false,
+          "kind": "stage",
+          "line": 14,
+          "name": "review",
+          "optional": false,
+          "performer": {
+            "kind": "skill",
+            "name": "/code-review",
+            "project": null
+          },
+          "task": null,
+          "when": null
+        },
+        {
+          "id": "qa",
+          "inputs": [
+            {
+              "maybe": false,
+              "ref": "fix",
+              "result": "diff"
+            },
+            {
+              "maybe": false,
+              "ref": "ticket",
+              "result": null
+            },
+            {
+              "maybe": false,
+              "ref": "review",
+              "result": null
+            }
+          ],
+          "interactive": false,
+          "kind": "stage",
+          "line": 15,
+          "name": "qa",
+          "optional": false,
+          "performer": {
+            "kind": "parameter",
+            "name": "tester",
+            "project": null
+          },
+          "task": null,
+          "when": null
+        }
+      ],
+      "id": "loop:1",
+      "kind": "loop",
+      "line": 12,
+      "max": 3,
+      "name": null,
+      "optional": false,
+      "until": {
+        "block": "qa",
+        "not": false,
+        "value": "clean"
+      }
+    },
+    {
+      "id": "approve",
+      "inputs": [
+        {
+          "maybe": false,
+          "ref": "fix",
+          "result": "diff"
+        },
+        {
+          "maybe": false,
+          "ref": "qa",
+          "result": null
+        }
+      ],
+      "kind": "gate",
+      "line": 18,
+      "message": null,
+      "name": "approve",
+      "optional": false,
+      "when": null
+    },
+    {
+      "id": "explain",
+      "inputs": [
+        {
+          "maybe": false,
+          "ref": "fix",
+          "result": "diff"
+        }
+      ],
+      "interactive": true,
+      "kind": "stage",
+      "line": 20,
+      "name": "explain",
+      "optional": true,
+      "performer": {
+        "kind": "skill",
+        "name": "/walkthrough",
+        "project": null
+      },
+      "task": null,
+      "when": null
+    }
+  ],
+  "file": ".tako/runs/bugfix-conducted/run.tako",
+  "line": 9,
+  "parameters": [
+    {
+      "default": null,
+      "kind": "text",
+      "line": 9,
+      "name": "ticket"
+    },
+    {
+      "default": "",
+      "kind": "text",
+      "line": 9,
+      "name": "context"
+    },
+    {
+      "default": null,
+      "kind": "agent",
+      "line": 9,
+      "name": "builder"
+    },
+    {
+      "default": "qa-engineer",
+      "kind": "agent",
+      "line": 10,
+      "name": "tester"
+    }
+  ],
+  "pipeline": "bugfix"
+}

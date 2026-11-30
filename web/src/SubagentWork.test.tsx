@@ -34,6 +34,8 @@ const strip = async (id: string) => within(await waitFor(() => {
 
 let replyMs = 0;
 const scrolled: Element[] = [];
+/** The boxes scrolled with scrollTo: the chat's panel, never the page (ChatView `centreIn`). */
+const scrolledTo: Element[] = [];
 beforeEach(() => {
   window.history.replaceState(null, '', '/');
   replyMs = fixtureReply.ms;
@@ -42,6 +44,10 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = function (this: Element) {
     scrolled.push(this);
   };
+  scrolledTo.length = 0;
+  Element.prototype.scrollTo = function (this: Element) {
+    scrolledTo.push(this);
+  } as Element['scrollTo'];
 });
 afterEach(() => {
   fixtureReply.ms = replyMs;
@@ -150,7 +156,8 @@ describe('a stage\'s subagents under its card on the canvas (api.md §25.7)', ()
     fireEvent.click(await (await strip('review')).findByRole('button', { name: /docs-checker/ }));
     const docs = await card('docs-checker');
     await waitFor(() => expect(docs.className).toContain('marked'));
-    expect(scrolled).toContain(docs);
+    expect(scrolledTo).toContain(docs.closest('[data-panel]'));
+    expect(scrolled).not.toContain(docs); // the panel scrolls, not the page
     expect(screen.getAllByRole('listitem', { name: /^Subagent / }).map((c) => c.getAttribute('aria-label'))).toEqual([
       'Subagent explorer', 'Subagent style-checker', 'Subagent test-checker', 'Subagent naming-checker', 'Subagent docs-checker',
     ]);

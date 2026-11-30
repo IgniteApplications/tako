@@ -1,0 +1,22 @@
+start bugfix {
+  ticket  "TKT-1234: reminder mail sent twice"
+  context "Customers get the reminder twice since Monday."
+  builder backend-engineer
+  skip    explain
+  conductor session
+}
+
+# Frozen at start from <tako>/resources/templates/bugfix.tako.
+pipeline bugfix(ticket: text, context: text = "", builder: agent,
+                tester: agent = qa-engineer) {
+
+  loop until qa is clean, max 3 {
+    stage fix:    builder      <- ticket, context, review?, qa?
+    stage review: /code-review <- fix.diff
+    stage qa:     tester       <- fix.diff, ticket, review
+  }
+
+  gate approve <- fix.diff, qa
+
+  optional interactive stage explain: /walkthrough <- fix.diff
+}

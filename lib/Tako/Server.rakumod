@@ -21,6 +21,7 @@ use Tako::Linear;
 use Tako::Jira;
 use Tako::Graph;
 use Tako::GitPanel;
+use Tako::Conductor;
 
 #| The local HTTP API (docs/api.md, ADR-004): plain Raku on
 #| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
@@ -311,6 +312,22 @@ sub read-request(Buf $buf) {
     { :$method, :$target, :%headers, body => $buf.subbuf($end + 4, +$length) }
 }
 
+#| The whole lines of FILE from byte OFFSET on, unchanged; OFFSET moves to
+#| the byte after the last line break read. A part line is left for later.
+sub new-lines(IO::Path $file, Int $offset is rw --> List) {
+    my $fh = $file.open(:bin);
+    LEAVE { .close with $fh }
+    $fh.seek($offset, SeekFromBeginning);
+    my $buf = $fh.slurp(:bin);
+    return () unless $buf.elems;
+    # latin-1: one char per byte, so the index is the byte's. A byte-by-byte
+    # walk took 7 s over a 2 MB part line; this takes milliseconds.
+    my $last = $buf.decode('latin-1').rindex("\n") // return ();
+    $offset += $last + 1;
+    my @lines = $buf.subbuf(0, $last).decode('utf8-c8').split("\n");
+    @lines.List
+}
+
 #| Every line of the log that ends in a line break, unchanged.
 sub complete-lines(IO::Path $path --> List) {
     my @lines = $path.slurp(:enc<utf8-c8>).split("\n");
@@ -345,20 +362,23 @@ sub events-pull(IO::Path $path, Int $after --> Callable) {
 #| (live-message), id = line number; ends when the execution no longer
 #| runs and every line is sent. `subagents` (`?only=subagents`, api.md
 #| §25.7): only the `started` and `ended` messages, with the same ids.
-sub live-pull(IO::Path $file, IO::Path $log, Str $block, Int $exec, Int $after, Bool :$subagents --> Callable) {
+#| Each pull reads only the bytes appended since the last whole line it
+#| read (api.md §34.9); a part line waits for its line break.
+sub live-pull(IO::Path $file, IO::Path $log, Str $block, Int $exec, Int $after, Bool :$subagents --> Callable) is export {
     my $sent = $after;
-    my $size = -1;
+    my $read = 0;           # whole lines read so far: the next line's id is $read + 1
+    my $offset = 0;         # the byte after the last whole line read
     sub () {
         # Ended first: the runner writes the stream before the end event.
         my @events = read-events($log);
         my $end = live-ended(@events, $block, $exec);
         my @out;
-        if $file.e && $file.s != $size {
-            $size = $file.s;
+        if $file.e && $file.s > $offset {
             my @turns = turn-starts(@events, $block, $exec);
-            for complete-lines($file).kv -> $i, $line {
-                next if $i + 1 <= $sent;
-                $sent = $i + 1;
+            for new-lines($file, $offset) -> $line {
+                $read++;
+                next if $read <= $sent;
+                $sent = $read;
                 with live-message($line) -> %m {
                     next if $subagents && !(%m<started> || %m<ended>);
                     with turn-of(@turns, $sent) { %m<turn> = $_ }
@@ -1496,6 +1516,8 @@ sub body-refusal($body) {
         unless $given ~~ Associative && $given.values.all ~~ Str && $given.keys.all.&is-name;
     return error(400, 'skipped must be a list of block names.')
         if $skip.defined && !($skip ~~ Positional && $skip.all ~~ Str);
+    return error(400, 'conductor must be "tako" or "session".')
+        if ($body<conductor>:exists) && !($body<conductor> ~~ Str && $body<conductor> eq any <tako session>);
     if $skip.defined && $skip.first({ !is-name($_) }) -> $bad {
         return error(400, "Run has problems: \"$bad\" cannot be skipped — skip may only name optional blocks.");
     }
@@ -1667,7 +1689,11 @@ method !start-run(%proj, %run is copy, $body, :%projects) {
     %run = load-run(repo => %proj<path>, :$id, :$!home, source => $text, handles => self!handles) if $text ne %run<source>;
     return error(400, "Run has problems: {%run<problems>».<message>.join("\n")}") if %run<problems>;
     return error(409, 'Run has no pipeline to start.') without %run<pipeline>;
-    with start-refusal(%run<start>.conductor) { return error(400, $_) }
+    # api.md §34.4: the body's `conductor`, else the run file's `start` setting.
+    my $conductor = $body<conductor> // %run<start>.conductor;
+    with conductor-refusal(%run, $conductor, $stages, $budget) { return error(400, $_) }
+    my %session-choice = body-choice($body);
+    with session-choice-refusal($conductor, %session-choice) { return error(400, $_) }
     # api.md §24.2: checked against the pipeline that is frozen, before run.tako is written.
     if $stages { with stages-problem(%run<graph>, $stages) { return error(400, $_) } }
     with self!daily-refusal(%run<graph>, $body) { return $_ }
@@ -1682,7 +1708,7 @@ method !start-run(%proj, %run is copy, $body, :%projects) {
     my %parameters = |%run<pipeline>.parameters.grep(*.default.defined).map({ .name => .default }),
                      |%run<start>.values.map({ .name => .value });
     my %e = $runner.start(:%parameters, skip => %run<start>.skip».name,
-                          conductor => %run<start>.conductor, :%framework, :%projects, handles => self!handles,
+                          :$conductor, :%session-choice, :%framework, :%projects, handles => self!handles,
                           budget => ($budget // {}).Hash, stages => ($stages // {}).Hash,
                           ticket => ($ticket // {}).Hash,
                           |(daily-budget => False if ($body<daily_budget> // True) === False));
@@ -1783,6 +1809,8 @@ method !create(%proj, %req --> Hash) {
         return error(400, "Run has problems: {%run<problems>».<message>.join("\n")}") if %run<problems>;
         # Step 3 (api.md §24.2): the stages of the pipeline E11 freezes.
         if $stages { with stages-problem(%run<graph>, $stages) { return error(400, $_) } }
+        with conductor-refusal(%run, $body<conductor> // %run<start>.conductor, $stages, $budget) { return error(400, $_) }
+        with session-choice-refusal($body<conductor> // %run<start>.conductor, body-choice($body)) { return error(400, $_) }
         # api.md §32.5: ahead of the week's pace in `pause` mode, nothing is written.
         with self!daily-refusal(%run<graph>, $body) { return $_ }
 
@@ -1799,6 +1827,8 @@ method !create(%proj, %req --> Hash) {
         my $r = self!start-run(%proj, self!load(%proj, $id), { framework => %framework<name>,
                                                                |(budget => $budget if $budget.defined),
                                                                |(stages => $stages if $stages),
+                                                               |(conductor => $body<conductor> if $body<conductor>.defined),
+                                                               |body-choice($body),
                                                                |(daily_budget => False if ($body<daily_budget> // True) === False),
                                                                |(ticket => $body<ticket> if $ticket) }, :%projects);
         $r ~~ Int ?? json(200, { :$id, seq => $r }) !! $r
@@ -1807,6 +1837,29 @@ method !create(%proj, %req --> Hash) {
 
 sub remove-tree(IO::Path $p) {
     if $p.d && !$p.l { remove-tree($_) for $p.dir; $p.rmdir } else { $p.unlink }
+}
+
+#| Why the run cannot start with CONDUCTOR, or Nil (api.md §34.4): for
+#| `session`, the pipeline (its skips and the optional interactive stages
+#| off) must be one Claude can conduct, with no `stages` and no `budget`.
+sub conductor-refusal(%run, Str $conductor, $stages, $budget --> Str) {
+    return Nil unless $conductor eq 'session' && %run<graph>;
+    conductor-problem(%run<graph>, (|%run<start>.skip».name, |conductor-skips(%run<graph>)).unique,
+                      :$stages, :$budget)
+}
+
+#| E4's and E11's run-level `model` and `effort` (api.md §34.4), the keys
+#| that were sent (a null effort stays: none).
+sub body-choice($body --> Hash) {
+    %( <model effort>.grep({ $body{$_}:exists }).map({ $_ => $body{$_} }) )
+}
+
+#| Why the run-level CHOICE is refused, or Nil: only a conducted run
+#| takes one, with the values of §24.2.
+sub session-choice-refusal(Str $conductor, %choice --> Str) {
+    return Nil unless %choice;
+    return SESSION-CHOICE-ONLY unless $conductor eq 'session';
+    choice-problem(%choice)
 }
 
 #| Whether an interactive stage among `blocks` (nested ones too) takes the

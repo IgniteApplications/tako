@@ -1,13 +1,15 @@
 import { useEffect, useRef } from 'react';
 import type { ClaudeUsage, Estimate, EstimateBody, Graph } from './contract';
 import { RUN_ICON, blockTitle, blockWorker, runWords } from './labels';
-import { optionalBlocks, stageBlocks, startEstimateBody, type StartDraft } from './start';
+import { optionalBlocks, stageBlocks, startBody, startEstimateBody, type StartDraft } from './start';
 import { useEstimate } from './EstimateLine';
 import { StageModels } from './StageModels';
 import { NO_BUDGET, budgetOf } from './budget';
 import { BudgetFields } from './BudgetFields';
 import { TicketField, useCursorAtEnd, useTicketTask, type TicketApi } from './LinearTicket';
 import { DailyStartGuard } from './BudgetPauseCard';
+import { ConductorChoice } from './ConductorChoice';
+import { conductRefusal } from './conduct';
 import styles from './DetailPanel.module.css';
 
 export interface StartPanelProps {
@@ -62,7 +64,11 @@ export function StartPanel({ graph, draft, onChange, sending, error, focusFirst,
   );
   const optional = optionalBlocks(graph);
   const budgetDraft = draft.budget ?? NO_BUDGET;
-  const budgetProblem = budgetOf(budgetDraft).problem;
+  // Claude conducts (api.md §34.4): what it cannot take is said before Start, in the server's words.
+  const body = startBody(graph, draft);
+  const conductProblem = draft.conductor === 'session'
+    ? conductRefusal(graph, { stages: body.stages !== undefined, budget: body.budget !== undefined }) : null;
+  const budgetProblem = budgetOf(budgetDraft).problem ?? conductProblem;
   // The rows are the run's own stages (its graph is the truth); E38 gives what each one's agent file says.
   const estimated = useEstimate(estimate, startEstimateBody(graph, draft));
   const values = new Map(Object.entries(draft.values));
@@ -137,6 +143,14 @@ export function StartPanel({ graph, draft, onChange, sending, error, focusFirst,
             {fieldError(b.id)}
           </label>
         ))}
+        {graph.pipeline !== 'solo' && (
+          <ConductorChoice
+            value={draft.conductor ?? 'tako'}
+            refused={conductRefusal(graph, { stages: false, budget: false })}
+            problem={conductProblem}
+            onChange={(conductor) => onChange({ ...draft, conductor })}
+          />
+        )}
         <StageModels
           rows={rows}
           choices={draft.stages ?? {}}
@@ -145,7 +159,7 @@ export function StartPanel({ graph, draft, onChange, sending, error, focusFirst,
           onGeneral={(general) => onChange({ ...draft, general })}
           focusGeneral={focusModel}
         />
-        <BudgetFields draft={budgetDraft} onChange={(budget) => onChange({ ...draft, budget })} problem={budgetProblem} />
+        <BudgetFields draft={budgetDraft} onChange={(budget) => onChange({ ...draft, budget })} problem={budgetOf(budgetDraft).problem} />
         {error && error.field === null && !error.anyway && <p role="alert" className={styles.error}>{error.message}</p>}
         <button ref={start} type="submit" className={styles.start} disabled={sending || budgetProblem !== null}>Start</button>
         {error?.anyway && (

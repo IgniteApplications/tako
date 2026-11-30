@@ -290,6 +290,11 @@ export function parseEvent(v: unknown, path = 'event'): TakoEvent {
         budget: optional(o, 'budget', path, budget),
         stages: optional(o, 'stages', path, stageChoices),
         ticket: optional(o, 'ticket', path, ticket),
+        conductor: optional(o, 'conductor', path, (x, k, p) => oneOf(x, k, ['tako', 'session'] as const, p)),
+        conductorPrompt: optional(o, 'conductor_prompt', path, (x, k, p) => {
+          const c = object(x, k, p);
+          return { file: str(c, 'file', `${p}.${k}`), hash: str(c, 'hash', `${p}.${k}`) };
+        }),
       };
     // api.md §26.6: null unpins.
     case 'run-ticket':
@@ -959,7 +964,14 @@ function subagentMessage(o: Obj, id: number, turn: { turn?: number }, path: stri
   if (o.started !== undefined) {
     const s = obj(o.started, `${path}.started`);
     const p = `${path}.started`;
-    return { ...at, started: { call: maybeStr(s, 'call', p), agent: maybeStr(s, 'agent', p), job: maybeStr(s, 'job', p), prompt: maybeStr(s, 'prompt', p) } };
+    return {
+      ...at,
+      started: {
+        call: maybeStr(s, 'call', p), agent: maybeStr(s, 'agent', p), job: maybeStr(s, 'job', p), prompt: maybeStr(s, 'prompt', p),
+        // api.md §34.3: absent on lines from older Claude Code: the main thread's, depth 1.
+        parent: maybeStr(s, 'parent', p), depth: maybeNum(s, 'depth', p) ?? 1,
+      },
+    };
   }
   if (o.progress !== undefined) {
     const s = obj(o.progress, `${path}.progress`);

@@ -221,9 +221,9 @@ describe('one list for every project (api.md §18.4, E33)', () => {
     const rail = within(screen.getByRole('navigation', { name: 'Views' }));
     expect(rail.getByRole('button', { name: 'Runs' }).getAttribute('aria-pressed')).toBe('true');
     fireEvent.click(rail.getByRole('button', { name: 'History' }));
-    // Tako: two gates, a budget pause and a result to merge; shop: results to merge in two repositories; notes: a question and a subagent's request; blog: a gate and a daily budget pause.
-    expect(rail.getByRole('button', { name: 'Runs, 9 waiting for you' }).textContent).toBe('! 9');
-    fireEvent.click(rail.getByRole('button', { name: 'Runs, 9 waiting for you' }));
+    // Tako: two gates, a budget pause and a result to merge; shop: results to merge in two repositories; notes: a question, a subagent's request and a conducted run's gate; blog: a gate and a daily budget pause.
+    expect(rail.getByRole('button', { name: 'Runs, 10 waiting for you' }).textContent).toBe('! 10');
+    fireEvent.click(rail.getByRole('button', { name: 'Runs, 10 waiting for you' }));
     expect(rail.getByRole('button', { name: 'Runs' }).textContent).toBe('');
   });
 });

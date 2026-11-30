@@ -438,6 +438,19 @@ subtest 'scrub: no real HOME, no checkout, no temp path survives' => {
     ok leaks($text), '...and finds them before';
 }
 
+subtest 'scrub: a path is replaced only where its name ends (CI layouts)' => {
+    my $repo = $*TMPDIR.add('tako-repo-1');
+    my %a = :$repo, id => 'run-1', name => 'fixture';
+    is scrub("{$checkout}home/.tako/x $checkout/y", |%a, home => "{$checkout}home".IO),
+        '/Users/you/.tako/x <tako>/y', 'a HOME next to the checkout, its name longer (clean clone)';
+    my $parent = $checkout.IO.parent.parent.Str;
+    is scrub("$checkout/y $parent/.tako/x", |%a, home => $parent.IO),
+        '<tako>/y /Users/you/.tako/x', 'a HOME that holds the checkout (GitHub runner)';
+    my $id = $repo.absolute.subst(/<-[a..zA..Z0..9]>/, '-', :g);
+    is scrub("{$id}2 {$id}--tako-worktrees", |%a, home => $parent.IO),
+        "{$id}2 -Users-you-dev-notes--tako-worktrees", 'a project id: only where its name ends';
+}
+
 subtest 'solo-model-switch and bugfix-stage-models, from the real server with the fake' => {
     my $shop = make-repo();
     for <backend-engineer qa-engineer> {

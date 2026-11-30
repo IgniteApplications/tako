@@ -15,27 +15,34 @@ sub fixtures-dir(--> IO::Path) is export { $web }
 #| `<tako>`, the scratch repository `/Users/you/dev/notes` (its project id
 #| `-Users-you-dev-notes`), the scratch HOME `/Users/you`, any other temp
 #| path `/tmp`, the real HOME `/Users/you`, and the run id the fixture's
-#| name. Most specific first.
+#| name. One pass, longest path first, and a path only where its name ends:
+#| `/x/ci` is not replaced inside `/x/cihome`, and a HOME that holds the
+#| checkout (`/home/runner`, `/home/runner/work/tako/tako`) leaves `<tako>`.
 sub scrub(Str $text, IO::Path :$repo!, IO::Path :$home!, Str :$id!, Str :$name! --> Str) is export {
-    my sub both(IO::Path $p) { ($p.resolve.Str, $p.absolute).unique.sort(-*.chars) }
+    my sub both(IO::Path $p) { ($p.resolve.Str, $p.absolute).unique }
     my sub path-id(Str $p) { $p.subst(/<-[a..zA..Z0..9]>/, '-', :g) }
-    my @tmp = ($*TMPDIR.resolve.Str, $*TMPDIR.absolute).map(*.subst(/ '/' $ /, '')).unique.sort(-*.chars);
-    my @swap = $checkout => '<tako>',
-               |both($repo).map({ $_ => '/Users/you/dev/notes' }),
-               |both($home).map({ $_ => '/Users/you' }),
-               |both($repo).map({ path-id($_) => '-Users-you-dev-notes' }),
-               |@tmp.map({ $_ => '/tmp' }),
-               $real-home => '/Users/you',
-               $id => $name;
-    my $x = $text;
-    $x = $x.subst(.key, .value, :g) for @swap;
-    $x
+    my sub swap(Str $x, @pairs, Regex $more --> Str) {     # $more: a character that continues the name
+        my %to;
+        %to{.key} //= .value for @pairs;                    # the first wins a tie
+        my @from = %to.keys.sort(-*.chars);
+        $x.subst(/ @from <!before $more> /, { %to{~$/} }, :g)
+    }
+    my @tmp = ($*TMPDIR.resolve.Str, $*TMPDIR.absolute).map(*.subst(/ '/' $ /, '')).unique;
+    my @paths = $checkout => '<tako>',
+                |both($repo).map({ $_ => '/Users/you/dev/notes' }),
+                |both($home).map({ $_ => '/Users/you' }),
+                |@tmp.map({ $_ => '/tmp' }),
+                $real-home => '/Users/you';
+    my $x = swap($text, @paths, /<[\w.-]>/);
+    $x = swap($x, both($repo).map({ path-id($_) => '-Users-you-dev-notes' }), /<[a..zA..Z0..9]>/);
+    $x.subst($id, $name, :g)
 }
 
 #| The machine paths a fixture file must not hold: the real HOME, the
-#| checkout, the temp folder.
+#| checkout, the temp folder — unless that is `/tmp` (Linux), the very
+#| placeholder `scrub` writes.
 sub leaks(Str $text --> List) is export {
-    ($real-home, $checkout, $*TMPDIR.resolve.Str, $*TMPDIR.absolute).unique.grep({ $text.contains($_) }).List
+    ($real-home, $checkout, $*TMPDIR.resolve.Str, $*TMPDIR.absolute).unique.grep({ $_ ne '/tmp' && $text.contains($_) }).List
 }
 
 #| Copies a run as a fixture: run.tako, events.jsonl, graph.json and

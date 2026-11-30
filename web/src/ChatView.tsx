@@ -82,6 +82,10 @@ export interface ChatViewProps {
   onMessages?: (messages: readonly LiveMessage[]) => void;
   /** Scroll to this subagent's card (null: the first card) and mark it for 2 seconds; `at` tells two clicks apart. */
   showCard?: { subagent: string | null; at: number } | null;
+  /** A conducted run's gates (api.md §34.6): a question that begins `G: ` offers only Approve and Reject. */
+  gates?: readonly string[];
+  /** Bring the open question into view; changes on each ask (a gate's chip clicked). */
+  showAsk?: number;
   /** Comments on the chat's diffs, not sent yet; absent: the diffs take none. */
   comments?: DraftStore | null;
   /** The run's worktree was merged or discarded: E16 is refused (api.md §10.4). */
@@ -371,6 +375,7 @@ function Item({ item, props, sentFor, onChoose, onAnswers, marked }: {
             <QuestionCard
               ask={item.ask}
               questions={questions}
+              gate={questions.length === 1 && (props.gates ?? []).some((g) => questions[0].question.startsWith(`${g}: `))}
               sent={item.ask.wait.seq === sentFor}
               onSend={onAnswers}
               onDeny={(text, wait) => onChoose('deny', wait, text)}
@@ -581,6 +586,26 @@ export function ChatView(props: ChatViewProps) {
     box.addEventListener('scroll', onScroll);
     return () => box.removeEventListener('scroll', onScroll);
   }, []);
+  // The panel changes height (the flow band above it is laid out, the window resizes): the newest line stays in view,
+  // and so does an open question.
+  useEffect(() => {
+    const box = list.current?.closest<HTMLElement>('[data-panel]');
+    if (!box || typeof ResizeObserver === 'undefined') return;
+    const watch = new ResizeObserver(() => {
+      if (atBottom.current) box.scrollTop = box.scrollHeight;
+      const ask = list.current?.querySelector<HTMLElement>('[data-ask-open]');
+      if (ask) bringIn(box, ask);
+    });
+    watch.observe(box);
+    return () => watch.disconnect();
+  }, []);
+  const { showAsk } = props;
+  useEffect(() => {
+    if (showAsk === undefined) return;
+    const box = list.current?.closest<HTMLElement>('[data-panel]');
+    const ask = list.current?.querySelector<HTMLElement>('[data-ask-open]');
+    if (box && ask) bringIn(box, ask);
+  }, [showAsk]);
   const last = items.at(-1);
   const lastKey = `${items.length}:${last?.key ?? ''}:${last?.kind === 'claude' ? last.text.length : ''}`;
   useLayoutEffect(() => {
@@ -604,8 +629,10 @@ export function ChatView(props: ChatViewProps) {
     if (key === undefined) return;
     shownFor.current = showCard.at;
     atBottom.current = false;
-    [...(list.current?.querySelectorAll<HTMLElement>('[data-subagent]') ?? [])]
-      .find((el) => el.dataset.subagent === key)?.scrollIntoView?.({ block: 'center' });
+    const el = [...(list.current?.querySelectorAll<HTMLElement>('[data-subagent]') ?? [])].find((x) => x.dataset.subagent === key);
+    const box = list.current?.closest<HTMLElement>('[data-panel]');
+    // Only the chat's own scroll area moves, never the page: the card to the middle of the panel.
+    if (el && box) centreIn(box, el);
     setMarked(key);
   }, [showCard, cardKeys]);
   const markedAt = showCard?.at;
@@ -617,9 +644,13 @@ export function ChatView(props: ChatViewProps) {
 
   // A permission prompt takes the focus, so Enter allows; never from someone writing in a text box.
   const askSeq = asking?.seq ?? null;
+  // The whole card is brought into view, its last field too, not only the focused choice; only the panel scrolls.
   useEffect(() => {
-    if (askSeq === null || typing()) return;
-    list.current?.querySelector<HTMLElement>('[data-ask-open] [data-choice]:not(:disabled)')?.focus();
+    if (askSeq === null) return;
+    const card = list.current?.querySelector<HTMLElement>('[data-ask-open]');
+    const box = list.current?.closest<HTMLElement>('[data-panel]');
+    if (!typing()) card?.querySelector<HTMLElement>('[data-choice]:not(:disabled)')?.focus({ preventScroll: true });
+    if (card && box) bringIn(box, card);
   }, [askSeq]);
 
   return (
@@ -732,4 +763,23 @@ export function ChatView(props: ChatViewProps) {
     </section>
     </CommentsContext.Provider>
   );
+}
+
+/** Scrolls `box` so `el` sits in its middle; only `box` moves, never the page or the panel's place in it. */
+export function centreIn(box: HTMLElement, el: HTMLElement): void {
+  const offset = el.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  const top = Math.max(0, box.scrollTop + offset - (box.clientHeight - el.offsetHeight) / 2);
+  if (typeof box.scrollTo === 'function') box.scrollTo({ top });
+  else box.scrollTop = top;
+}
+
+/** Scrolls `box` just enough to show all of `el` (its top, when taller than the box); only `box` moves, never the page. */
+export function bringIn(box: HTMLElement, el: HTMLElement): void {
+  const b = box.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  if (r.top >= b.top && r.bottom <= b.bottom) return;
+  const shift = r.bottom - r.top > b.bottom - b.top || r.top < b.top ? r.top - b.top : r.bottom - b.bottom;
+  const top = Math.max(0, box.scrollTop + shift);
+  if (typeof box.scrollTo === 'function') box.scrollTo({ top });
+  else box.scrollTop = top;
 }

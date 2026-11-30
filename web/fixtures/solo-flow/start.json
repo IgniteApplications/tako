@@ -1,0 +1,14 @@
+{
+  "pipeline": "solo",
+  "line": 1,
+  "values": [
+    {
+      "name": "task",
+      "kind": "text",
+      "value": "Use the repo agents: add the discount field to checkout.",
+      "line": 2
+    }
+  ],
+  "skip": [],
+  "conductor": "tako"
+}

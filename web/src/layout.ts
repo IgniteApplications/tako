@@ -42,15 +42,17 @@ interface Size { width: number; height: number }
 
 /** The height of a leaf card, from what it says (card.ts). */
 export type LeafHeight = (block: Block) => number;
+/** The width of a leaf card: BLOCK_W, or wider for a stage that draws its flow (api.md §34.2). */
+export type LeafWidth = (block: Block) => number;
 /** Room a container adds under its children, beyond PAD: the builder's lines that run there (builderRules.ts `linesUnder`). */
 export type Below = (block: Block) => number;
 
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 const gaps = (n: number) => GAP * Math.max(0, n - 1);
 
-function size(block: Block, leaf: LeafHeight, below: Below): Size {
-  if (!isContainer(block)) return { width: BLOCK_W, height: leaf(block) };
-  const kids = block.children.map((c) => size(c, leaf, below));
+function size(block: Block, leaf: LeafHeight, below: Below, wide: LeafWidth): Size {
+  if (!isContainer(block)) return { width: wide(block), height: leaf(block) };
+  const kids = block.children.map((c) => size(c, leaf, below, wide));
   if (block.kind === 'parallel') {
     return {
       width: Math.max(BLOCK_W, ...kids.map((k) => k.width)) + 2 * PAD,
@@ -64,11 +66,11 @@ function size(block: Block, leaf: LeafHeight, below: Below): Size {
 }
 
 /** Splits the top-level blocks into rows no wider than `max`; a block wider on its own gets a row. */
-function rows(blocks: Block[], leaf: LeafHeight, max: number, below: Below): Block[][] {
+function rows(blocks: Block[], leaf: LeafHeight, max: number, below: Below, wide: LeafWidth): Block[][] {
   const out: Block[][] = [];
   let width = 0;
   for (const b of blocks) {
-    const w = size(b, leaf, below).width;
+    const w = size(b, leaf, below, wide).width;
     const row = out.at(-1);
     if (row && width + GAP + w <= max) {
       row.push(b);
@@ -82,8 +84,11 @@ function rows(blocks: Block[], leaf: LeafHeight, max: number, below: Below): Blo
 }
 
 /** `leaf` sizes each card to its content; without it every card is BLOCK_H tall.
- *  `rowWidth`: where the top-level row wraps. `below`: extra room under a container's children (none on the run canvas). */
-export function layout(graph: Graph, leaf: LeafHeight = () => BLOCK_H, rowWidth = ROW_W, below: Below = () => 0): Layout {
+ *  `rowWidth`: where the top-level row wraps. `below`: extra room under a container's children (none on the run canvas).
+ *  `wide`: each leaf's width; without it every card is BLOCK_W wide. */
+export function layout(
+  graph: Graph, leaf: LeafHeight = () => BLOCK_H, rowWidth = ROW_W, below: Below = () => 0, wide: LeafWidth = () => BLOCK_W,
+): Layout {
   const nodes: PlacedNode[] = [];
   const edges: PlacedEdge[] = [];
 
@@ -101,7 +106,7 @@ export function layout(graph: Graph, leaf: LeafHeight = () => BLOCK_H, rowWidth 
     let x = left;
     let y = top;
     for (const b of blocks) {
-      const s = size(b, leaf, below);
+      const s = size(b, leaf, below, wide);
       const px = column ? left + (area - s.width) / 2 : x;
       const py = column ? y : top + (area - s.height) / 2;
       nodes.push({ id: b.id, block: b, parentId, x: px, y: py, width: s.width, height: s.height });
@@ -118,8 +123,8 @@ export function layout(graph: Graph, leaf: LeafHeight = () => BLOCK_H, rowWidth 
 
   let top = 0;
   let previous: { last: string; gapY: number } | null = null;
-  for (const row of rows(graph.blocks, leaf, rowWidth, below)) {
-    const height = Math.max(...row.map((b) => size(b, leaf, below).height));
+  for (const row of rows(graph.blocks, leaf, rowWidth, below, wide)) {
+    const height = Math.max(...row.map((b) => size(b, leaf, below, wide).height));
     place(row, undefined, 0, top, height, false);
     chain(row);
     if (previous) {

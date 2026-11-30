@@ -7,6 +7,7 @@ use Tako::Git :on-path;
 use Tako::Worktree;
 use Tako::Framework;
 use Tako::Usage;
+use Tako::Conductor;
 use JSON::Fast;
 
 #| Runs one run, block by block (docs/runner.md). Each step folds the event
@@ -147,6 +148,19 @@ submethod TWEAK {
     $!dir.add('blocks').mkdir;
     $!log = Tako::EventLog.new(path => $!dir.add('events.jsonl'));
     %!index = graph-index(%!graph);
+    self!index-conductor if conducted($!log.events);
+}
+
+#| A run Claude conducts (api.md §34.4) has one block to run, its chat
+#| `conductor`; the pipeline's graph stays for the fold and the prompt.
+method !index-conductor() { %!index{CONDUCTOR} = { node => conductor-node(), parent => Nil } }
+
+method !conducted(--> Bool) { %!index{CONDUCTOR}:exists }
+
+#| The graph the planner walks: the pipeline's, or for a conducted run
+#| only `conductor` (its blocks are the model's to run, never Tako's).
+method !plan-graph(--> Hash) {
+    self!conducted ?? %( |%!graph, blocks => [conductor-node(),] ) !! %!graph
 }
 
 #| R6: `.tako/.gitignore` holds `runs/` and `tmp/`, so git, and therefore every stage
@@ -269,11 +283,14 @@ sub choice-problem(%asked --> Str) is export {
     Nil
 }
 
-#| Why a `start` cannot run in this version, or Nil: `conductor session`
-#| is not built, and Tako never conducts in its place.
+#| api.md §34.4: run-level `model` and `effort` are for a conducted run only.
+our constant SESSION-CHOICE-ONLY is export
+    = 'model and effort are for a run Claude conducts; when Tako conducts, use stages.';
+
+#| Why `tako run` cannot start a run, or Nil (api.md §34.4): Claude
+#| conducts from the UI only, and Tako never conducts in its place.
 sub start-refusal(Str $conductor --> Str) is export {
-    $conductor eq 'session'
-        ?? 'conductor session is not built yet — remove the line to let Tako conduct' !! Nil
+    $conductor eq 'session' ?? 'Claude conducts from the UI only (`tako serve`).' !! Nil
 }
 
 #| Why the runner refuses an answer to `block`, or Nil (api.md §10.3):
@@ -314,9 +331,18 @@ method refusal(Str $block, Str $choice? --> Str) {
 #| pipeline names is resolved there; one of another project is frozen in
 #| `run-started.projects` with the chat's, the home's own means home, an
 #| unknown one refuses the start with nothing written.
-method start(:%parameters, :@skip, Str :$conductor = 'tako', :%framework, :%projects, :%handles,
-             :%budget, :%stages, :%ticket, Bool :$daily-budget = True --> Hash) {
-    with start-refusal($conductor) { die $_ }
+method start(:%parameters, :@skip is copy, Str :$conductor = 'tako', :%framework, :%projects, :%handles,
+             :%budget, :%stages, :%ticket, Bool :$daily-budget = True, :%session-choice --> Hash) {
+    my $session = $conductor eq 'session';
+    if %session-choice {
+        die X::Tako::Invalid.new(message => SESSION-CHOICE-ONLY) unless $session;
+        with choice-problem(%session-choice) { die X::Tako::Invalid.new(message => $_) }
+    }
+    if $session {
+        # api.md §34.4: optional interactive stages are switched off; you talk to the conductor.
+        @skip = (|@skip, |conductor-skips(%!graph)).unique;
+        with conductor-problem(%!graph, @skip, :%stages, :%budget) { die X::Tako::Invalid.new(message => $_) }
+    }
     if %budget { with budget-problem(%budget) { die X::Tako::Invalid.new(message => $_) } }
     if %stages { with stages-problem(%!graph, %stages) { die X::Tako::Invalid.new(message => $_) } }
     self!lock;
@@ -348,14 +374,25 @@ method start(:%parameters, :@skip, Str :$conductor = 'tako', :%framework, :%proj
         $!dir.add('append.md').spurt(@parts.map(*.trim-trailing).join("\n\n") ~ "\n");
     }
     my %all = |%others, |%projects;
+    # api.md §34.4 step 1: conductor.md is on disk before `run-started` names it.
+    my %prompt;
+    if $session {
+        my $file = $!dir.add('conductor.md');
+        $file.spurt(conductor-prompt(%!graph, %parameters, @skip, run => $!dir.basename,
+            worktree => (%base ?? worktree-path($!project, $!dir.basename, :$!home) !! $!project).absolute,
+            :%!contracts, :%ticket));
+        %prompt = prompt-record($file);
+    }
     my %e = self!emit(type => 'run-started', pipeline => %!graph<pipeline>,
                       :%parameters, skipped => @skip.Array, :$conductor,
+                      |(conductor_prompt => %prompt if %prompt), |%session-choice,
                       |(framework => %frozen if %frozen), |(budget => %budget if %budget),
                       |(stages => %stages if %stages), |(ticket => %ticket if %ticket),
                       |(daily_budget => False unless $daily-budget),
                       |(projects => %all if %all), |(append_file => 'append.md' if %projects));
     self!emit(type => 'block-skipped', block => $_, reason => 'switched off') for @skip;
     if %base { self!create-worktree(%base); self!ensure-tree }
+    self!index-conductor if %prompt;
     %e
 }
 
@@ -666,7 +703,11 @@ method answer(Int :$waiting!, Str :$choice!, Str :$text, :@files, Str :$mode,
 #| `run-stopped`, then ends the Claude processes of running stages (POSIX;
 #| on Windows they cannot be found and are left running), and `run` writes
 #| nothing more for the run.
-method pause(--> Hash)  { self!control('pause',  'run-paused',  <running waiting>) }
+method pause(--> Hash)  {
+    # api.md §34.8: no block is left to hold back in a run Claude conducts.
+    die X::Tako::Conflict.new(message => 'Claude conducts this run: answer it, or press Stop.') if self!conducted;
+    self!control('pause',  'run-paused',  <running waiting>)
+}
 
 #| E7 (api.md §23.4): `budget`, when given, is the new budget (a Hash) or
 #| none (Nil, JSON null); `run-resumed` carries it. A run paused at its
@@ -790,7 +831,7 @@ method run(--> Str) {
 method step(--> Hash) {
     self!lock;
     my %s = self.state;
-    my %a = next-action(%!graph, %s);
+    my %a = next-action(self!plan-graph, %s);
     my $id = %a<block>;
     given %a<do> {
         when 'start' {
@@ -1019,8 +1060,10 @@ method !start-stage(%node, %s) {
         @attachments = self!start-attachments(%node);
         %e<turn> = 1; %e<mode> = 'manual'; %e<stream> = 0;
         %e<attachments> = @attachments.Array if @attachments;
-        # The first message, as `block-continued` carries later ones.
-        %e<message> = self!chat-message(%node, %p, @inputs);
+        # The first message, as `block-continued` carries later ones. A
+        # conducted run's is conductor.md, named, not copied (api.md §34.4).
+        if $id eq CONDUCTOR && self!conducted { %e<prompt_file> = 'conductor.md' }
+        else { %e<message> = self!chat-message(%node, %p, @inputs) }
     }
     self!emit(|%e);
 
@@ -1030,7 +1073,8 @@ method !start-stage(%node, %s) {
         return %node<interactive> ?? self!end-turn($id, $exec, text => $_) !! self!ask-human($id, $exec, $_);
     }
     if %node<interactive> {
-        return self!chat-turn($id, $exec, %e<message>, @attachments, 'manual', how => 'fresh');
+        my $first = %e<prompt_file> ?? $!dir.add(%e<prompt_file>).slurp !! %e<message>;
+        return self!chat-turn($id, $exec, $first, @attachments, 'manual', how => 'fresh');
     }
     my $message = self!message(%node, %p, @inputs);
     self!drive($id, $exec, $session, 'fresh', $message, $message);
@@ -1067,12 +1111,20 @@ method !performer(%node, %s --> Hash) {
 #| in `stages` means none, even when the agent file names one.
 method !choice(Str $id, %p --> Hash) {
     my %c = model => %p<model>, effort => %p<effort>;
-    my $s = (self!started<stages> // {}){$id};
+    # api.md §34.4: the conductor runs on the run-level choice, frozen as `stages` is.
+    my $s = $id eq CONDUCTOR && self!conducted ?? self!run-choice !! (self!started<stages> // {}){$id};
     if $s ~~ Associative {
         %c<model>  = $s<model> if $s<model> ~~ Str;
         %c<effort> = $s<effort> if $s<effort>:exists;
     }
     %c
+}
+
+#| A conducted run's `model` and `effort` from `run-started` (api.md
+#| §34.4), the keys that were given.
+method !run-choice(--> Hash) {
+    my %started = self!started;
+    %( <model effort>.grep({ %started{$_}:exists }).map({ $_ => %started{$_} }) )
 }
 
 #| The model and effort of the next launch of block ID's current
@@ -1619,6 +1671,8 @@ method discard(Bool :$force, :$project --> Hash) {
 #| (api.md §30.3). The run is driven by the caller. Returns the event.
 method rerun(Str :$block!, Str :$text, Bool :$force --> Hash) {
     my &no = -> $message, *%extra { die X::Tako::Conflict.new(:$message, :%extra) };
+    # api.md §34.8: an inferred state is no place to restart from.
+    no('Claude conducted this run; start a new run.') if self!conducted;
     my $node = (%!index{$block} // {})<node>;
     die X::Tako::Invalid.new(message => "$block is not a stage of {%!graph<pipeline> // 'this pipeline'}.")
         unless $node && $node<kind> eq 'stage';
@@ -2010,18 +2064,25 @@ method !spawn-chat(Str $id, $exec, Str $how, Str $mode, Str :$line!) {
     $why //= %plugin<error>;
     my $where = self!where($id);
     $why //= self!ensure-tree($where);
+    # api.md §19.4: per other project `--add-dir` and its agents inline.
+    my %projects = self!projects;
+    my %agents = project-agents(%projects);
+    # api.md §34.5: a conducted run's chat gets one inline agent per stage.
+    if !$why && $id eq CONDUCTOR && self!conducted {
+        my $stages = self!stage-agents;
+        if $stages ~~ Failure { $why = $stages.exception.message; $stages.handled = True }
+        else { %agents = |%agents, |$stages }
+    }
     without $why {
         note "Tako: %plugin<note>" if %plugin<note> && !$!plugin-noted++;
         my $stream = self!file($id, $exec, 'stream.jsonl');
         my $mcp-config = self!mcp-file($stream, $where);
-        # api.md §19.4: per other project `--add-dir` and its agents inline.
-        my %projects = self!projects;
         my $chat = Tako::Claude::Chat.new(
             command => @!claude, cwd => self!tree($where), :$stream, :$mode, :$how, mcp-file => $mcp-config, :$!home,
             model => %l<model>, effort => %l<effort>,
             args => chat-args(session => self.state<blocks>{$id}<session>, :$how,
                               permission-mode => $mode,
-                              performer-args => with-agents(%p<args>.list, project-agents(%projects)),
+                              performer-args => with-agents(%p<args>.list, %agents),
                               model => %l<model>, effort => %l<effort>, plugin-dir => %plugin<dir>, :$mcp-config,
                               plans-dir => self!plans-dir($where).absolute, settings => self!read-rule($where),
                               :%framework, add-dirs => %projects.sort(*.key)».value));
@@ -2036,6 +2097,18 @@ method !spawn-chat(Str $id, $exec, Str $how, Str $mode, Str :$line!) {
     self!emit(type => 'block-failed', block => $id, :$exec, class => 'cannot-start', detail => $why);
     self!end-turn($id, $exec, text => $why);
     Nil
+}
+
+#| The inline agents of a conducted run's stages (api.md §34.5), from
+#| the frozen graph and parameters and the agent files of now; an agent
+#| of another project is read from its main tree. A Failure names a
+#| missing agent file.
+method !stage-agents() {
+    my %started = self!started;
+    my %c = self!run-choice;
+    stage-agents(%!graph, %started<parameters> // {}, (%started<skipped> // []).list,
+                 repo-of => -> $h { $h.defined && (self!all-projects{$h}:exists) ?? self!main($h) !! $!project },
+                 :$!home, model => %c<model>, effort => %c<effort>)
 }
 
 #| Waits for what ends or pauses the turn: a tool request (a `tool` wait,

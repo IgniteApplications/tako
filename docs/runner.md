@@ -385,6 +385,8 @@ All seven recommendations are taken, as recorded in
 | V23 | A `-p` stage stream (no `--input-format stream-json`) carries `task_*` lines and subagent lines tagged `agent_id` ([api.md](api.md) §25.5) | **Verified** 2026-11-29 (probe follow-up): the same `task_started`, `task_progress`, `task_updated`, `task_notification` lines and the same `parent_tool_use_id` + `agent_id` lines as a chat, fresh and on `--resume` |
 | V24 | The `type` of a line `--forward-subagent-text` adds, and that the flag works on `--resume` and under `-p` without stream input ([api.md](api.md) §25.6) | **Verified** 2026-11-29: plain `type: "assistant"` lines whose text belongs to the subagent, tagged `parent_tool_use_id`, `agent_id`, `subagent_type`, `task_description`. Works on `-p`, on `--resume` and in chats |
 | V25 | Linear's `issue(id: "ABC-123") { identifier title url state { name } }` and `viewer { name }` answer with a personal key ([api.md](api.md) §26.3) | **Field names verified** 2026-11-29 from Linear's public schema: `issue(id:)` takes a UUID or identifier; `identifier`, `title`, `url`, `state { name type }` exist; `identifier` changes when the issue moves team. **A real call with a personal key is still unverified** |
+| V26 | A nested call (a subagent that calls an agent) reaches the top stream under `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, naming its parent ([api.md](api.md) §34.3) | **Verified** 2026-11-30 (real call, haiku, $0.012): the depth-2 `task_started` is in the top stream with `spawn_depth: 2` and `parent_task_id` = the outer call's `task_id`; the inner call's own lines carry `parent_tool_use_id` = the inner `Agent` call and `agent_id` = the inner task; the outer's `Agent` line carries the outer's. [Probe](notes/conductor-probe.md) |
+| V27 | A conducted `bugfix` asks the gate as the `G: ` AskUserQuestion with Approve and Reject, and `subagent_type` carries the inline `stage-<id>` names verbatim ([api.md](api.md) §34.5) | **Verified** 2026-11-30 (4 real runs, haiku, $0.032): gate as `approve: …`, header `Gate`, options Approve and Reject, asked by the main thread, 4 of 4; every stage call is `stage-fix`, `stage-review`, `stage-qa`, verbatim, 4 of 4. **Order is the model's:** review and qa went out in one message 4 of 4 (run 4 with "one after another" in `<boundaries>`); 2 of 4 called qa again after. [Probe](notes/conductor-probe.md) |
 
 ## 11. Not yet built (2026-11-25)
 
@@ -392,7 +394,7 @@ All seven recommendations are taken, as recorded in
 |---|---|
 | `parallel` running blocks together | Runs them one after another, editing tools off (R2) |
 | `use` input mapping | Runs the used pipeline's blocks in place; the `use` block's inputs are not handed to them |
-| `conductor session` | Refused at the start (E4 400, `tako run` exits 1): "conductor session is not built yet — remove the line to let Tako conduct" |
+| `conductor session` from the command line | `tako run` exits 1: "Claude conducts from the UI only (`tako serve`)." Built for E4 and E11 (api.md §34) |
 | R4's allowed-commands file in `.tako/` | No format yet; a shell command not allowed by the Claude Code settings in force is refused and the block waits (R3) |
 | Worktree setup on Windows | `node_modules` is neither cloned nor linked; a stage that needs it installs it |
 | Merge and discard from the command line | Only from the UI (api.md E21, E22) |

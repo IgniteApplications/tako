@@ -26,12 +26,15 @@ export function streamedStages(graph: Graph | null, run: RunView | null, events:
   });
 }
 
-export function useSubagentLines({ source, runId, graph, run, events, panel, enabled }: {
+export function useSubagentLines({ source, runId, graph, run, events, panel, enabled, full = null }: {
   source: Source | null; runId: string | null; graph: Graph | null; run: RunView | null; events: readonly TakoEvent[];
   /** The stage whose view is open, and its execution: its messages come from the view (`fromPanel`). */
   panel: { block: string; exec: number } | null;
   /** The canvas is shown: only then does it read. */
   enabled: boolean;
+  /** The stage whose whole E12 the canvas needs, not only its subagents: a conducted run's `conductor`, whose main
+   *  thread's `Bash` parts are its `run` blocks (api.md §34.6). */
+  full?: string | null;
 }) {
   const held = useRef(new Map<string, Held>());
   const [version, setVersion] = useState(0);
@@ -66,10 +69,11 @@ export function useSubagentLines({ source, runId, graph, run, events, panel, ena
       const [block, execText] = k.split('\u0000');
       const exec = Number(execText);
       const h = held.current.get(block);
-      return source.liveSubagents(runId, block, exec, h && h.exec === exec ? h.last : 0, (m) => take(block, exec, m));
+      const read = block === full ? source.liveText : source.liveSubagents;
+      return read(runId, block, exec, h && h.exec === exec ? h.last : 0, (m) => take(block, exec, m));
     });
     return () => stops.forEach((stop) => stop());
-  }, [source, runId, liveKey, take]);
+  }, [source, runId, liveKey, take, full]);
 
   // Read once: the next stage that does not run and has nothing held, in block order; one request at a time.
   const next = enabled && source && runId
@@ -86,11 +90,11 @@ export function useSubagentLines({ source, runId, graph, run, events, panel, ena
       held.current.set(block, { exec, messages, last: messages.at(-1)?.id ?? 0 });
       bump();
     };
-    source.readSubagents(runId, block, exec).then(keep, () => keep([]));
+    (block === full ? source.readText(runId, block, exec) : source.readSubagents(runId, block, exec)).then(keep, () => keep([]));
     return () => {
       current = false;
     };
-  }, [source, runId, nextKey, bump]);
+  }, [source, runId, nextKey, bump, full]);
 
   /** The open view's messages, each time they change; its first, empty, call keeps what is held until they come. */
   const fromPanel = useCallback((block: string, exec: number, messages: readonly LiveMessage[]) => {
@@ -119,5 +123,13 @@ export function useSubagentLines({ source, runId, graph, run, events, panel, ena
     if (showCard !== null && showCard.block !== panelBlock) setShowCard(null);
   }, [showCard, panelBlock]);
 
-  return { children, fromPanel, showCard, show };
+  /** What is held for `full`: its whole E12, every message (api.md §34.6). */
+  const fullMessages = useMemo((): readonly LiveMessage[] => {
+    if (full === null) return [];
+    const s = stages.find((x) => x.id === full);
+    const h = held.current.get(full);
+    return s && h && h.exec === s.exec ? h.messages : [];
+  }, [full, stages, version]); // `version` stands for what `held` holds
+
+  return { children, fromPanel, showCard, show, fullMessages };
 }

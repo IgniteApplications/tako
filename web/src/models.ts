@@ -151,6 +151,11 @@ export function stagesField(choices: Readonly<Record<string, StageChoice>>): { s
   return kept.length > 0 ? { stages: Object.fromEntries(kept) } : {};
 }
 
+/** A conducted run's one model and effort (api.md §34.4): the general choice as E4's and E11's `model` and `effort`. */
+export function sessionChoice(general: StageChoice): { model?: string; effort?: string | null } {
+  return stagesField({ run: general }).stages?.run ?? {};
+}
+
 /** "2 stages changed" on the closed fold; nothing when none. */
 export function changedWords(choices: Readonly<Record<string, StageChoice>>): string | null {
   const n = Object.keys(stagesField(choices).stages ?? {}).length;

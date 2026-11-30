@@ -1,16 +1,19 @@
 // Starting a ready run (api.md E4): the start panel's draft, the E4 body, and where a refusal belongs. Pure; no React.
-import { isContainer, type Block, type EstimateBody, type Graph, type StageBlock, type StageChoice, type Start, type StartBody } from './contract';
+import {
+  isContainer, type Block, type Conductor, type EstimateBody, type Graph, type StageBlock, type StageChoice, type Start, type StartBody,
+} from './contract';
 import { budgetOf, type BudgetDraft } from './budget';
-import { stagesField, withGeneral } from './models';
+import { sessionChoice, stagesField, withGeneral } from './models';
 
 /** What the start panel holds: every parameter's text as shown, the optional blocks switched off, and the budget fields
  *  (api.md §23.5; absent: empty, no budget). */
 /** `stages`: the model and effort chosen per stage, only those that differ from the agent file (api.md §24.6). */
 /** `ticket`: a Linear or Jira URL or id picked in the panel (api.md §26.5, §28.7); absent: none. `general`: the one model and effort
  *  for every stage, which `stages` override per stage; absent: none. */
+/** `conductor`: who conducts (api.md §34.4); absent: Tako, as the run file says. */
 export interface StartDraft {
   values: Record<string, string>; skipped: string[]; budget?: BudgetDraft; stages?: Record<string, StageChoice>; ticket?: string;
-  general?: StageChoice;
+  general?: StageChoice; conductor?: Conductor;
 }
 
 /** The optional blocks a `start` can switch off: in this pipeline, inside loops and parallels, not inside a `use`. */
@@ -32,7 +35,10 @@ export function startDraft(graph: Graph, start: Start | null): StartDraft {
   for (const p of graph.parameters) values[p.name] = given.get(p.name) ?? p.default ?? '';
   const named = new Set((start?.skip ?? []).map((s) => s.name));
   const off = (b: Block) => named.has(b.id) || (b.kind === 'stage' && b.interactive);
-  return { values, skipped: optionalBlocks(graph).filter(off).map((b) => b.id) };
+  return {
+    values, skipped: optionalBlocks(graph).filter(off).map((b) => b.id),
+    ...(start?.conductor === 'session' ? { conductor: 'session' as const } : {}),
+  };
 }
 
 /** E4's body. A blank field is left out, so the pipeline's default applies, or the server names it as missing. */
@@ -45,9 +51,21 @@ export function startBody(graph: Graph, draft: StartDraft): StartBody {
   const budget = draft.budget ? budgetOf(draft.budget).budget : null;
   return {
     parameters, skipped: [...draft.skipped], ...(budget ? { budget } : {}),
-    ...stagesField(withGeneral(draft.general ?? {}, draft.stages ?? {}, stageBlocks(graph).map((b) => b.id))),
+    // A conducted run has one session (api.md §34.4): the general choice is the run's `model` and `effort`; a choice
+    // per stage stays in `stages`, which it refuses.
+    ...(draft.conductor === 'session'
+      ? { ...sessionChoice(draft.general ?? {}), ...stagesField(draft.stages ?? {}) }
+      : stagesField(withGeneral(draft.general ?? {}, draft.stages ?? {}, stageBlocks(graph).map((b) => b.id)))),
     ...(draft.ticket ? { ticket: draft.ticket } : {}),
+    // api.md §34.4: sent once chosen; Claude conducting switches the optional interactive stages off.
+    ...(draft.conductor ? { conductor: draft.conductor } : {}),
+    ...(draft.conductor === 'session' ? { skipped: [...new Set([...draft.skipped, ...optionalInteractive(graph)])] } : {}),
   };
+}
+
+/** The optional interactive stages: switched off when Claude conducts (api.md §34.4). */
+export function optionalInteractive(graph: Graph): string[] {
+  return stageBlocks(graph).filter((b) => b.interactive && b.optional).map((b) => b.id);
 }
 
 /** Every stage of the run in file order, inside loops, parallels and `use`s too: what E4's `stages` may key (api.md §24.2). */

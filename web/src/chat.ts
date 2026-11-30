@@ -118,6 +118,14 @@ export function chatOf(
   const cards = subagentsOf(messages, execState(events, block, exec));
   const cardOfCall = new Map(cards.flatMap((c) => (c.call === null ? [] : [[c.call, c]])));
   const placed = new Set<string>();
+  /** A card and, under it in stream order, the calls it made itself (api.md §34.3): nested cards sit under their caller. */
+  const keys = new Set(cards.map((c) => c.key));
+  const nestedIn = (c: SubagentCard) => c.parent !== null && c.parent !== c.key && keys.has(c.parent);
+  const withNested = (card: SubagentCard): ChatItem[] => {
+    placed.add(card.key);
+    const under = cards.filter((c) => c.parent === card.key && !placed.has(c.key)).sort((a, b) => a.first - b.first);
+    return [{ kind: 'subagent', key: `sub:${card.key}`, card }, ...under.flatMap(withNested)];
+  };
   const claude = new Map<number, ChatItem[]>();
   const drafts = new Map<number, string>();
   for (const m of messages) {
@@ -134,8 +142,7 @@ export function chatOf(
       const key = `c${m.id}.${i}`;
       const card = 'tool' in p && p.call !== undefined ? cardOfCall.get(p.call) : undefined;
       if (card && !placed.has(card.key)) {
-        placed.add(card.key);
-        list.push({ kind: 'subagent', key: `sub:${card.key}`, card });
+        list.push(...withNested(card));
         return;
       }
       list.push('text' in p
@@ -145,11 +152,19 @@ export function chatOf(
     claude.set(n, list);
   }
   // A card whose `Agent` line is not in the messages (E12 sent it before `after`) comes at the end of its turn's text.
+  // A nested card goes under its caller, wherever that is placed.
+  for (const card of cards) {
+    if (placed.has(card.key) || nestedIn(card)) continue;
+    const n = card.turn ?? turnOfLine({ id: card.first, parts: [] });
+    turnOf(n);
+    claude.set(n, [...(claude.get(n) ?? []), ...withNested(card)]);
+  }
+  // A nested card whose caller's line never came (a cycle in bad lines): at the end of its turn, never lost.
   for (const card of cards) {
     if (placed.has(card.key)) continue;
     const n = card.turn ?? turnOfLine({ id: card.first, parts: [] });
     turnOf(n);
-    claude.set(n, [...(claude.get(n) ?? []), { kind: 'subagent', key: `sub:${card.key}`, card }]);
+    claude.set(n, [...(claude.get(n) ?? []), ...withNested(card)]);
   }
 
   const items: ChatItem[] = [];

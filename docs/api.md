@@ -191,6 +191,7 @@ linked to its template (building-blocks.md §5).
 |---|---|
 | `parameters` | Values over those in the `start`. A parameter left out keeps the `start`'s value, else its default. An `agent` parameter is written as a name, a `text` one in quotes |
 | `skipped` | Replaces the `start`'s `skip`. Only `optional` blocks (C12). Absent: the `skip` as written |
+| `conductor`, `model`, `effort` | Who conducts, and the conducted session's model and effort (section 34.4) |
 
 Allowed only when the run is `ready`. The server writes the resulting
 `start` into `run.tako` and runs the checks on it; any problem refuses the
@@ -695,7 +696,7 @@ POST /api/projects/-Users-you-dev-shop/runs
      "run": "2026-11-26-solo-why-does-login-fail", "run_project": "-Users-you-dev-shop"}
 ```
 
-`parameters` and `skipped` mean what they mean in E4. `framework`
+`parameters` and `skipped` mean what they mean in E4; so do `conductor`, `model` and `effort` (section 34.4). `framework`
 (optional, default: the project's) is section 12.4. `stages` (optional) is section 24.2. `attachments`
 (optional, shape and limits as in section 10.2) are allowed for every
 template and saved under the run's `attachments/` in step 4. A chat stage
@@ -5834,3 +5835,283 @@ Alt+Shift+arrows.
 | `parseWorkspace` ignores unknown keys, so `order` needs no `v: 2` | our code today | web/src/workspace.ts:115-133 |
 | jsdom has no `DataTransfer` and no layout; drop maths must be pure | platform | jsdom |
 | Alt+Shift+arrows select words in text fields on a Mac | platform | macOS text system |
+
+## 34. Draw what happened, and a run an AI session conducts
+
+**Accepted 2026-11-30** ([ADR-033](decisions/ADR-033-conductor-session-and-flow.md)).
+The maintainer took all five defaults in 34.13, with #3 replaced by the
+challenger's exact mapping, and allowed extra agents
+([constraint check](notes/conductor-constraints.md)). The asks are his
+(ideas.md "Draw what happened" and "Conductor session", 2026-11-30). In
+Just Claude the AI often runs `/build-prompt`, calls the repo's agents and
+conducts them; today the canvas shows at most three of them under the chat
+(§25.7). Part A draws the real flow of a chat's agent calls. Part B lets a
+session conduct a pipeline and uses Part A's fold to show each stage's
+state, marked inferred.
+
+No new endpoint, event type, block state or language item. E12's
+`started` gains `parent` and `depth` (34.3). E4 and E11 take `conductor`,
+and for a conducted run `model` and `effort` (34.4). `run-started` gains `conductor_prompt`. E12 reads from a byte
+offset (34.9).
+
+### 34.1 The flow (the web folds E12, #1)
+
+One pure function, `flowOf(cards)`, over the cards `subagentsOf` already
+folds (subagents.ts). The chat view, the strip and the flow share that one
+fold. Nothing is stored.
+
+| Rule | |
+|---|---|
+| Node | One per subagent `started` in the execution, every turn |
+| Node id | The call's `tool_use_id` (`started.call`); without one, its `agent_id`. Both are Claude Code's ids, in an append-only stream file, so a reload gives the same ids |
+| Order and place | By E12 `id` (the stream line number), never by clock. Walk the calls of one parent in order of their first `id`. A call joins the current column if a call there has no `ended`, or an `ended` with a later `id` than this call's first. Otherwise it opens the next column |
+| Stable live | A call's column is fixed the moment it starts and never changes. Columns only grow to the right and downward; when a call gains nested calls it grows taller and the calls below it in the same column shift down (decided 2026-11-30: no reserved height) |
+| Inside a column | Call order, top to bottom |
+| Edges | One edge from each column to the next, drawn as the canvas draws a `parallel` today |
+| Rounds | The nth call of the same agent in this execution says "round n" (n ≥ 2). No loop box: the stream does not say why it repeated |
+| Turns | A column never spans two turns (subagents end inside the turn, §10.1). The first column of a turn carries "turn N" above it. A turn with no calls draws nothing |
+| Nested | A call with `parent` (34.3) is drawn inside its parent's node, by the same rules. Claude Code 2.1.332 nests to depth 3 by default; every level is drawn |
+| Node content | Agent name, status sign and word (§25.3), tokens and time once ended. The job (`description`) is the tooltip |
+| Click | As §25.7: opens the chat (or stage view) scrolled to that call's card, marked for 2 seconds |
+| Live | §25.7's reading rules, unchanged: one E12 per running stage, read once when it no longer runs |
+| Not drawn | The main thread's own tool calls and text |
+
+### 34.2 Where the flow is drawn (#2)
+
+| Run | Default |
+|---|---|
+| One chat (`solo`, Just Claude) | The chat's node holds the flow, open. The node grows to fit it |
+| A stage of a pipeline (chat or not) | The three-line strip stays (§25.7). "Show flow" on the stage card opens the flow inside the node. Open or closed is a per-tab choice in the browser, like open groups (§18.7) |
+| A run Claude conducts | The "What happened" side of the run's switch (34.6) |
+| Imported, or no stream file | No flow: an imported run already has its calls as blocks (§8) |
+
+- **Never graph nodes.** The flow is not in `graph.json`, not in the
+  `.tako` text and has no edit handles. It is a picture of a stream, as a
+  status is. The canvas and the text stay two views of one pipeline.
+- **The builder must change:** a leaf's size comes from its content
+  (layout.ts:43-52), but its width is fixed at `BLOCK_W`. A stage with an
+  open flow needs width and height from its content.
+
+### 34.3 `started` gains `parent` and `depth`
+
+`task_started` carries `parent_task_id` (the `task_id` of the subagent that
+launched it; absent when the main thread did) and `spawn_depth` (1 at the
+top). `subagent-status` drops both today (Projects.rakumod:433-438).
+Both pass through, from the same line, so §25.2's rule holds: one line,
+one message, no state carried.
+
+| Field | From | Absent |
+|---|---|---|
+| `parent` | `parent_task_id` | The main thread made the call |
+| `depth` | `spawn_depth` | The line has none (older Claude Code): read as 1 |
+
+```
+id: 77
+data: {"subagent":"a51c0e…","started":{"call":"toolu_01Zx…","agent":"explorer","job":"Find the SSE code","prompt":"…","parent":"a8d6af5b1de151cd8","depth":2},"turn":2}
+```
+
+`?only=subagents` still sends only `started` and `ended`.
+
+### 34.4 A conducted run starts (E4, E11)
+
+E4 and E11 take `conductor`: `"tako"` or `"session"`. Absent: the run
+file's `start` setting, else `tako`. E4's 400 "not built yet" goes. The
+start panel gets one switch: "Tako conducts · Claude conducts (status
+inferred)".
+
+**Run-level `model` and `effort`** (E4, E11; conducted runs only; follows
+ADR-024's general row). Values and `null` rules as §24.2. They apply to the
+conductor session (`--model`, `--effort`), and are each stage agent's
+default: its inline `model` (34.5) unless its agent file names one.
+`effort` the same way: Claude Code checks an inline agent's `effort` (a bad
+value exits 1), so Tako sends only a known level. Whether a subagent runs
+at it is not visible in the stream ([probe](notes/conductor-probe.md)). `run-started` freezes both, as
+`stages`. With `conductor: "tako"` they are `400`: use `stages`.
+
+In order, after E4's or E11's checks:
+
+1. Write `conductor.md` (34.5) into the run folder, next to the frozen `run.tako`.
+2. `run-started` with `conductor: "session"` and `conductor_prompt: {file, hash}`.
+3. `block-skipped` for each switched-off block, as in every run (exact: the user decided).
+4. `worktree-created`, as for every pipeline run (§11.1).
+5. `block-started` for the block `conductor`. Then the process starts with one stage agent per stage in its `--agents` (34.5), and gets `conductor.md` as its first message.
+
+From step 5 it is a chat (§10): turns, tool waits, Stop, Done. `conductor`
+is a keyword (syntax.md:38), so no stage can have that id.
+
+```json
+{"seq":1,"type":"run-started","pipeline":"bugfix","conductor":"session","conductor_prompt":{"file":"conductor.md","hash":"sha256:4be1…"},"parameters":{"ticket":"TKT-1234: reminder mail sent twice","context":"","builder":"backend-engineer","tester":"qa-engineer"},"skipped":["explain"]}
+{"seq":2,"type":"block-skipped","block":"explain","reason":"switched off"}
+{"seq":3,"type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-11-30-bugfix-tkt-1234","branch":"tako/2026-11-30-bugfix-tkt-1234","base":"5e0c41d9…","head":"5e0c41d9…","setup":[{"path":".claude","how":"copy"}]}
+{"seq":4,"type":"block-started","block":"conductor","exec":1,"performer":"claude","session":"7c1e…","turn":1,"mode":"manual","stream":0,"prompt_file":"conductor.md"}
+{"seq":9,"type":"block-waiting","block":"conductor","exec":1,"reason":"tool","request":"5d1e…","tool":"AskUserQuestion","input":{"questions":[{"question":"approve: Approve the fix? QA says clean after round 2.","header":"Gate","multiSelect":false,"options":[{"label":"Approve"},{"label":"Reject"}]}]},"text":"approve: Approve the fix? …","choices":["allow","deny"]}
+```
+
+| Refused (`400`) | Text |
+|---|---|
+| The pipeline is one chat (`solo`) | "Just Claude is already one session; there is nothing to conduct." |
+| A non-optional `interactive stage` | "interactive stage NAME needs Tako as conductor. In a conducted run you talk to the conductor instead." Optional ones are switched off when Claude conducts |
+| Two stages give one stage-agent name (34.5) | "Stages a/b and a-b both become agent stage-a-b; rename one." |
+| `stages` (per-stage model, §24.2) | "Claude conducts one session: pick one model and effort for the run." |
+| `budget` (§23, #5) | "A budget needs Tako as conductor; the session's cost shows live." |
+| `tako run` with `conductor session` | Stays refused (exit 1): "Claude conducts from the UI only (`tako serve`)." |
+
+### 34.5 The orchestrator prompt and the stage agents
+
+**Stage agents (#3).** Every non-skipped stage gets its own inline agent,
+named `stage-<id>` (a `/` in a used pipeline's id becomes `-`), through the
+existing `with-agents` path (Claude.rakumod:657-666). Its prompt and
+`tools` are the stage's agent's, inlined as for a stage today (ADR-005); a
+skill stage's prompt runs the skill. Two stages with one agent get two
+names. Inline beats a same-named folder agent (runner.md V21). The `Agent`
+call's `subagent_type`, and so `started.agent`, is that name, verbatim: the
+stage is known exactly, not guessed.
+
+**`conductor.md`.** Tako writes it from the frozen graph, by code, not by
+a model: the same `run.tako` gives the same bytes. The shape is
+`/build-prompt`'s five tags (framework/skills/build-prompt Step 4). `<role>`
+is that skill's "Condensed orchestrator role", shipped as a Tako resource.
+Tako never reads skills from `~/.claude`.
+
+| Tag | From |
+|---|---|
+| `<context>` | The parameter values, verbatim, as facts; the ticket (§26) |
+| `<explanation>` | Pipeline name, run id, the worktree path, the blocks switched off |
+| `<instructions>` | One phase per block, in pipeline order, by the table below; `use` inlined |
+| `<boundaries>` | The skill's standard set, plus: each stage goes to its `stage-<id>` agent; other agents are allowed when useful; never commit or merge (Tako does after Done); when all is done, tell the user to press Done |
+
+| Block | Instruction written |
+|---|---|
+| `stage X: agent <- a, b.diff` | "Delegate stage X to agent `stage-X`. Hand over in full: a's result, the `git diff` of what b changed. Task: <task text, else the agent's own>" |
+| A stage a loop or `when` tests | "Ask it to end its reply with `VERDICT: <one of the values>`" |
+| `loop until S is V, max N` | "Repeat these phases until S's verdict is V, at most N rounds; then stop and tell the user" |
+| `parallel` | "Delegate these in one message. They must not edit files" (R2) |
+| `gate G <- inputs "text"` | "STOP. Show the inputs. Call AskUserQuestion: header `Gate`, a question that begins `G: ` (the text, else "Approve?"), options Approve and Reject. Anything but Approve is a reject; its text is the reason" |
+| `run X: "cmd"` | "Run `cmd` with Bash. A non-zero exit means X failed" |
+| `when S is V` | "Only if S's verdict is V" |
+
+### 34.6 Inferred stage states (the web folds)
+
+The canvas shows the pipeline's graph. It reads the full E12 of `conductor`
+(the run's only stream; the chat panel reads the same), and the events.
+
+| Block | Matched by | Shows |
+|---|---|---|
+| stage | Top-level calls whose `agent` is `stage-X` (#3, exact). Only for a run without stage agents (older sessions): calls of its own agent, each given to the first stage in pipeline order with that agent and no call yet | `pending`, then the last call's §25.3 status. Two or more calls are rounds |
+| gate | A `tool` wait for `AskUserQuestion` whose question begins `G: ` (#4) | "waits for you", with Approve and Reject on the gate card: E5 `allow` with `answers`. Then approved or rejected from `human-answered.answers` |
+| `run` | A main-thread `Bash` part whose `about` begins with the command | "ran". No pass or fail: E12 sends no tool results |
+| loop | Its stages | Round = the most calls of any stage inside |
+| skipped | `block-skipped` | Exact, as today |
+
+- **Claude decides the order.** Told "one after another", the conductor
+  still sent review and qa in one message, 4 runs of 4 (V27). Which stage
+  a call is for is exact; when and how often it runs is Claude's.
+- **Marked.** So every state from the stream is drawn dashed and says
+  "inferred" in the card's status line. The words for the UI and the
+  README: "Claude decides the order. Stage states are inferred from its
+  agent calls." A gate's wait is real (an event);
+  that it is gate G comes from the question's text.
+- **Agents not in the pipeline are allowed.** The conductor may call any
+  agent. Each such call is a node marked "not in the pipeline" on the
+  "What happened" side; the Pipeline side counts them in the run header.
+  One switch, "Pipeline · What happened", on every conducted run.
+- **The run's status** is the `conductor` chat's (§10.6), with "Claude
+  conducts" in the header. E1 and E33 rows as for a chat run.
+
+### 34.7 What is an event, what is folded
+
+| Events (truth) | Folded from the stream (display only) |
+|---|---|
+| `run-started` (`conductor`, `conductor_prompt`), `block-skipped`, `worktree-*` | Every non-skipped pipeline block's state |
+| Every chat event of `conductor`: turns, tool waits (gate questions too), answers, Stop, Done | Rounds, calls not in the pipeline, the flow |
+| `block-finished` of `conductor`, `run-finished` or `run-stopped`, merge, discard | |
+
+No event names a pipeline stage that Tako did not start. `events.jsonl`
+keeps one writer, and resume acts only on what it says (34.12). Inferred
+states written as events would give the log a second author and make
+resume act on guesses.
+
+### 34.8 The rest of a run, when Claude conducts
+
+| Feature | Conducted run |
+|---|---|
+| Worktree, result panel, E19 to E22 merge and discard | As every pipeline run (§11). Merge after Done |
+| Framework (§12) | Frozen and appended, as for any chat |
+| Model and effort (§24) | Run-level `model` and `effort` (34.4) for the session, the stage agents' default; `stages` refused; per turn as any chat (E5, E16) |
+| Budget (§23) | Refused (#5). The turn's cost shows live |
+| Ticket (§26) | As any run; its text is in `<context>` |
+| E6 pause | `409` "Claude conducts this run: answer it, or press Stop." No block is left to hold back |
+| E8 stop, restart recovery | As a chat: the process ends; after a restart it resumes by session id (§10.1) |
+| E5 retry, afresh, skip | None: no stage waits |
+| E16 | On `conductor` after Done, as for any finished stage, until merge |
+| E54 run again from a stage | `409` "Claude conducted this run; start a new run." An inferred state is no place to restart from |
+| Usage | Exact per run (the turns' costs); per call only tokens (`ended`) |
+
+### 34.9 Long sessions: E12 reads from a byte offset
+
+Part of this slice. Today `live-pull` reads and splits the whole stream
+file each time it grows, then skips the lines already sent
+(Server.rakumod:348-369). That is 0.27 s per read at 50,000 lines (50 MB),
+for every new line: quadratic over a long chat or conducted run.
+
+- `live-pull` keeps the byte offset after the last whole line it read,
+  seeks there, and reads only what was appended. A part line waits for
+  its newline (as `complete-lines` does).
+- Ids stay line numbers: the count goes on from the lines read.
+- A first read from `after` > 0 still counts lines from the start once.
+- No server fold, no cache file: the stream file stays the only source.
+
+### 34.10 Probes before building
+
+| # | Question | If refuted |
+|---|---|---|
+| V26 | One recorded stream with a nested call under `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`: does the depth-2 `task_started`, with `parent_task_id`, reach the top stream? | **Holds** (2026-11-30, [probe](notes/conductor-probe.md)) |
+| V27 | A conducted `bugfix` on the fake repo: does the gate come as the `G: ` question with Approve and Reject? | **Holds**, 4 of 4; every call named its `stage-<id>` verbatim; the order was the model's (34.6) |
+
+### 34.11 Fixtures
+
+- `web/fixtures/solo-flow/`: a `solo` chat over two turns. Turn 1: one
+  explorer. Turn 2: architect and challenger overlapping, then two rounds
+  of react-engineer and frontend-qa, one nested call at depth 2.
+  `blocks/work.1.live.jsonl` holds the E12 messages, both modes.
+- `web/fixtures/bugfix-conducted/`: `run.tako` with `conductor session`,
+  `conductor.md`, `events.jsonl`, `blocks/conductor.1.live.jsonl`:
+  `stage-fix`, `stage-review`, `stage-qa` (blocking), round 2 clean, the
+  gate question open, one call to an agent not in the pipeline.
+
+### 34.12 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| One conductor per run, never mixed. The rule beneath it: `events.jsonl` has one writer, and resume acts only on what it says | decided 2026-11-18 | building-blocks.md §1, runner.md:14-16, ADR-009:45 |
+| An AI-conducted run is one interactive stage, not a second runner | decided 2026-11-18 | building-blocks.md §1 |
+| A subagent is not a block and gets no event | decided 2026-11-29 | ADR-025, §25.1 |
+| E12 maps one stream line to one message, no state between lines | decided 2026-11-29 | §25.2 |
+| The canvas and the `.tako` text are two views of one pipeline | law | overview.md:27-29 |
+| `task_started.subagent_type` is the `Agent` call's, verbatim; inline agents beat same-named folder agents | platform | probe finding 1, runner.md V21 |
+| `task_started` carries `parent_task_id` and `spawn_depth`; nesting cap 3 by default | platform (binary), unverified live | notes/conductor-constraints.md finding 1 |
+| Subagents end inside the turn | our code today | Claude.rakumod:253-255, §10.1 |
+| A leaf's width is fixed (`BLOCK_W`); its height comes from its content | our code today | web/src/layout.ts:43-52 |
+| Tool results are not in E12 | decided 2026-11-26 | §9.4 |
+| Every pipeline run other than one chat gets a worktree | decided 2026-11-26 | ADR-012, §11.1 |
+
+### 34.13 Out
+
+Turning a flow into a pipeline (`tako import` does that from a session
+file, §8.3); loop boxes guessed from repeats; the main thread's tools on
+the flow; cost per stage or call; a model per stage (a stage agent's
+`model` key could carry it later); stopping one call; budget in a
+conducted run; E54 on a conducted run; conducting from the command line;
+limiting the session to the stage agents. **Later option, unverified:**
+compile the `.tako` to Claude Code's `Workflow` tool, so the order is fixed
+inside one session (notes/conductor-constraints.md finding 3).
+
+### 34.14 Decided (maintainer, 2026-11-30)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Where is the flow folded: in the web over E12, or a new server endpoint? | **The web**, one fold with the cards and the strip; positions from stream line ids, so every reload draws the same |
+| 2 | Where is it drawn? | **Just Claude: inside the chat's node, open. A pipeline stage: the strip stays, "Show flow" opens it** |
+| 3 | How does a call find its stage? | **Changed from the default:** one inline agent per stage, `stage-<id>`; its name on the call is the stage, exactly. The description prefix is dropped. Agents outside the pipeline are allowed and drawn as such |
+| 4 | How does a gate ask you? | **AskUserQuestion with the question starting `G: `**, answered on the gate card or in the chat (a real `tool` wait) |
+| 5 | Budget in a conducted run? | **Refused at start; the cost shows live** |

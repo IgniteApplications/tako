@@ -1,0 +1,31 @@
+{
+  "conductor": "session",
+  "line": 1,
+  "pipeline": "bugfix",
+  "skip": [
+    {
+      "line": 5,
+      "name": "explain"
+    }
+  ],
+  "values": [
+    {
+      "kind": "text",
+      "line": 2,
+      "name": "ticket",
+      "value": "TKT-1234: reminder mail sent twice"
+    },
+    {
+      "kind": "text",
+      "line": 3,
+      "name": "context",
+      "value": "Customers get the reminder twice since Monday."
+    },
+    {
+      "kind": "name",
+      "line": 4,
+      "name": "builder",
+      "value": "backend-engineer"
+    }
+  ]
+}

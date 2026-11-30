@@ -163,7 +163,7 @@ subtest 'E39 with a key: one call, the memo, the errors' => {
     is-deeply $r<json><ticket>, { id => 'ABC-123', url => 'https://linear.app/acme/issue/ABC-123/add-a-discount-field-to-the-cart',
                                   title => 'Add a discount field to the cart', state => 'In Progress' },
         "the ticket as Linear has it: its identifier, url, title, state name";
-    ok $r<json><checked> ~~ /^ \d**4 '-' .* <[+-]> \d\d ':' \d\d $/, 'checked: a time with zone';
+    ok $r<json><checked> ~~ /^ \d**4 '-' .* [ <[+-]> \d\d ':' \d\d | 'Z' ] $/, 'checked: a time with zone (Z in UTC)';
     nok $r<json><error>.defined, 'no error';
     is calls().elems, $before + 1, 'one call';
     is query-of(calls().tail<stdin>), '{ issue(id: "ABC-123") { identifier title url state { name type } } }',

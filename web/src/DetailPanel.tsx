@@ -35,6 +35,10 @@ export interface Conversation {
   /** The canvas's child lines read the panel's live text (api.md §25.7); a child line clicked opens its card. */
   onMessages?: (messages: readonly LiveMessage[]) => void;
   showCard?: { subagent: string | null; at: number } | null;
+  /** A conducted run's gates (api.md §34.6): a question that begins `G: ` offers only Approve and Reject. */
+  gates?: readonly string[];
+  /** Bring the open question into view; changes on each ask. */
+  showAsk?: number;
   /** The run's worktree for this stage was merged or discarded: E16 is refused (api.md §10.4). */
   gone?: 'merged' | 'discarded' | null;
 }
@@ -384,6 +388,8 @@ export function DetailPanel(props: DetailPanelProps) {
               onUnsent={conversation.onUnsent}
               onMessages={conversation.onMessages}
               showCard={conversation.showCard}
+              gates={conversation.gates}
+              showAsk={conversation.showAsk}
               comments={imported ? null : comments}
               gone={conversation.gone ?? null}
               onAnswer={onAnswer}

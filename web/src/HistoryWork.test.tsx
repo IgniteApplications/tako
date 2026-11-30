@@ -289,10 +289,10 @@ describe('the rail\'s "! N" never counts a run in History (E33, api.md ยง17.3, ย
     s.render(20);
     await showPipelines();
     const rail = within(await screen.findByRole('navigation', { name: 'Views' }));
-    // Tako: two gates, a budget pause and a result to merge; shop: results to merge in two repositories; notes: a question and a subagent's request; blog: a gate and a daily budget pause.
-    await waitFor(() => expect(rail.getByRole('button', { name: /^Runs/ }).textContent).toBe('! 9'));
+    // Tako: two gates, a budget pause and a result to merge; shop: results to merge in two repositories; notes: a question, a subagent's request and a conducted run's gate; blog: a gate and a daily budget pause.
+    await waitFor(() => expect(rail.getByRole('button', { name: /^Runs/ }).textContent).toBe('! 10'));
     await s.runs.answer('bugfix-tkt-1234', { waiting: 22, choice: 'approve' }); // done in the main tree: in History
-    await waitFor(() => expect(rail.getByRole('button', { name: /^Runs/ }).textContent).toBe('! 8'));
+    await waitFor(() => expect(rail.getByRole('button', { name: /^Runs/ }).textContent).toBe('! 9'));
   });
 });
 

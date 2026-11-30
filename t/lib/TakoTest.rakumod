@@ -9,6 +9,12 @@ use Tako::Projects;
 # and E33 hide (api.md §9.1); t/37-project-hygiene.rakutest sets it again.
 set-temp-roots(());
 
+# `prove6 -I.` (CI) hands the checkout on as RAKULIB=. — relative, so a
+# raku started in a scratch repository (the fake claude) would read `.` there
+# and leave a .precomp folder in its diff. Absolute for every child.
+%*ENV<RAKULIB> = %*ENV<RAKULIB>.split(',').map({ .contains('#') || .IO.is-absolute ?? $_ !! .IO.absolute }).join(',')
+    if %*ENV<RAKULIB>;
+
 my $fake = $?FILE.IO.parent.parent.add('bin/fake-claude.raku').absolute;
 
 sub temp-dir(Str $name = 'tako' --> IO::Path) is export {

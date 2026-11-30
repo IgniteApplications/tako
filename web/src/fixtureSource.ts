@@ -34,6 +34,7 @@ import type { JiraKey, JiraKeyBody, JiraSite, LinearKey, Ticket, TicketInfo, Tic
 import { parseGitDraft, parseGitStatus, parseRecordedTickets } from './parse';
 import { fixtureGit } from './fixtureGit';
 import { foldTicket, jiraSiteOf, readTicketRef, refreshed, ticketSite, trackerOf } from './linear';
+import { CONDUCTOR, conductRefusal, isConducted, withConductor } from './conduct';
 
 const files = import.meta.glob('../fixtures/**/*.{json,jsonl,tako,md,diff}', { query: '?raw', import: 'default', eager: true });
 /** Recorded attachments (E18), served by Vite from the fixtures folder. */
@@ -50,6 +51,22 @@ function fixtureFile(path: string): string {
   const text = files[`../fixtures/${path}`];
   if (typeof text !== 'string') throw new ParseError(`fixture ${path} is missing`);
   return text;
+}
+
+/** The run's fold as the server folds it: a conducted run's chat, `conductor`, is one more stage (api.md §34.7). */
+const foldRun = (r: { graph: Graph; events: TakoEvent[] }) => fold(isConducted(r.events) ? withConductor(r.graph) : r.graph, r.events);
+
+/** E4's and E11's checks for Claude conducting (api.md §34.4); null: none, or Tako conducts. */
+function conductorRefusal(graph: Graph, body: { conductor?: string; stages?: unknown; budget?: unknown }, fromFile: Start['conductor']): string | null {
+  if ((body.conductor ?? fromFile) !== 'session') return null;
+  return conductRefusal(graph, { stages: body.stages !== undefined, budget: body.budget !== undefined });
+}
+
+/** E4's and E11's run-level `model` and `effort`: a conducted run only (api.md §34.4), checked as a stage's choice. */
+function runChoiceRefusal(body: { conductor?: string; model?: unknown; effort?: unknown }, fromFile: Start['conductor']): string | null {
+  if (body.model === undefined && body.effort === undefined) return null;
+  if ((body.conductor ?? fromFile) !== 'session') return 'model and effort for the run go only with conductor session; use stages.';
+  return choiceRefusal(body);
 }
 
 interface FixtureRun {
@@ -215,7 +232,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
   const modeOf = (r: FixtureRun, block: string): ChatMode =>
     blockEvents(r, block).reduce<ChatMode>((m, e) => ((e.type === 'block-started' || e.type === 'block-continued') && e.mode ? e.mode : m), 'manual');
   /** Claude's turn ends a moment later, unless something else happened to the block meanwhile. */
-  const askedOf = (r: FixtureRun, block: string) => fold(r.graph, r.events).blocks.get(block)?.asked ?? null;
+  const askedOf = (r: FixtureRun, block: string) => foldRun(r).blocks.get(block)?.asked ?? null;
   const reply = (r: FixtureRun, block: string, exec: number, turn: number) => {
     const at = r.events.length;
     setTimeout(() => {
@@ -243,7 +260,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       effort_requested: body.effort !== undefined ? body.effort : now?.effort ?? null,
     };
   };
-  const openChat = (r: FixtureRun) => [...fold(r.graph, r.events).blocks.values()].some((b) => b.chat);
+  const openChat = (r: FixtureRun) => [...foldRun(r).blocks.values()].some((b) => b.chat);
   /** api.md §11.3, §19.11: each worktree's end state is committed on its branch once nothing can change it any more; its
    *  files are those of the blocks that worked in its project. */
   const commit = (r: FixtureRun) => {
@@ -269,7 +286,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     commit(r);
   };
   const finishIfDone = (r: FixtureRun) => {
-    const left = [...fold(r.graph, r.events).blocks.values()].some((b) => b.status !== 'done' && b.status !== 'skipped');
+    const left = [...foldRun(r).blocks.values()].some((b) => b.status !== 'done' && b.status !== 'skipped');
     if (!left) finish(r);
   };
   /** E5 on a chat wait (api.md §10.3). */
@@ -335,8 +352,11 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     // As the server records them: the defaults, then the values given (Server.rakumod start-run).
     const defaults = Object.fromEntries(r.graph.parameters.flatMap((p) => (p.default === null ? [] : [[p.name, p.default]])));
     const parameters = { ...defaults, ...body.parameters };
+    const conductor = body.conductor ?? r.start.conductor;
     write(r, {
-      type: 'run-started', pipeline: r.graph.pipeline, parameters, skipped: body.skipped, conductor: r.start.conductor,
+      type: 'run-started', pipeline: r.graph.pipeline, parameters, skipped: body.skipped, conductor,
+      // api.md §34.4: conductor.md is written next to run.tako; the recorded server writes no file, so the hash is made up.
+      ...(conductor === 'session' ? { conductor_prompt: { file: 'conductor.md', hash: 'sha256:4be1c0de' } } : {}),
       ...(body.budget ? { budget: body.budget } : {}),
       ...(body.daily_budget === false ? { daily_budget: false } : {}),
       ...(body.stages ? { stages: body.stages } : {}),
@@ -350,6 +370,13 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       type: 'worktree-created', path: `/Users/you/.tako/worktrees/-Users-you-project/${id}`, branch: `tako/${id}`,
       base: '5e0c41d9b2a7e4c18f3d6a90b1c2d3e4f5a6b7c8', head: 'c2a8e7105d3f9b1e6a4c8d2f0b7e5a3c1d9f8e6b', setup: [{ path: '.claude', how: 'copy' }],
     });
+    // api.md §34.4 step 5: the conductor's chat begins with conductor.md as its first message.
+    if (conductor !== 'session') return;
+    write(r, {
+      type: 'block-started', block: CONDUCTOR, exec: 1, performer: 'claude', turn: 1, mode: 'manual', stream: 0, prompt_file: 'conductor.md',
+      model_requested: body.model ?? 'sonnet', effort_requested: body.effort ?? null,
+    });
+    reply(r, CONDUCTOR, 1, 1);
   };
 
   /** E1's `state` and `waiting` as the server folds them, so an answer given here shows in the list. */
@@ -357,7 +384,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     const bad = broken.get(s.id);
     if (bad) return { ...s, archived: foldArchived(bad.events), name: foldName(bad.events), problems: bad.problems.length };
     const r = get(s.id);
-    const run = fold(r.graph, r.events);
+    const run = foldRun(r);
     const trees = foldWorktrees(r.events);
     return {
       ...s, state: run.status, waits: foldedWaits(run), pause: run.status === 'paused' ? pauseOf(r.events) ?? { reason: 'you' } : null,
@@ -383,7 +410,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     const r = get(id);
     const w = treeOf(id, project);
     if (w.state !== 'committed') {
-      throw new Refused(409, `The result of ${id} is not committed yet: the run is ${fold(r.graph, r.events).status}.`);
+      throw new Refused(409, `The result of ${id} is not committed yet: the run is ${foldRun(r).status}.`);
     }
     const recorded = parseMergeCheck(JSON.parse(fixtureFile('quick-worktree/merge-ok.json')), 'merge-ok.json');
     const busy = source.working();
@@ -432,7 +459,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     working: () => {
       for (const [id, r] of runs) {
         if (foldWorktree(r.events) !== null) continue; // it works in its own tree (api.md §11.2)
-        const run = fold(r.graph, r.events);
+        const run = foldRun(r);
         if (run.status === 'running' || [...run.blocks.values()].some((v) => v.wait?.reason === 'tool')) return id;
       }
       return null;
@@ -441,7 +468,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       for (const [id, r] of runs) {
         const started = r.events.find((e) => e.type === 'run-started');
         if (started?.type !== 'run-started' || !Object.values(started.projects ?? {}).includes(path)) continue;
-        const run = fold(r.graph, r.events);
+        const run = foldRun(r);
         if (run.status === 'running' || [...run.blocks.values()].some((v) => v.wait?.reason === 'tool')) return id;
       }
       return null;
@@ -456,7 +483,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
           };
         }
         const r = get(id);
-        const state = fold(r.graph, r.events).status;
+        const state = foldRun(r).status;
         return { id, state, source: r.source, graph: r.graph, start: r.start, problems: [], events: [...r.events], archived: foldArchived(r.events) };
       }),
     follow(id, afterSeq, onEvent) {
@@ -477,6 +504,8 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         if (badBudget) throw new Refused(400, badBudget);
         const badStages = stagesRefusal(r.graph, body.stages);
         if (badStages) throw new Refused(400, badStages);
+        const badConductor = conductorRefusal(r.graph, body, r.start.conductor) ?? runChoiceRefusal(body, r.start.conductor);
+        if (badConductor) throw new Refused(400, badConductor);
         if (body.ticket !== undefined) freezeTicket(body.ticket); // api.md §26.5: 400 before anything is written
         // api.md §32.5: ahead of the week's pace in `pause` mode, unless "anyway"; Just Claude is never refused.
         const ahead = r.graph.pipeline === 'solo' || body.daily_budget === false ? null : source.dailyCheck?.() ?? null;
@@ -518,7 +547,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       Promise.resolve().then(() => {
         // What the server would check and write for E6 to E8 (api.md §2).
         const r = get(id);
-        const refused = commandRefusal(command, fold(r.graph, r.events).status);
+        const refused = commandRefusal(command, foldRun(r).status);
         if (refused) throw new Error(refused);
         if (command === 'stop') stop(r, {});
         else if (command === 'resume') write(r, { type: 'run-resumed', ...resumeBudget(pauseOf(r.events), body) });
@@ -539,7 +568,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         // E16's checks (api.md §10.4), then block-continued with reason chat.
         const r = get(id);
         inHistory(id, r.events);
-        const run = fold(r.graph, r.events);
+        const run = foldRun(r);
         const exec = latestFinishedExec(block, r.events);
         if (run.blocks.get(block)?.status !== 'done' || exec === null) {
           throw new Refused(409, `Block ${block} is not done; it can be continued as a chat once it has finished.`);
@@ -567,7 +596,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         const r = get(id);
         const last = blockEvents(r, block).at(-1);
         const working = last && (last.type === 'block-started' || last.type === 'block-continued' || (last.type === 'block-waiting' && last.reason === 'tool'));
-        if (!last || !working || !fold(r.graph, r.events).blocks.get(block)?.chat) throw new Refused(409, `Claude is not working in ${block}.`);
+        if (!last || !working || !foldRun(r).blocks.get(block)?.chat) throw new Refused(409, `Claude is not working in ${block}.`);
         const exec = last.exec ?? 1;
         write(r, { type: 'block-interrupted', block, exec });
         write(r, { type: 'block-waiting', block, exec, reason: 'turn', turn: lastTurn(r, block), choices: ['answer', 'accept'] });
@@ -629,7 +658,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
           ...(text === '' ? {} : { text }),
         });
         fixtureRerun.handEdits.delete(id); // put back: the hand edits are gone
-        const was = fold(r.graph, r.events).blocks.get(body.block);
+        const was = foldRun(r).blocks.get(body.block);
         const performer = r.events.findLast((e) => e.type === 'block-started' && e.block === body.block);
         write(r, {
           type: 'block-started', block: body.block, exec: (was?.exec ?? 0) + 1,
@@ -643,7 +672,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         const log = logOf(id);
         const r = runs.get(id);
         const refused = archiveRefusal(id, {
-          state: r ? fold(r.graph, r.events).status : 'ready',
+          state: r ? foldRun(r).status : 'ready',
           worktrees: r ? foldWorktrees(r.events) : [],
           archived: foldArchived(log.events),
         });
@@ -682,6 +711,12 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       new Promise((resolve) => {
         const got: LiveMessage[] = [];
         replay(id, block, exec, 0, (m) => got.push(m), true);
+        void Promise.resolve().then(() => resolve(got));
+      }),
+    readText: (id, block, exec) =>
+      new Promise((resolve) => {
+        const got: LiveMessage[] = [];
+        replay(id, block, exec, 0, (m) => got.push(m), false);
         void Promise.resolve().then(() => resolve(got));
       }),
     put: (summary, run) => {
@@ -982,6 +1017,8 @@ export function fixtureServer(): Server {
       if (!graph) throw new Refused(400, `The recorded runs have no drawing of ${t.name}; start it with Tako's server running.`);
       const badStages = stagesRefusal(graph, body.stages);
       if (badStages) throw new Refused(400, badStages);
+      const badConductor = conductorRefusal(graph, body, 'tako') ?? runChoiceRefusal(body, 'tako');
+      if (badConductor) throw new Refused(400, badConductor);
       const taken = new Set((await runs.listRuns()).runs.map((r) => r.id));
       const newId = runId(localIsoTime(new Date()).slice(0, 10), t.name, body.parameters[t.task ?? ''] ?? '', taken, ticket);
       const file = `.tako/runs/${newId}/run.tako`;
@@ -1000,6 +1037,8 @@ export function fixtureServer(): Server {
           parameters: body.parameters, skipped: body.skipped, ...(body.budget ? { budget: body.budget } : {}), ...(body.stages ? { stages: body.stages } : {}),
           ...(body.ticket !== undefined ? { ticket: body.ticket } : {}),
           ...(body.daily_budget === false ? { daily_budget: false as const } : {}),
+          ...(body.conductor !== undefined ? { conductor: body.conductor } : {}),
+          ...(body.model !== undefined ? { model: body.model } : {}), ...(body.effort !== undefined ? { effort: body.effort } : {}),
         },
         body.attachments,
         f,

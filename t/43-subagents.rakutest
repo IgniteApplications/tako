@@ -108,7 +108,7 @@ subtest 'live-message: the four kinds, keyed by subagent' => {
     is-deeply lm(%agent-a), { parts => [{ tool => 'Agent', about => 'echoer — Echo alpha', call => $CALL-A },] },
         'the main Agent call: its part gains call';
     is-deeply lm(%started-a), { subagent => $ALPHA, started => { call => $CALL-A, agent => 'echoer', job => 'Echo alpha',
-                                                               prompt => 'alpha' } }, 'task_started: started';
+                                                               prompt => 'alpha', depth => 1 } }, 'task_started: started (depth 1, no parent: the main thread called)';
     is-deeply lm(%bash-a), { subagent => $ALPHA, parts => [{ tool => 'Bash', about => 'echo alpha' },] },
         "the subagent's tool call: parts with subagent";
     is-deeply lm(%text-a), { subagent => $ALPHA, parts => [{ text => 'I wrote `alpha.txt` containing the word "alpha".' },] },

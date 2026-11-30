@@ -9,8 +9,10 @@ const valueText = (a: string | string[]) => (Array.isArray(a) ? a.join(', ') : a
 /** Claude's questions (api.md §10.7): per question its header, the question, its options with their descriptions
  *  (radio, or checkboxes when several may be picked) and "Other". One Send for all; Deny with an optional message.
  *  Never "Always": a question is answered each time. Marked by a double border, a "?" and the words "Claude asks you". */
-export function QuestionCard({ ask, questions, sent, onSend, onDeny }: {
+export function QuestionCard({ ask, questions, sent, onSend, onDeny, gate = false }: {
   ask: Ask; questions: readonly Question[]; sent: boolean;
+  /** A conducted run's gate question (api.md §34.6): only Approve and Reject, each sent at once. */
+  gate?: boolean;
   onSend: (answers: Answers, wait: BlockWaitingEvent) => void;
   onDeny: (text: string, wait: BlockWaitingEvent) => void;
 }) {
@@ -33,6 +35,33 @@ export function QuestionCard({ ask, questions, sent, onSend, onDeny }: {
             ))}
           </ul>
         )}
+      </div>
+    );
+  }
+
+  if (gate) {
+    const q = questions[0];
+    return (
+      <div className={styles.question} role="group" aria-label="Claude asks you" data-ask-open>
+        <p className={styles.questionTitle}><span aria-hidden="true">?</span> Claude asks you</p>
+        <p>
+          {q.header && <><span className={styles.questionHeader}>{q.header}</span>{' '}</>}
+          <span>{q.question}</span>
+        </p>
+        <div className={styles.askChoices}>
+          {(['Approve', 'Reject'] as const).map((label, k) => (
+            <button
+              key={label}
+              type="button"
+              disabled={sent}
+              onClick={() => onSend({ [q.question]: label }, wait)}
+              // Approve takes the focus when the card opens (ChatView), as Allow does on a tool request.
+              {...(k === 0 ? { 'data-choice': true } : {})}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
     );
   }

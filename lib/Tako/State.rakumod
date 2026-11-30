@@ -2,6 +2,7 @@
 #| Nothing here reads files or starts processes: the same input always
 #| gives the same state. The runner, recovery and the API all use this.
 unit module Tako::State;
+use Tako::Conductor;
 
 # --- The stage graph --------------------------------------------------------
 
@@ -45,6 +46,13 @@ sub is-container(%node --> Bool) is export {
 }
 
 # --- The fold ---------------------------------------------------------------
+
+#| Whether the log is of a run Claude conducts (api.md §34.4): its
+#| `run-started` names a `conductor_prompt`. An imported run says
+#| `conductor: "session"` too, but has no prompt and no chat to run.
+sub conducted(@events --> Bool) is export {
+    so (@events.first({ (.<type> // '') eq 'run-started' }) // {})<conductor_prompt>
+}
 
 #| The event types that do not start a run (api.md §17.1, §27.1): a log
 #| holding only these is a `ready` run, which recovery never takes up and
@@ -160,6 +168,9 @@ sub run-ending(@events --> Str) is export {
 #| `updated`). Neither event changes the run's state.
 sub fold(%graph, @events --> Hash) is export {
     my %index = graph-index(%graph);
+    # api.md §34.4: a run Claude conducts has one more block, its chat
+    # `conductor`; the pipeline's blocks keep only what events say of them.
+    %index{CONDUCTOR} //= { node => conductor-node(), parent => Nil } if conducted(@events);
     my %blocks = %index.keys.map({ $_ => fresh-block() });
     my %run = state => 'ready', paused => False, final => Nil;
     my %out = :%blocks;
@@ -360,6 +371,7 @@ sub fold(%graph, @events --> Hash) is export {
         $b<state>
     }
     derive($_) for (%graph<blocks> // []).list;
+    derive(%index{CONDUCTOR}<node>) if %index{CONDUCTOR}:exists;
 
     # After run-stopped, what was still running or waiting shows as stopped
     # (api.md §6; display only, no event per block).

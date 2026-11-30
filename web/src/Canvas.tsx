@@ -7,27 +7,38 @@ import '@xyflow/react/dist/style.css';
 import { isContainer, type Block, type Graph } from './contract';
 import type { BlockView, RunView } from './fold';
 import { cardHeight, cardText } from './card';
-import { layout, rowWidthFor, type PlacedNode } from './layout';
+import { BLOCK_W, layout, rowWidthFor, type PlacedNode } from './layout';
 import { READABLE, fitOn, intoView } from './builderRules';
 import { blockProject, blockTitle, blockWorker, limitWaiting, loopRounds, statusIcon, statusWords, withoutProject } from './labels';
 import { Badge } from './Badge';
 import { CHILD_CAP, childLines, subagentSign, type SubagentCard } from './subagents';
+import { flowOf, placeFlow, type PlacedFlow } from './flow';
+import { FlowDrawing } from './FlowDrawing';
+import type { Inferred } from './conduct';
 import styles from './Canvas.module.css';
 
 /** `repo`: the other project the block works in, its handle and its E13 name (the badge). `subagents`: the stage's
- *  children (api.md §25.7), drawn under its card inside the node; `cardHeight` is the card's own height then. */
+ *  children (api.md §25.7), drawn under its card inside the node; `cardHeight` is the card's own height then.
+ *  `flow`: the stage's flow, drawn instead of the child lines while open (api.md §34.2); `onFlow`: "Show flow" and
+ *  "Hide flow" (null: none, the flow is always open). `inferred`: its state in a run Claude conducts (api.md §34.6). */
 type NodeData = {
   block: Block; view: BlockView; worker: string | null; repo: Repo | null; selected: boolean;
   subagents: SubagentCard[]; cardHeight: number; onChild: ((block: string, subagent: string | null) => void) | null;
+  flow: PlacedFlow | null; onFlow: ((open: boolean) => void) | null; inferred: Inferred | null;
+  /** A conducted run's waiting gate: Approve and Reject on its card answer the conductor's question (api.md §34.6). */
+  onGate: ((label: GateLabel) => void) | null; gateSent: boolean;
 };
+export type GateLabel = 'Approve' | 'Reject';
+/** The Approve / Reject row on a conducted run's waiting gate. Matches Canvas.module.css `.gateActions`. */
+const GATE_ROW = 28;
 type Repo = { handle: string; name: string };
 type BlockNode = Node<NodeData, 'block' | 'container'>;
 
-function Status({ view }: { view: BlockView }) {
+function Status({ view, inferred }: { view: BlockView; inferred: Inferred | null }) {
   return (
     <span className={styles.status}>
-      <span aria-hidden="true" className={styles.icon}>{statusIcon(view)}</span>
-      {statusWords(view)}
+      <span aria-hidden="true" className={styles.icon}>{inferred ? inferred.sign : statusIcon(view)}</span>
+      {inferred ? inferred.word : statusWords(view)}
     </span>
   );
 }
@@ -52,6 +63,41 @@ const CHILD_GAP = 4;
 export function childrenHeight(count: number): number {
   if (count === 0) return 0;
   return CHILD_GAP + CHILD_LINE * (Math.min(count, CHILD_CAP) + (count > CHILD_CAP ? 1 : 0));
+}
+
+/** The flow's indent under the card, as the child lines', and the gap above it. Match Canvas.module.css `.flowUnder`. */
+const FLOW_LEFT = 14;
+const FLOW_GAP = 8;
+
+/** What a stage's subagents add under its card (api.md §25.7, §34.2): the child lines, or the open flow; with "Show
+ *  flow" or "Hide flow" one more line. */
+export function underHeight(count: number, flow: PlacedFlow | null, toggle: boolean): number {
+  if (count === 0) return 0;
+  const line = toggle ? CHILD_LINE : 0;
+  return flow ? FLOW_GAP + flow.height + line + (toggle ? CHILD_GAP : 0) : childrenHeight(count) + line;
+}
+
+/** A stage's node is as wide as its open flow, at least BLOCK_W (api.md §34.2). */
+export function flowWidth(flow: PlacedFlow | null): number {
+  return flow ? Math.max(BLOCK_W, FLOW_LEFT + flow.width + 4) : BLOCK_W;
+}
+
+/** "Show flow" or "Hide flow" under a pipeline stage's child lines (api.md §34.2). */
+function FlowToggle({ block, open, onFlow }: { block: string; open: boolean; onFlow: (open: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      className={`${styles.child} ${styles.flowToggle}`}
+      aria-expanded={open}
+      aria-label={`${open ? 'Hide' : 'Show'} flow of ${block}`}
+      onClick={(ev) => {
+        ev.stopPropagation(); // the toggle, not the node
+        onFlow(!open);
+      }}
+    >
+      {open ? 'Hide flow' : 'Show flow'}
+    </button>
+  );
 }
 
 /** The stage's children under its card: at most 3 and "+N more"; a click opens the stage's view at that card. */
@@ -97,18 +143,19 @@ function ChildStrip({ block, cards, onChild }: { block: string; cards: SubagentC
 /** A card says; it does not act. Its choices are in the detail panel, next to what they decide on.
  *  A running card keeps its own clock, so a tick redraws that card and not the canvas. */
 function BlockCard({ data }: NodeProps<BlockNode>) {
-  const { block, view, worker, repo, selected, subagents, cardHeight: height, onChild } = data;
+  const { block, view, worker, repo, selected, subagents, cardHeight: height, onChild, flow, onFlow, inferred, onGate, gateSent } = data;
   const limit = limitWaiting(view);
   const text = cardText(view, worker, useNow(view.status === 'running' && !limit), repo?.handle ?? null);
   const card = (
     <div
-      className={`${styles.block} ${styles[view.status]} ${limit ? styles.limitWait : ''} ${selected ? styles.selected : ''}`}
+      className={`${styles.block} ${styles[view.status]} ${limit ? styles.limitWait : ''} ${selected ? styles.selected : ''} ${inferred && !inferred.exact ? styles.inferred : ''} ${inferred?.neutral ? styles.neutral : ''}`}
       data-status={view.status}
       data-wait={view.status === 'waiting' ? view.wait?.reason : undefined}
+      data-inferred={inferred && !inferred.exact ? true : undefined}
       style={subagents.length > 0 ? { height } : undefined}
     >
       <Handle type="target" position={Position.Left} isConnectable={false} className={styles.handle} />
-      <Status view={view} />
+      <Status view={view} inferred={inferred} />
       <div className={styles.title}>{blockTitle(block)}</div>
       {text.worker && (
         <div className={styles.meta}>
@@ -122,6 +169,26 @@ function BlockCard({ data }: NodeProps<BlockNode>) {
       {text.question && <div className={styles.question}>{text.question}</div>}
       {text.answered && <div className={styles.meta}>{text.answered}</div>}
       {text.chat && <div className={styles.question}>{text.chat}</div>}
+      {inferred?.round != null && <div className={styles.meta}>round {inferred.round}</div>}
+      {onGate && inferred?.ask && (
+        // A click here never opens the node: not even on a button disabled while its answer is on its way.
+        <div className={styles.gateActions} onClick={(ev) => ev.stopPropagation()}>
+          {(['Approve', 'Reject'] as const).map((label) => (
+            <button
+              key={label}
+              type="button"
+              className={styles.gateAction}
+              disabled={gateSent}
+              onClick={(ev) => {
+                ev.stopPropagation(); // the answer, not the node
+                onGate(label);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
       <Handle type="source" position={Position.Right} isConnectable={false} className={styles.handle} />
     </div>
   );
@@ -129,19 +196,32 @@ function BlockCard({ data }: NodeProps<BlockNode>) {
   return (
     <div className={styles.leaf}>
       {card}
-      <ChildStrip block={block.id} cards={subagents} onChild={onChild} />
+      {flow ? (
+        <div className={styles.flowUnder}>
+          <FlowDrawing placed={flow} onCall={(key) => onChild(block.id, key)} label={`Flow of ${block.id}`} />
+        </div>
+      ) : (
+        <ChildStrip block={block.id} cards={subagents} onChild={onChild} />
+      )}
+      {onFlow && <FlowToggle block={block.id} open={flow !== null} onFlow={onFlow} />}
     </div>
   );
 }
 
 function ContainerCard({ data }: NodeProps<BlockNode>) {
-  const { block, view, selected } = data;
+  const { block, view, selected, inferred } = data;
   return (
-    <div className={`${styles.container} ${styles[view.status]} ${selected ? styles.selected : ''}`} data-status={view.status}>
+    <div
+      className={`${styles.container} ${styles[view.status]} ${selected ? styles.selected : ''} ${inferred && !inferred.exact ? styles.inferred : ''}`}
+      data-status={view.status}
+      data-inferred={inferred && !inferred.exact ? true : undefined}
+    >
       <Handle type="target" position={Position.Left} isConnectable={false} className={styles.handle} />
       <div className={styles.title}>{blockTitle(block)}</div>
-      <Status view={view} />
-      {block.kind === 'loop' && <div className={styles.meta}>{loopRounds(block, view)}</div>}
+      <Status view={view} inferred={inferred} />
+      {block.kind === 'loop' && (
+        <div className={styles.meta}>{inferred ? (inferred.round === null ? `max ${block.max}` : `round ${inferred.round} of ${block.max}`) : loopRounds(block, view)}</div>
+      )}
       <Handle type="source" position={Position.Right} isConnectable={false} className={styles.handle} />
     </div>
   );
@@ -191,6 +271,16 @@ export interface CanvasProps {
   subagents?: ReadonlyMap<string, SubagentCard[]>;
   /** A child line clicked: open the stage's view at that card (null: "+N more", the first card). */
   onChild?: (block: string, subagent: string | null) => void;
+  /** The stages whose flow is drawn open (api.md §34.2). */
+  flows?: ReadonlySet<string>;
+  /** "Show flow" and "Hide flow" on a stage with subagents; absent: no toggle (Just Claude's flow is always open). */
+  onFlow?: (block: string, open: boolean) => void;
+  /** A run Claude conducts: each pipeline block's inferred state (api.md §34.6), drawn dashed. */
+  inferred?: ReadonlyMap<string, Inferred>;
+  /** Approve or Reject on a conducted run's waiting gate: E5 on the conductor's question. */
+  onGate?: (block: string, label: GateLabel) => void;
+  /** The wait an answer is on its way for: its buttons stay disabled. */
+  sentFor?: number | null;
 }
 
 /** Enter or Space on a focused node opens its details. React Flow makes nodes focusable, but only
@@ -211,6 +301,13 @@ function openOnKey(onSelect: (id: string, byKey: boolean) => void) {
 function coveredBy(box: HTMLElement): number {
   const panel = document.querySelector('[data-panel]');
   return panel ? Math.max(0, box.getBoundingClientRect().right - panel.getBoundingClientRect().left) : 0;
+}
+
+/** The whole drawing lies inside the canvas's visible part at view `v`. */
+function inView(r: Rect, v: { x: number; y: number; zoom: number }, width: number, height: number): boolean {
+  const x0 = r.x * v.zoom + v.x;
+  const y0 = r.y * v.zoom + v.y;
+  return x0 >= 0 && y0 >= 0 && x0 + r.width * v.zoom <= width && y0 + r.height * v.zoom <= height;
 }
 
 /** Each placed block's rectangle in flow coordinates: a loop's or parallel's children are placed inside their box. */
@@ -239,9 +336,9 @@ export function lookAt(nodes: readonly PlacedNode[], run: RunView, selectedId: s
  *  Set when the canvas is first measured, when its width or rows change, and when a panel opens, closes or widens. Not
  *  once the user has panned or zoomed: their view is theirs until they switch runs (Canvas is keyed by run); a panel
  *  opening then only pans its card into view. */
-function KeepInView({ moved, box, rowWidth, panel, bounds, target, chosen, onWidth }: {
+function KeepInView({ moved, box, rowWidth, panel, bounds, target, targetId, chosen, onWidth }: {
   moved: RefObject<boolean>; box: RefObject<HTMLDivElement | null>; rowWidth: number; panel: string | null;
-  bounds: Rect; target: Rect | null; chosen: Rect | null; onWidth: (width: number) => void;
+  bounds: Rect; target: Rect | null; targetId: string | null; chosen: Rect | null; onWidth: (width: number) => void;
 }) {
   const width = useViewportStore((s) => s.width);
   const { getViewport, setViewport } = useReactFlow();
@@ -251,13 +348,36 @@ function KeepInView({ moved, box, rowWidth, panel, bounds, target, chosen, onWid
     latest.current = { bounds, target, chosen };
   });
 
-  const fit = useCallback(() => {
+  /** Fits the view. `growing`: the drawing changed size only; it keeps its top-left while it still fits in view. */
+  const fit = useCallback((growing = false) => {
     const b = box.current;
     const { bounds: drawing, target: on } = latest.current;
     if (!b || b.clientWidth === 0 || moved.current || on === null) return;
-    const v = fitOn(drawing, on, b.clientWidth - coveredBy(b), b.clientHeight);
+    const width = b.clientWidth - coveredBy(b);
+    // Growing, the drawing keeps its top-left: it is fitted again only once it no longer fits in view.
+    if (growing && inView(drawing, getViewport(), width, b.clientHeight)) return;
+    const v = fitOn(drawing, on, width, b.clientHeight);
     if (v) void setViewport(v);
-  }, [box, moved, setViewport]);
+  }, [box, moved, setViewport, getViewport]);
+  // The drawing grew or shrank (a flow opened, child lines came): fitted again only if it no longer fits.
+  const size = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
+  const sized = useRef(size);
+  useEffect(() => {
+    if (sized.current === size) return;
+    sized.current = size;
+    if (width > 0) fit(true);
+  }, [size, width, fit]);
+  // The block looked at (a waiting gate) moved as the drawing grew: back into view, even in the user's own view.
+  const was = useRef<{ id: string | null; at: string }>({ id: null, at: '' });
+  const at = target === null ? '' : `${target.x},${target.y},${target.width},${target.height}`;
+  useEffect(() => {
+    const before = was.current;
+    was.current = { id: targetId, at };
+    const b = box.current;
+    if (!b || b.clientWidth === 0 || target === null || before.id !== targetId || before.at === at || before.at === '') return;
+    const v = intoView(target, getViewport(), b.clientWidth - coveredBy(b), b.clientHeight);
+    if (v) void setViewport(v, { duration: 200 });
+  }, [targetId, at, target, box, getViewport, setViewport]);
 
   useEffect(() => onWidth(width), [width, onWidth]);
   useEffect(() => {
@@ -284,8 +404,13 @@ function KeepInView({ moved, box, rowWidth, panel, bounds, target, chosen, onWid
 const sameName = (handle: string) => handle;
 
 const NONE: ReadonlyMap<string, SubagentCard[]> = new Map();
+const CLOSED: ReadonlySet<string> = new Set();
+const EXACT: ReadonlyMap<string, Inferred> = new Map();
 
-export function Canvas({ graph, run, values, projectName = sameName, selectedId, panel = selectedId, onSelect, subagents = NONE, onChild }: CanvasProps) {
+export function Canvas({
+  graph, run, values, projectName = sameName, selectedId, panel = selectedId, onSelect, subagents = NONE, onChild, flows = CLOSED, onFlow,
+  inferred = EXACT, onGate, sentFor = null,
+}: CanvasProps) {
   const box = useRef<HTMLDivElement>(null);
   // The full canvas width: a side panel lies over the canvas and never makes the rows wrap again.
   const [canvasWidth, setCanvasWidth] = useState(0);
@@ -293,15 +418,24 @@ export function Canvas({ graph, run, values, projectName = sameName, selectedId,
   // Sized from what each card says; the ticking time never changes how many lines a card has. A stage's children add
   // 0 to 4 lines under it (api.md §25.7); the canvas reflows when they grow.
   const ownHeight = useCallback(
-    (b: Block) => cardHeight(cardText(viewOf(run, b.id), workerOf(b, run, values), 0, repoOf(b, run, values))),
-    [run, values],
+    (b: Block) => cardHeight(cardText(viewOf(run, b.id), workerOf(b, run, values), 0, repoOf(b, run, values)))
+      + (inferred.get(b.id)?.round != null ? 18 : 0) // "round N" (a meta line and its gap)
+      + (onGate && inferred.get(b.id)?.ask ? GATE_ROW : 0),
+    [run, values, inferred, onGate],
   );
-  const extra = (id: string) => childrenHeight(onChild ? subagents.get(id)?.length ?? 0 : 0);
-  // Stands for the children's heights: a child that adds no line moves nothing.
-  const sizes = [...subagents.keys()].map((id) => `${id}:${extra(id)}`).join(',');
+  // Each open flow, placed: the stage's node grows to fit it (api.md §34.2).
+  const placedFlows = useMemo(() => new Map([...subagents].flatMap(([id, cards]) =>
+    // A pipeline stage's flow opens only where it has a toggle; Just Claude's (no toggle) always.
+    onChild && flows.has(id) && cards.length > (onFlow ? 1 : 0) ? [[id, placeFlow(flowOf(cards))] as const] : [])), [subagents, flows, onChild, onFlow]);
+  /** "Show flow" only where the flow says more than the lines: two calls or more (one would repeat its line). */
+  const toggles = (id: string) => onFlow !== undefined && (subagents.get(id)?.length ?? 0) > 1;
+  const extra = (id: string) => underHeight(onChild ? subagents.get(id)?.length ?? 0 : 0, placedFlows.get(id) ?? null, toggles(id));
+  const wide = (id: string) => flowWidth(placedFlows.get(id) ?? null);
+  // Stands for the children's sizes: a child that adds no line moves nothing.
+  const sizes = [...subagents.keys()].map((id) => `${id}:${extra(id)}:${wide(id)}`).join(',');
   const placed = useMemo(
-    () => layout(graph, (b) => ownHeight(b) + extra(b.id), rowWidth),
-    [graph, ownHeight, rowWidth, sizes], // `sizes` stands for `extra`
+    () => layout(graph, (b) => ownHeight(b) + extra(b.id), rowWidth, undefined, (b) => wide(b.id)),
+    [graph, ownHeight, rowWidth, sizes], // `sizes` stands for `extra` and `wide`
   );
 
   const nodes = useMemo(
@@ -327,9 +461,14 @@ export function Canvas({ graph, run, values, projectName = sameName, selectedId,
           subagents: isContainer(n.block) ? [] : subagents.get(n.id) ?? [],
           cardHeight: isContainer(n.block) ? n.height : ownHeight(n.block),
           onChild: onChild ?? null,
+          flow: placedFlows.get(n.id) ?? null,
+          onFlow: onFlow && !isContainer(n.block) && toggles(n.id) ? (open: boolean) => onFlow(n.id, open) : null,
+          inferred: inferred.get(n.id) ?? null,
+          onGate: onGate && inferred.get(n.id)?.ask ? (label: GateLabel) => onGate(n.id, label) : null,
+          gateSent: sentFor !== null && inferred.get(n.id)?.ask?.wait.seq === sentFor,
         },
       })),
-    [placed, run, values, projectName, selectedId, subagents, ownHeight, onChild],
+    [placed, run, values, projectName, selectedId, subagents, ownHeight, onChild, placedFlows, onFlow, inferred, onGate, sentFor],
   );
 
   const edges = useMemo(
@@ -386,6 +525,7 @@ export function Canvas({ graph, run, values, projectName = sameName, selectedId,
           panel={panel}
           bounds={bounds}
           target={targetId === null ? null : rects.get(targetId) ?? null}
+          targetId={targetId}
           chosen={selectedId === null ? null : rects.get(selectedId) ?? null}
           onWidth={setCanvasWidth}
         />

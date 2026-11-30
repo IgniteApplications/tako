@@ -248,7 +248,7 @@ subtest 'E44 with a token: one call to the saved site, the memo, the errors' => 
     is-deeply $r<json><tracker credentials>:v.List, ('jira', True), 'tracker and credentials';
     is-deeply $r<json><ticket>, { tracker => 'jira', id => 'SHOP-42', url => "https://$SITE/browse/SHOP-42",
                                   title => 'Add a discount field to the cart', state => 'In Progress' }, 'the summary and status name';
-    ok $r<json><checked> ~~ /^ \d**4 '-' .* <[+-]> \d\d ':' \d\d $/, 'checked: a time with zone';
+    ok $r<json><checked> ~~ /^ \d**4 '-' .* [ <[+-]> \d\d ':' \d\d | 'Z' ] $/, 'checked: a time with zone (Z in UTC)';
     is calls().elems, $before + 1, 'one call';
     is url-of(calls().tail<stdin>), "https://$SITE/rest/api/3/issue/SHOP-42?fields=summary,status", 'GET the issue, two fields';
     e44('SHOP-42');

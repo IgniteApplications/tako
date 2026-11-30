@@ -433,8 +433,12 @@ sub subagent-status(%j --> Hash) {
         when 'task_started' {
             my $prompt = %j<prompt> ~~ Str ?? %j<prompt> !! '';
             $prompt = $prompt.substr(0, 2000) ~ '…' if $prompt.chars > 2000;
+            # api.md §34.3: the subagent that made the call (absent: the main
+            # thread) and its depth (absent in older Claude Code: 1).
             %( subagent => $id, started => %( call => %j<tool_use_id> // Any, agent => %j<subagent_type> // Any,
-                                              job => %j<description> // Any, :$prompt ) )
+                                              job => %j<description> // Any, :$prompt,
+                                              |(parent => %j<parent_task_id> if %j<parent_task_id> ~~ Str),
+                                              depth => %j<spawn_depth> ~~ Int ?? %j<spawn_depth> !! 1 ) )
         }
         when 'task_progress' {
             %( subagent => $id, progress => %( doing => %j<description> // Any, tokens => %u<total_tokens> // Any,

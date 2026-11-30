@@ -37,6 +37,13 @@
 #             {"write": {...}}       files written in the working directory
 #             {"die": CODE}          exits at once, without a result
 #             {"line": {...}}        one stream line as it is (a rate_limit_event)
+#             {"agent": AGENT}       a subagent call (api.md §25, §34.3): the
+#                                    Agent tool_use, task_started (spawn_depth,
+#                                    parent_task_id when nested), its text,
+#                                    its own calls, task_notification and the
+#                                    tool_result. AGENT: {"type", "id", "job",
+#                                    "say", "agents": [AGENT, ...]}; ids are
+#                                    "tu-agent-<id>" for the call
 #           Interrupt gives a result with subtype error_during_execution.
 #           set_permission_mode is answered (an error when the call has
 #           "refuse-mode"). End of input ends the process.
@@ -149,6 +156,29 @@ sub chat(%call, $session) {
         }
         False
     }
+    # One subagent call and the calls it makes itself, depth first.
+    my sub agent-call(%a, $parent, Int $depth) {
+        my $id = %a<id> // "agent{++$k}";
+        my $call = "tu-agent-$id";
+        my %tag = $parent.defined ?? (parent_tool_use_id => "tu-agent-$parent", agent_id => $parent)
+                                  !! (parent_tool_use_id => Any);
+        out %( type => 'assistant', |%tag, message => { model => $real, content => [{ type => 'tool_use', id => $call, name => 'Agent',
+               input => { subagent_type => %a<type>, description => %a<job> // 'A job', prompt => %a<job> // 'A job' } },] } );
+        out %( type => 'system', subtype => 'task_started', task_id => $id, tool_use_id => $call,
+               description => %a<job> // 'A job', subagent_type => %a<type>, is_backgrounded => False,
+               spawn_depth => $depth, |(parent_task_id => $parent if $parent.defined), task_type => 'local_agent',
+               prompt => %a<job> // 'A job' );
+        with %a<say> -> $text {
+            out %( type => 'assistant', parent_tool_use_id => $call, agent_id => $id, subagent_type => %a<type>,
+                   message => { model => $real, content => [{ type => 'text', :$text },] } );
+        }
+        agent-call($_, $id, $depth + 1) for (%a<agents> // []).list;
+        out %( type => 'system', subtype => 'task_notification', task_id => $id, tool_use_id => $call,
+               status => 'completed', summary => %a<say> // 'done',
+               usage => { total_tokens => 1000, tool_uses => 0, duration_ms => 100 } );
+        out %( type => 'user', |%tag, message => { content => [{ type => 'tool_result', tool_use_id => $call,
+                                                                 content => [{ type => 'text', text => %a<say> // 'done' },] },] } );
+    }
     loop {
         my %j = read-line();
         if %j<type> eq 'control_request' { answer-control(%j); next }
@@ -174,6 +204,7 @@ sub chat(%call, $session) {
             with %s<write> { for .kv -> $path, $c { $path.IO.parent.mkdir; $path.IO.spurt($c) } }
             with %s<die> { exit $_ }
             with %s<line> { out $_ }
+            with %s<agent> { agent-call($_, Any, 1) }
             if %s<until-interrupt> {
                 loop {
                     my %r = read-line();

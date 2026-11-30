@@ -110,10 +110,14 @@ export interface Imported { session: string; file: string; at: string }
 /** `budget`: the run's budget as E11 or E4 gave it (api.md §23.4); absent: none. */
 /** `stages`: this run's model and effort per block, as E11 or E4 gave them (api.md §24.2); absent: none. */
 /** `ticket`: the Linear or Jira ticket frozen at start (api.md §26.5, §28.7); absent: none. */
+/** `conductor`: who conducts the run (api.md §34.4); absent: Tako. `conductorPrompt`: `conductor.md` in the run folder. */
 export type RunStartedEvent = EventBase & {
   type: 'run-started'; block?: string; imported?: Imported; parameters?: Readonly<Record<string, string>>; framework?: RunFramework;
   projects?: Readonly<Record<string, string>>; budget?: Budget; stages?: Readonly<Record<string, StageChoice>>; ticket?: Ticket;
+  conductor?: Conductor; conductorPrompt?: { file: string; hash: string };
 };
+/** Who conducts a run (api.md §34.4): Tako's runner, or one Claude session. */
+export type Conductor = 'tako' | 'session';
 /** The trackers a ticket comes from (api.md §28.1). */
 export const TRACKERS = ['linear', 'jira'] as const;
 export type Tracker = (typeof TRACKERS)[number];
@@ -332,6 +336,10 @@ export interface StartBody {
   ticket?: string;
   /** api.md §32.5: `false` starts it although the week is ahead of its pace (Start anyway); absent: checked. */
   daily_budget?: false;
+  /** api.md §34.4: who conducts; absent: the run file's `start` setting, else Tako. */
+  conductor?: Conductor;
+  /** api.md §34.4: a conducted run's one model and effort (its one session); absent: Claude Code's default. */
+  model?: string; effort?: string | null;
 }
 
 /** E7 body (api.md §23.4, §32.6): `budget` the new one, null for none; absent on a pause from E6. `daily_budget: false`:
@@ -453,6 +461,10 @@ export interface NewRunBody {
   ticket?: string;
   /** api.md §32.5: `false` starts it although the week is ahead of its pace (Start anyway); absent: checked. */
   daily_budget?: false;
+  /** api.md §34.4: who conducts; absent: Tako. */
+  conductor?: Conductor;
+  /** api.md §34.4: a conducted run's one model and effort (its one session); absent: Claude Code's default. */
+  model?: string; effort?: string | null;
 }
 
 // ---- Tickets: Linear and Jira (api.md §26, §28) ----
@@ -508,8 +520,11 @@ export interface Framework {
 export type LivePart = { text: string } | { tool: string; about?: string; call?: string };
 
 /** E12 `started` (api.md §25.2): the `Agent` call it answers, `subagent_type`, `description`, the prompt's first 2,000
- *  characters. Null where the stream named none. */
-export interface SubagentStarted { call: string | null; agent: string | null; job: string | null; prompt: string | null }
+ *  characters. Null where the stream named none. `parent`: the `agent_id` of the subagent that made the call, null when
+ *  the main thread did; `depth`: 1 at the top, 1 when the line has none (api.md §34.3). */
+export interface SubagentStarted {
+  call: string | null; agent: string | null; job: string | null; prompt: string | null; parent: string | null; depth: number;
+}
 /** E12 `progress`: what it is doing now, and its usage so far. Null where the stream named none. */
 export interface SubagentProgress { doing: string | null; tokens: number | null; tools: number | null; ms: number | null }
 /** E12 `ended`: `status` as Claude Code sent it (`completed` is done), the summary and the usage. No cost (§25.3). */

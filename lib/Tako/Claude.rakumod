@@ -498,11 +498,12 @@ sub windows-fallback(@command, Bool :$windows = $*DISTRO.is-win --> List) is exp
 
 #| True when COMMAND (the first word of `--claude`) can be started: a path
 #| to a file, or a name found in a folder of PATH. On Windows a name also
-#| counts with each PATHEXT extension (`claude.cmd` from npm).
+#| counts with each PATHEXT extension (`claude.cmd` from npm), in either
+#| case: Windows file names ignore case, PATHEXT is upper case.
 sub command-found(Str $command, :%env = %*ENV, Bool :$windows = $*DISTRO.is-win --> Bool) is export {
     return False unless $command.chars;
     my @exts = $windows
-        ?? ('', |(%env<PATHEXT> // '.COM;.EXE;.BAT;.CMD').split(';').grep(*.chars))
+        ?? ('', |(%env<PATHEXT> // '.COM;.EXE;.BAT;.CMD').split(';').grep(*.chars).map({ |($_, .lc) }).unique)
         !! ('',);
     my sub runnable(IO::Path $p) { $p.f && ($windows || $*DISTRO.is-win || $p.x) }   # .x means little on Windows
     return so @exts.first({ runnable(($command ~ $_).IO) }).defined

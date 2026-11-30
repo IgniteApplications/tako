@@ -208,6 +208,8 @@ export interface Source {
   liveSubagents(id: string, block: string, exec: number, after: number, onMessage: (m: LiveMessage) => void): () => void;
   /** The same, read once to its end with `fetch`: a finished execution's subagents. None when it has no stream file. */
   readSubagents(id: string, block: string, exec: number): Promise<LiveMessage[]>;
+  /** E12 whole, read once to its end with `fetch`: a finished conducted run's stream, for its inferred states (api.md §34.6). */
+  readText(id: string, block: string, exec: number): Promise<LiveMessage[]>;
 }
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
@@ -498,6 +500,11 @@ export function liveSource(project: string, fetchImpl: Fetch = defaultFetch, ope
     liveSubagents: (id, block, exec, after, onMessage) => live(`${liveUrl(id, block, exec)}?after=${after}&only=subagents`, after, onMessage),
     async readSubagents(id, block, exec) {
       const res = await fetchImpl(`${liveUrl(id, block, exec)}?after=0&only=subagents`);
+      if (res.status === 204 || res.status === 404 || !res.ok) return [];
+      return sseMessages(await res.text());
+    },
+    async readText(id, block, exec) {
+      const res = await fetchImpl(`${liveUrl(id, block, exec)}?after=0`);
       if (res.status === 204 || res.status === 404 || !res.ok) return [];
       return sseMessages(await res.text());
     },

@@ -36,3 +36,43 @@ export function rememberAgentGroups(ids: readonly string[]): void {
     // Not remembered; folding still works for this page.
   }
 }
+
+// Which stages' flows are open (api.md §34.2), per tab, as `<run>#<block>`: a per-tab choice like open groups.
+const FLOWS_KEY = 'tako.openFlows';
+
+export function readOpenFlows(): Set<string> {
+  try {
+    const list: unknown = JSON.parse(window.sessionStorage.getItem(FLOWS_KEY) ?? '[]');
+    return new Set(Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function keepOpenFlows(keys: ReadonlySet<string>): void {
+  try {
+    window.sessionStorage.setItem(FLOWS_KEY, JSON.stringify([...keys]));
+  } catch {
+    // Not kept; the flow still opens and closes on this page.
+  }
+}
+
+// Which full-width chats have their flow band closed (api.md §34.2), per tab, as `<run>#<block>`: open by default.
+const BANDS_KEY = 'tako.closedFlowBands';
+
+export function readClosedBands(): Set<string> {
+  try {
+    const list: unknown = JSON.parse(window.sessionStorage.getItem(BANDS_KEY) ?? '[]');
+    return new Set(Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function keepClosedBands(keys: ReadonlySet<string>): void {
+  try {
+    window.sessionStorage.setItem(BANDS_KEY, JSON.stringify([...keys]));
+  } catch {
+    // Not kept; the band still opens and closes on this page.
+  }
+}

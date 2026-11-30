@@ -492,4 +492,12 @@ subtest 'no progress in a run command whose child holds the output open' => {
     is ev($r, 'block-failed')[0]<class>, 'no-progress', 'class no-progress';
 }
 
+subtest 'RAKULIB=. (prove6 -I., as in CI) reaches a child absolute' => {
+    my $checkout = $?FILE.IO.parent.parent;
+    my $p = run $*EXECUTABLE, '-It/lib', '-e', 'use TakoTest; print %*ENV<RAKULIB>',
+        :cwd($checkout), :env(|%*ENV, RAKULIB => '.'), :out, :err;
+    my $err = $p.err.slurp(:close);
+    is $p.out.slurp(:close), $checkout.absolute, 'the checkout, not `.`: no .precomp in a scratch diff' or diag $err;
+}
+
 done-testing;

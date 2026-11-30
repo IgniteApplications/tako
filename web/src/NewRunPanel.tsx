@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
-import type { ClaudeUsage, Estimate, EstimateBody, EstimateStage, Framework, NewRunBody, Project, StageChoice, Template, Templates } from './contract';
+import type { ClaudeUsage, Conductor, Estimate, EstimateBody, EstimateStage, Framework, NewRunBody, Project, StageChoice, Template, Templates } from './contract';
 import { Badge } from './Badge';
 import { Refused } from './data';
 import { runHref } from './url';
@@ -11,7 +11,7 @@ import { NO_BUDGET, budgetOf, type BudgetDraft } from './budget';
 import { BudgetFields } from './BudgetFields';
 import { EstimateLine, useEstimate } from './EstimateLine';
 import { StageModels } from './StageModels';
-import { stageRows, stagesField, withGeneral, type StageRow } from './models';
+import { stageRows, sessionChoice, stagesField, withGeneral, type StageRow } from './models';
 import { errorField } from './start';
 import { DailyStartGuard } from './BudgetPauseCard';
 import { frameworkOption } from './framework';
@@ -20,6 +20,8 @@ import { AddProject } from './AddProject';
 import { TicketField, TicketOpener, useCursorAtEnd, useTicketTask, type TicketApi } from './LinearTicket';
 import { loadLastStarts, saveLastStarts, withStart } from './lastStart';
 import styles from './DetailPanel.module.css';
+import { ConductorChoice } from './ConductorChoice';
+import { choicesRefusal } from './conduct';
 
 export interface NewRunPanelProps {
   projectId: string;
@@ -140,6 +142,8 @@ export function NewRunPanel({
   /** The budget fields (api.md §23.5): empty, no budget. */
   const [budgetDraft, setBudgetDraft] = useState<BudgetDraft>(NO_BUDGET);
   const budget = budgetOf(budgetDraft);
+  /** Who conducts a pipeline run (api.md §34.4): Tako unless switched. */
+  const [conductor, setConductor] = useState<Conductor>('tako');
   const alsoOffered = alsoChoices(projects, projectId);
   /** E23 on its way, or what it was refused with. */
   const [defaulting, setDefaulting] = useState<{ sending: boolean; error: string | null }>({ sending: false, error: null });
@@ -237,20 +241,32 @@ export function NewRunPanel({
   };
 
   const missing = current ? missingFields(current.template, current.draft) : [];
+  /** Claude conducts a pipeline (api.md §34.4): not Just Claude, which is one session already. What it cannot take is
+   *  said before Start, in the server's words: a model per stage, a budget. */
+  const conducts = current !== null && current.template.tree === 'worktree' && conductor === 'session';
+  const conductProblem = conducts && current ? choicesRefusal({
+    stages: models.template === current.template.name && stagesField(models.choices).stages !== undefined,
+    budget: budget.budget !== null,
+  }) : null;
   // A template that does not parse (E15 `problem`) cannot start: E11 refuses it in the server's words.
-  const ready = current !== null && missing.length === 0 && current.template.problem === null && budget.problem === null;
+  const ready = current !== null && missing.length === 0 && current.template.problem === null && budget.problem === null && conductProblem === null;
   const start = (anyway = false) => {
     if (!current || !ready || sending) return;
     const t = current.template;
     setSending(true);
     setProblem(null);
     const files = attach.files.map((a) => a.file);
-    const body = withProjects(newRunBody(t, current.draft), t, alsoOffered, also);
+    const plain = withProjects(newRunBody(t, current.draft), t, alsoOffered, also);
+    // Claude conducting switches the optional interactive stages off (api.md §34.4).
+    const body = conducts
+      ? { ...plain, conductor: 'session' as const, skipped: [...new Set([...plain.skipped, ...t.optional.filter((b) => b.interactive).map((b) => b.name)])] }
+      : plain;
     const more = {
       ...(files.length > 0 ? { attachments: files } : {}), ...(budget.budget ? { budget: budget.budget } : {}),
-      ...stagesField(models.template === t.name
-        ? withGeneral(models.general, models.choices, rows.template === t.name ? rows.rows.map((r) => r.stage.block) : [])
-        : {}),
+      // A conducted run's general choice is its one `model` and `effort` (api.md §34.4).
+      ...(models.template !== t.name ? {}
+        : conducts ? { ...sessionChoice(models.general), ...stagesField(models.choices) }
+        : stagesField(withGeneral(models.general, models.choices, rows.template === t.name ? rows.rows.map((r) => r.stage.block) : []))),
       ...(ticketRef !== null ? { ticket: ticketRef } : {}),
       ...(anyway ? { daily_budget: false as const } : {}),
     };
@@ -314,10 +330,13 @@ export function NewRunPanel({
   const choices = t !== null && models.template === t.name ? models.choices : {};
   const general = t !== null && models.template === t.name ? models.general : {};
   const alsoTicked = t?.tree === 'main' ? alsoOffered.filter((p) => also.includes(p.id)) : [];
-  const chips = current === null ? [] : optionChips({
-    template: current.template, draft: current.draft, shown, general, choices, single: solo,
-    also: alsoTicked.map((p) => p.name), budget: budget.budget, framework, projectFramework,
-  });
+  const chips = current === null ? [] : [
+    ...(conducts ? [{ target: 'conductor' as const, text: 'Claude conducts' }] : []),
+    ...optionChips({
+      template: current.template, draft: current.draft, shown, general, choices, single: solo,
+      also: alsoTicked.map((p) => p.name), budget: budget.budget, framework, projectFramework,
+    }).filter((c) => !(conducts && current.template.optional.some((b) => b.interactive && c.target === `optional:${b.name}`))),
+  ];
 
   const chooseFramework = (name: string) => {
     setProblem(null);
@@ -544,24 +563,35 @@ export function NewRunPanel({
                 />
               </div>
             )}
+            {t?.tree === 'worktree' && (
+              <ConductorChoice value={conductor} refused={null} problem={conductProblem} onChange={setConductor} />
+            )}
             {t && t.optional.length > 0 && (
               <>
                 <h3>Optional blocks</h3>
                 {/* Side by side, wrapping: one short line instead of one line each. */}
                 <div className={styles.switches}>
-                  {t.optional.map(({ name }) => (
-                    <label key={name} className={styles.switch} data-option={`optional:${name}`}>
-                      <input
-                        type="checkbox"
-                        role="switch"
-                        checked={!current?.draft.skipped.includes(name)}
-                        onChange={(ev) => setOn(name, ev.target.checked)}
-                      />
-                      <span>{name}</span>
-                      {fieldError(name)}
-                    </label>
-                  ))}
+                  {t.optional.map(({ name, interactive }) => {
+                    // Claude conducting switches the optional chats off (api.md §34.4): you talk to the conductor.
+                    const off = conducts && interactive;
+                    return (
+                      <label key={name} className={styles.switch} data-option={`optional:${name}`}>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          checked={!off && !current?.draft.skipped.includes(name)}
+                          disabled={off}
+                          onChange={(ev) => setOn(name, ev.target.checked)}
+                        />
+                        <span>{name}</span>
+                        {fieldError(name)}
+                      </label>
+                    );
+                  })}
                 </div>
+                {conducts && t.optional.some((b) => b.interactive) && (
+                  <p className={styles.hint}>Chat blocks are off when Claude conducts: you talk to the conductor instead.</p>
+                )}
               </>
             )}
             {others.filter((p) => !shown.includes(p.name)).map(parameterField)}
@@ -599,6 +629,7 @@ export function NewRunPanel({
           <div className={styles.footer}>
             {busyShown && !busyShown.anyway && <BusyLine problem={busyShown} projectOf={runProject} onOpenRun={onOpenRun} />}
             {missing.length > 0 && <p className={styles.hint}>To start, fill in: {missing.join(', ')}</p>}
+            {conductProblem !== null && !optionsOpen && <p className={styles.error}>{conductProblem}</p>}
             {/* Options closed: why Start waits for the budget stays in view (its own alert is under Options). */}
             {budget.problem !== null && !optionsOpen && loadError === null && <p className={styles.error}>{budget.problem}</p>}
             <div className={styles.startRow}>

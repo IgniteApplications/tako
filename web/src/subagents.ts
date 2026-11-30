@@ -38,6 +38,12 @@ export interface SubagentCard {
   order: number;
   /** The chat turn of its first message; undefined for a stage. */
   turn: number | undefined;
+  /** api.md §34.3: the `agent_id` of the subagent that made the call (null: the main thread), and how deep it is. */
+  parent: string | null;
+  depth: number;
+  /** The E12 ids of its `started` and its `ended`; null before either. The flow places calls by them (flow.ts). */
+  startedAt: number | null;
+  endedAt: number | null;
 }
 
 /** What the events say about one execution, for the cards: whether it still works (a turn or a tool wait is open),
@@ -79,6 +85,7 @@ export function subagentsOf(messages: readonly LiveMessage[], state: ExecState):
   const fresh = (key: string, id: number, turn: number | undefined): SubagentCard => ({
     key, call: null, agent: null, job: null, prompt: null, status: 'starting', endedAs: null, doing: null, parts: [],
     summary: null, tokens: null, tools: null, ms: null, ask: null, first: id, last: id, order: order++, turn,
+    parent: null, depth: 1, startedAt: null, endedAt: null,
   });
   for (const m of messages) {
     if (!('subagent' in m)) {
@@ -99,11 +106,13 @@ export function subagentsOf(messages: readonly LiveMessage[], state: ExecState):
         ...(card ?? before ?? fresh(m.subagent, m.id, m.turn)),
         key: m.subagent, call: m.started.call, agent: m.started.agent, job: m.started.job ?? before?.job ?? null,
         prompt: m.started.prompt, status: card?.status === 'done' || card?.status === 'failed' ? card.status : 'running',
+        parent: m.started.parent, depth: m.started.depth, startedAt: m.id,
       };
       if (m.started.call !== null) byCall.set(m.started.call, card);
     } else {
       card ??= { ...fresh(m.subagent, m.id, m.turn), status: 'running' };
-      if ('parts' in m) card = { ...card, parts: [...card.parts, ...m.parts] };
+      // Appended in place: every card and its parts are this fold's own, and a copy per line is quadratic on a long session.
+      if ('parts' in m) card.parts.push(...m.parts);
       else if ('progress' in m) {
         card = {
           ...card, doing: m.progress.doing ?? card.doing, tokens: m.progress.tokens ?? card.tokens,
@@ -114,6 +123,7 @@ export function subagentsOf(messages: readonly LiveMessage[], state: ExecState):
         card = {
           ...card, status: e.status === 'completed' ? 'done' : 'failed', endedAs: e.status === 'completed' ? null : e.status,
           summary: e.summary, tokens: e.tokens ?? card.tokens, tools: e.tools ?? card.tools, ms: e.ms ?? card.ms, doing: null,
+          endedAt: m.id,
         };
       }
     }

@@ -167,6 +167,13 @@ card; two asking at once are answered one after the other. Pipeline stages
 show the same cards. On the canvas, up to three subagents appear under
 their stage; click one to jump to its card.
 
+**Draw what happened.** Above a chat, **Agent calls** draws every agent
+Claude called, in order: calls that ran at the same time side by side,
+repeats as rounds, an agent's own calls inside it. It updates live; click a
+call to jump to its card, or close the band. On the canvas, Just Claude's
+node holds the same drawing, and a pipeline stage with two or more agent
+calls has **Show flow**.
+
 **Two repositories in one chat.** When a feature spans two repositories,
 tick the other one under **Also work in…** in New run → Options (Just Claude only).
 The chat stays in the project you started it in and can also edit the
@@ -202,6 +209,15 @@ stays in the list, marked as waiting for you.
    applies it to your branch as one commit; **Discard** throws it away.
 
 The run worked in its own git worktree, so your folder was never touched.
+
+**Claude conducts.** In Start or New run → Options, pick **Claude conducts
+(status inferred)**: one Claude session runs the whole pipeline, with one
+agent per stage. Claude decides the order. Stage states are inferred from
+its agent calls, so the canvas draws them dashed and marked "inferred";
+**What happened** shows every call, including agents outside the pipeline.
+A gate is Claude's question: answer **Approve** or **Reject** on the gate
+or in the chat. There is no Pause and no Run again for such a run; a model
+per stage, a budget and chat stages need Tako as conductor.
 
 ### Comment on a diff
 
@@ -556,7 +572,7 @@ them per project; every row has **Restore**.
   repository's result is merged on its own. A chat stage of a pipeline
   can't work in a second repository; only Just Claude can (**Also work in…**).
 - In a chat: rewind and @-mentions.
-- `conductor session` (an AI session conducting the run): refused at Start.
+- `conductor session` from the command line (`tako run`): start it from the UI.
 - `parallel` runs its blocks one after another.
 - `use` does not hand its inputs to the used pipeline's blocks.
 - An allow-list of shell commands for unattended stages.
