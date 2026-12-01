@@ -376,6 +376,16 @@ describe('liveServer', () => {
     expect(s.runs(P)).toBe(s.runs(P));
   });
 
+  it('E56: a space goes as %20 and a + as %2B, unicode as UTF-8 (api.md §35.2)', async () => {
+    const urls: string[] = [];
+    const s = liveServer((url) => {
+      urls.push(url);
+      return Promise.resolve(json({ path: '/Users/you/My Repos', more: false, folders: [] }));
+    });
+    await s.folders({ path: '~/My Repos', prefix: 'c++ é', repos: true });
+    expect(urls).toEqual(['/api/folders?path=%7E%2FMy%20Repos&prefix=c%2B%2B%20%C3%A9&repos=1']);
+  });
+
   it('E33: one GET /api/all-runs, read as the recorded answer (api.md §18.1)', async () => {
     const urls: string[] = [];
     const s = liveServer((url) => {

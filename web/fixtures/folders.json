@@ -1,0 +1,19 @@
+{
+  "/Users/you": [
+    {"name": ".config", "git": false},
+    {"name": "Desktop", "git": false},
+    {"name": "dev", "git": false},
+    {"name": "Documents", "git": false}
+  ],
+  "/Users/you/dev": [
+    {"name": "blog", "git": true},
+    {"name": "notes", "git": true},
+    {"name": "shop", "git": true},
+    {"name": "shop-api", "git": true},
+    {"name": "shop-billing", "git": true},
+    {"name": "shop-docs", "git": false},
+    {"name": "shop-search", "git": true},
+    {"name": "shop-web", "git": true},
+    {"name": "Tako", "git": true}
+  ]
+}

@@ -70,7 +70,7 @@ describe('New run\'s face and Options (new-run-declutter.md)', () => {
     const t = named(name);
     const draft = newRunDraft(t, agents);
     return {
-      template: t, draft, shown: shownAgents(t, draft), general: {}, choices: {}, single: name === 'solo', also: [], budget: null,
+      template: t, draft, shown: shownAgents(t, draft), general: {}, choices: {}, single: name === 'solo', budget: null,
       framework: 'pipelines', projectFramework: 'pipelines', ...over,
     };
   };
@@ -93,7 +93,6 @@ describe('New run\'s face and Options (new-run-declutter.md)', () => {
       draft: { ...f.draft, values: { ...f.draft.values, tester: 'claude', builder: 'claude' }, skipped: [] },
       general: { model: 'opus', effort: 'high' },
       choices: { fix: { effort: 'max' } },
-      also: ['shop'],
       budget: { five_hour: 0.7 },
       framework: 'full',
     });
@@ -102,7 +101,6 @@ describe('New run\'s face and Options (new-run-declutter.md)', () => {
       { target: 'stages', text: '1 stage changed' },
       { target: 'optional:explain', text: 'explain on' },
       { target: 'param:tester', text: 'Tester: claude' },
-      { target: 'also', text: '+shop' },
       { target: 'budget', text: 'pause 70%' },
       { target: 'framework', text: 'framework full' },
     ]);

@@ -846,13 +846,26 @@ button.runState.runReady {
   color: var(--error);
 }
 
-/* ---- Add project (the head's "+") and New run ---- */
+/* ---- Add project (the head's "+ Add project", and New pipeline's name field) and New run ---- */
 
-.projects {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 14px;
+.addProjectButton {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.addProjectButton[aria-expanded='true'] {
+  background: var(--sel);
+}
+
+.sideAdd {
+  margin: 8px;
 }
 
 .addProject input,

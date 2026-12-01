@@ -1,7 +1,7 @@
 // The edge: every byte from the API or a fixture passes through here, from `unknown` to the contract types.
 import {
   AGENT_SOURCES, ARCHIVED_BY, SKILL_PLACES, CHAT_MODES, CHOICES, EVENT_TYPES, FRAMEWORK_SOURCES, FRAMEWORK_TEMPLATES, GIT_OPERATIONS, RUN_STATUSES, SETUP_HOWS, TEMPLATE_SOURCES, TEMPLATE_TREES, WAIT_REASONS, WORKTREE_STATES, WORKTREE_STEPS,
-  type ChatMode, type Framework, type Question, type Readiness, type MergeCheck, type Orphans, type RunFramework,
+  type ChatMode, type Folder, type Folders, type Framework, type Question, type Readiness, type MergeCheck, type Orphans, type RunFramework,
   type Block, type Command, type Graph, type Imported, type Input, type Parameter, type Performer, type Problem,
   type AllRuns, type AllRunsProject, type ClaudeUsage, type UsageWindow, type LiveMessage, type LivePart, type SubagentMessage, type Wait, type Project, type RunDetail, type RunList, type RunSummary, type Start, type StartValue,
   type TakoEvent, type Template, type Templates, type Test, type Usage, type AgentInfo, type TemplateFile, type TemplateState,
@@ -862,6 +862,22 @@ export function parseProjects(v: unknown, path = 'projects response'): Project[]
 export function parseAddedProject(v: unknown): Project {
   const path = 'add project response';
   return project(obj(v, path).project, `${path}.project`);
+}
+
+/** E14 response to `paths` (api.md §35.3): every project added, in the order sent. */
+export function parseAddedProjects(v: unknown): Project[] {
+  return parseProjects(v, 'add projects response');
+}
+
+function folder(v: unknown, path: string): Folder {
+  const o = obj(v, path);
+  return { name: str(o, 'name', path), path: str(o, 'path', path), git: bool(o, 'git', path), listed: nullable(o, 'listed', path, str) };
+}
+
+/** E56 response (api.md §35.2). */
+export function parseFolders(v: unknown, path = 'folders response'): Folders {
+  const o = obj(v, path);
+  return { path: str(o, 'path', path), more: bool(o, 'more', path), folders: list(o, 'folders', path, folder) };
 }
 
 /** E23 response: the project with its new default framework. */

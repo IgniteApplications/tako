@@ -1,0 +1,166 @@
+/* "Add projects" (api.md §35.4): one quiet panel, the same behind every door. */
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.head h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.close {
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.pathRow {
+  display: flex;
+  gap: 4px;
+}
+
+.pathRow input,
+.pathRow button,
+.addSelected,
+.siblingsHead select {
+  min-width: 0;
+  padding: 3px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+}
+
+.pathRow input {
+  flex: 1;
+  font-family: var(--mono);
+}
+
+.list {
+  max-height: 180px;
+  margin: 0;
+  padding: 2px 0;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--raised);
+}
+
+.item {
+  padding: 2px 8px;
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.item:hover {
+  background: var(--hover);
+}
+
+.item[aria-selected='true'] {
+  background: var(--sel);
+}
+
+.mark {
+  color: var(--text-muted);
+  font-family: var(--font);
+  font-size: 11px;
+}
+
+.siblings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.siblings.first {
+  padding: 0 0 6px;
+  border-top: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.siblingsHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.switch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rows label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+}
+
+/* Listed already: ticked, greyed and said in words. */
+.listed {
+  color: var(--text-muted);
+}
+
+.addSelected {
+  align-self: flex-start;
+  cursor: pointer;
+}
+
+.addSelected:disabled,
+.pathRow button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.note {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.error {
+  margin: 0;
+  color: var(--waiting);
+}
+
+.said {
+  margin: 0;
+  color: var(--done);
+}

@@ -420,7 +420,11 @@ sub live-ended(@events, Str $block, Int $exec --> Bool) {
     !($last<type> eq any(<block-started block-continued block-interrupted>) && ($last<exec> // 0) == $exec)
 }
 
-sub uri-decode(Str $s --> Str) {
+#| Percent-decodes S as UTF-8. With `form` (a query string,
+#| application/x-www-form-urlencoded) a `+` is a space first; a literal
+#| plus comes as `%2B`. Path segments keep `+` as it is.
+sub uri-decode(Str $s is copy, Bool :$form --> Str) {
+    $s .= subst('+', ' ', :g) if $form;
     return $s unless $s.contains('%');
     my $bytes = Buf.new;
     my $i = 0;
@@ -431,13 +435,14 @@ sub uri-decode(Str $s --> Str) {
         }
         else { $bytes.append: $s.substr($i, 1).encode('utf8').list; $i++ }
     }
-    $bytes.decode('utf8')
+    # Not UTF-8 (`%FF`): kept as sent, so the caller refuses it as it is (a 400, not a 500).
+    (try $bytes.decode('utf8')) // $s
 }
 
 sub query-param(Str $query, Str $name) {
     for $query.split('&') {
         my ($k, $v) = .split('=', 2);
-        return uri-decode($v // '') if uri-decode($k) eq $name;
+        return uri-decode($v // '', :form) if uri-decode($k, :form) eq $name;
     }
     Nil
 }
@@ -503,6 +508,10 @@ method !route(%req --> Hash) {
         return error(404, 'No such endpoint.') unless @p.elems == 2 && @p[1] eq any <refresh daily-budget>;
         return error(405, 'Use POST.') unless $method eq 'POST';
         return @p[1] eq 'refresh' ?? self!refresh-usage(%req) !! self!daily-budget(%req);
+    }
+    if @p[0] eq 'folders' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return $method eq 'GET' ?? self!folders($query) !! error(405, 'Use GET.');
     }
     if @p[0] eq 'frameworks' {
         return error(404, 'No such endpoint.') unless @p.elems == 1;
@@ -658,18 +667,40 @@ method !list-projects(--> Hash) {
     json(200, { projects => @projects.Array })
 }
 
-#| E14: add a project by path, then recover its unfinished runs.
+#| E14: add a project by path, or several by `paths` (api.md §35.3: all
+#| or nothing, one write), then recover the new ones' unfinished runs.
 method !add-project(%req --> Hash) {
     my $body = json-body(%req);
     return $body if $body<bytes>:exists;
-    return error(400, 'path must be a text: {"path": "/abs/path"} or {"path": "~/dir"}.')
-        unless $body<path> ~~ Str && $body<path>.chars;
-    $!lock.protect: {
-        my %r = add-project($body<path>, serve => $!repo, :$!home);
-        return error(400, $_) with %r<error>;
-        self!recover-project(project(%r<project>)) if %r<added>;
-        json(200, { project => %r<project> })
+    return error(400, 'Send "path" or "paths", not both.') if ($body<path>:exists) && ($body<paths>:exists);
+    my $many = $body<paths>:exists;
+    if $many {
+        return error(400, "paths must be a list of 1 to $MAX-ADD texts: \{\"paths\": [\"/abs/path\", \"~/dir\"]\}.")
+            unless $body<paths> ~~ Positional && 1 <= $body<paths>.elems <= $MAX-ADD
+                   && $body<paths>.all ~~ Str && $body<paths>.all.chars;
     }
+    else {
+        return error(400, 'path must be a text: {"path": "/abs/path"} or {"path": "~/dir"}.')
+            unless $body<path> ~~ Str && $body<path>.chars;
+    }
+    $!lock.protect: {
+        my %r = add-projects($many ?? $body<paths>.list !! ($body<path>,), serve => $!repo, :$!home);
+        return error(400, $_) with %r<error>;
+        self!recover-project(project($_)) for %r<added>.list;
+        json(200, $many ?? { projects => %r<projects>.Array } !! { project => %r<projects>[0] })
+    }
+}
+
+#| E56 (api.md §35.2): the subfolders of one folder, git repos and listed
+#| projects (E33's memo, as E25) marked. Writes nothing, runs no git.
+method !folders(Str $query --> Hash) {
+    my $path = query-param($query, 'path');
+    return error(400, 'path is required: /api/folders?path=~/dev') unless $path.defined && $path.chars;
+    my %listed = $!attention.projects.map({ .<path> => .<id> });
+    my %r = list-folders($path, prefix => query-param($query, 'prefix') // '',
+                         repos => (query-param($query, 'repos') // '') eq '1', :%listed, home => self!home);
+    return error(400, $_) with %r<error>;
+    json(200, { path => %r<path>, more => %r<more>, folders => %r<folders>.Array })
 }
 
 #| E34: "Remove from list": the project's id goes on `hidden` in

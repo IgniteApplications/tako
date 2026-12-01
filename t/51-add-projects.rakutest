@@ -1,0 +1,247 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Projects;
+use Tako::Server;
+
+# Add projects (docs/api.md §35, ADR-034): E56 lists one folder's
+# subfolders, E14 takes several paths, all or nothing. HOME is always a
+# scratch folder; a repository here is a folder with a `.git` folder made by
+# hand, so no test runs git.
+
+#| A scratch folder `dir` that counts as a git repository (a `.git` folder).
+sub repo(IO::Path $dir --> IO::Path) { $dir.add('.git').mkdir(:p); $dir }
+sub real(IO::Path $p --> Str) { $p.resolve.Str }
+sub names(%r) { %r<folders>.map(*<name>).List }
+
+#| A `shop-*` family under `<home>/dev` (api.md §35.6), plus things E56
+#| must leave out or mark: a folder without git, a worktree's `.git` file,
+#| a hidden repo, a file, and (not on Windows) a link to a repo.
+sub family(IO::Path $home --> IO::Path) {
+    my $dev = $home.add('dev');
+    repo($dev.add($_)) for <shop-api shop-web shop-billing shop-search Shop-Admin .shop-hidden>;
+    $dev.add('shop-docs').mkdir;
+    $dev.add('shop-wt').mkdir;
+    $dev.add('shop-wt/.git').spurt("gitdir: /elsewhere\n");
+    $dev.add('shop-notes.txt').spurt("x\n");
+    $dev.add('shop-api').symlink($dev.add('shop-link')) unless $*DISTRO.is-win;
+    $dev
+}
+
+# --- E56, pure --------------------------------------------------------------------------
+
+subtest 'list-folders: one level, sorted, hidden and files left out, git marked' => {
+    my $home = temp-home();
+    my $dev = family($home);
+    my %r = list-folders($dev.Str, :$home);
+    is %r<path>, $dev.Str, 'path: the folder listed';
+    nok %r<more>, 'not cut';
+    my @want = |<Shop-Admin shop-api shop-billing shop-docs>, |('shop-link' unless $*DISTRO.is-win),
+               |<shop-search shop-web shop-wt>;
+    is-deeply names(%r), @want.List, 'subfolders by name, case-blind; no file, no dot name';
+    my %by = %r<folders>.map({ .<name> => $_ });
+    ok %by<shop-api><git>, 'a .git folder: git';
+    nok %by<shop-docs><git>, 'no .git: not git';
+    nok %by<shop-wt><git>, 'a worktree .git file: not git (as §9.1)';
+    is %by<shop-api><path>, $dev.add('shop-api').Str, 'path of each entry';
+    ok %by<shop-link><git>, 'a link to a repo counts' unless $*DISTRO.is-win;
+    nok %r<folders>.first(*<listed>.defined), 'nothing listed without a list';
+    is-deeply names(list-folders($dev.Str, prefix => '.', :$home)), ('.shop-hidden',), 'a dot prefix shows dot names';
+}
+
+subtest 'list-folders: prefix case-blind, repos=1, listed from the list' => {
+    my $home = temp-home();
+    my $dev = family($home);
+    is-deeply names(list-folders($dev.Str, prefix => 'SHOP-B', :$home)), ('shop-billing',), 'prefix is case-blind';
+    my %listed = (real($dev.add('shop-api')) => 'id-api', real($dev.add('shop-web')) => 'id-web');
+    my %r = list-folders($dev.Str, prefix => 'shop-', :repos, :%listed, :$home);
+    is-deeply names(%r), ('Shop-Admin', 'shop-api', 'shop-billing', |('shop-link' unless $*DISTRO.is-win),
+                          'shop-search', 'shop-web'), 'repos only';
+    my %by = %r<folders>.map({ .<name> => $_ });
+    is %by<shop-api><listed>, 'id-api', 'listed: its id';
+    is %by<shop-link><listed>, 'id-api', 'a link: listed by its real path' unless $*DISTRO.is-win;
+    nok %by<shop-billing><listed>.defined, 'not listed: null';
+}
+
+subtest 'list-folders: ~ and ~/, refusals in plain words' => {
+    my $home = temp-home();
+    my $dev = family($home);
+    ok names(list-folders('~', :$home)).first('dev'), '~ is HOME';
+    is list-folders('~/dev', :$home)<path>, $dev.Str, '~/dev is under HOME';
+    is list-folders('~/dev/', :$home)<path>, $dev.Str, 'a trailing / is dropped';
+    is list-folders('~/dev//', :$home)<folders>[0]<path>, $dev.add('Shop-Admin').Str, 'entry paths without //';
+    is list-folders('~root', :$home)<error>, 'path must be absolute or start with ~/: ~root', '~user: refused';
+    is list-folders('dev', :$home)<error>, 'path must be absolute or start with ~/: dev', 'relative: refused';
+    is list-folders('~/shpo', :$home)<error>, "No folder {$home.add('shpo')}.", 'missing: refused';
+    is list-folders('~/dev/shop-notes.txt', :$home)<error>, "{$dev.add('shop-notes.txt')} is a file, not a folder.",
+        'a file: refused';
+    like list-folders("/a\0b", :$home)<error>, /NUL/, 'a NUL: refused';
+}
+
+subtest 'list-folders: links, loops, FIFOs and locked folders neither hang nor recurse' => {
+    plan :skip-all('POSIX links, FIFOs and modes') if $*DISTRO.is-win;
+    my $home = temp-home();
+    my $dev = family($home);
+    $dev.symlink($dev.add('shop-up'));                       # a link to its own parent
+    $dev.add('shop-self').symlink($dev.add('shop-self'));   # a link to itself
+    run 'mkfifo', $dev.add('shop-fifo').Str;
+    $dev.add('shop-locked/inner').mkdir(:p);
+    chmod 0o000, $dev.add('shop-locked').Str;
+    LEAVE chmod 0o755, $dev.add('shop-locked').Str;
+    my @names = names(list-folders($dev.Str, :$home));
+    ok @names.first('shop-up'), 'a link to a folder is one entry';
+    nok @names.first('shop-self') || @names.first('shop-fifo'), 'a loop and a FIFO are left out';
+    ok names(list-folders('~/dev/shop-up/shop-up', :$home)).first('shop-api'), 'a loop is followed only when asked';
+    like list-folders('~/dev/shop-fifo', :$home)<error>, /'is a file, not a folder'/, 'a FIFO as path: refused, not opened';
+    like list-folders('~/dev/shop-self', :$home)<error>, /^ 'No folder '/, 'a loop as path: refused';
+    like list-folders('~/dev/shop-locked', :$home)<error>, /^ 'Cannot read the folder ' .* 'permission denied'/,
+        'no permission: says so';
+}
+
+subtest 'list-folders: at most 200, the prefix before the cap; writes nothing' => {
+    my $home = temp-home();
+    my $big = $home.add('big');
+    $big.add(sprintf('shop-%03d', $_)).mkdir(:p) for ^205;
+    $big.add('zz-last').mkdir;
+    my $before = $home.dir.map(*.basename).sort.join(',');
+    my %r = list-folders($big.Str, :$home);
+    is %r<folders>.elems, 200, '200 entries';
+    ok %r<more>, 'more: true';
+    is %r<folders>[199]<name>, 'shop-199', 'the first 200 by name';
+    %r = list-folders($big.Str, prefix => 'zz', :$home);
+    is-deeply names(%r), ('zz-last',), 'the prefix applies before the cap';
+    nok %r<more>, 'not cut';
+    is $home.dir.map(*.basename).sort.join(','), $before, 'nothing written in HOME';
+    nok $home.add('.tako').e, 'no ~/.tako';
+}
+
+# --- E14 with several paths, pure -----------------------------------------------------------
+
+subtest 'add-projects: all or nothing, every refusal named' => {
+    my $home = temp-home();
+    my $dev = family($home);
+    my %r = add-projects(('~/dev/shop-billing', '~/dev/shop-docs', '~/dev/shop-gone', 'dev/x'), :$home);
+    like %r<error>, /'shop-docs is not a git repository'/, 'no .git: named';
+    like %r<error>, /'shop-gone is not a git repository'/, 'missing: named';
+    like %r<error>, /'path must be absolute or start with ~/: dev/x'/, 'relative: named';
+    nok projects-file($home).e, 'nothing written';
+    like add-projects((), :$home)<error>, /'1 to 50'/, 'none: refused';
+    like add-projects(('~/dev/shop-api',) xx 51, :$home)<error>, /'1 to 50'/, '51: refused';
+    nok projects-file($home).e, 'still nothing written';
+}
+
+subtest 'add-projects: one write; listed ones once; hidden ones listed again' => {
+    my $home = temp-home();
+    my $dev = family($home);
+    add-project('~/dev/shop-api', :$home);
+    my $web = project-id(real($dev.add('shop-web')));
+    hide-project($web, :$home);
+    my %r = add-projects(('~/dev/shop-api', '~/dev/shop-web', "{$dev.add('shop-search')}", '~/dev/shop-web'), :$home);
+    nok %r<error>, 'no error' or diag %r<error>;
+    is-deeply %r<projects>.map(*<name>).List, <shop-api shop-web shop-search>, 'each once, in the order given';
+    is-deeply %r<added>.map(*<name>).List, <shop-web shop-search>, 'added: the new ones';
+    ok %r<projects>.map(*<source>).all eq 'added', 'as added';
+    my %j = from-json(projects-file($home).slurp);
+    is-deeply %j<projects>.List, (real($dev.add('shop-api')), real($dev.add('shop-web')), real($dev.add('shop-search'))),
+        'appended once each';
+    is-deeply %j<hidden>.List, (), 'shop-web taken off hidden';
+    is add-projects(('~/dev/shop-api', '~/dev/shop-web'), :$home)<added>.elems, 0, 'all listed: nothing added';
+    my %one = add-project('~/dev/shop-billing', :$home);
+    ok %one<added>, 'one path still works';
+    is %one<project><name>, 'shop-billing', 'and gives the project';
+}
+
+# --- Over HTTP -------------------------------------------------------------------------------
+
+my $home = temp-home();
+my $dev = family($home);
+my $server = Tako::Server.new(repo => $dev.add('shop-api'), port => 0, :$home, claude => fake-command(),
+                              dist => temp-dir('tako-dist'), poll => 0.2).start;
+my $port = $server.port;
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+sub folders(Str $q --> Hash) { http('GET', "/api/folders?$q") }
+my $api = project-id(real($dev.add('shop-api')));
+
+subtest 'E56 over HTTP' => {
+    my $r = folders('path=~/dev&prefix=shop-&repos=1');
+    is $r<status>, 200, '200';
+    is $r<json><path>, $dev.Str, 'the folder';
+    my %by = $r<json><folders>.map({ .<name> => $_ });
+    is %by<shop-api><listed>, $api, 'the serve project is listed';
+    ok %by<shop-billing><listed> === Any, 'not listed: null';
+    nok %by<shop-docs>:exists, 'repos=1: no folder without git';
+    is folders('path=%7E%2Fdev&prefix=shop-w')<json><folders>.map(*<name>).List, ('shop-web', 'shop-wt'),
+        'encoded query, prefix';
+    $r = folders('path=~/dev/shpo');
+    is $r<status>, 400, 'missing folder: 400';
+    is $r<json><error>, "No folder {$dev.add('shpo')}.", 'says which';
+    is folders('path=dev')<json><error>, 'path must be absolute or start with ~/: dev', 'relative: 400';
+    is folders('prefix=x')<status>, 400, 'no path: 400';
+    is http('POST', '/api/folders?path=~', body => {})<status>, 405, 'POST: 405';
+    is http('GET', '/api/folders/x')<status>, 404, 'deeper: 404';
+    $r = folders('path=%FF&prefix=%C3');
+    is $r<status>, 400, 'not UTF-8: 400, not 500';
+    is http-request($port, 'GET', '/api/folders?path=~', host => "evil.example:$port")<status>, 403,
+        'another Host (DNS rebinding): 403';
+    $r = http-request($port, 'GET', '/api/folders?path=~', headers => { Origin => 'http://evil.example' });
+    ok $r<headers><content-type>, 'answered with headers';
+    nok $r<headers>.keys.first(/:i access\-control/), 'no CORS header: another origin cannot read it';
+}
+
+subtest 'E14 paths over HTTP, then E56 marks them listed' => {
+    my $r = http('POST', '/api/projects', body => { paths => ['~/dev/shop-billing', '~/dev/shop-docs', '~/dev/shop-x'] });
+    is $r<status>, 400, 'one refused: 400';
+    like $r<json><error>, /'shop-docs is not a git repository' .* 'shop-x is not a git repository'/, 'each named';
+    nok projects-file($home).e, 'nothing written';
+    is http('POST', '/api/projects', body => { path => '~/dev/shop-web', paths => ['~/dev/shop-web'] })<status>, 400,
+        'path and paths: 400';
+    is http('POST', '/api/projects', body => { paths => '~/dev/shop-web' })<status>, 400, 'paths not a list: 400';
+    is http('POST', '/api/projects', body => { paths => [3] })<status>, 400, 'not texts: 400';
+    is http('POST', '/api/projects', body => { paths => [] })<status>, 400, 'empty: 400';
+    $r = http('POST', '/api/projects', body => { paths => ['~/dev/shop-billing', "{$dev.add('shop-search')}", '~/dev/shop-api'] });
+    is $r<status>, 200, '200' or diag $r<body>;
+    is-deeply $r<json><projects>.map(*<name>).List, <shop-billing shop-search shop-api>, 'projects, in order';
+    nok $r<json><project>:exists, 'no "project" for paths';
+    is-deeply from-json(projects-file($home).slurp)<projects>.List,
+        (real($dev.add('shop-billing')), real($dev.add('shop-search'))), 'the serve folder is not written';
+    my %by = folders('path=~/dev&repos=1')<json><folders>.map({ .<name> => $_ });
+    is %by<shop-billing><listed>, project-id(real($dev.add('shop-billing'))), 'E56: now listed';
+    ok %by<shop-web><listed> === Any, 'shop-web still not';
+    is http('POST', '/api/projects', body => { path => '~/dev/shop-web' })<json><project><name>, 'shop-web',
+        'one path: "project" as before';
+}
+
+subtest 'E56: a project hidden by E34 is null; E14 lists it again' => {
+    my $id = project-id(real($dev.add('shop-search')));
+    is http('POST', "/api/projects/$id/hide", body => {})<status>, 200, 'hidden';
+    my %by = folders('path=~/dev&prefix=shop-s')<json><folders>.map({ .<name> => $_ });
+    ok %by<shop-search><listed> === Any, 'hidden: null';
+    is http('POST', '/api/projects', body => { paths => ['~/dev/shop-search'] })<status>, 200, 'E14 again';
+    %by = folders('path=~/dev&prefix=shop-s')<json><folders>.map({ .<name> => $_ });
+    is %by<shop-search><listed>, $id, 'listed again';
+}
+
+subtest 'E56 query: + is a space, %20 too, %2B a real plus; path segments keep +' => {
+    repo($home.add('My Repos/shop-one'));
+    repo($home.add('My+Repos/shop-two'));
+    is folders('path=~/My+Repos')<json><folders>.map(*<name>).List, ('shop-one',), '+ is a space';
+    is folders('path=~/My%20Repos')<json><folders>.map(*<name>).List, ('shop-one',), '%20 is a space';
+    is folders('path=~/My%2BRepos')<json><folders>.map(*<name>).List, ('shop-two',), '%2B is a plus';
+    is folders('path=~/dev&prefix=shop+a')<json><folders>.elems, 0, '+ in another parameter too';
+    my $plus = project-id(real($home.add('My+Repos/shop-two')));
+    is http('POST', '/api/projects', body => { path => '~/My+Repos/shop-two' })<json><project><id>, $plus, 'added';
+    is http('GET', '/api/projects/a+b/templates')<json><error>, 'There is no project a+b.', 'a path segment keeps its +';
+}
+
+subtest 'E14: two adds at once both land' => {
+    repo($home.add("par/shop-p$_")) for ^6;
+    my @r = await (^2).map(-> $i { start http('POST', '/api/projects',
+        body => { paths => [(^3).map({ "~/par/shop-p{$i * 3 + $_}" })] }) });
+    ok @r.map(*<status>).all == 200, 'both 200';
+    my @listed = from-json(projects-file($home).slurp)<projects>.list;
+    ok @listed.first(*.ends-with("par/shop-p$_")), "shop-p$_ written" for ^6;
+}
+
+$server.stop;
+done-testing;

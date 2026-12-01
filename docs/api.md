@@ -67,7 +67,7 @@ arrives on the stream, never from the POST response.
 | E11 | `POST /api/projects/{p}/runs` | Create a run and start it (section 9) |
 | E12 | `GET /api/runs/{id}/blocks/{block}/{exec}/live` | One execution's live text (SSE, section 9) |
 | E13 | `GET /api/projects` | List the projects: without temp-folder, gone and removed ones; `label` tells same names apart (section 9.1) |
-| E14 | `POST /api/projects` | Add a project by path |
+| E14 | `POST /api/projects` | Add a project by path, or several (section 35) |
 | E15 | `GET /api/projects/{p}/templates` | The project's templates and agents |
 | E16 | `POST /api/runs/{id}/blocks/{block}/chat` | Continue a finished stage as a chat (section 10) |
 | E17 | `POST /api/runs/{id}/blocks/{block}/interrupt` | Stop Claude's current turn in a chat (section 10) |
@@ -109,6 +109,7 @@ arrives on the stream, never from the POST response.
 | E53 | `POST /api/projects/{p}/git/draft` | Draft a commit message from the staged diff with one Haiku call; returns its cost (section 29) |
 | E54 | `POST /api/runs/{id}/rerun` | Run a finished or stopped run again from a stage, earlier results kept; writes `run-rewound` (section 30) |
 | E55 | `POST /api/usage/daily-budget` | Set the working days and mode of the weekly pace (section 32) |
+| E56 | `GET /api/folders` | The subfolders of one folder, git repos and listed ones marked, for adding projects (section 35) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -446,6 +447,7 @@ Recorded runs for building the frontend with no backend:
 | `web/fixtures/bugfix-tkt-1288/` | The same four files for a `ready` run; `events.jsonl` is empty. For the start form (E4) |
 | `web/fixtures/bugfix-tkt-1300/` | `run.tako` that does not parse and its `problems.json` (E2 `problems`); no graph. A run with problems |
 | `web/fixtures/projects.json` | E13 response: the example in section 9.1 |
+| `web/fixtures/folders.json` | E56 responses for a `shop-*` family (section 35.6) |
 | `web/fixtures/templates.json` | E15 response for the first project: the five shipped templates and some agents |
 | `web/fixtures/bugfix-tkt-1234/blocks/fix.2.live.jsonl` | E12 for `fix` exec 2: one `{"id", "parts"}` per line, as in section 9.3. Next to it `fix.2.stream.jsonl`, the trimmed stream it comes from (backend test) |
 | `web/fixtures/solo-chat/` (to be recorded) | A `solo` chat: the events of section 10.5, `blocks/work.1.live.jsonl` with `delta`, `parts`, `turn`, `blocks/work.1.turn-2.diff`, `attachments/1-login-error.png` |
@@ -6115,3 +6117,284 @@ inside one session (notes/conductor-constraints.md finding 3).
 | 3 | How does a call find its stage? | **Changed from the default:** one inline agent per stage, `stage-<id>`; its name on the call is the stage, exactly. The description prefix is dropped. Agents outside the pipeline are allowed and drawn as such |
 | 4 | How does a gate ask you? | **AskUserQuestion with the question starting `G: `**, answered on the gate card or in the chat (a real `tool` wait) |
 | 5 | Budget in a conducted run? | **Refused at start; the cost shows live** |
+
+## 35. Add projects: one button everywhere, folders by path, siblings in one click
+
+**Accepted 2026-12-01** (maintainer: all five defaults in 35.8) ([ADR-034](decisions/ADR-034-add-projects.md)).
+The maintainer's case (2026-12-01): a Just Claude run in `shop-api`, also
+working in its sibling repos (§19, "Also work in"). Not every sibling was
+listed, and "Add project…" was found only after a search: today it is the
+last option of New run's project list (NewRunPanel.tsx:433) and the empty
+state (App.tsx:1491). The ⋯ menu points to it (SideGroup.tsx:119); "Also
+work in…" cannot add.
+
+### 35.1 Facts
+
+| Fact | Kind | Source |
+|---|---|---|
+| A browser cannot give a folder's absolute path. `showDirectoryPicker()` returns a handle without a path (and only in Chromium); `<input webkitdirectory>` gives relative names and reads every file | platform | MDN, File System API |
+| The Runs view shows a project only once it has a run, History or leftovers | our code today | App.tsx:1499 |
+| E14 adds one path, checks the `.git` folder, unhides, recovers runs | our code today | Projects.rakumod:346-371 |
+| "Also work in…" offers E13 projects with a `handle`; it is hidden when there is none | our code today | NewRunPanel.tsx:599 |
+| No endpoint lists folders | our docs today | §2 |
+
+### 35.2 E56 `GET /api/folders`: the subfolders of one folder
+
+One call serves both path completion and siblings. Reads one folder, one
+level deep. Writes nothing, runs no git: one listing and one stat per entry.
+
+| Query | Meaning |
+|---|---|
+| `path` | Required. Absolute, `~` or starting with `~/` |
+| `prefix` | Optional. Only names starting with it, case-blind, applied before the cap |
+| `repos` | Optional. `1`: only git repos |
+
+- An entry is a subfolder (a link to a folder counts). Names starting with
+  `.` are left out unless `prefix` starts with `.`.
+- `git`: it has a `.git` **folder**, as §9.1 (a worktree does not count).
+- `listed`: its E13 id when the real path is listed (from E33's memo, as
+  E25), else `null`. A project hidden by E34 is `null`; E14 lists it again.
+- Sorted by name, at most **200**; `more: true` when cut.
+
+```json
+GET /api/folders?path=~/dev&prefix=shop-&repos=1
+200 {"path": "/Users/you/dev", "more": false, "folders": [
+  {"name": "shop-api",     "path": "/Users/you/dev/shop-api",     "git": true, "listed": "-Users-you-dev-shop-api"},
+  {"name": "shop-billing", "path": "/Users/you/dev/shop-billing", "git": true, "listed": null},
+  {"name": "shop-web",     "path": "/Users/you/dev/shop-web",     "git": true, "listed": "-Users-you-dev-shop-web"}
+]}
+400 {"error": "No folder /Users/you/dev/shpo."}
+400 {"error": "path must be absolute or start with ~/: dev"}
+```
+
+### 35.3 E14 takes several paths
+
+`{"paths": [...]}` next to `{"path": ...}`; at most 50. Each is checked as
+today. **All or nothing** (#5): one refused, nothing is written, every refusal
+is named. Else one write of `~/.tako/projects.json`, then each new
+project's runs are recovered.
+
+```json
+POST /api/projects  {"paths": ["/Users/you/dev/shop-billing", "/Users/you/dev/shop-search"]}
+200 {"projects": [{"id": "-Users-you-dev-shop-billing", "name": "shop-billing", "source": "added", "…": "…"},
+                  {"id": "-Users-you-dev-shop-search", "name": "shop-search", "source": "added", "…": "…"}]}
+400 {"error": "/Users/you/dev/shop-docs is not a git repository (it has no .git folder)."}
+```
+
+Sending both `path` and `paths` is a `400`. A repository is a folder with a
+`.git` folder; a worktree's `.git` file does not count, here and in E56.
+
+### 35.4 The UI: one panel, three doors (#1)
+
+One panel, **Add projects**, replaces the path field (AddProject.tsx). Three
+doors open it:
+
+| Door | Siblings shown of |
+|---|---|
+| **"+ Add project"** in the side head, next to New run, in every rail view and with no projects | The active tab's project, else none |
+| New run's project list, last option "Add project…" (kept) | The chosen project |
+| **"Also work in…"**: always shown for a `tree: main` template, last row "+ Add repo…" | The run's home project |
+
+The panel:
+
+- **Path field with completion.** Typing `~/dev/sh` calls E56 with
+  `path=~/dev&prefix=sh`, 150 ms after the last key. Tab completes; `/`
+  enters a folder. Git repos are marked. Enter on a repo adds it.
+- **Next to `<project>`** (#2): E56 on its parent folder with `repos=1` and
+  its name prefix: the name up to and including its first `-`, `_` or `.`
+  (`shop-web` → `shop-`). No prefix: every repo in the parent. A switch
+  "Only `shop-*`" shows the rest. Listed repos show ticked and greyed,
+  "listed". **Add selected (N)** sends one E14 `paths`.
+- Opened from "+ Add repo…" in "Also work in…": the unlisted repos with the
+  project's prefix start ticked and **Add selected (N)** has focus, so one
+  Enter adds the family (UX, 2026-12-01).
+- Escape anywhere in the panel closes only the panel, never New run.
+- Added from "Also work in…": E13 is read again; the new repos are ticked
+  there. Elsewhere: "Added shop-billing, shop-search" and New run's list has them.
+
+### 35.5 Limits and safety (#4)
+
+- Local only, as every endpoint (§1: `127.0.0.1`, Host check, no CORS). A
+  GET returns folder names and two marks, never a file.
+- The UI starts only at `~` and the parent folders of listed projects.
+  Anything else, the user types; the server lists any folder typed (#4).
+- No recursion, only the given folder; 200 entries; 50 paths per E14.
+- Added means E14's checks: it exists, it has a `.git` folder. Tako writes
+  only `~/.tako/projects.json`. No event: the project list is not run state.
+
+### 35.6 Fixtures
+
+`web/fixtures/folders.json`: E56 answers keyed by query, for a `shop-*`
+family in `/Users/you/dev`: `shop-api` and `shop-web` listed, `shop-billing`
+and `shop-search` not, `shop-docs` without git. The fixture server answers
+E14 `paths` by adding to its list in memory.
+
+### 35.7 Out
+
+Recursive search for repos; cloning; remembering parent folders; listing
+projects without runs in the Runs view; adding a repo to a chat already
+started (§19.15 #2).
+
+### 35.8 Decided (maintainer, 2026-12-01)
+
+| # | Question | Decided |
+|---|---|---|
+| 1 | Where is "Add project" always visible? | **The side head in every view, New run's project list, "Also work in…"**. Not in the git panel or Sessions |
+| 2 | Siblings: filter by name prefix? | **Yes, by default, with a switch to show every repo in the parent** |
+| 3 | One endpoint for completion and siblings, or two? | **One, E56** (`path`, `prefix`, `repos`); siblings are E56 on the parent |
+| 4 | Fence the server to the home folder? | **No.** The UI starts only inside `~`; the server lists what is typed (repos in `/Volumes` or `/opt` stay addable) |
+| 5 | Several paths in E14: all or nothing, or each on its own? | **All or nothing**, every refusal named; one write |
+
+## 36. A desktop icon that starts Tako: `tako app`
+
+**Accepted 2026-12-01** (maintainer: all five defaults in 36.9, plus a
+"Quit Tako" app) ([ADR-035](decisions/ADR-035-desktop-app.md)).
+Constraints measured in [launcher-constraints.md](notes/launcher-constraints.md). The maintainer's ask (2026-12-01): "would be great
+to have a desktop icon to start the tako serve". No endpoint changes: the
+app is a client of the API. It recognises Tako by E13 and stops it by SIGINT.
+
+### 36.1 Facts
+
+| Fact | Kind | Source |
+|---|---|---|
+| An app started from Finder or the Dock gets `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, an empty `LANG`, cwd `/`, no tty: no `raku`, no `claude`, no `node` for hooks and MCP servers | platform, measured | [launcher-constraints.md](notes/launcher-constraints.md) F2 |
+| `open Tako.app` from a terminal passes the whole shell environment: a test done that way hides a missing `PATH`. Test with `env -i open` | platform, measured | F2 |
+| When a plain app's main process ends, macOS 27 sends SIGTERM to every process it started (`nohup`, `setsid`, double fork, `launchctl submit` and `bootstrap` alike). `LSUIElement true` exempts it; an ad-hoc signature does too | platform, measured | F1 |
+| A bundle written locally has no quarantine: no Gatekeeper prompt, unsigned. A shell script runs as its executable on arm64. `cp` keeps xattrs, so a file copied from a downloaded checkout could carry quarantine | platform, measured | F3 |
+| SIGINT reaches a `raku` started in the background by `sh`; curl's `GET /api/projects` passes the host check | platform and our code, measured | F5 |
+| `tako serve` defaults to port 8256 and `--repo .`; it only warns when the repo is not git | our code today | bin/tako:228-237 |
+| A taken port ends `tako serve` with exit 1: "port 8256 is in use — use --port N" | our code today | Server.rakumod:116-118 |
+| `tako serve` stops cleanly on SIGINT only (closes chats, releases runners) | our code today | bin/tako:246, Server.rakumod:131 |
+| The host check accepts `127.0.0.1:PORT` and `localhost:PORT` | our code today | Server.rakumod:470 |
+| The browser keeps the workspace (tabs, own order) per origin: `127.0.0.1:8256`, `localhost:8256` and another port are three empty workspaces | our code today | web/src/workspace.ts:242-255 |
+| Tako reads `PATH`, `TAKO_CLAUDE`, `TAKO_WEB`, `GIT_SSH`, `GIT_SSH_COMMAND`, `TMPDIR` from its environment | our code today | bin/, lib/ |
+| `sips` (sips-316, macOS 27) renders `logo.svg` to 1024 px with transparent corners; `qlmanage` gives white corners; `iconutil` builds an `.icns` from PNGs. Since when `sips` reads SVG: unverified | platform, measured | F4 |
+| `docs/images/logo.svg` is a full-bleed rounded square (64×64); `docs/images/tako.png` is 1600×1000, not square | our repo | docs/images |
+
+### 36.2 Commands
+
+| Command | Does |
+|---|---|
+| `tako app install [--port 8256] [--repo DIR]` | Writes `~/Applications/Tako.app` and `~/Applications/Quit Tako.app` (36.3), shows them in Finder, prints "Drag it to the Dock." Again: rewrites it (after moving the checkout, a new `PATH`, a new port) |
+| `tako app open [--port 8256] [--repo DIR]` | What the app runs; also usable in a terminal. Starts Tako if needed, then opens the page (36.4) |
+| `tako app stop [--notify]` | Stops the Tako the app started (36.5). `--notify`: says it in a notification, not on stdout |
+| `tako app uninstall` | Removes both apps. Stops nothing; leaves `~/.tako/` |
+
+macOS only. Elsewhere each exits 1: "tako app is macOS only for now; run `tako serve`."
+`--repo` defaults to none: the server starts in `~` (its "not a git
+repository" warning goes to the log); every project comes from the list (§9.1).
+
+### 36.3 The bundle: thin, generated, recognisable
+
+```
+~/Applications/Tako.app/Contents/
+  Info.plist          CFBundleIdentifier local.tako.app, CFBundleExecutable Tako, CFBundleIconFile Tako,
+                      LSUIElement true   <- keeps the server alive (36.1); never remove
+  MacOS/Tako          the launcher, 3 lines (below)
+  Resources/Tako.icns built at install from docs/images/app-icon.png (#2)
+```
+
+```sh
+#!/bin/sh
+export PATH='/opt/homebrew/bin:/Users/you/.nvm/versions/node/v22/bin:/usr/bin:/bin'   # the install shell's, #5
+export LANG='en_US.UTF-8'
+exec raku -I'/Users/you/tako/lib' '/Users/you/tako/bin/tako' app open --port 8256
+```
+
+- **`LSUIElement true` is load-bearing.** Without it macOS kills the
+  server when the 3-line launcher ends, silently. No Dock icon, no menu
+  bar, no bounce: the browser opening is the only sign (about 1 s plus the
+  server's start). An install test checks the key.
+- **Every bundle file is written fresh** (spurt, `iconutil -o`), never
+  `cp`ed from the checkout, so no quarantine is carried over.
+- **Recorded at install:** the install shell's `PATH`, `LANG` and `LC_*`, the
+  checkout (from bin/tako's own path), the port and `--repo`, plus `TAKO_CLAUDE`,
+  `TAKO_WEB`, `GIT_SSH`, `GIT_SSH_COMMAND` when set. Nothing else from the
+  environment: no secrets land in the bundle.
+- **`raku` is found through the recorded `PATH`**, not by an absolute
+  path, so `brew upgrade rakudo` does not break it.
+- **Quit Tako.app** is the same bundle with `CFBundleIdentifier
+  local.tako.quit`, the same icon and `LSUIElement true`; its launcher runs
+  `tako app stop --notify`. Start shows no notification (1–3 s of silence
+  is accepted).
+- **All logic is in `tako app open`** (Raku, tested by prove6). After
+  `git pull` the next start runs the new code; reinstall only after moving
+  the checkout, changing `PATH` or the port, or a new icon.
+- **Ownership:** install and uninstall touch a bundle only when its
+  `CFBundleIdentifier` is `local.tako.app` or `local.tako.quit`; else exit 1:
+  "~/Applications/Tako.app is not Tako's; move it away first." Outside
+  `~/.tako/`, these two bundles are the only things Tako writes, and only
+  on `tako app install`.
+
+### 36.4 `tako app open`: start once, then only open
+
+The page is always `http://127.0.0.1:PORT/` (never `localhost`: another
+origin, another workspace).
+
+| Probe: `GET /api/projects` on 127.0.0.1:PORT | Then |
+|---|---|
+| 200 with a JSON body that has `projects` | Tako runs (from the app or a terminal): open the page. Nothing starts |
+| Nothing listens | Start `tako serve --port PORT` detached in `~` (or `--repo`), output appended to `~/.tako/serve.log`, its pid written to `~/.tako/serve.pid`. Probe every 0.25 s; on the first 200, open the page |
+| Something else answers | Alert (#4): "Port 8256 is used by another program. In a terminal: `tako app install --port 8257`." Nothing starts, nothing opens |
+| Started, but the process ended | Alert at once: "Tako did not start:" plus the log's last line; "Show log" opens `~/.tako/serve.log` |
+| Started, no answer within 30 s | Alert: "Tako did not answer in 30 s. See ~/.tako/serve.log." The process is left running |
+
+- **The server keeps running** after the browser or tab closes, until
+  `tako app stop`, logout or restart. A second click finds it and only
+  opens the page.
+- **Log:** each start appends one line `--- <time> tako serve --port 8256
+  (pid N, checkout /Users/you/tako)`. At start a log over 5 MB moves to
+  `serve.log.1` (one kept).
+- In a terminal, `tako app open` prints the same messages instead of alerts.
+
+### 36.5 `tako app stop` (#3)
+
+| Case | Does | Says |
+|---|---|---|
+| `serve.pid` names a live `tako serve` (checked with `ps -o command=`) | SIGINT, waits up to 10 s for it to end, removes `serve.pid` | "Tako stopped." |
+| Still alive after 10 s | Leaves it | "Tako is still stopping (pid N)." Exit 1 |
+| No `serve.pid`, or its pid is gone or is another program | Removes a stale `serve.pid`; sends nothing | "No Tako started by the app is running." A Tako on the port from a terminal: "Stop it in its terminal (Ctrl+C)." |
+
+With `--notify` (Quit Tako.app) each message is one notification,
+`osascript -e 'display notification …' with title "Tako"`.
+Stopping is safe for runs: the runner writes first (runner.md §1); the
+next start recovers them (§6).
+
+### 36.6 The icon (#2)
+
+`docs/images/app-icon.png`, 1024×1024, committed once: the logo drawn
+inside Apple's 824 px icon grid on a transparent canvas (full bleed looks
+too big in the Dock), made with `sips` from `logo.svg` (transparent
+padding: check). Committed, so installs on macOS older than 27 do not
+depend on `sips` reading SVG. At install: `sips -z` to 16, 32, 64, 128, 256, 512,
+1024 into a temp `Tako.iconset`, then `iconutil -c icns`. Made again when
+the logo changes, with the logo.
+
+### 36.7 Out
+
+- Linux `.desktop` file and Windows shortcut: later (ideas.md).
+- Start at login, a Dock menu, a menu-bar item, a Quit button in the UI
+  (a new endpoint; #3 b), a stop mark on Quit Tako's icon.
+- Restarting a running server after `git pull`: `tako app stop`, then click.
+- Code signing and notarisation: nothing is downloaded, so no quarantine.
+  An ad-hoc `codesign -s -` is a second guard against F1; not needed today.
+
+### 36.8 Build checklist (unverified, settle on the first real install)
+
+- `env -i open ~/Applications/Tako.app; sleep 5; pgrep -fl 'tako serve'`:
+  the server lives in `~/Applications` too (probes ran in a scratch folder).
+- `tako app install` twice from Terminal: macOS's App Management check does
+  not block rewriting the bundle.
+- Every manual test launches with `env -i open`, never plain `open`.
+- Quit Tako.app's `display notification` shows from an `LSUIElement` app
+  (first run may ask to allow notifications for Script Editor or osascript).
+
+### 36.9 Decided (maintainer, 2026-12-01: all bold defaults; #3 also c)
+
+| # | Question | Options |
+|---|---|---|
+| 1 | Where does the app live? | **a. `~/Applications/Tako.app`**: Spotlight, Launchpad and Finder find it; a recorded exception to "Tako writes only `.tako/` and `~/.tako/`". b. `~/.tako/Tako.app`, shown in Finder to drag to the Dock; no exception, but Spotlight skips hidden folders |
+| 2 | How is the `.icns` made? | **a. Commit a 1024 px PNG once (made with `sips`); `sips -z` + `iconutil` at install**: works on older macOS too. b. Render `logo.svg` with `sips` at install: no PNG in git, but SVG support before macOS 27 is unverified. c. Commit a prebuilt `.icns`: no tools at install, but a binary that silently goes stale. (`qlmanage` dropped: white corners) |
+| 3 | How does one quit Tako? | **a. `tako app stop`**, **and c. "Quit Tako.app"** (maintainer), same icon, says it in a notification. b. Also a "Quit Tako" button in the UI with a new `POST /api/quit`: no terminal needed, but a new endpoint and UI. c. A second app, "Quit Tako.app" |
+| 4 | The port is taken by another program | **a. Alert and stop**, naming `--port`: one fixed origin keeps the browser's workspace. b. Take the next free port: always starts, but each port is an empty workspace |
+| 5 | How does the app get the shell's tools? | **a. Record the install shell's `PATH` and `LANG`** (and Tako's own variables): fixed, fast, no secrets; switching Raku or Node versions (rakubrew, nvm) needs `tako app install` again. b. Ask `zsh -lc` for `PATH` at each start: follows version switches and picks up variables like `ANTHROPIC_API_KEY`, but slower, runs rc files, and misses what only `.zshrc` sets |

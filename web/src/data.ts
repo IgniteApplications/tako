@@ -2,7 +2,7 @@
 // development builds only, the recorded runs in web/fixtures/ (src/fixtureSource.ts).
 import type {
   Agents, AllRuns, ClaudeUsage, EditBody, NewTemplateBody, TemplateFile, TemplateMove, TemplateState, TextBody,
-  AnswerBody, BlockFileKind, ChatBody, DailyBudget, Framework, LiveMessage, MergeCheck, NewRunBody, Project, RunCommand, RunDetail, RunList, SessionImport, Sessions, StartBody, TakoEvent,
+  AnswerBody, BlockFileKind, FolderQuery, Folders, ChatBody, DailyBudget, Framework, LiveMessage, MergeCheck, NewRunBody, Project, RunCommand, RunDetail, RunList, SessionImport, Sessions, StartBody, TakoEvent,
   Templates, Estimate, EstimateBody, ResumeBody, LinearKey, TemplateRenamed, TicketInfo, TicketSetup, JiraKey, JiraKeyBody,
   GitDraft, GitRefusal, GitStatus, RerunBody,
 } from './contract';
@@ -10,7 +10,7 @@ import { folderWords } from './labels';
 import { runEnded } from './fold';
 import { USAGE_POLL_MS } from './usage';
 import {
-  parseAddedProject, parseAgents, parseAllRuns, parseUsageAnswer, parseDailyBudgetAnswer, parseEdited, parseRefusedOp, parseTemplateFile, parseTemplateState, parseBusyRun, parseBusyRunProject, parseCreated, parseDirtyWorktree, parseErrorBody, parseErrorCode, parseEvent, parseFrameworks, parseHidden, parseLiveMessage, parseMergeCheck,
+  parseAddedProject, parseAddedProjects, parseFolders, parseAgents, parseAllRuns, parseUsageAnswer, parseDailyBudgetAnswer, parseEdited, parseRefusedOp, parseTemplateFile, parseTemplateState, parseBusyRun, parseBusyRunProject, parseCreated, parseDirtyWorktree, parseErrorBody, parseErrorCode, parseEvent, parseFrameworks, parseHidden, parseLiveMessage, parseMergeCheck,
   parseProjectFramework, parseProjects, parseRunDetail, parseRunList, parseSessionImport, parseSessions, parseTemplateMove, parseTemplates,
   parseEstimate, parseTicketInfo, parseTicketSetup, parseJiraKey, parseLinearKey, parseRenamed, parseTemplateRenamed,
   parseGitDraft, parseGitRefusal, parseGitStatus,
@@ -77,6 +77,10 @@ export interface Server {
   listProjects(): Promise<Project[]>;
   /** E14: refused, it throws the server's words. */
   addProject(path: string): Promise<Project>;
+  /** E14 with `paths` (api.md §35.3): all or nothing; refused, it throws the server's words naming every refusal. */
+  addProjects(paths: string[]): Promise<Project[]>;
+  /** E56 (api.md §35.2): one folder's subfolders. A bad or missing folder throws a `Refused` with the server's words. */
+  folders(query: FolderQuery): Promise<Folders>;
   /** E15; with `framework`, only what that framework offers (api.md §12.2). */
   templates(project: string, framework?: string): Promise<Templates>;
   /** E24: every framework, those with a `problem` included. */
@@ -300,6 +304,12 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
     kind: 'live',
     listProjects: async () => parseProjects(await getJson(fetchImpl, '/api/projects')),
     addProject: async (path) => parseAddedProject(await postJson(fetchImpl, '/api/projects', { path }, 'Adding the project refused')),
+    addProjects: async (paths) => parseAddedProjects(await postJson(fetchImpl, '/api/projects', { paths }, 'Adding the projects refused')),
+    folders: async ({ path, prefix, repos }) => {
+      // A space as %20: the server's query decoding reads `+` as itself (a literal `+` is already %2B).
+      const q = `${new URLSearchParams({ path, ...(prefix ? { prefix } : {}), ...(repos ? { repos: '1' } : {}) })}`.replace(/\+/g, '%20');
+      return parseFolders(await getJson(fetchImpl, `/api/folders?${q}`));
+    },
     templates: async (project, framework) =>
       parseTemplates(await getJson(fetchImpl, `${projectPath(project)}/templates${framework === undefined ? '' : `?framework=${encodeURIComponent(framework)}`}`)),
     frameworks: async () => parseFrameworks(await getJson(fetchImpl, '/api/frameworks')),

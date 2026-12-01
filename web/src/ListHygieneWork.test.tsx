@@ -110,7 +110,7 @@ describe('"Remove from list" (E34)', () => {
 
     // Add project… with its path lists it again (E14), and its group comes back.
     fireEvent.change(project, { target: { value: '#add' } });
-    fireEvent.change(await screen.findByRole('textbox', { name: /path/i }), { target: { value: '~/dev/shop' } });
+    fireEvent.change(await screen.findByRole('combobox', { name: /path/i }), { target: { value: '~/dev/shop' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     expect(await runs.findByRole('region', { name: 'shop' })).toBeTruthy();
   });

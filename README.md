@@ -91,15 +91,20 @@ Open <http://127.0.0.1:8256>.
   kept in this browser only.
 - **New run** opens a side panel. It asks for the project (preset to the last
   one you used). Tako offers the git repositories you used with
-  Claude Code, and **Add project…** at the end of the list adds another
-  by its path.
+  Claude Code. **+ Add project** in the side head, **Add project…** at the
+  end of New run's list and **+ Add repo…** in **Also work in…** open one
+  panel: type a path (it completes; ↑/↓, Tab, Enter), or tick the repos
+  next to a project (`shop-*` beside `shop-web`) and **Add selected**.
+  From **+ Add repo…** the missing `shop-*` repos come ticked: one Enter adds
+  them all and ticks them in **Also work in…**.
   - **Pipe** picks what runs, with its purpose in one line beside it.
     **Edit** (your own pipe) or **Copy and edit** (a shipped or home one)
     on that line opens the builder in New run's place. **New run** or the
     builder's **Run** brings it back with what you typed.
   - **Options** holds the rest: **Model · Effort** and **Per stage…**, the
-    optional blocks, the agent fields already filled, **Also work in…**,
-    **Budget**, **Framework** and the project's readiness.
+    optional blocks, the agent fields already filled, **Budget**,
+    **Framework** and the project's readiness. **Also work in…** sits
+    above it, for Just Claude.
   - A chip next to **Start** names each setting that is not its default;
     click it to open Options at that field.
   - New run opens on the last pipe you started in that project, with the
@@ -175,7 +180,7 @@ node holds the same drawing, and a pipeline stage with two or more agent
 calls has **Show flow**.
 
 **Two repositories in one chat.** When a feature spans two repositories,
-tick the other one under **Also work in…** in New run → Options (Just Claude only).
+tick the other one under **Also work in…** in New run (Just Claude only).
 The chat stays in the project you started it in and can also edit the
 other project's main folder. That project's agents are offered as
 `<handle>-<agent>`, e.g. `shop-web-frontend-engineer`, so Claude can hand

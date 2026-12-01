@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
-  AllRunsProject, AnswerMore, ClaudeUsage, DailyBudget, Block, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
+  AllRunsProject, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
   RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
@@ -32,7 +32,8 @@ import { NewPipeline } from './NewPipeline';
 import { ResultPanel, type ResultComments } from './ResultPanel';
 import { foldWorktrees, merging, quiet, type Worktree } from './worktree';
 import { offersRunAgain } from './rerun';
-import { AddProject, Leftovers } from './AddProject';
+import { Leftovers } from './AddProject';
+import { AddProjects, useFocusBack, type AddedBy } from './AddProjects';
 import { ProjectReadiness } from './ProjectReadiness';
 import { PipelineList } from './PipelineList';
 import { CREATE_AGENTS_TASK, readinessView, setupChatOf } from './readiness';
@@ -148,6 +149,9 @@ export function App({
 }) {
   const [server, setServer] = useState<Server | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
+  /** "+ Add project" in the side head opened its panel. */
+  const [addOpen, setAddOpen] = useState(false);
+  const addOpener = useFocusBack<HTMLButtonElement>(addOpen);
   /** E13 and E23 numbered as sent, and each project's last E23: an E13 read before it does not undo its framework. */
   const projectRequests = useRef({ sent: 0, e23: new Map<string, number>() });
   /** The open tabs, the rail's view and the opened groups (api.md §18.7); kept in the browser once connected. */
@@ -694,7 +698,9 @@ export function App({
   const openNewRun = useCallback((forProject: string | null = null, template: string | null = null) => {
     if (!server || projects.length === 0) return;
     const remembered = rememberedProject();
-    const p = projects.find((x) => x.id === forProject) ?? projects.find((x) => x.id === remembered) ?? projects[0];
+    // A draft put away by closing (or for the builder) is the New run to come back to.
+    const kept = newRun?.hidden ? newRun.project : null;
+    const p = projects.find((x) => x.id === (forProject ?? kept)) ?? projects.find((x) => x.id === remembered) ?? projects[0];
     // Already there on that project, put away for the builder or asked for a pipe (Run in the builder): shown again with
     // its draft, only that pipe chosen.
     const again = newRun !== null && newRun.project === p.id && (template !== null || newRun.hidden);
@@ -765,18 +771,32 @@ export function App({
     await setFramework(server, newRun.project, framework);
   }, [server, newRun, setFramework]);
 
-  /** "Add project…" in New run's project list (E14), then E13 again for the list in the server's order; New run opens on the added project. */
-  const addProject = useCallback(async (path: string) => {
-    if (!server) return;
-    const added = await server.addProject(path);
+  /** E14, one path or several (api.md §35.3), then E13 again for the list in the server's order. The projects added, as
+   *  E13 lists them now. */
+  const addListed = useCallback(async (paths: string[], by: AddedBy): Promise<Project[]> => {
+    if (!server) return [];
+    const added = by === 'path' ? [await server.addProject(paths[0])] : await server.addProjects(paths);
     void refreshRuns(); // a project removed from the list comes back (api.md §9.1)
     const list = await readProjects(server).catch(() => null);
-    if (list === null) setProjects((have) => (have.some((p) => p.id === added.id) ? have : [...have, added]));
+    if (list === null) setProjects((have) => [...have, ...added.filter((a) => !have.some((p) => p.id === a.id))]);
+    return added.map((a) => list?.find((p) => p.id === a.id) ?? a);
+  }, [server, readProjects, refreshRuns]);
+
+  /** E56 for "Add projects". */
+  const folders = useCallback(
+    (q: FolderQuery) => (server ? server.folders(q) : Promise.reject(new Error(SERVER_DOWN))),
+    [server],
+  );
+
+  /** One path added by "Add projects" (E14): New run opens on it. */
+  const addProject = useCallback(async (path: string) => {
+    if (!server) return;
+    const [added] = await addListed([path], 'path');
     setNewRun({ project: added.id, preferred: null, opened: ++opens.current, pick: null, hidden: false });
     select(null);
     server.frameworks().then((l) => setFrameworks({ list: l, error: null }), (err: unknown) => setFrameworks({ list: null, error: message(err) }));
-    loadTemplates(added.id, (list ?? []).find((p) => p.id === added.id)?.framework ?? added.framework);
-  }, [server, readProjects, select, loadTemplates, refreshRuns]);
+    loadTemplates(added.id, added.framework);
+  }, [server, addListed, select, loadTemplates]);
 
   /** "Remove from list" on a group (E34): on 200 its group goes at once, with its tabs and a New run on it; E33 and E13
    *  are read again. Refused, it throws the server's words for the group to show. */
@@ -794,9 +814,15 @@ export function App({
   }, [server, closeWhere, refreshRuns, readProjects]);
 
   /** Closes the panel and gives the focus back to the block's card. */
+  /** New run has a draft (NewRunPanel `onDirty`): closed, it is put away, not dropped (as for the builder). */
+  const newRunDirty = useRef(false);
+  const noteNewRunDirty = useCallback((dirty: boolean) => {
+    newRunDirty.current = dirty;
+  }, []);
   const close = useCallback(() => {
     setStartOpen(false);
-    setNewRun(null);
+    // Closing never loses work: a draft waits for the next New run on its project, until Start or "Discard draft".
+    setNewRun((n) => (n !== null && newRunDirty.current ? { ...n, hidden: true } : null));
     setResultOpen(false);
     const card = selected === null ? null : cardOf(selected);
     select(null);
@@ -1479,16 +1505,33 @@ export function App({
       {ws.view === 'sessions' && server && (
         <button type="button" className={styles.refresh} onClick={() => setSessionsAgain((n) => n + 1)}>Refresh</button>
       )}
+      {server && ws.view !== 'sessions' && (
+        <button ref={addOpener} type="button" className={styles.addProjectButton} aria-expanded={addOpen} onClick={() => setAddOpen((o) => !o)}>+ Add project</button>
+      )}
       {server && projects.length > 0 && (
         <button type="button" className={styles.newRun} onClick={() => openNewRun()}>New run</button>
       )}
     </div>
   );
 
+  /** "Add projects" under the side head (api.md §35.4): siblings of the active tab's project. Open while none is listed. */
+  const sideAdd = server && ws.view !== 'sessions' && (addOpen || projects.length === 0) && (
+    <AddProjects
+      className={styles.sideAdd}
+      projects={projects}
+      next={project}
+      folders={folders}
+      onClose={projects.length > 0 ? () => setAddOpen(false) : undefined}
+      onAdd={async (paths, by) => {
+        if (by === 'siblings') return addListed(paths, by);
+        await addProject(paths[0]);
+        setAddOpen(false);
+      }}
+    />
+  );
+
   const runsView = (
     <>
-      {/* No project yet: New run has no project list to add one from. */}
-      {server && projects.length === 0 && <AddProject onAdd={addProject} onCancel={() => {}} />}
       {moved !== null && (
         <p role="status" className={styles.movedNote}>
           {runName(moved.id)} moved to History ·{' '}
@@ -1708,6 +1751,7 @@ export function App({
       <div className={styles.side}>
         <nav className={styles.runs} aria-label={viewWord(ws.view)}>
           {sideHead}
+          {sideAdd}
           {ws.view === 'runs' && runsView}
           {ws.view === 'pipelines' && pipelinesView}
           {ws.view === 'history' && historyView}
@@ -2050,6 +2094,8 @@ export function App({
           projects={projects}
           onProject={chooseNewRunProject}
           onAddProject={addProject}
+          onAddProjects={addListed}
+          folders={folders}
           projectPath={newRunProject.path}
           templates={templates?.project === newRun.project ? templates.list : null}
           loadError={templates?.project === newRun.project ? templates.error : null}
@@ -2066,6 +2112,8 @@ export function App({
           onOpenRun={(id, p) => openRun(p ?? listedUnder(id, newRun.project), id)}
           runProject={(id) => listedUnder(id, newRun.project)}
           onClose={close}
+          onDirty={noteNewRunDirty}
+          onDiscard={() => setNewRun((n) => (n === null ? n : { project: n.project, preferred: null, opened: ++opens.current, pick: null, hidden: false }))}
           preferred={newRun.preferred}
           pick={newRun.pick}
           hidden={newRun.hidden}

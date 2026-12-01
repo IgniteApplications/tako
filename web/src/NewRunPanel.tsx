@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
-import type { ClaudeUsage, Conductor, Estimate, EstimateBody, EstimateStage, Framework, NewRunBody, Project, StageChoice, Template, Templates } from './contract';
+import type { ClaudeUsage, Conductor, Estimate, EstimateBody, EstimateStage, FolderQuery, Folders, Framework, NewRunBody, Project, StageChoice, Template, Templates } from './contract';
 import { Badge } from './Badge';
 import { Refused } from './data';
 import { runHref } from './url';
@@ -16,7 +16,7 @@ import { errorField } from './start';
 import { DailyStartGuard } from './BudgetPauseCard';
 import { frameworkOption } from './framework';
 import { ATTACH_HINT, AttachButton, AttachedList, useAttachments, withoutPasted } from './AttachedFiles';
-import { AddProject } from './AddProject';
+import { AddProjects, useFocusBack, type AddedBy } from './AddProjects';
 import { TicketField, TicketOpener, useCursorAtEnd, useTicketTask, type TicketApi } from './LinearTicket';
 import { loadLastStarts, saveLastStarts, withStart } from './lastStart';
 import styles from './DetailPanel.module.css';
@@ -33,6 +33,10 @@ export interface NewRunPanelProps {
   onProject: (id: string) => void;
   /** "Add project…", the project list's last item (E14); added, New run is on it. Refused, it throws the server's words. */
   onAddProject: (path: string) => Promise<void>;
+  /** E14 for "Add projects" without moving New run (api.md §35.4): the projects added, as E13 lists them now. */
+  onAddProjects: (paths: string[], by: AddedBy) => Promise<Project[]>;
+  /** E56. */
+  folders: (query: FolderQuery) => Promise<Folders>;
   /** Under Options, with the framework: its framework readiness (api.md §18.8, §27.5). */
   children?: ReactNode;
   /** Its folder: the tooltip on its name in the header (api.md §15.5 a). */
@@ -64,6 +68,10 @@ export interface NewRunPanelProps {
   /** The project a busy run is listed under: another one when a multi-repo chat holds a main folder (api.md §19.5). */
   runProject?: (id: string) => string;
   onClose: () => void;
+  /** Whether anything was typed or changed: closed then, New run keeps the draft for its next opening. */
+  onDirty?: (dirty: boolean) => void;
+  /** "Discard draft": a fresh New run on the project. */
+  onDiscard?: () => void;
   /** The template chosen when the panel opens (Run in the builder); null: Just Claude. */
   preferred?: string | null;
   /** Run in the builder again while open: that pipe is chosen, the task and fields typed stay. */
@@ -122,8 +130,8 @@ function BusyLine({ problem, projectOf, onOpenRun }: {
  *  where the run works, the pipe, the task, more information, the agent fields Start waits for, and Start with a chip for
  *  each setting that is not its default. Everything else is under Options; a chip opens it at its field. */
 export function NewRunPanel({
-  projectId, project, projects, onProject, onAddProject, children, projectPath, templates, loadError, frameworks, frameworksError, framework, projectFramework, onFramework,
-  onMakeDefault, busyIn, onCreate, onOpenRun, runProject = () => projectId, onClose, preferred = null, pick = null, hidden = false, onEdit, estimate, usage = null, tickets,
+  projectId, project, projects, onProject, onAddProject, onAddProjects, folders, children, projectPath, templates, loadError, frameworks, frameworksError, framework, projectFramework, onFramework,
+  onMakeDefault, busyIn, onCreate, onOpenRun, runProject = () => projectId, onClose, onDirty, onDiscard, preferred = null, pick = null, hidden = false, onEdit, estimate, usage = null, tickets,
 }: NewRunPanelProps) {
   /** Edit on its way, or what it was refused with. */
   const [editing, setEditing] = useState<{ name: string; error: string | null } | null>(null);
@@ -135,6 +143,10 @@ export function NewRunPanel({
   const [chosen, setChosen] = useState<{ template: Template; draft: NewRunDraft } | null>(null);
   /** "Add project…" chosen: its path field shows under the header. */
   const [adding, setAdding] = useState(false);
+  /** "+ Add repo…" in "Also work in…" chosen: the panel shows there. */
+  const [addingRepo, setAddingRepo] = useState(false);
+  const projectOpener = useFocusBack<HTMLSelectElement>(adding);
+  const repoOpener = useFocusBack<HTMLButtonElement>(addingRepo);
   const [sending, setSending] = useState(false);
   const [problem, setProblem] = useState<Problem | null>(null);
   /** "Also work in": the other projects ticked (E13 ids), for a template in the main tree (api.md §19.7). */
@@ -329,12 +341,17 @@ export function NewRunPanel({
     .map((s) => ({ block: s.block, performer: solo ? null : s.performer, model: s.model, effort: s.effort, off: current?.draft.skipped.includes(s.block) ?? false }));
   const choices = t !== null && models.template === t.name ? models.choices : {};
   const general = t !== null && models.template === t.name ? models.general : {};
-  const alsoTicked = t?.tree === 'main' ? alsoOffered.filter((p) => also.includes(p.id)) : [];
+  /** Typed or changed: a task, a pipe, a field, a file, a ticket, a repo, a model, a budget, the conductor. */
+  const dirty = chosen !== null || attach.files.length > 0 || ticketRef !== null || also.length > 0 || models.template !== ''
+    || budgetDraft !== NO_BUDGET || conductor !== 'tako';
+  useEffect(() => {
+    onDirty?.(dirty);
+  }, [dirty, onDirty]);
   const chips = current === null ? [] : [
     ...(conducts ? [{ target: 'conductor' as const, text: 'Claude conducts' }] : []),
     ...optionChips({
       template: current.template, draft: current.draft, shown, general, choices, single: solo,
-      also: alsoTicked.map((p) => p.name), budget: budget.budget, framework, projectFramework,
+      budget: budget.budget, framework, projectFramework,
     }).filter((c) => !(conducts && current.template.optional.some((b) => b.interactive && c.target === `optional:${b.name}`))),
   ];
 
@@ -408,6 +425,7 @@ export function NewRunPanel({
           <span className={styles.projectPick} title={projectPath ?? undefined}>
             <Badge name={projects.find((p) => p.id === projectId)?.name ?? project} />
             <select
+              ref={projectOpener}
               aria-label="Project"
               value={projectId}
               onChange={(ev) => {
@@ -442,7 +460,19 @@ export function NewRunPanel({
         <button type="button" onClick={onClose} aria-label="Close">×</button>
       </header>
       {adding && (
-        <AddProject className={styles.addProject} onAdd={(path) => onAddProject(path).then(() => setAdding(false))} onCancel={() => setAdding(false)} />
+        <AddProjects
+          className={styles.addProject}
+          projects={projects}
+          next={projectId}
+          folders={folders}
+          siblingsFirst
+          onClose={() => setAdding(false)}
+          onAdd={async (paths, by) => {
+            if (by === 'siblings') return onAddProjects(paths, by);
+            await onAddProject(paths[0]);
+            setAdding(false);
+          }}
+        />
       )}
       {frameworksError && <p role="alert" className={styles.error}>{frameworksError}</p>}
       {loadError && <p role="alert" className={styles.error}>{loadError}</p>}
@@ -534,6 +564,45 @@ export function NewRunPanel({
         )}
         {others.filter((p) => shown.includes(p.name)).map(parameterField)}
 
+        {/* The other repos a Just Claude chat also works in (api.md §19.7), on its face: Just Claude has no other field. */}
+        {t?.tree === 'main' && (
+          <fieldset className={styles.also} data-option="also">
+            <legend>Also work in…</legend>
+            {alsoOffered.map((p) => (
+              <label key={p.id} className={styles.switch} title={p.path}>
+                <input
+                  type="checkbox"
+                  checked={also.includes(p.id)}
+                  onChange={(ev) => {
+                    setProblem(null);
+                    setAlso((a) => (ev.target.checked ? [...a, p.id] : a.filter((x) => x !== p.id)));
+                  }}
+                />
+                <Badge name={p.name} /> {p.name}
+              </label>
+            ))}
+            {/* api.md §35.4: added here, the new repos are ticked. */}
+            {addingRepo ? (
+              <AddProjects
+                projects={projects}
+                next={projectId}
+                folders={folders}
+                siblingsFirst
+                preTick
+                onClose={() => setAddingRepo(false)}
+                onAdd={async (paths, by) => {
+                  const added = await onAddProjects(paths, by);
+                  setProblem(null);
+                  setAlso((a) => [...a, ...added.map((p) => p.id).filter((id) => !a.includes(id))]);
+                  setAddingRepo(false);
+                }}
+              />
+            ) : (
+              <button ref={repoOpener} type="button" className={styles.addRepo} onClick={() => setAddingRepo(true)}>+ Add repo…</button>
+            )}
+            <p className={styles.hint}>Claude also sees these repos and their agents, and works in their main folders.</p>
+          </fieldset>
+        )}
         {/* Always in the same place, so the framework is where it was while E15 loads; open by itself when E15 failed. */}
         <details
           ref={optionsRef}
@@ -595,26 +664,6 @@ export function NewRunPanel({
               </>
             )}
             {others.filter((p) => !shown.includes(p.name)).map(parameterField)}
-            {/* The other repos a Just Claude chat also works in (api.md §19.7). */}
-            {t?.tree === 'main' && alsoOffered.length > 0 && (
-              <fieldset className={styles.also} data-option="also">
-                <legend>Also work in…</legend>
-                {alsoOffered.map((p) => (
-                  <label key={p.id} className={styles.switch} title={p.path}>
-                    <input
-                      type="checkbox"
-                      checked={also.includes(p.id)}
-                      onChange={(ev) => {
-                        setProblem(null);
-                        setAlso((a) => (ev.target.checked ? [...a, p.id] : a.filter((x) => x !== p.id)));
-                      }}
-                    />
-                    <Badge name={p.name} /> {p.name}
-                  </label>
-                ))}
-                <p className={styles.hint}>Claude also sees these repos and their agents, and works in their main folders.</p>
-              </fieldset>
-            )}
             {t && (
               <div data-option="budget">
                 <BudgetFields draft={budgetDraft} onChange={setBudgetDraft} problem={budget.problem} />
@@ -639,6 +688,9 @@ export function NewRunPanel({
                   {c.text}
                 </button>
               ))}
+              {dirty && onDiscard && (
+                <button type="button" className={styles.discard} onClick={onDiscard}>Discard draft</button>
+              )}
             </div>
             {busyShown?.anyway && (
               <DailyStartGuard usage={usage} refusal={busyShown.message} disabled={!ready || sending} onAnyway={() => start(true)} />

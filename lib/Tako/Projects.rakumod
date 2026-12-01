@@ -339,20 +339,49 @@ sub known-handles(:$serve, :$home --> Hash) is export {
     $home.defined ?? handle-paths(list-projects(:$serve, :$home, :brief)) !! {}
 }
 
-#| E14: adds PATH (absolute or `~/...`) to `~/.tako/projects.json`
-#| (written to a temporary file, then renamed), and takes its id off
-#| `hidden` (E34). Returns `project` (as E13 lists it), `added` (True when
-#| the file was written), or `error`.
+#| A path as E14 and E56 take it: absolute, or `~/...` under HOME (and
+#| `~` alone when `bare` allows it). An IO::Path, or a Str saying why not.
+sub given-path(Str $path, :$home!, Bool :$bare --> Any) {
+    return "path must not contain a NUL character." if $path.contains("\0");
+    return $home.IO if $bare && $path eq '~';
+    return $home.IO.add($path.substr(2)) if $path.starts-with('~/');
+    return $path.IO if $path.IO.is-absolute;
+    "path must be absolute or start with ~/: $path"
+}
+
+#| E14 with one path: `add-projects` with that one. Returns `project`
+#| (as E13 lists it), `added` (True when the file was written), or `error`.
 sub add-project(Str $path, :$serve, :$home! --> Hash) is export {
-    return %( error => "path must not contain a NUL character." ) if $path.contains("\0");
-    my $dir = do if $path.starts-with('~/') { $home.IO.add($path.substr(2)) }
-              elsif $path.IO.is-absolute     { $path.IO }
-              else { return %( error => "path must be absolute or start with ~/: $path" ) };
-    my $shown = (try $dir.resolve.Str) // $dir.Str;
-    return %( error => "$shown is not a git repository (it has no .git folder)." ) unless is-project($dir);
-    my $real = $dir.resolve;
-    my $id = project-id($real.Str);
-    with list-projects(:$serve, :$home).first(*<id> eq $id) { return %( project => $_, added => False ) }
+    my %r = add-projects(($path,), :$serve, :$home);
+    %r<error> ?? %r !! %( project => %r<projects>[0], added => so %r<added> )
+}
+
+#| The most paths one E14 takes (api.md §35.3).
+our $MAX-ADD is export = 50;
+
+#| E14 (api.md §9.1, §35.3): adds PATHS (each absolute or `~/...`) to
+#| `~/.tako/projects.json` and takes their ids off `hidden` (E34). All or
+#| nothing: when one is refused nothing is written and `error` names every
+#| refusal. Already listed ones are not written again. One write (a
+#| temporary file, then rename). Returns `projects` (as E13 lists them, in
+#| the order given, once each) and `added` (those written), or `error`.
+sub add-projects(@paths, :$serve, :$home! --> Hash) is export {
+    return %( error => "paths must hold 1 to $MAX-ADD paths; it has {+@paths}." )
+        unless 1 <= @paths <= $MAX-ADD;
+    my (@real, @refused);
+    for @paths -> $path {
+        my $dir = given-path($path, :$home);
+        if $dir ~~ Str { @refused.push: $dir; next }
+        my $shown = (try $dir.resolve.Str) // $dir.Str;
+        if is-project($dir) { @real.push: $dir.resolve }
+        else { @refused.push: "$shown is not a git repository (it has no .git folder)." }
+    }
+    return %( error => @refused.unique.join(' ') ) if @refused;
+    @real = @real.unique(:as(*.Str));
+    my @ids = @real.map({ project-id(.Str) });
+    my %listed = list-projects(:$serve, :$home).map({ .<id> => $_ });
+    my @new = @real.grep({ !%listed{project-id(.Str)} });
+    return %( projects => @ids.map({ %listed{$_} }).List, added => () ) unless @new;
 
     my $file = projects-file($home);
     my %j;
@@ -362,12 +391,55 @@ sub add-project(Str $path, :$serve, :$home! --> Hash) is export {
             unless $j ~~ Associative && ($j<projects> // []) ~~ Positional;
         %j = $j.Hash;               # `frameworks` (E23) is kept
     }
-    %j<projects> = [|(%j<projects> // []).list.grep(* ne $real.Str), $real.Str];
-    %j<hidden> = [%j<hidden>.list.grep(* ne $id)] if %j<hidden> ~~ Positional;
+    my @strs = @new».Str;
+    my $new-ids = @strs.map(&project-id).Set;
+    %j<projects> = [|(%j<projects> // []).list.grep({ $_ ∉ @strs }), |@strs];
+    %j<hidden> = [%j<hidden>.list.grep(* ∉ $new-ids)] if %j<hidden> ~~ Positional;
     with write-projects($file, %j) { return %( error => $_ ) }
-    %( project => list-projects(:$serve, :$home).first(*<id> eq $id)
-                  // entry($real, 'added', $home).grep(*.key ne 'instant').Hash,
-       added => True )
+    %listed = list-projects(:$serve, :$home).map({ .<id> => $_ });
+    my &row = -> IO::Path $real {
+        %listed{project-id($real.Str)} // entry($real, 'added', $home).grep(*.key ne 'instant').Hash
+    };
+    %( projects => @real.map(&row).List, added => @new.map(&row).List )
+}
+
+#| The most entries one E56 answer holds (api.md §35.2).
+our $MAX-FOLDERS is export = 200;
+
+#| E56 (api.md §35.2): the subfolders of the folder PATH (absolute, `~` or
+#| `~/...`), one level deep. Names starting with `.` are left out unless
+#| PREFIX starts with `.`; PREFIX keeps names starting with it, case-blind;
+#| REPOS keeps git repos only. Each entry: `name`, `path`, `git` (a `.git`
+#| folder, as `is-project`), `listed` (the id in LISTED, real path => E13
+#| id, of its real path, else Nil). Sorted by name, at most
+#| $MAX-FOLDERS; `more` when cut. Writes nothing, runs no git. Returns
+#| `{path, more, folders}`, or `error`.
+sub list-folders(Str $path, Str :$prefix = '', Bool :$repos, :%listed, :$home! --> Hash) is export {
+    my $dir = given-path($path, :$home, :bare);
+    return %( error => $dir ) if $dir ~~ Str;
+    my $shown = $dir.Str;
+    $shown .= subst(/<[/\\]>+ $/, '') unless $shown ~~ /^ [<[A..Za..z]> ':']? <[/\\]>+ $/;
+    $dir = $shown.IO;                                 # entries without `//` (`~/dev//`)
+    return %( error => "No folder $shown." ) unless $dir.e;
+    return %( error => "$shown is a file, not a folder." ) unless $dir.d;
+    my @names = (try $dir.dir.map(*.basename).eager)
+        // return %( error => "Cannot read the folder $shown: {$!.message}" );
+    my $pre = $prefix.fc;
+    @names = @names.grep({ $prefix.starts-with('.') || !.starts-with('.') })
+                   .grep({ .fc.starts-with($pre) })
+                   .sort({ .fc, $_ });
+    my (@out, $more);
+    for @names -> $name {
+        my $entry = $dir.add($name);
+        next unless try $entry.d;                     # a link to a folder counts
+        my $git = is-project($entry);
+        next if $repos && !$git;
+        if @out == $MAX-FOLDERS { $more = True; last }
+        my $real = $git ?? (try $entry.resolve.Str) !! Nil;
+        @out.push: %( :$name, path => $entry.Str, :$git,
+                      listed => ($real.defined ?? %listed{$real} // Any !! Any) );
+    }
+    %( path => $shown, more => so $more, folders => @out.List )
 }
 
 #| E15 `agents`: `claude` (built in, plain Claude Code), then the names of

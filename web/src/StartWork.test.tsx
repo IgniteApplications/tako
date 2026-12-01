@@ -193,14 +193,12 @@ describe('one list for every project, tabs (api.md §18.4, §18.6, §18.7)', () 
         return blog;
       },
     });
-    // No "+" in the list head: there, "+" reads as a new run.
     await screen.findByRole('list', { name: 'Runs in Tako' });
-    expect(screen.queryByRole('button', { name: 'Add project' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'New run' }));
     const picker = within(await screen.findByRole('complementary', { name: /^New run in / })).getByRole<HTMLSelectElement>('combobox', { name: 'Project' });
     expect([...picker.options].at(-1)?.textContent).toBe('Add project…');
     fireEvent.change(picker, { target: { value: '#add' } });
-    const field = await screen.findByRole('textbox', { name: 'Add project by path' });
+    const field = await screen.findByRole('combobox', { name: 'Add project by path' });
     expect(picker.value).not.toBe('#add'); // still on the project chosen before
     fireEvent.change(field, { target: { value: '~/nope' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
@@ -210,7 +208,7 @@ describe('one list for every project, tabs (api.md §18.4, §18.6, §18.7)', () 
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     const panel = await screen.findByRole('complementary', { name: 'New run in site' });
     expect(within(panel).getByRole<HTMLSelectElement>('combobox', { name: 'Project' }).value).toBe('-Users-me-site');
-    expect(screen.queryByRole('textbox', { name: 'Add project by path' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Add project by path' })).toBeNull();
   });
 });
 

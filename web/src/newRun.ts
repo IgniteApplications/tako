@@ -139,7 +139,7 @@ export function shownAgents(t: Template, draft: NewRunDraft): string[] {
 }
 
 /** Where a chip leads in Options: the field it was set in. `optional:<name>`, `param:<name>` name one field. */
-export type OptionTarget = 'model' | 'stages' | 'also' | 'budget' | 'framework' | 'conductor' | `optional:${string}` | `param:${string}`;
+export type OptionTarget = 'model' | 'stages' | 'budget' | 'framework' | 'conductor' | `optional:${string}` | `param:${string}`;
 export interface Chip { target: OptionTarget; text: string }
 
 /** What New run's Options hold now, for its chips. */
@@ -147,13 +147,11 @@ export interface OptionFacts {
   template: Template; draft: NewRunDraft; shown: readonly string[];
   /** The general model choice (a pipeline), and the per-stage ones; Just Claude's one stage is in `choices`. */
   general: StageChoice; choices: Readonly<Record<string, StageChoice>>; single: boolean;
-  /** The other projects ticked under "Also work in", by name. */
-  also: readonly string[];
   budget: Budget | null; framework: string; projectFramework: string;
 }
 
 /** A chip for each setting under Options that is not its default (new-run-declutter.md), in Options' order: Model ·
- *  Effort, Per stage, optional blocks, other fields, Also work in, Budget, Framework. */
+ *  Effort, Per stage, optional blocks, other fields, Budget, Framework. */
 export function optionChips(f: OptionFacts): Chip[] {
   const chips: Chip[] = [];
   const t = f.template;
@@ -174,7 +172,6 @@ export function optionChips(f: OptionFacts): Chip[] {
     if (f.shown.includes(p.name) || v === '' || v === (p.default ?? '')) continue;
     chips.push({ target: `param:${p.name}`, text: `${fieldLabel(p.name)}: ${v}` });
   }
-  for (const name of f.also) chips.push({ target: 'also', text: `+${name}` });
   if (f.budget !== null) {
     const parts = [
       ...(f.budget.five_hour !== undefined ? [`${percent(f.budget.five_hour)}%`] : []),

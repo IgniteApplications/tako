@@ -21,7 +21,7 @@ async function newRun() {
 }
 const options = (panel: HTMLElement) => within(panel).getByText('Options').closest('details')!;
 const chips = (panel: HTMLElement) =>
-  [...within(panel).getByRole('button', { name: 'Start' }).parentElement!.querySelectorAll('button')].slice(1).map((b) => b.textContent);
+  [...within(panel).getByRole('button', { name: 'Start' }).parentElement!.querySelectorAll('button')].slice(1).map((b) => b.textContent).filter((t) => t !== 'Discard draft');
 
 beforeEach(() => window.history.replaceState(null, '', '/'));
 

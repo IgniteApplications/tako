@@ -410,6 +410,12 @@ export interface Project {
   /** Whether it is framework ready (api.md §14.2); null from a server before readiness. */
   readiness: Readiness | null;
 }
+/** E56 (api.md §35.2), one subfolder: `git` when it has a `.git` folder; `listed` its E13 id when listed, else null. */
+export interface Folder { name: string; path: string; git: boolean; listed: string | null }
+/** E56: the real path of the folder read, its subfolders sorted by name, at most 200; `more` when cut. */
+export interface Folders { path: string; more: boolean; folders: Folder[] }
+/** E56's query: `path` absolute, `~` or `~/…`; `prefix` case-blind; `repos` only git repos. */
+export interface FolderQuery { path: string; prefix?: string; repos?: boolean }
 /** E13 `orphans` (api.md §9.1). `pins`: the `refs/tako/<run-id>/` prefixes of gone runs that still have a folder or branch
  *  (§30.3 "Leftover pins"); [] from a server before them. `count` counts entries of all three. */
 export interface Orphans { count: number; folders: string[]; branches: string[]; pins: string[] }

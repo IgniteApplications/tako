@@ -149,19 +149,15 @@ describe('polish (2026-11-28)', () => {
     expect(within(await again()).queryByText('main folders')).toBeNull();
   });
 
-  it('"Also work in…" is under Options, before the budget and the framework; ticked, a chip by Start says so and opens it', async () => {
+  it('"Also work in…" is on Just Claude\'s face, before Options; ticked, no chip by Start (it is in view)', async () => {
     open();
     const panel = await newRunInShop();
     const options = within(panel).getByText('Options').closest('details')!;
-    expect(options.open).toBe(false);
-    const also = within(options).getByRole('group', { name: 'Also work in…' });
-    const framework = within(options).getByRole('combobox', { name: 'Framework' });
-    expect(also.compareDocumentPosition(framework) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const also = within(panel).getByRole('group', { name: 'Also work in…' });
+    expect(options.contains(also)).toBe(false);
+    expect(also.compareDocumentPosition(options) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(within(also).getAllByRole('checkbox')[0]);
-    const chip = within(panel).getByRole('button', { name: /^\+/ });
-    fireEvent.click(chip);
-    await waitFor(() => expect(options.open).toBe(true));
-    expect(document.activeElement).toBe(within(also).getAllByRole('checkbox')[0]);
+    expect(within(panel).queryByRole('button', { name: /^\+(?! Add)/ })).toBeNull();
   });
 
   it('a group with a running chat is open on load, though nothing there needs you', async () => {

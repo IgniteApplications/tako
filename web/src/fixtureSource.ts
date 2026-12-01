@@ -33,6 +33,7 @@ import { stageBlocks } from './start';
 import type { JiraKey, JiraKeyBody, JiraSite, LinearKey, Ticket, TicketInfo, TicketSetup } from './contract';
 import { parseGitDraft, parseGitStatus, parseRecordedTickets } from './parse';
 import { fixtureGit } from './fixtureGit';
+import { listFolders, parseFolderTree, pathRefusal, projectId, realPath } from './fixtureFolders';
 import { foldTicket, jiraSiteOf, readTicketRef, refreshed, ticketSite, trackerOf } from './linear';
 import { CONDUCTOR, conductRefusal, isConducted, withConductor } from './conduct';
 
@@ -853,6 +854,33 @@ export function fixtureServer(): Server {
     if (!p) throw new Refused(404, `There is no project ${id}.`);
     return p;
   };
+  /** E56's folders (api.md §35.6): fixtures/folders.json. */
+  const folderTree = parseFolderTree(JSON.parse(fixtureFile('folders.json')));
+  /** E14 (api.md §35.3): every path checked, all or nothing, every refusal named. A known project is listed again
+   *  (E34's `hidden`, api.md §9.1); a new one joins the list in memory, with no runs and no recorded readiness. */
+  const addPaths = (paths: readonly string[]): Project[] => {
+    const known = (path: string) => projects.find((p) => p.path === realPath(path));
+    const refused = paths.flatMap((path) => (known(path) ? [] : [pathRefusal(folderTree, path)].filter((r) => r !== null)));
+    if (refused.length > 0) throw new Refused(400, refused.join(' '));
+    return paths.map((path) => {
+      const was = known(path);
+      if (was) {
+        hidden.delete(was.id);
+        return was;
+      }
+      const real = realPath(path) ?? path;
+      const name = real.slice(real.lastIndexOf('/') + 1);
+      const handle = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      const p: Project = {
+        id: projectId(real), name, label: name, path: real, source: 'added', used: null,
+        handle: /^[a-z]/.test(handle) && !projects.some((q) => q.handle === handle) ? handle : null,
+        orphans: { count: 0, folders: [], branches: [], pins: [] }, framework: 'full', readiness: null,
+      };
+      projects.push(p);
+      builders.set(p.id, fixtureTemplates(agentsOf(p), () => templates.templates, graphOf, recordedText, [], []));
+      return p;
+    });
+  };
   /** The drawing of a new run: templates/<name>.graph.json, else a recorded run of that pipeline. */
   const graphOf = async (name: string): Promise<Graph | null> => {
     const own = files[`../fixtures/templates/${name}.graph.json`];
@@ -925,16 +953,13 @@ export function fixtureServer(): Server {
       }),
     restoreTemplate: (id, file) => Promise.resolve().then(() => builder(id).restore(file)),
     listProjects: () => Promise.resolve().then(() => listed().map(readNow)),
-    addProject: (path) =>
+    addProject: (path) => Promise.resolve().then(() => addPaths([path])[0]),
+    addProjects: (paths) =>
       Promise.resolve().then(() => {
-        const real = path.replace(/^~\//, '/Users/you/');
-        const known = projects.find((p) => p.path === real);
-        if (known) {
-          hidden.delete(known.id); // E14 lists a removed project again (api.md §9.1)
-          return known;
-        }
-        throw new Refused(400, `${real} is not a git repository (it has no .git folder).`);
+        if (paths.length === 0 || paths.length > 50) throw new Refused(400, 'paths: 1 to 50 folders.');
+        return addPaths(paths);
       }),
+    folders: (q) => Promise.resolve().then(() => listFolders(folderTree, q, (path) => listed().find((p) => p.path === path)?.id ?? null)),
     templates: (id, name) =>
       Promise.resolve().then(() => {
         // E15 with ?framework= (api.md §9.2): what that framework offers; without it, the project's default.

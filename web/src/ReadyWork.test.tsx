@@ -220,14 +220,14 @@ describe('Make framework ready (api.md §14.3)', () => {
     await button();
     held = true;
     fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), { target: { value: '#add' } });
-    fireEvent.change(await screen.findByRole('textbox', { name: 'Add project by path' }), { target: { value: '/Users/you/dev/notes' } });
+    fireEvent.change(await screen.findByRole('combobox', { name: 'Add project by path' }), { target: { value: '/Users/you/dev/shop-api' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     fireEvent.click(await button());
     await waitFor(() => expect(s.setFramework).toHaveBeenCalledWith(TAKO, 'full'));
     expect(await within(await readiness()).findByText('Framework ready · 6 agents')).toBeTruthy();
     held = false;
     act(() => release());
-    await waitFor(() => expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Project' }).value).toBe(NOTES));
+    await waitFor(() => expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Project' }).value).toBe('-Users-you-dev-shop-api'));
     fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), { target: { value: TAKO } });
     expect(await within(await readiness()).findByText('Framework ready · 6 agents')).toBeTruthy();
   });

@@ -781,7 +781,7 @@ describe('product owner fixes', () => {
 
 describe('This stage gets', () => {
   /** The user's pipeline: backend-engineer, then react-engineer; both get task and context, react-engineer not the other's result. */
-  async function martins() {
+  async function editedTemplate() {
     const { server, edits } = spied();
     const file = await server.createTemplate(TAKO, { name: 'pair' });
     const initial = { ...file, ...(await server.editTemplate(TAKO, 'pair', { version: file.version, ops: [
@@ -795,7 +795,7 @@ describe('This stage gets', () => {
   }
 
   it('one list: the task, the context, then result of backend-engineer; ticking it connects, unticking disconnects', async () => {
-    const { edits } = await martins();
+    const { edits } = await editedTemplate();
     expect(card('react-engineer')?.textContent).toBe('stage react-engineergets: task, context');
     fireEvent.click(card('react-engineer') as HTMLElement);
     const panel = within(await screen.findByRole('complementary', { name: 'Block' }));
@@ -814,7 +814,7 @@ describe('This stage gets', () => {
   });
 
   it('what it gets comes first, a line, then what it could get; unticking the context moves it under the line', async () => {
-    await martins();
+    await editedTemplate();
     fireEvent.click(card('react-engineer') as HTMLElement);
     const aside = await screen.findByRole('complementary', { name: 'Block' });
     const lists = () => [...aside.querySelectorAll('ul')].map((ul) => [...ul.querySelectorAll('label')].map((l) => l.textContent));
@@ -826,7 +826,7 @@ describe('This stage gets', () => {
   });
 
   it('Esc closes the panel after a click on a box in it, and after a click on the canvas first', async () => {
-    await martins();
+    await editedTemplate();
     for (const first of [null, '.react-flow__pane']) {
       if (first) fireEvent.click(document.querySelector(first) as HTMLElement);
       fireEvent.click(card('react-engineer') as HTMLElement);
@@ -842,7 +842,7 @@ describe('This stage gets', () => {
   });
 
   it('Esc closes the panel with the focus on the Agent list (Tab to it); in the Name field the first Esc only leaves it', async () => {
-    await martins();
+    await editedTemplate();
     fireEvent.click(card('react-engineer') as HTMLElement);
     const aside = await screen.findByRole('complementary', { name: 'Block' });
     const agent = within(aside).getByRole('combobox', { name: 'Agent' });
@@ -858,14 +858,14 @@ describe('This stage gets', () => {
   });
 
   it('Add gate: the new gate gets the diffs of the stages before it, so there is something to review at it', async () => {
-    await martins();
+    await editedTemplate();
     fireEvent.click(screen.getByRole('button', { name: 'Add approval step' }));
     await waitFor(() => expect(card('approve')).not.toBeNull());
     expect(card('approve')?.textContent).toBe("approval · approvegets: backend-engineer's diff,react-engineer's diff");
   });
 
   it('the first stage is offered no block; a gate is "This gate gets"', async () => {
-    await martins();
+    await editedTemplate();
     fireEvent.click(card('backend-engineer') as HTMLElement);
     const panel = within(await screen.findByRole('complementary', { name: 'Block' }));
     expect(panel.getAllByRole('checkbox').map((b) => b.closest('label')?.textContent)).toEqual(['the task', 'the context']);
@@ -876,7 +876,7 @@ describe('This stage gets', () => {
   });
 
   it('stage, gate, new stage: Add to pipeline after the gate gets the stage\'s result, not nothing', async () => {
-    const { edits } = await martins();
+    const { edits } = await editedTemplate();
     fireEvent.click(screen.getByRole('button', { name: 'Add approval step' }));
     await waitFor(() => expect(card('approve')).not.toBeNull());
     fireEvent.click(await agents().findByRole('button', { name: 'qa-engineer' }));
@@ -886,7 +886,7 @@ describe('This stage gets', () => {
   });
 
   it('under the canvas a legend tells the two lines apart ("gets": an Inputs line carries the task, not a result); the arrow says "runs after"', async () => {
-    await martins();
+    await editedTemplate();
     expect(screen.getByText((_, el) => el?.tagName === 'P' && el.textContent === 'runs after · gets')).toBeTruthy();
     const order = (flow().edges ?? []).find((e) => e.id.startsWith('order:'));
     expect(order).toMatchObject({ type: 'order', ariaLabel: 'runs after' });

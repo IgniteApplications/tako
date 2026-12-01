@@ -322,10 +322,19 @@ button.num:focus-visible {
 
 /* "Add project…" chosen in New run: its path field right under the project list. */
 .addProject {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
   margin-top: 4px;
+}
+
+/* "+ Add repo…", the last row of "Also work in…". */
+.addRepo {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
 }
 
 .field {
@@ -1037,6 +1046,18 @@ button.num:focus-visible {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+/* "Discard draft": quiet, last in Start's row. */
+.discard {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
 }
 
 .chip {
