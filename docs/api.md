@@ -6277,7 +6277,7 @@ app is a client of the API. It recognises Tako by E13 and stops it by SIGINT.
 |---|---|
 | `tako app install [--port 8256] [--repo DIR]` | Writes `~/Applications/Tako.app` and `~/Applications/Quit Tako.app` (36.3), shows them in Finder, prints "Drag it to the Dock." Again: rewrites it (after moving the checkout, a new `PATH`, a new port) |
 | `tako app open [--port 8256] [--repo DIR]` | What the app runs; also usable in a terminal. Starts Tako if needed, then opens the page (36.4) |
-| `tako app stop [--notify]` | Stops the Tako the app started (36.5). `--notify`: says it in a notification, not on stdout |
+| `tako app stop [--port N] [--notify]` | Stops the Tako the app started (36.5), on `--port`, else the port recorded at install in `~/.tako/app.json`, else 8256. `--notify`: says it in a notification, not on stdout |
 | `tako app uninstall` | Removes both apps. Stops nothing; leaves `~/.tako/` |
 
 macOS only. Elsewhere each exits 1: "tako app is macOS only for now; run `tako serve`."
@@ -6298,8 +6298,10 @@ repository" warning goes to the log); every project comes from the list (§9.1).
 #!/bin/sh
 export PATH='/opt/homebrew/bin:/Users/you/.nvm/versions/node/v22/bin:/usr/bin:/bin'   # the install shell's, #5
 export LANG='en_US.UTF-8'
-exec raku -I'/Users/you/tako/lib' '/Users/you/tako/bin/tako' app open --port 8256
+raku -I'/Users/you/tako/lib' '/Users/you/tako/bin/tako' app open --port 8256 || /usr/bin/osascript -e 'display alert "Tako could not start" message "Run tako app install in a terminal. Log: ~/.tako/serve.log"'
 ```
+
+No `exec`: when `tako` itself cannot run (raku gone from the recorded PATH, the checkout moved, code that no longer compiles) the fallback alert still shows. Started from the app, `app open` and `app stop --notify` exit 0 once their own alert or notification has spoken, so the fallback never doubles an alert. Quit Tako's launcher has the same fallback ("Tako could not stop").
 
 - **`LSUIElement true` is load-bearing.** Without it macOS kills the
   server when the 3-line launcher ends, silently. No Dock icon, no menu

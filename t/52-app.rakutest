@@ -1,0 +1,418 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use Tako::App;
+
+# tako app (api.md §36): the generated bundles, the launcher, and open/stop
+# against a fake `tako serve` on a free port. Scratch folders only: never the
+# real ~/Applications, ~/.tako, port 8256, Finder or the browser.
+
+my $root  = $*PROGRAM.parent.parent.absolute.IO;
+my $fake  = $root.add('t/bin/fake-tako.raku');
+my $mac   = $*KERNEL.name eq 'darwin';
+my $win   = $*DISTRO.is-win;
+
+sub free-port(--> Int) {
+    my $tap = IO::Socket::Async.listen('127.0.0.1', 0).tap;
+    my $port = await $tap.socket-port;
+    $tap.close;
+    $port
+}
+sub wait-for(&cond, Real $s = 15 --> Bool) {
+    my $until = now + $s;
+    until cond() { return False if now > $until; sleep 0.1 }
+    True
+}
+sub sh-out(*@cmd, :%env --> Str) {
+    my $p = run |@cmd, :out, :err, |(:%env if %env);
+    my $o = $p.out.slurp(:close); $p.err.slurp(:close);
+    $o
+}
+
+subtest 'Info.plist' => {
+    my $p = info-plist(id => 'local.tako.app', name => 'Tako');
+    like $p, / '<key>LSUIElement</key>' \s* '<true/>' /, 'LSUIElement true: it keeps the server alive';
+    like $p, / '<key>CFBundleExecutable</key>' \s* '<string>Tako</string>' /, 'executable Tako';
+    like $p, / '<key>CFBundleIconFile</key>' \s* '<string>Tako</string>' /, 'icon Tako';
+    skip 'plutil is macOS only', 2 unless $mac;
+    if $mac {
+        my $f = temp-dir('tako-plist').add('Info.plist');
+        $f.spurt($p);
+        is sh-out('plutil', '-extract', 'CFBundleIdentifier', 'raw', ~$f).trim, 'local.tako.app', 'plutil reads the id';
+        is sh-out('plutil', '-extract', 'LSUIElement', 'raw', ~$f).trim, 'true', 'plutil reads LSUIElement';
+    }
+}
+
+subtest 'launcher: recorded variables only, raku through PATH' => {
+    my $checkout = temp-dir("tako-check'out");
+    my %env = PATH => "/opt/x'y/bin:/usr/bin:/bin", LANG => 'en_US.UTF-8', LC_CTYPE => 'de_DE.UTF-8',
+              TAKO_CLAUDE => 'claude --x', ANTHROPIC_API_KEY => 'secret', HOME => '/Users/x', TAKO_WEB => '';
+    my $s = launcher-script(:%env, :$checkout, args => <app open --port 8256>);
+    my @l = $s.lines;
+    is @l[0], '#!/bin/sh', 'a shell script';
+    is @l[1], Q[export PATH='/opt/x'\''y/bin:/usr/bin:/bin'], 'PATH first, quoted';
+    is @l[2], Q[export LANG='en_US.UTF-8'], 'LANG';
+    is @l[3], Q[export LC_CTYPE='de_DE.UTF-8'], 'LC_*';
+    is @l[4], Q[export TAKO_CLAUDE='claude --x'], "Tako's own variables when set";
+    is @l[5], "raku -I'{$checkout.add('lib').Str.subst("'", Q['\''], :g)}' "
+            ~ "'{$checkout.add('bin/tako').Str.subst("'", Q['\''], :g)}' 'app' 'open' '--port' '8256' "
+            ~ Q[|| '/usr/bin/osascript' -e 'display alert "Tako could not start" message "Run tako app install in a terminal. Log: ~/.tako/serve.log"'],
+       'raku from the checkout, no exec: an alert when it cannot run';
+    like launcher-script(:%env, :$checkout, args => ('x',), title => 'Tako could not stop'),
+        /'display alert "Tako could not stop"'/, 'Quit Tako: its own title';
+    is @l.elems, 6, 'nothing else';
+    unlike $s, /secret|HOME|TAKO_WEB/, 'no secrets, no other variables, no empty ones';
+    like launcher-script(env => {}, :$checkout, args => ('x',)), / "export LANG=''" /, 'LANG even when empty';
+
+    skip 'needs /bin/sh', 7 if $win;
+    unless $win {
+        # Run it with an empty environment, as Finder does: it must find raku and pass the variables.
+        $checkout.add('bin').mkdir;
+        $checkout.add('bin/tako').spurt(q:to/END/);
+            say "PATH=%*ENV<PATH>"; say "LANG=%*ENV<LANG>"; say "ARGS={@*ARGS.join(' ')}"; say "KEY={%*ENV<ANTHROPIC_API_KEY> // ''}";
+            END
+        %env<PATH> = $*EXECUTABLE.parent.absolute ~ ':/usr/bin:/bin';
+        my $l = $checkout.add('launcher');
+        $l.spurt(launcher-script(:%env, :$checkout, args => <app open --port 8256>));
+        my $out = sh-out('/usr/bin/env', '-i', '/bin/sh', ~$l);
+        like $out, /^^ "PATH={%env<PATH>}" $$/, 'PATH recorded';
+        like $out, /^^ 'LANG=en_US.UTF-8' $$/, 'LANG recorded';
+        like $out, /^^ 'ARGS=app open --port 8256' $$/, 'arguments passed';
+
+        # When tako cannot run, the launcher's own alert (a fake osascript) says so.
+        my $osa-dir = temp-dir('tako-osa');
+        my $alerts = $osa-dir.add('alerts');
+        my $osa = $osa-dir.add('osascript');
+        $osa.spurt(qq[#!/bin/sh\nprintf '%s\\n' "\$*" >> '$alerts'\n]);
+        $osa.chmod(0o755);
+        sub launch(IO() $co, %e = %env) {
+            $alerts.unlink if $alerts.e;
+            $l.spurt(launcher-script(env => %e, checkout => $co, args => <app open>, osascript => ~$osa));
+            sh-out('/usr/bin/env', '-i', '/bin/sh', ~$l);
+            $alerts.e ?? $alerts.slurp !! ''
+        }
+        is launch($checkout), '', 'tako ran: no alert';
+        like launch(temp-dir('tako-moved')), /'display alert "Tako could not start"'/, 'checkout moved: alert';
+        $checkout.add('bin/tako').spurt("this is not Raku \{
+");
+        like launch($checkout), /'Run tako app install in a terminal'/, 'code that does not compile: alert';
+        like launch($checkout, %(PATH => '/usr/bin:/bin')), /'could not start'/, 'raku not on PATH: alert';
+    }
+}
+
+# A folder of stand-ins for macOS's `open` and `osascript` and for `claude`:
+# each appends its name and arguments to `calls`. Never the real ones.
+my $fakebin = temp-dir('tako-fakebin');
+my $calls = $fakebin.add('calls');
+for <open osascript> -> $n {
+    $fakebin.add($n).spurt(qq[#!/bin/sh\nprintf '%s\\n' "$n \$*" >> '$calls'\n]);
+    $fakebin.add($n).chmod(0o755);
+}
+my $claude-dir = temp-dir('tako-claude');
+$claude-dir.add('claude').spurt("#!/bin/sh\n"); $claude-dir.add('claude').chmod(0o755);
+my $raku-path = "{$fakebin}:{$*EXECUTABLE.parent.absolute}:/usr/bin:/bin";
+
+if $mac {
+    subtest 'install: two bundles, fresh files, ownership' => {
+        my $apps = temp-dir('tako-apps').add('Applications');
+        my $checkout = $root;
+        my $ihome = temp-dir('tako-ihome');
+        my $repo = make-repo();
+        my %r = app-install(:$apps, :$checkout, env => { PATH => "$raku-path:$claude-dir", LANG => 'C' }, port => 8300,
+                            repo => ~$repo, home => $ihome);
+        my @p = %r<paths>.list;
+        nok %r<updated>, 'new';
+        is %r<warnings>.elems, 0, 'no warnings: raku and claude are on PATH';
+        is recorded-port($ihome), 8300, 'the port recorded in ~/.tako/app.json';
+        is @p».basename, ('Tako.app', 'Quit Tako.app'), 'both bundles';
+        for @p Z <local.tako.app local.tako.quit> -> ($b, $id) {
+            is bundle-id($b), $id, "{$b.basename}: $id";
+            is sh-out('plutil', '-lint', ~$b.add('Contents/Info.plist')).trim.ends-with('OK'), True, 'valid plist';
+            ok $b.add('Contents/MacOS/Tako').x, 'launcher executable';
+            is $b.add('Contents/Resources/Tako.icns').slurp(:bin).subbuf(0, 4).decode('latin-1'), 'icns', 'an .icns';
+            is sh-out('xattr', '-l', ~$b.add('Contents/MacOS/Tako')).contains('quarantine'), False, 'no quarantine';
+        }
+        my $open = @p[0].add('Contents/MacOS/Tako').slurp;
+        like $open, / "'app' 'open' '--port' '8300' '--repo' '$repo'" /, 'Tako.app runs app open with port and repo';
+        like @p[1].add('Contents/MacOS/Tako').slurp, / "'app' 'stop' '--notify' '--port' '8300' || " .* 'Tako could not stop' /,
+             'Quit Tako.app runs app stop --notify with the port';
+
+        my %again = app-install(:$apps, :$checkout, env => { PATH => $raku-path });
+        ok %again<updated>, 'again: updated';
+        like @p[0].add('Contents/MacOS/Tako').slurp, / "export PATH='$raku-path'" /, 'with the new PATH';
+        like %again<warnings>[0], /'Claude Code (claude) is not on this PATH' .* 're-run tako app install'/,
+            'warns when claude is not on PATH';
+
+        my $other = temp-dir('tako-apps2');
+        $other.add('Tako.app/Contents').mkdir;
+        $other.add('Tako.app/Contents/Info.plist').spurt(info-plist(id => 'com.example.tako', name => 'Tako'));
+        throws-like { app-install(apps => $other, :$checkout, env => { PATH => $raku-path }) }, Exception,
+            message => / 'Tako.app is not Tako' "'" 's; move it away first.' /, "refuses a Tako.app that isn't Tako's";
+        nok $other.add('Quit Tako.app').e, 'and writes nothing';
+        throws-like { app-uninstall(apps => $other) }, Exception, message => /'move it away'/, 'uninstall refuses too';
+        ok $other.add('Tako.app/Contents/Info.plist').e, 'and removes nothing';
+
+        $apps.add('Other.app').mkdir;
+        is app-uninstall(:$apps)».basename, ('Tako.app', 'Quit Tako.app'), 'uninstall removes both';
+        nok @p.grep(*.e), 'gone';
+        ok $apps.add('Other.app').d, 'only those two paths';
+        is app-uninstall(:$apps).elems, 0, 'again: nothing to remove';
+    }
+
+    subtest 'install: checks first, writes nothing when it refuses' => {
+        my $apps = temp-dir('tako-apps3').add('Applications');
+        my %env = PATH => $raku-path;
+        my $zef = temp-dir('tako-zef');
+        $zef.add('bin').mkdir; $zef.add('bin/tako').spurt('');
+        throws-like { app-install(:$apps, checkout => $zef, :%env) }, Exception,
+            message => "tako app needs a git checkout of Tako; run it as raku -I<checkout>/lib <checkout>/bin/tako app install",
+            'not a git checkout (zef install)';
+        throws-like { app-install(:$apps, checkout => $root, :%env, repo => '/no/such/dir') }, Exception,
+            message => '--repo /no/such/dir: no such folder.', '--repo missing';
+        my $plain = temp-dir('tako-plain');
+        throws-like { app-install(:$apps, checkout => $root, :%env, repo => ~$plain) }, Exception,
+            message => "--repo $plain is not a git repository.", '--repo not git';
+        throws-like { app-install(:$apps, checkout => $root, env => { PATH => '/usr/bin:/bin' }) }, Exception,
+            message => /^ 'raku is not on this PATH'/, 'raku not on PATH';
+        nok $apps.e, 'nothing written';
+    }
+
+    subtest 'CLI: tako app install with a scratch HOME' => {
+        my $home = temp-home();
+        $calls.unlink if $calls.e;
+        sub install(*@a, :$path = "$raku-path:$claude-dir") {
+            my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'app', 'install', |@a, :out, :err,
+                        :env(%*ENV, HOME => ~$home, PATH => $path);
+            %( out => $p.out.slurp(:close), err => $p.err.slurp(:close), exit => $p.exitcode )
+        }
+        my %r = install('--port', '8301');
+        is %r<exit>, 0, 'exit 0' or diag %r<err>;
+        is %r<out>.lines, ('Tako.app → http://127.0.0.1:8301 (new in ~/Applications; drag it to the Dock)',
+                           'Quit Tako.app (or tako app stop) stops it', 'log: ~/.tako/serve.log',
+                           're-run tako app install after moving Tako or switching raku/node/claude'), 'four lines';
+        is %r<err>, '', 'no warnings';
+        is $calls.lines, ["open -R {$home.add('Applications/Tako.app')}"], 'shows it in Finder (the fake open)';
+        ok $home.add('Applications/Tako.app/Contents/MacOS/Tako').x, 'in the scratch HOME';
+        is recorded-port($home), 8301, 'port recorded';
+        %r = install(path => $raku-path);
+        like %r<out>.lines[0], /'(updated)'/, 'again: updated';
+        like %r<err>, /^ 'Warning: Claude Code (claude) is not on this PATH'/, 'claude warning';
+        %r = install('--repo', '/no/such/dir');
+        is (%r<exit>, %r<err>.trim), (1, '--repo /no/such/dir: no such folder.'), 'refuses with why';
+    }
+
+    subtest 'CLI: tako app uninstall with a scratch HOME' => {
+        my $home = temp-home();
+        my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'app', 'uninstall', :out, :err,
+                    :env(%*ENV, HOME => ~$home);
+        is $p.out.slurp(:close).trim, 'Tako.app is not installed.', 'says so'; $p.err.slurp(:close);
+        is $p.exitcode, 0, 'exit 0';
+        $home.add('Applications/Quit Tako.app/Contents').mkdir;
+        $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'app', 'uninstall', :out, :err,
+                 :env(%*ENV, HOME => ~$home);
+        $p.out.slurp(:close);
+        like $p.err.slurp(:close), /'Quit Tako.app is not Tako' .* 'move it away'/, 'refuses a foreign bundle';
+        is $p.exitcode, 1, 'exit 1';
+    }
+}
+else { skip 'install needs macOS (sips, iconutil)', 4 }
+
+if $win { skip 'open and stop need /bin/sh, ps and kill', 1; done-testing; exit }
+
+subtest 'probe' => {
+    my $port = free-port();
+    is probe($port), 'none', 'nothing listens';
+    my $other = IO::Socket::Async.listen('127.0.0.1', $port).tap(-> $c {
+        $c.Supply.lines.tap({ if /^ \s* $/ { $c.print("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html></html>").then({ $c.close }) } })
+    });
+    await $other.socket-port;
+    is probe($port), 'other', 'another program';
+    $other.close;
+}
+
+my $home = temp-home();
+my $dot = $home.add('.tako');
+my (@told, @opened);
+sub tell($m, :$log) { @told.push: $m }
+sub open-url($u) { @opened.push: $u }
+sub serve(Int $port, Str $mode = 'tako') { ($*EXECUTABLE.absolute, ~$fake, 'serve', "--port=$port", "--mode=$mode") }
+sub reset() { @told = (); @opened = () }
+
+subtest 'open: start once, then only open; stop' => {
+    my $port = free-port();
+    $dot.mkdir;
+    $dot.add('serve.log').spurt('x' x (Tako::App::LOG-MAX + 1));
+    is app-open(:$port, :$home, serve => serve($port), checkout => '/c', :&tell, :&open-url), 0, 'exit 0';
+    is @opened, ["http://127.0.0.1:$port/"], 'opens the page on 127.0.0.1';
+    is @told.elems, 0, 'says nothing';
+    my $pid = recorded-pid($home);
+    ok $pid && alive($pid), 'pid recorded, alive';
+    ok is-tako-serve($pid), 'it is a tako serve';
+    ok $dot.add('serve.log.1').s > Tako::App::LOG-MAX, 'a log over 5 MB moved to serve.log.1';
+    like $dot.add('serve.log').lines[0], /^ '--- ' \d**4 '-' .+ " tako serve --port $port (pid $pid, checkout /c)" $/, 'log head line';
+
+    reset;
+    is app-open(:$port, :$home, serve => serve($port, 'crash'), :&tell, :&open-url), 0, 'second click';
+    is @opened.elems, 1, 'only opens';
+    is recorded-pid($home), $pid, 'nothing new started';
+
+    reset;
+    is app-stop(:$home, :$port, :&tell), 0, 'stop: exit 0';
+    is @told, ['Tako stopped.'], 'says so';
+    nok alive($pid), 'the server ended (SIGINT)';
+    nok $dot.add('serve.pid').e, 'pid file removed';
+
+    reset;
+    is app-stop(:$home, :$port, :&tell), 0, 'stop again';
+    is @told, ['No Tako started by the app is running.'], 'nothing to stop';
+}
+
+subtest 'open: port taken by another program' => {
+    my $port = free-port();
+    my $other = IO::Socket::Async.listen('127.0.0.1', $port).tap(-> $c {
+        $c.Supply.lines.tap({ if /^ \s* $/ { $c.print("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").then({ $c.close }) } })
+    });
+    await $other.socket-port;
+    reset;
+    is app-open(:$port, :$home, serve => serve($port), :&tell, :&open-url), 1, 'exit 1';
+    is @told, ["Port $port is used by another program. In a terminal: tako app install --port {$port + 1}"], 'an alert naming --port';
+    is @opened.elems, 0, 'nothing opens';
+    nok $dot.add('serve.pid').e, 'nothing starts';
+    $other.close;
+}
+
+subtest 'open: the server ends at once, or does not answer' => {
+    my $port = free-port();
+    reset;
+    is app-open(:$port, :$home, serve => serve($port, 'crash'), :&tell, :&open-url), 1, 'exit 1';
+    is @told, ["Tako did not start: port $port is in use — use --port N"], "the log's last line";
+    nok $dot.add('serve.pid').e, 'no pid file left';
+
+    reset;
+    my $quiet = (~$*EXECUTABLE.absolute, '-e', 'sleep 30; # tako serve');
+    is app-open(:$port, :$home, serve => $quiet, :&tell, :&open-url, timeout => 1), 1, 'exit 1';
+    like @told[0], /^ 'Tako did not answer in 1 s. See ' .* 'serve.log.' $/, 'names the log';
+    my $pid = recorded-pid($home);
+    ok alive($pid), 'the process is left running';
+    run 'kill', '-9', ~$pid;
+    $dot.add('serve.pid').unlink;
+}
+
+subtest 'stop: stale, foreign, stubborn, a Tako from a terminal' => {
+    my $port = free-port();
+    $dot.add('serve.pid').spurt("999999\n");
+    reset;
+    is app-stop(:$home, :$port, :&tell), 0, 'a dead pid';
+    nok $dot.add('serve.pid').e, 'stale pid file removed';
+
+    my $sleeper = Proc::Async.new('sleep', '30');
+    my $done = $sleeper.start;
+    my $spid = await $sleeper.pid;
+    $dot.add('serve.pid').spurt("$spid\n");
+    reset;
+    app-stop(:$home, :$port, :&tell);
+    ok alive($spid), 'another program is not signalled';
+    nok $dot.add('serve.pid').e, 'its pid file removed';
+    $sleeper.kill(SIGKILL);
+
+    my $stub = Proc::Async.new(|serve($port, 'stubborn'));
+    $stub.stdout.tap(-> $ {}); $stub.stderr.tap(-> $ {});
+    $stub.start;
+    my $tpid = await $stub.pid;
+    ok wait-for({ probe($port, wait => 1) eq 'tako' }), 'stubborn fake up';
+    $dot.add('serve.pid').spurt("$tpid\n");
+    reset;
+    is app-stop(:$home, :$port, :&tell, wait => 1), 1, 'still alive: exit 1';
+    is @told, ["Tako is still stopping (pid $tpid)."], 'says so';
+    ok $dot.add('serve.pid').e, 'pid file kept';
+
+    $dot.add('serve.pid').unlink;
+    reset;
+    app-stop(:$home, :$port, :&tell);
+    is @told, ["No Tako started by the app is running. A Tako on port $port runs in a terminal: stop it there (Ctrl+C)."],
+       'a Tako the app did not start: hint, nothing sent';
+    ok alive($tpid), 'left alone';
+
+    # The CLI: the port recorded at install, --port over it. Never 8256 here.
+    if $mac {
+        my $chome = temp-home();
+        sub cli-stop(*@a) {
+            my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'app', 'stop', |@a, :out, :err,
+                        :env(%*ENV, HOME => ~$chome);
+            my $o = $p.out.slurp(:close); $p.err.slurp(:close);
+            $o.trim
+        }
+        $chome.add('.tako').mkdir;
+        $chome.add('.tako/app.json').spurt(qq[\{"port":$port\}]);
+        like cli-stop(), / "port $port runs in a terminal" /, 'tako app stop: the recorded port';
+        $chome.add('.tako/app.json').spurt(qq[\{"port":{free-port()}\}]);
+        like cli-stop('--port', ~$port), / "port $port runs in a terminal" /, '--port overrides it';
+    }
+    else { skip 'tako app is macOS only', 2 }
+    $stub.kill(SIGKILL);
+}
+
+subtest 'open: every error reaches tell' => {
+    my $bad = temp-dir('tako-badhome');
+    $bad.add('.tako').spurt('a file, not a folder');
+    reset;
+    is app-open(port => free-port(), home => $bad, serve => ('/no/such/raku',), :&tell, :&open-url), 1, 'exit 1';
+    like @told[0], /^ 'Tako could not start: '/, 'said, not thrown';
+}
+
+if $mac {
+    subtest 'CLI: tako app open without a terminal speaks by alert, opens by open' => {
+        my $chome = temp-home();
+        sub cli-open(Int $port) {
+            $calls.unlink if $calls.e;
+            my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'app', 'open', '--port', ~$port, :out, :err,
+                        :env(%*ENV, HOME => ~$chome, PATH => $raku-path);
+            $p.out.slurp(:close); $p.err.slurp(:close);
+            $p.exitcode
+        }
+        my $port = free-port();
+        my $other = IO::Socket::Async.listen('127.0.0.1', $port).tap(-> $c {
+            $c.Supply.lines.tap({ if /^ \s* $/ { $c.print("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").then({ $c.close }) } })
+        });
+        await $other.socket-port;
+        is cli-open($port), 0, 'port taken: exit 0 once the alert said it (no second alert from the launcher)';
+        like $calls.slurp, /^ 'osascript ' .* "Port $port is used by another program"/, 'an alert (the fake osascript)';
+        $other.close;
+
+        my $stub = Proc::Async.new(|serve($port));
+        $stub.stdout.tap(-> $ {}); $stub.stderr.tap(-> $ {});
+        $stub.start;
+        ok wait-for({ probe($port, wait => 1) eq 'tako' }), 'fake Tako up';
+        is cli-open($port), 0, 'Tako runs: exit 0';
+        is $calls.lines, ["open http://127.0.0.1:$port/"], 'opens the page (the fake open)';
+        $stub.kill(SIGINT);
+    }
+
+    subtest 'CLI: tako app stop says every error' => {
+        my %env = %*ENV; %env<HOME>:delete; %env<PATH> = $raku-path;
+        my $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'app', 'stop', '--port', ~free-port(), :out, :err, :%env;
+        like $p.out.slurp(:close), /^ 'Tako could not stop: '/, 'in a terminal: said'; $p.err.slurp(:close);
+        is $p.exitcode, 1, 'exit 1';
+        $calls.unlink if $calls.e;
+        $p = run $*EXECUTABLE, "-I$root", "$root/bin/tako", 'app', 'stop', '--notify', '--port', ~free-port(), :out, :err, :%env;
+        $p.out.slurp(:close); $p.err.slurp(:close);
+        like $calls.slurp, /^ 'osascript ' .* 'Tako could not stop: '/, '--notify: a notification (the fake osascript)';
+        is $p.exitcode, 0, 'exit 0 once it said it';
+    }
+
+    subtest 'the real tako serve, started by the app in ~: no "not a git repository" warning' => {
+        my $shome = temp-home();
+        temp %*ENV<HOME> = ~$shome;
+        my $port = free-port();
+        my @serve = $*EXECUTABLE.absolute, "-I$root/lib", "$root/bin/tako", 'serve', '--port', ~$port;
+        reset;
+        is app-open(:$port, home => $shome, :@serve, :&tell, :&open-url), 0, 'started and answered' or diag @told;
+        my $log = $shome.add('.tako/serve.log').slurp;
+        like $log, /'Tako serves'/, 'it serves';
+        unlike $log, /'not a git repository'/, 'no warning about ~';
+        is app-stop(home => $shome, :$port, :&tell), 0, 'stopped';
+    }
+}
+else { skip 'tako app is macOS only', 4 }
+
+done-testing;

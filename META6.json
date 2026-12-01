@@ -13,6 +13,7 @@
   "provides": {
     "Tako": "lib/Tako.rakumod",
     "Tako::Actions": "lib/Tako/Actions.rakumod",
+    "Tako::App": "lib/Tako/App.rakumod",
     "Tako::Attention": "lib/Tako/Attention.rakumod",
     "Tako::Base64": "lib/Tako/Base64.rakumod",
     "Tako::Builder": "lib/Tako/Builder.rakumod",

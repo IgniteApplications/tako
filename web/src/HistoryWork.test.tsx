@@ -185,9 +185,9 @@ describe('the rail\'s History view: a group per project (api.md §18.5)', () => 
     await waitFor(() => expect(reads).toBeGreaterThan(1));
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
     try {
-      await act(() => new Promise((r) => setTimeout(r, 30)));
+      await elapse(30);
       const hidden = reads;
-      await act(() => new Promise((r) => setTimeout(r, 80)));
+      await elapse(80);
       expect(reads).toBe(hidden);
     } finally {
       delete (document as { visibilityState?: unknown }).visibilityState; // back to jsdom's own

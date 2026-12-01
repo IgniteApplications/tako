@@ -213,11 +213,13 @@ describe('New run: model and effort (api.md §24.6)', () => {
     fireEvent.click(await panel.findByRole('button', { name: 'Per stage…' }));
     const explain = panel.getByRole<HTMLInputElement>('switch', { name: 'explain' });
     if (!explain.checked) fireEvent.click(explain);
-    await waitFor(() => expect(document.querySelector('[data-stage="explain"]')).not.toBeNull());
+    // E38's answer lists explain (the estimate line's title has a line per stage)...
+    const explainEstimated = () => [...document.querySelectorAll('p[title]')].some((p) => /^explain \(/m.test(p.getAttribute('title') ?? ''));
+    await waitFor(() => expect(explainEstimated()).toBe(true));
     fireEvent.click(explain);
-    await new Promise((r) => setTimeout(r, 450)); // E38 asked again, without explain
-    const row = document.querySelector('[data-stage="explain"]')!;
-    expect(row.textContent).toContain('explain · claude · off');
+    // ...and once it is asked again without explain and has answered, the row stays, off.
+    await waitFor(() => expect(explainEstimated()).toBe(false));
+    expect(document.querySelector('[data-stage="explain"]')?.textContent).toContain('explain · claude · off');
   });
 });
 

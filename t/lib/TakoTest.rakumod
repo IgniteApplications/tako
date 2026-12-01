@@ -15,6 +15,17 @@ set-temp-roots(());
 %*ENV<RAKULIB> = %*ENV<RAKULIB>.split(',').map({ .contains('#') || .IO.is-absolute ?? $_ !! .IO.absolute }).join(',')
     if %*ENV<RAKULIB>;
 
+# A Mac idle-sleeps after a minute without a hand on it, agents' test runs
+# included; on wake every timer fires at once: a GET to the test server is
+# asked again (a second call to the stub curl), a deadline passes. The test
+# keeps the Mac awake while it runs; caffeinate ends with this process.
+my $awake = do if '/usr/bin/caffeinate'.IO.x {
+    my $p = Proc::Async.new('/usr/bin/caffeinate', '-i', '-s', '-w', ~$*PID);
+    $p.stdout.tap(-> $ { }); $p.stderr.tap(-> $ { });
+    $p.start;
+    $p
+}
+
 my $fake = $?FILE.IO.parent.parent.add('bin/fake-claude.raku').absolute;
 
 sub temp-dir(Str $name = 'tako' --> IO::Path) is export {

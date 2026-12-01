@@ -66,6 +66,8 @@ zef install .
 export TAKO_WEB=$HOME/tako/web/dist
 ```
 
+The desktop app (below) needs the git checkout, not a `zef` install.
+
 ### Start
 
 ```sh
@@ -143,6 +145,31 @@ Open <http://127.0.0.1:8256>.
   and `week 76% · resets Sat 22:00`, read from Claude Code's own `/usage`
   at no cost. It refreshes by itself every 5 minutes while the page is
   visible; ↻ asks at once. Hover for when the numbers were read.
+
+### Desktop app (macOS)
+
+```sh
+tako app install
+```
+
+- Writes `~/Applications/Tako.app` and `Quit Tako.app` with the Tako icon.
+  Drag Tako.app to the Dock.
+- Run it from the git checkout. From a `zef` install, run
+  `raku -I<checkout>/lib <checkout>/bin/tako app install` instead.
+- **Click Tako.app:** it starts `tako serve` if it isn't running, then opens
+  <http://127.0.0.1:8256>. A second click only opens the page. The server
+  logs to `~/.tako/serve.log` and keeps running after you close the tab.
+- **Click Quit Tako.app** (or run `tako app stop`) to stop it.
+- The app uses the `PATH` and `LANG` of the shell you installed from. Run
+  `tako app install` again after you move the checkout or switch Raku, Node or
+  Claude Code. `tako app uninstall` removes both apps.
+- Port 8256 taken by another program: the app says so and starts nothing;
+  use `tako app install --port 8257`.
+- **First install:** test with `env -i open ~/Applications/Tako.app`
+  (plain `open` passes your shell's `PATH` and hides a missing one). The
+  first Quit Tako may ask to allow notifications: allow it, else Quit's
+  results are silent. The first start after a `git pull` can take longer
+  (Raku recompiles).
 
 ### A first chat
 
@@ -566,6 +593,7 @@ them per project; every row has **Restore**.
 | `tako run FILE` | Runs a run file without the UI |
 | `tako sessions [--repo .]` | Lists this repo's Claude Code sessions, newest first, with their agent calls |
 | `tako import [SESSION] [--repo .] [--name NAME]` | Turns a past session into a finished run, a template and a ready run |
+| `tako app install \| open \| stop \| uninstall` | macOS: the desktop app that starts Tako and opens the page |
 
 `tako --help` shows all options. The HTTP API is in [docs/api.md](docs/api.md).
 

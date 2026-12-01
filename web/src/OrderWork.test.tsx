@@ -33,7 +33,14 @@ const open = () => render(<App connectTo={() => Promise.resolve(fixtureServer())
 const saved = () => JSON.parse(window.localStorage.getItem(KEY) ?? '{}');
 /** The run ids of a group's rows, as shown. */
 const rowsOf = (list: HTMLElement) => within(list).getAllByRole('listitem').map((li) => li.querySelector('[title]')?.getAttribute('title') ?? '');
-const takoRuns = () => screen.findByRole('list', { name: 'Runs in Tako' });
+/** Tako's run list once App has made its first pick (the first run that needs you open as the preview). That pick is an
+ *  effect after E33's list shows: on a slow machine it is still pending when the list is found, and the first event of a
+ *  gesture would run it, changing the selection under the test. */
+const takoRuns = async () => {
+  const list = await screen.findByRole('list', { name: 'Runs in Tako' });
+  await waitFor(() => expect(screen.queryByRole('tab', { selected: true })).not.toBeNull());
+  return list;
+};
 
 /** A press, a move past 4 px to `y` (a row's middle is i * ROW + ROW / 2), and a release there. */
 function drag(el: HTMLElement, y: number, x = 50) {

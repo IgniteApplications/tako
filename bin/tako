@@ -12,6 +12,7 @@ use Tako::Framework;
 use Tako::Projects;
 use Tako::Claude;
 use Tako::Git;
+use Tako::App;
 use JSON::Fast;
 
 my %*SUB-MAIN-OPTS = :named-anywhere;
@@ -233,8 +234,9 @@ multi MAIN('serve',
     my $path = $repo.IO.absolute.IO;
     my $git = try { my $p = run (git-bin() // die), 'rev-parse', '--is-inside-work-tree', :cwd($path), :out, :err;
                     $p.out.slurp(:close); $p.err.slurp(:close); $p.exitcode == 0 };
+    # Not in ~: Tako.app starts the server there with no repository (api.md §36.2).
     note "Warning: $path is not a git repository; stages cannot start there (Tako diffs each stage with git)."
-        unless $git;
+        unless $git || $path.resolve eq $*HOME.resolve;
     note "Claude Code not found: chats and stages can't start. Install it, or pass --claude."
         unless command-found($claude.words.head // '');
     my $server = Tako::Server.new(repo => $path, :$port, claude => $claude.words,
@@ -244,4 +246,69 @@ multi MAIN('serve',
     say "Tako serves $path at http://127.0.0.1:{$server.port}";
     $*OUT.flush;
     react { whenever signal(SIGINT) { $server.stop; done } }
+}
+
+# --- tako app (api.md §36, macOS) ----------------------------------------------------
+
+sub app-checkout(--> IO::Path) { $*PROGRAM.IO.absolute.IO.parent.parent }
+
+sub mac-only() {
+    return if $*KERNEL.name eq 'darwin';
+    note "tako app is macOS only for now; run `tako serve`.";
+    exit 1;
+}
+
+#| macOS: write ~/Applications/Tako.app (starts Tako, opens the page) and Quit Tako.app.
+multi MAIN('app', 'install',
+           Int :$port = 8256,   #= port the app starts Tako on
+           Str :$repo,          #= the git repository listed first; else none (Tako starts in ~)
+) {
+    mac-only;
+    my %r = app-install(apps => $*HOME.add('Applications'), checkout => app-checkout(),
+                        env => %*ENV, :$port, home => $*HOME, |(repo => $repo.IO.absolute with $repo));
+    CATCH { default { note .message; exit 1 } }
+    note "Warning: $_" for %r<warnings>.list;
+    say install-summary(:$port, updated => %r<updated>);
+    so run 'open', '-R', ~%r<paths>[0];   # shows it in Finder; not needed to succeed
+}
+
+#| macOS: start Tako unless it runs, then open http://127.0.0.1:PORT/ (what Tako.app runs).
+multi MAIN('app', 'open',
+           Int :$port = 8256,   #= port on 127.0.0.1
+           Str :$repo,          #= the git repository listed first; else none (Tako starts in ~)
+) {
+    mac-only;
+    # From Tako.app (no terminal): once an alert has said it, exit 0, so the
+    # launcher's own "could not start" alert is only for a tako that never ran.
+    my $gui = !$*OUT.t;
+    my &tell = $gui ?? &mac-alert !! -> $m, :$log { note $m };
+    CATCH { default { tell("Tako could not start: {.message}"); exit $gui ?? 0 !! 1 } }
+    my $checkout = app-checkout();
+    my $cwd = $repo.defined ?? $repo.IO.absolute.IO !! $*HOME;
+    my @serve = $*EXECUTABLE.absolute, "-I{$checkout.add('lib')}", ~$checkout.add('bin/tako'),
+                'serve', '--port', ~$port, |($repo.defined ?? ('--repo', ~$cwd) !! ());
+    my $code = app-open(:$port, home => $*HOME, :$cwd, :@serve, checkout => ~$checkout, :&tell,
+                        open-url => -> $url { run 'open', $url });
+    exit $gui ?? 0 !! $code;
+}
+
+#| macOS: stop the Tako that Tako.app started (SIGINT, a clean stop).
+multi MAIN('app', 'stop',
+           Int :$port,          #= port of a Tako started elsewhere; else the one `app install` recorded, else 8256
+           Bool :$notify,       #= say it in a notification (Quit Tako.app)
+) {
+    mac-only;
+    # --notify (Quit Tako.app): once the notification said it, exit 0, as `app open` does.
+    my &tell = $notify ?? &mac-notify !! -> $m { say $m };
+    CATCH { default { tell("Tako could not stop: {.message}"); exit $notify ?? 0 !! 1 } }
+    my $code = app-stop(home => $*HOME, port => $port // recorded-port($*HOME) // 8256, :&tell);
+    exit $notify ?? 0 !! $code;
+}
+
+#| macOS: remove ~/Applications/Tako.app and Quit Tako.app (stops nothing, keeps ~/.tako/).
+multi MAIN('app', 'uninstall') {
+    mac-only;
+    my @gone = app-uninstall(apps => $*HOME.add('Applications'));
+    CATCH { default { note .message; exit 1 } }
+    say @gone ?? "Removed {@gone.join(' and ')}." !! "Tako.app is not installed.";
 }

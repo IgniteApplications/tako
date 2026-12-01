@@ -118,6 +118,12 @@ sub wait-turn(Str $id) {
     sleep 0.1 until now > $end || ((events($id).tail // {})<reason> // '') eq 'turn' && !$server.driving($id);
 }
 
+subtest 'the Mac stays awake: a sleep would repeat a GET, and the call counts below with it' => {
+    plan :skip-all('caffeinate is macOS only') unless '/usr/bin/caffeinate'.IO.x;
+    my $p = run '/usr/bin/pgrep', '-f', "caffeinate -i -s -w $*PID", :out;
+    ok $p.out.slurp(:close).trim, 'TakoTest holds an idle-sleep assertion for this process';
+}
+
 subtest 'E39 and E40 without a key, then saving it' => {
     is-deeply get('/api/linear')<json>, { key => False }, 'E39: no key';
     my $r = get('/api/linear?ticket=https%3A%2F%2Flinear.app%2Facme%2Fissue%2FABC-123%2Fadd-discount-field');
