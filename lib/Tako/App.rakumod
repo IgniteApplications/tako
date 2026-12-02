@@ -1,64 +1,131 @@
-#| `tako app` (api.md §36, ADR-035): a thin Tako.app and Quit Tako.app in
-#| ~/Applications that start `tako serve` once and then only open the page.
-#| The app meets the server only at E13 (`GET /api/projects`) and by SIGINT.
+#| `tako app` (api.md §36, §38, ADR-037): Tako.app in ~/Applications, a
+#| stay-open AppleScript applet generated at install, that starts `tako serve`
+#| once, opens the page, shows the Dock dot while Tako runs and stops it on
+#| Quit. The app meets the server only at E13 (`GET /api/projects`), E57
+#| (`POST /api/quit`) and by SIGINT (`tako app stop`).
 #| Every function takes the folders and the ways to speak (`tell`, `open-url`)
 #| as arguments, so tests run in scratch folders against a fake server.
 unit module Tako::App;
 use JSON::Fast;
 
 our constant APP-ID  = 'local.tako.app';
-our constant QUIT-ID = 'local.tako.quit';
+our constant QUIT-ID = 'local.tako.quit';   # the Quit Tako.app of §36: install and uninstall remove it
 our constant LOG-MAX = 5 * 1024 * 1024;
 
 #| The variables the launcher records from the install shell (§36.3): no others,
 #| so no secrets land in the bundle.
 my @recorded = <PATH LANG TAKO_CLAUDE TAKO_WEB GIT_SSH GIT_SSH_COMMAND>;
 
-#| The two bundles under `apps` (~/Applications), with their identifiers.
-sub app-bundles(IO() $apps --> List) is export {
-    ( %( path => $apps.add('Tako.app'),      id => APP-ID,  name => 'Tako' ),
-      %( path => $apps.add('Quit Tako.app'), id => QUIT-ID, name => 'Quit Tako' ) )
-}
+#| Tako.app under `apps` (~/Applications).
+sub app-path(IO() $apps --> IO::Path) is export { $apps.add('Tako.app') }
+
+#| The Quit Tako.app an install before §38 wrote under `apps`.
+sub old-quit-path(IO() $apps --> IO::Path) is export { $apps.add('Quit Tako.app') }
 
 #| `value` quoted for /bin/sh: inside single quotes, a quote is '\''.
 sub sh-quote(Str() $value --> Str) is export { "'" ~ $value.subst("'", Q['\''], :g) ~ "'" }
 
-#| The Info.plist of a bundle. LSUIElement is what keeps the server alive.
-sub info-plist(Str :$id!, Str :$name! --> Str) is export {
-    qq:to/END/;
-    <?xml version="1.0" encoding="UTF-8"?>
-    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-    <plist version="1.0">
-    <dict>
-    \t<key>CFBundleIdentifier</key>\t<string>$id\</string>
-    \t<key>CFBundleName</key>\t<string>$name\</string>
-    \t<key>CFBundleExecutable</key>\t<string>Tako\</string>
-    \t<key>CFBundleIconFile</key>\t<string>Tako\</string>
-    \t<key>CFBundlePackageType</key>\t<string>APPL\</string>
-    \t<key>CFBundleInfoDictionaryVersion</key>\t<string>6.0\</string>
-    \t<!-- Load-bearing (api.md §36.3, launcher-constraints.md F1): without it macOS 27
-    \t     sends SIGTERM to the server when the launcher ends. Never remove. -->
-    \t<key>LSUIElement</key>\t<true/>
-    </dict>
-    </plist>
-    END
+#| `value` as an AppleScript string literal: `\` and `"` escaped.
+sub as-quote(Str() $value --> Str) is export {
+    '"' ~ $value.subst('\\', '\\\\', :g).subst('"', '\\"', :g) ~ '"'
 }
 
-#| The launcher: the recorded variables (those set in `env`), then raku from
-#| the checkout with `args`. raku is found through the recorded PATH, so
-#| upgrading Rakudo does not break it. When tako cannot run at all (raku
-#| gone, checkout moved, code that does not compile) an alert titled
-#| `title` says so; once tako runs it speaks for itself and exits 0.
-sub launcher-script(:%env!, IO() :$checkout!, :@args!, Str :$title = 'Tako could not start',
-                    Str :$osascript = '/usr/bin/osascript' --> Str) is export {
+#| The launcher line (§36.3, `openCmd` of §38.4): the recorded variables (those
+#| set in `env`), then raku from the checkout with `args`, joined by `; ` for
+#| `do shell script`. raku is found through the recorded PATH, so upgrading
+#| Rakudo does not break it. When tako cannot run at all (raku gone, checkout
+#| moved, code that does not compile) an alert says so; once tako runs it
+#| speaks for itself and exits 0.
+sub launcher-command(:%env!, IO() :$checkout!, :@args!, Str :$osascript = '/usr/bin/osascript' --> Str) is export {
     my @names = |@recorded.head(2), |%env.keys.grep(/^ 'LC_' <[A..Z_]>+ $/).sort, |@recorded.skip(2);
-    my $alert = qq[display alert "$title" message "Run tako app install in a terminal. Log: ~/.tako/serve.log"];
-    join "\n", '#!/bin/sh',
+    my $alert = q[display alert "Tako could not start" message "Run tako app install in a terminal. Log: ~/.tako/serve.log"];
+    join '; ',
         |@names.grep({ $_ eq 'PATH' | 'LANG' || (%env{$_} // '') ne '' })
                .map({ "export $_={sh-quote(%env{$_} // '')}" }),
         "raku -I{sh-quote($checkout.add('lib'))} {sh-quote($checkout.add('bin/tako'))} "
-          ~ @args.map(&sh-quote).join(' ') ~ " || {sh-quote($osascript)} -e {sh-quote($alert)}",
-        ''
+          ~ @args.map(&sh-quote).join(' ') ~ " || {sh-quote($osascript)} -e {sh-quote($alert)}"
+}
+
+#| The applet's AppleScript (§38.4) with `command` (the launcher line) and the
+#| port filled in. `openTako` takes a failing `do shell script` (a non-zero
+#| exit) as "nothing", so the applet quits instead of showing an AppleScript error.
+sub applet-script(Str :$command!, Int :$port! --> Str) is export {
+    Q:to/END/.subst('«OPEN»', as-quote($command)).subst('«BASE»', as-quote("http://127.0.0.1:$port"))
+    -- Tako.app: generated by `tako app install` (api.md §38). Edits are lost on the next install.
+    property openCmd : «OPEN»
+    property base : «BASE»
+    global probeCmd, servePid, misses, owner, leaving
+
+    on run
+        openTako()
+    end run
+    on reopen -- a click while open: one more page, and a restart if Tako stopped meanwhile
+        openTako()
+    end reopen
+
+    on openTako()
+        set {misses, leaving} to {0, false}
+        try
+            set found to do shell script openCmd
+        on error
+            set found to ""
+        end try
+        set owner to found starts with "owner "
+        if owner then
+            set servePid to word 2 of found
+            set probeCmd to "kill -0 " & servePid
+        else if found is "opener" then
+            set probeCmd to "/usr/bin/curl -sf -m 2 -o /dev/null " & base & "/api/projects"
+        else
+            leave()
+        end if
+    end openTako
+
+    on idle -- the server stopped (page Quit, idle stop, tako app stop, a crash): quit too
+        try
+            do shell script probeCmd
+            set misses to 0
+        on error
+            set misses to misses + 1
+            if owner or misses ≥ 2 then leave()
+        end try
+        return 5
+    end idle
+
+    on leave()
+        set leaving to true
+        quit
+    end leave
+
+    on quit -- Dock Quit, ⌘Q, logout and shutdown
+        if owner and not leaving then
+            set body to "{\"by\": \"dock\"}" -- the log says "Tako stopped from the Dock." (§37.4)
+            repeat
+                set answer to paragraphs of (do shell script "f=$(mktemp); /usr/bin/curl -s -m 5 -o \"$f\" -w '%{http_code}\\n' -X POST -H 'Content-Type: application/json' -d " & quoted form of body & " " & base & "/api/quit; /usr/bin/plutil -extract error raw -o - \"$f\" 2>/dev/null || echo 'Claude is working. Quit anyway?'; rm -f \"$f\"")
+                if item 1 of answer is not "409" then exit repeat
+                activate
+                try
+                    display dialog (item 2 of answer) buttons {"Cancel", "Quit anyway"} default button "Cancel" cancel button "Cancel" with title "Tako" with icon caution giving up after 30
+                on error number -128
+                    return -- Cancel: Tako and the applet stay
+                end try
+                set body to "{\"by\": \"dock\", \"force\": true}" -- "Quit anyway", or no answer in 30 s: a logout never hangs
+            end repeat
+            if item 1 of answer is not "202" then -- E57 unanswered (busy, 403, 500): SIGINT, the clean stop, only to a tako serve (a reused pid is never hit)
+                do shell script "/bin/ps -o command= -p " & servePid & " | /usr/bin/grep -Eq 'tako[^[:space:]]*[[:space:]]+serve([^[:alnum:]_-]|$)' && /bin/kill -INT " & servePid & " || true"
+            end if
+            repeat 40 times -- up to 10 s for the clean stop (the SIGINT path, §37.3)
+                try
+                    do shell script probeCmd
+                    delay 0.25
+                on error
+                    exit repeat
+                end try
+            end repeat
+        end if
+        continue quit
+    end quit
+    END
 }
 
 #| The CFBundleIdentifier of the bundle at `path`; Nil when it has none we can read.
@@ -67,15 +134,21 @@ sub bundle-id(IO() $path --> Str) is export {
     $plist ~~ / '<key>CFBundleIdentifier</key>' \s* '<string>' (<-[<]>*) '</string>' / ?? ~$0 !! Nil
 }
 
-#| The first bundle under `apps` that is there but not Tako's, as the
-#| message to refuse with; Nil when both are Tako's or absent.
+#| Why Tako.app under `apps` must not be touched: there but not Tako's. Nil
+#| when it is Tako's or absent. (A Quit Tako.app that is not Tako's is
+#| simply left alone.)
 sub foreign-bundle(IO() $apps --> Str) is export {
-    for app-bundles($apps) -> %b {
-        next unless %b<path>.e;
-        return "{%b<path>} is not Tako's; move it away first."
-            unless (bundle-id(%b<path>) // '') eq %b<id>;
-    }
-    Nil
+    my $app = app-path($apps);
+    $app.e && (bundle-id($app) // '') ne APP-ID ?? "$app is not Tako's; move it away first." !! Nil
+}
+
+#| Removes Tako.app and an old Quit Tako.app under `apps`, each only when its
+#| id is Tako's. Returns the paths removed.
+sub remove-ours(IO() $apps --> List) {
+    my @gone = (app-path($apps) => APP-ID, old-quit-path($apps) => QUIT-ID)
+        .grep({ .key.e && (bundle-id(.key) // '') eq .value }).map(*.key);
+    rm-tree($_) for @gone;
+    @gone.List
 }
 
 #| `Tako.icns` bytes made from the 1024 px `png` with sips and iconutil (§36.6).
@@ -120,10 +193,14 @@ sub install-problem(IO() :$apps!, IO() :$checkout!, :%env!, Str :$repo --> Str) 
     foreign-bundle($apps)
 }
 
-#| Writes both bundles into `apps` (created if missing), fresh, never copied
-#| (no quarantine is carried over). Dies with `install-problem` before writing
-#| anything. With `home`, records the port in `~/.tako/app.json` for `tako app
-#| stop`. Returns `paths`, `updated` (Tako.app was there) and `warnings`.
+#| §38.2: writes Tako.app into `apps` (created if missing). In this order:
+#| remove the old bundle (osacompile over one ignores -s) and an old Quit
+#| Tako.app; `osacompile -s`; delete Assets.car and CFBundleIconName (else
+#| the script icon wins), write the icon and the plist keys; sign ad hoc
+#| last (a broken seal gets the server SIGTERMed when the applet quits).
+#| Dies with `install-problem` before writing anything. With `home`,
+#| records the port in `~/.tako/app.json` for `tako app stop`. Returns
+#| `path`, `updated` (Tako.app was there) and `warnings`.
 sub app-install(IO() :$apps!, IO() :$checkout!, :%env!, Int :$port = 8256, Str :$repo, :$home,
                 IO() :$icon = $checkout.add('docs/images/app-icon.png') --> Hash) is export {
     with install-problem(:$apps, :$checkout, :%env, :$repo) { die $_ }
@@ -131,44 +208,55 @@ sub app-install(IO() :$apps!, IO() :$checkout!, :%env!, Int :$port = 8256, Str :
     my @warnings = find-in-path($claude, %env<PATH> // '') ?? () !!
         "Claude Code ($claude) is not on this PATH: chats and stages can't start until Claude Code is on this PATH; "
         ~ "re-run tako app install after installing it.";
-    my $updated = app-bundles($apps)[0]<path>.e;
+    @warnings.push: port-taken($port) if probe($port, wait => 2) eq 'other';   # a Tako there is fine
+    my $app = app-path($apps);
+    my $updated = $app.e;
     my $icns = make-icns($icon);
-    $apps.mkdir;
     my @open = 'app', 'open', '--port', ~$port, |($repo.defined ?? ('--repo', $repo) !! ());
-    my %args = (APP-ID) => @open, (QUIT-ID) => ('app', 'stop', '--notify', '--port', ~$port);
-    for app-bundles($apps) -> %b {
-        my $c = %b<path>.add('Contents');
-        $c.add('MacOS').mkdir;
-        $c.add('Resources').mkdir;
-        $c.add('Info.plist').spurt(info-plist(id => %b<id>, name => %b<name>));
-        my $exe = $c.add('MacOS/Tako');
-        $exe.spurt(launcher-script(:%env, :$checkout, args => %args{%b<id>},
-                                   title => %b<id> eq QUIT-ID ?? 'Tako could not stop' !! 'Tako could not start'));
-        $exe.chmod(0o755);
-        $c.add('Resources/Tako.icns').spurt($icns);
-    }
+    my $tmp = $*TMPDIR.add("tako-applet-{$*PID}-{(^1_000_000).pick}");
+    $tmp.mkdir;
+    LEAVE { try rm-tree($tmp) }
+    my $source = $tmp.add('Tako.applescript');
+    $source.spurt(applet-script(command => launcher-command(:%env, :$checkout, args => @open), :$port));
+
+    $apps.mkdir;
+    my $removed-quit = so remove-ours($apps).grep(*.basename eq 'Quit Tako.app');
+    must-run('/usr/bin/osacompile', '-s', '-o', ~$app, ~$source);
+    my $plist = ~$app.add('Contents/Info.plist');
+    # The id first: should a later step fail, the next install still sees the bundle as Tako's and replaces it.
+    must-run('/usr/bin/plutil', '-replace', 'CFBundleIdentifier', '-string', APP-ID, $plist);
+    my $res = $app.add('Contents/Resources');
+    $res.add('Assets.car').unlink if $res.add('Assets.car').e;
+    quiet-run('/usr/bin/plutil', '-remove', 'CFBundleIconName', $plist);   # absent is fine
+    $res.add('applet.icns').spurt($icns);
+    must-run('/usr/bin/plutil', '-replace', 'CFBundleName', '-string', 'Tako', $plist);
+    must-run('/usr/bin/codesign', '--force', '--sign', '-', ~$app);
+
     with $home {
         .IO.add('.tako').mkdir;
         .IO.add('.tako/app.json').spurt(to-json({ :$port }, :!pretty) ~ "\n");
     }
-    %( paths => app-bundles($apps).map(*<path>).List, :$updated, :@warnings )
+    %( path => $app, :$updated, :@warnings, :$removed-quit )
+}
+
+#| What `tako app open` and `tako app install` say when another program holds `port`.
+sub port-taken(Int $port --> Str) is export {
+    "Port $port is used by another program. In a terminal: tako app install --port {$port + 1}"
 }
 
 #| What `tako app install` prints: four lines.
 sub install-summary(Int :$port!, Bool :$updated! --> Str) is export {
     join "\n", "Tako.app → http://127.0.0.1:$port ({$updated ?? 'updated' !! 'new in ~/Applications; drag it to the Dock'})",
-        'Quit Tako.app (or tako app stop) stops it',
+        'right-click Tako in the Dock → Quit (or tako app stop) stops Tako',
         'log: ~/.tako/serve.log',
         're-run tako app install after moving Tako or switching raku/node/claude'
 }
 
-#| Removes both bundles (only those two paths, only when Tako's). Returns
-#| the paths removed.
+#| Removes Tako.app and an old Quit Tako.app (only those two paths, only
+#| when Tako's; dies when Tako.app is not). Returns the paths removed.
 sub app-uninstall(IO() :$apps! --> List) is export {
     with foreign-bundle($apps) { die $_ }
-    my @gone = app-bundles($apps).map(*<path>).grep(*.e);
-    rm-tree($_) for @gone;
-    @gone.List
+    remove-ours($apps)
 }
 
 # --- open and stop ----------------------------------------------------------------
@@ -215,20 +303,27 @@ sub recorded-pid(IO() $home --> Int) is export {
     $t.trim ~~ /^ \d+ $/ ?? +$t.trim !! Nil
 }
 
-#| §36.4. Probes the port; when nothing listens starts `serve` (the command
-#| as a list, ending in `serve --port PORT …`) detached in `cwd`, logs to
-#| `~/.tako/serve.log`, records its pid, and waits for E13 to answer.
+#| §36.4, §38.3. Probes the port; when nothing listens starts `serve` (the
+#| command as a list, ending in `serve --port PORT …`) detached in `cwd`,
+#| logs to `~/.tako/serve.log`, records its pid, and waits for E13 to answer.
 #| `tell(message, :log)` shows a message (an alert from the app);
-#| `open-url(url)` opens the page. Returns the exit code.
+#| `open-url(url)` opens the page. Returns what the applet watches:
+#| `owner <pid>` when `serve.pid` names the live `tako serve` that answers
+#| (started now or earlier), `opener` when one answers that `serve.pid` does
+#| not name (a terminal Tako); Nil when it failed and `tell` said why.
 sub app-open(Int :$port = 8256, IO() :$home!, IO() :$cwd = $home, :@serve!, Str :$checkout = '',
-             :&tell!, :&open-url!, Real :$timeout = 30, Real :$interval = 0.25 --> Int) is export {
-    CATCH { default { tell("Tako could not start: {.message}"); return 1 } }
+             :&tell!, :&open-url!, :&started = -> {}, Real :$timeout = 30, Real :$interval = 0.25 --> Str) is export {
+    CATCH { default { tell("Tako could not start: {.message}"); return Nil } }
     my $url = "http://127.0.0.1:$port/";
     given probe($port) {
-        when 'tako' { open-url($url); return 0 }
+        when 'tako' {
+            open-url($url);
+            with recorded-pid($home) { return "owner $_" if alive($_) && is-tako-serve($_) }
+            return 'opener'
+        }
         when 'other' {
-            tell("Port $port is used by another program. In a terminal: tako app install --port {$port + 1}");
-            return 1
+            tell(port-taken($port));
+            return Nil
         }
     }
     my $dir = $home.add('.tako');
@@ -241,16 +336,16 @@ sub app-open(Int :$port = 8256, IO() :$home!, IO() :$cwd = $home, :@serve!, Str 
     $dir.add('serve.pid').spurt("$pid\n");
     my $until = now + $timeout;
     loop {
-        if probe($port) eq 'tako' { open-url($url); return 0 }
+        if probe($port) eq 'tako' { started(); open-url($url); return "owner $pid" }
         unless alive($pid) {
             try $dir.add('serve.pid').unlink;
             my $last = ((try $log.lines.grep(*.trim).tail) // '').trim;
             tell("Tako did not start: $last", :$log);
-            return 1
+            return Nil
         }
         if now > $until {
             tell("Tako did not answer in $timeout s. See {$log}.", :$log);
-            return 1
+            return Nil
         }
         sleep $interval;
     }
@@ -302,13 +397,15 @@ sub mac-alert(Str $message, :$log) is export {
     quiet-run('open', ~$log) if $log && $answer.contains('Show log');
 }
 
-#| A notification titled "Tako" (Quit Tako.app).
-sub mac-notify(Str $message) is export {
-    quiet-run('osascript', '-e', 'on run argv', '-e',
-              'display notification (item 1 of argv) with title "Tako"', '-e', 'end run', $message);
-}
-
 # --- helpers ----------------------------------------------------------------------
+
+#| Runs `cmd`; dies with its error output when it fails.
+sub must-run(*@cmd) {
+    my $p = run |@cmd, :out, :err;
+    $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close).trim;
+    die "{@cmd[0].IO.basename} failed: {$err || "exit {$p.exitcode}"}" unless $p.exitcode == 0;
+}
 
 sub quiet-run(*@cmd --> Bool) {
     my $p = run |@cmd, :out, :err;

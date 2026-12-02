@@ -177,6 +177,17 @@ subtest 'working keeps it up; E57 409 names the work, force quits (§37.3, §37.
     is $f.stopped.result, 'Tako stopped from the page.', 'why';
 }
 
+subtest 'E57 by the Dock: its own log line; any other "by" is refused (§37.4, §38.4)' => {
+    my $s = start-server();
+    LEAVE .stop with $s;
+    is post($s, '/api/quit', { by => 'finder' })<status>, 400, 'by: only "dock"';
+    is post($s, '/api/quit', { by => Any })<status>, 400, 'by: null is refused too';
+    nok $s.stopped, 'nothing stops';
+    is post($s, '/api/quit', { by => 'dock' })<status>, 202, '{"by": "dock"}: 202';
+    ok wait-for({ $s.stopped }, 5), 'it stops';
+    is $s.stopped.result, 'Tako stopped from the Dock.', 'the log says the Dock';
+}
+
 subtest 'a draft in flight counts as working (§37.3)' => {
     my $r = make-repo();
     $r.add('late.txt').spurt("l\n");

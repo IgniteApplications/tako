@@ -152,28 +152,38 @@ Open <http://127.0.0.1:8256>.
 tako app install
 ```
 
-- Writes `~/Applications/Tako.app` and `Quit Tako.app` with the Tako icon.
-  Drag Tako.app to the Dock.
+- Writes `~/Applications/Tako.app` with the Tako icon. Drag it to the Dock.
+  It removes an old `Quit Tako.app`.
 - Run it from the git checkout. From a `zef` install, run
   `raku -I<checkout>/lib <checkout>/bin/tako app install` instead.
 - **Click Tako.app:** it starts `tako serve` if it isn't running, then opens
-  <http://127.0.0.1:8256>. A second click only opens the page. The server
-  logs to `~/.tako/serve.log`.
-- **Stopping:** click **Quit Tako** at the foot of the page's left rail,
-  click Quit Tako.app, or run `tako app stop`. Closing the last Tako tab also
-  stops it after a minute, but never while Claude works. A page whose server
-  is gone says "Tako is stopped" and reconnects by itself. A `tako serve`
-  started in a terminal stops only with Ctrl+C or Quit Tako.
+  <http://127.0.0.1:8256>. The Dock shows a dot while Tako runs. A second
+  click opens the page again. The server logs to `~/.tako/serve.log`.
+- **Stopping:** right-click Tako.app in the Dock → **Quit** (or ⌘Q), click
+  **Quit Tako** at the foot of the page's left rail, or run `tako app stop`.
+  While Claude works, Quit asks "Quit anyway?"; with no answer in 30 s it
+  quits. Closing the last Tako tab also stops Tako after a minute, but never
+  while Claude works. When Tako stops, the dot goes within 5 s. A page whose
+  server is gone says "Tako is stopped" and reconnects by itself.
+- A `tako serve` started in a terminal stops only with Ctrl+C or the rail's
+  Quit Tako. Quit in the Dock then closes only Tako.app.
 - The app uses the `PATH` and `LANG` of the shell you installed from. Run
   `tako app install` again after you move the checkout or switch Raku, Node or
-  Claude Code. `tako app uninstall` removes both apps.
+  Claude Code. `tako app uninstall` removes the app.
 - Port 8256 taken by another program: the app says so and starts nothing;
   use `tako app install --port 8257`.
 - **First install:** test with `env -i open ~/Applications/Tako.app`
-  (plain `open` passes your shell's `PATH` and hides a missing one). The
-  first Quit Tako may ask to allow notifications: allow it, else Quit's
-  results are silent. The first start after a `git pull` can take longer
-  (Raku recompiles).
+  (plain `open` passes your shell's `PATH` and hides a missing one). Then
+  check once:
+  1. The Dock shows the dot.
+  2. Start a Just Claude chat and, while it answers, right-click → **Quit**:
+     "Quit anyway?" appears. **Cancel** keeps Tako and the dot.
+  3. Quit again and pick **Quit anyway**: the dot goes, and
+     `tail -1 ~/.tako/serve.log` ends with `Tako stopped from the Dock.`
+     (any other last line means the Dock's Quit didn't reach Tako).
+  4. `codesign -v ~/Applications/Tako.app` still says nothing.
+
+  The first start after a `git pull` can take longer (Raku recompiles).
 
 ### A first chat
 

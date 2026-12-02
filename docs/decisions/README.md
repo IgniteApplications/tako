@@ -38,3 +38,4 @@
 | [034](ADR-034-add-projects.md) | "Add project" is one panel behind three doors; E56 lists one folder for path completion and sibling repos; E14 takes several paths | Accepted 2026-12-01 |
 | [035](ADR-035-desktop-app.md) | `tako app install` generates a thin Tako.app; it starts `tako serve` once, then only opens the page; Quit Tako.app (`tako app stop`) ends it | Accepted 2026-12-01 |
 | [036](ADR-036-stop-when-idle-and-quit.md) | An app-started Tako stops 1 minute after its last page closes (E58 presence, `--idle-stop`); every page says "Tako is stopped"; Quit Tako in the rail (E57); every POST checks `Origin` | Accepted 2026-12-02 |
+| [037](ADR-037-stay-open-applet.md) | Tako.app is a stay-open AppleScript applet (`osacompile -s`, ad-hoc signed): a Dock dot while Tako runs, Dock Quit sends E57 ("Quit anyway?" on 409), it quits when the server stops; Quit Tako.app goes | Accepted 2026-12-02 |

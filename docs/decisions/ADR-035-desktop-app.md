@@ -1,7 +1,8 @@
 # ADR-035: `tako app install` generates a thin Tako.app on the user's Mac; it starts `tako serve` once, then only opens the page; Quit Tako.app stops it
 
 Status: accepted 2026-12-01. The maintainer took all five defaults in
-[api.md](../api.md) §36.9 and added a "Quit Tako" app.
+[api.md](../api.md) §36.9 and added a "Quit Tako" app. Amended by
+[ADR-037](ADR-037-stay-open-applet.md) (stay-open applet, no Quit Tako.app).
 
 ## Context
 

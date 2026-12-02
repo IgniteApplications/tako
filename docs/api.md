@@ -6251,6 +6251,7 @@ started (§19.15 #2).
 
 **Accepted 2026-12-01** (maintainer: all five defaults in 36.9, plus a
 "Quit Tako" app) ([ADR-035](decisions/ADR-035-desktop-app.md)).
+**Amended by §38** ([ADR-037](decisions/ADR-037-stay-open-applet.md)): Tako.app becomes a stay-open applet; Quit Tako.app and `LSUIElement` go.
 Constraints measured in [launcher-constraints.md](notes/launcher-constraints.md). The maintainer's ask (2026-12-01): "would be great
 to have a desktop icon to start the tako serve". No endpoint changes: the
 app is a client of the API. It recognises Tako by E13 and stops it by SIGINT.
@@ -6465,6 +6466,7 @@ E57 stops this Tako, started from a terminal or the app. Body by `json-body`.
 | `{}`, nothing works | `202 {"stopping": true}`; then the server stops (37.3 path; log `Tako stopped from the page.`) |
 | `{}`, something works | `409` with `working`: one row per driven block, `run_project`, `run`, `block`. Nothing stops |
 | `{"force": true}` | `202`, works or not. Claude is ended at once; a stage resumes its session on the next start; a chat turn in progress is lost and says so (runner.md §6) |
+| `"by": "dock"` beside either (Tako.app's Quit, §38.4) | The same answers; the log says `Tako stopped from the Dock.` Any other `by` (or `null`): `400` |
 
 Force on a working stage (and every stop: SIGINT, E57): the runner writes nothing more, its `claude` is ended (SIGTERM, then SIGKILL), so the log ends at `block-started` as after a crash and the next start resumes the session (runner.md §6); git actions run to their end.
 
@@ -6484,7 +6486,7 @@ POST /api/quit  {"force": true}
   One wording for app and terminal users. The page keeps what it shows; an action fails into the same line. The run view's "Lost the live connection" line is hidden meanwhile.
 - **Recovery:** E58 `onopen`, or the E33 poll's first answer (every 5 s while visible, at once when shown), removes the line. The page reads E33 and the open run again and reopens any stream the browser gave up on (`after` = the last `seq`, §3).
 - **A reload while stopped** shows the browser's own "can't connect" page; Tako.app starts and opens Tako again.
-- Quit Tako.app keeps its notification (§36.5); the page's line is the feedback relied on.
+- Quit Tako.app keeps its notification (§36.5); the page's line is the feedback relied on. (§38 removes Quit Tako.app: Dock Quit sends E57.)
 
 ### 37.6 Quit Tako in the rail
 
@@ -6518,3 +6520,145 @@ At the rail's foot (`Rail.tsx`), apart from the four views: a power icon, `title
 | 3 | A run paused at its budget, waiting for the reset: does it count as working? | **a. Yes**: Tako stays up until the run resumes (up to 5 h), as you'd expect from a run you started. b. No: it resumes only when Tako is next opened |
 | 4 | Quit while Claude works? | **a. 409 naming the work; the UI asks "Quit anyway?", then `force`**: the stage resumes on the next start. b. Refuse: stop the runs first. c. Never ask |
 | 5 | Confirm a quit when nothing works? | **a. No, as ⌘Q**: nothing is lost, one click restarts it. b. Always confirm |
+
+## 38. Tako.app stays open while Tako runs: a Dock dot, Quit from the Dock, no Quit Tako.app
+
+**Accepted 2026-12-02** (maintainer: all three defaults in 38.7) ([ADR-037](decisions/ADR-037-stay-open-applet.md)). Maintainer decision (2026-12-02): today's Tako.app is a launcher that exits, so the Dock never shows that Tako runs. Tako.app becomes a stay-open AppleScript applet generated at install (`osacompile -s`); no binary ships. Amends §36.2, §36.3, §36.5 and §37.5's last bullet; fits §37 (E57, E58, `--idle-stop`). No endpoint changes: the applet is a client of E13 and E57. Limits measured in [applet-constraints.md](notes/applet-constraints.md); what only a real install can show is in 38.6.
+
+### 38.1 What changes, what stays
+
+| §36 today | Now |
+|---|---|
+| A 3-line sh launcher that exits; `LSUIElement true` | An applet that stays open while its Tako runs: a normal Dock app, no `LSUIElement` |
+| No sign while Tako starts | The icon bounces while Tako starts, then shows the dot |
+| Quit Tako.app runs `tako app stop --notify` | Gone. Dock right-click → Quit (or ⌘Q) sends E57. `install` and `uninstall` delete an old `Quit Tako.app` (only when its id is `local.tako.quit`). `--notify` goes |
+
+Kept: the recorded `PATH`, `LANG`, `LC_*` and Tako's variables, the port, `~/.tako/serve.log`, `~/.tako/serve.pid`, the "could not start" alert (the same sh fallback), the icon, the ownership check on `local.tako.app`, all start logic in `tako app open`. `tako app stop` stays for the terminal (SIGINT to `serve.pid`).
+
+### 38.2 `tako app install`: compile, patch, sign
+
+In this order (applet-constraints F1, F2):
+
+1. Remove the old bundle (only `local.tako.app`). `osacompile` over an existing bundle ignores `-s` and keeps old edits.
+2. Write the script of 38.4 (recorded values filled in) to a temp file; `osacompile -s -o ~/Applications/Tako.app`.
+3. Delete `Contents/Resources/Assets.car` and the plist's `CFBundleIconName` (else the script icon wins); write `Tako.icns` over `Contents/Resources/applet.icns`; set `CFBundleIdentifier` `local.tako.app` (osacompile writes none) and `CFBundleName` `Tako`.
+4. `codesign --force --sign - ~/Applications/Tako.app`, last. Step 3 breaks osacompile's ad-hoc seal, and with a broken seal macOS SIGTERMs the server when the applet quits. Load-bearing, like `LSUIElement` was: an install test checks `codesign -v`.
+
+A running applet keeps its old copy until it quits.
+
+### 38.3 `tako app open` tells the applet what it found
+
+When its stdout is not a terminal, `tako app open` ends with one line on stdout. Alerts stay as in §36.4.
+
+| Line | When | The applet |
+|---|---|---|
+| `owner <pid>` | `serve.pid` names a live `tako serve` and E13 answers: started now, or earlier by the applet or by `tako app open` in a terminal | Watches the pid (`kill -0`). Quit stops it through E57 |
+| `opener` | E13 answers, but `serve.pid` names none: a `tako serve` typed in a terminal | Watches the port (E13 via `curl`). Quit closes only the applet (#1) |
+| nothing | It failed and its alert said why | Quits |
+
+`do shell script` waits until stdout and stderr close (F4): the server is started with `</dev/null >>serve.log 2>&1 &`, as `start-detached` does today. It runs with `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and an empty `LANG`, so `openCmd` exports the recorded ones.
+
+### 38.4 The generated applet
+
+```applescript
+-- Tako.app: generated by `tako app install` (api.md §38). Edits are lost on the next install.
+property openCmd : "export PATH='/opt/homebrew/bin:/usr/bin:/bin'; export LANG='en_US.UTF-8'; raku -I'/Users/you/tako/lib' '/Users/you/tako/bin/tako' app open --port 8256 || /usr/bin/osascript -e 'display alert \"Tako could not start\" message \"Run tako app install in a terminal. Log: ~/.tako/serve.log\"'"
+property base : "http://127.0.0.1:8256"
+global probeCmd, servePid, misses, owner, leaving
+
+on run
+	openTako()
+end run
+on reopen -- a click while open: one more page, and a restart if Tako stopped meanwhile
+	openTako()
+end reopen
+
+on openTako()
+	set {misses, leaving} to {0, false}
+	try -- a non-zero exit (its alert, if any, has shown): nothing, so the applet quits, no AppleScript error
+		set found to do shell script openCmd
+	on error
+		set found to ""
+	end try
+	set owner to found starts with "owner "
+	if owner then
+		set servePid to word 2 of found
+		set probeCmd to "kill -0 " & servePid
+	else if found is "opener" then
+		set probeCmd to "/usr/bin/curl -sf -m 2 -o /dev/null " & base & "/api/projects"
+	else
+		leave()
+	end if
+end openTako
+
+on idle -- the server stopped (page Quit, idle stop, tako app stop, a crash): quit too
+	try
+		do shell script probeCmd
+		set misses to 0
+	on error
+		set misses to misses + 1
+		if owner or misses ≥ 2 then leave()
+	end try
+	return 5
+end idle
+
+on leave()
+	set leaving to true
+	quit
+end leave
+
+on quit -- Dock Quit, ⌘Q, logout and shutdown
+	if owner and not leaving then
+		set body to "{\"by\": \"dock\"}" -- the log says "Tako stopped from the Dock." (§37.4)
+		repeat
+			set answer to paragraphs of (do shell script "f=$(mktemp); /usr/bin/curl -s -m 5 -o \"$f\" -w '%{http_code}\\n' -X POST -H 'Content-Type: application/json' -d " & quoted form of body & " " & base & "/api/quit; /usr/bin/plutil -extract error raw -o - \"$f\" 2>/dev/null || echo 'Claude is working. Quit anyway?'; rm -f \"$f\"")
+			if item 1 of answer is not "409" then exit repeat
+			activate
+			try
+				display dialog (item 2 of answer) buttons {"Cancel", "Quit anyway"} default button "Cancel" cancel button "Cancel" with title "Tako" with icon caution giving up after 30
+			on error number -128
+				return -- Cancel: Tako and the applet stay
+			end try
+			set body to "{\"by\": \"dock\", \"force\": true}" -- "Quit anyway", or no answer in 30 s: a logout never hangs
+		end repeat
+		if item 1 of answer is not "202" then -- E57 unanswered (busy, 403, 500): SIGINT, the clean stop, only to a tako serve (a reused pid is never hit)
+			do shell script "/bin/ps -o command= -p " & servePid & " | /usr/bin/grep -Eq 'tako[^[:space:]]*[[:space:]]+serve([^[:alnum:]_-]|$)' && /bin/kill -INT " & servePid & " || true"
+		end if
+		repeat 40 times -- up to 10 s for the clean stop (the SIGINT path, §37.3)
+			try
+				do shell script probeCmd
+				delay 0.25
+			on error
+				exit repeat
+			end try
+		end repeat
+	end if
+	continue quit
+end quit
+```
+
+`on quit` stops Tako itself: with a valid signature the server outlives the applet (F1), so quitting the applet alone would leave it running. `openCmd` is today's launcher line (`launcher-script`, sh-quoted, then AppleScript-escaped). `curl`, `plutil`, `mktemp` and `osascript` are absolute or in the minimal `PATH`. Every value in the script is recorded at install, so no secrets land in it (§36.3).
+
+### 38.5 Edge cases
+
+- **Tako already runs from a terminal:** a click gives `opener`. The dot means only "page opener". Dock Quit closes the applet; the terminal Tako runs on. Ctrl+C there: two missed checks, and the applet quits within 10 s.
+- **The server was started by something else:** `tako app open` in a terminal writes `serve.pid`, so a later click is `owner` and Dock Quit stops that Tako. Stopped elsewhere (the rail's Quit, idle stop, `tako app stop`, a crash): the pid ends and the applet quits within 5 s.
+- **Applet force-quit or crashed** while Tako runs: the server lives on (F1, measured). The next click finds it by `serve.pid`; idle stop still applies.
+- **Mac restart or logout:** macOS asks the applet to quit, so E57 runs. Nothing works: Tako stops cleanly within 10 s. Claude works: "Quit anyway?" waits 30 s; Cancel cancels the logout; no answer forces the quit (the stage resumes on the next start; a chat turn in progress is lost, §37.4). After login, "Reopen windows" may relaunch Tako.app: it starts Tako and opens a page; with no page open, idle stop ends Tako after 1 min and the applet follows.
+- **A click while Tako starts** (up to 30 s): the applet is busy in `do shell script`; the click waits, then opens one more page.
+
+### 38.6 Build checklist
+
+- Manual tests launch with `env -i open ~/Applications/Tako.app`, never plain `open` (§36.1).
+- Measured 2026-12-02: the 38.4 script compiles with `osacompile -s` (`OSAAppletStayOpen true`, `Signature=adhoc`); `plutil -extract error raw` reads E57's JSON; the four handlers fire, Cancel and a bare `return` cancel a quit, a 5 s poll costs 4–9 ms, no permission prompt (applet-constraints F3–F6).
+- Measured 2026-12-02 (raku-engineer, scratch applet with the 38.4 script, id `local.tako.probe`): `main.scpt` is unchanged and `codesign -v` passes after a run and a quit, so the globals are not written back; an opener quits 6 s after the server is gone, an owner 2 s after its pid ends; `quit app id` runs `on quit`.
+- **First real install** (unverified so far): a Dock right-click → Quit reaches `on quit`; a logout with Claude working shows "Quit anyway?" and goes on after 30 s; after a restart, whether Tako.app relaunches; App Nap over hours; `osacompile` and `codesign` in `on quit` shows during a shutdown; `osacompile` and `codesign` raise no App Management prompt on a rewrite.
+- t/52: the generated script and plist (id, no `LSUIElement`, `OSAAppletStayOpen`), the three stdout lines, an old Quit Tako.app removed by install and uninstall. `osacompile` runs only on macOS.
+
+### 38.7 Decided (maintainer, 2026-12-02: all bold defaults)
+
+| # | Question | Options |
+|---|---|---|
+| 1 | Dock Quit while Tako runs from a terminal | **a. Closes only the applet; the terminal Tako runs on**: the dot was only a page opener; Ctrl+C belongs to the terminal. b. Stops it too through E57, as the rail's Quit does. c. The applet quits right after opening the page: no dot for a terminal Tako, as today |
+| 2 | Who sends E57 on Quit | **a. `curl` in the applet; `plutil` reads the 409's `error`**: no Raku start, the dot goes at once. b. A new `tako app quit` the applet runs: tested by prove6, ~0.5 s slower, one more command |
+| 3 | How often the applet checks the server | **a. Every 5 s**: the dot lingers at most 5 s (10 s for a terminal Tako). b. Every 1 s: a quicker dot, five times the `kill -0` and `curl` calls |

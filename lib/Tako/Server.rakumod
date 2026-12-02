@@ -218,12 +218,15 @@ method !working-rows(--> List) {
 }
 
 #| E57 (api.md §37.4): 202 and stop after the answer is sent; 409 naming
-#| the work while Claude works, unless `force`.
+#| the work while Claude works, unless `force`. `by: "dock"` (Tako.app's
+#| Quit, §38.4) only changes the log line.
 method !quit(%req --> Hash) {
     my $body = json-body(%req);
     return $body if $body<bytes>:exists;
     my $force = $body<force> // False;
     return error(400, 'force must be true or false, like {"force": true}.') unless $force ~~ Bool;
+    return error(400, 'by is "dock" or left out, like {"by": "dock"}.') if ($body<by>:exists) && ($body<by> // '') ne 'dock';
+    my $from = $body<by> ?? 'the Dock' !! 'the page';
     unless $force {
         if self!working-rows -> @rows {
             my %by-run;
@@ -234,7 +237,7 @@ method !quit(%req --> Hash) {
                                 working => @rows.Array ));
         }
     }
-    %( |json(202, { stopping => True }), after => { self!end('Tako stopped from the page.') } )
+    %( |json(202, { stopping => True }), after => { self!end("Tako stopped from $from.") } )
 }
 
 #| True while a background task drives the run (of the first project, or
