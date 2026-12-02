@@ -69,6 +69,8 @@ import { EMPTY_COMMIT_BOX, type CommitBox } from './git';
 import { TabStrip, type TabSign } from './TabStrip';
 import { UsageLine } from './UsageLine';
 import { USAGE_MAX_AGE, USAGE_POLL_MS, newerUsage } from './usage';
+import { SnippetsContext, type BoxPlace, type SnippetBox, type SnippetHub } from './useSnippetPicker';
+import { SnippetsView } from './SnippetsView';
 import styles from './App.module.css';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -256,6 +258,13 @@ export function App({
   const [sessionsOpen, setSessionsOpen] = useState<ReadonlySet<string>>(new Set());
   /** Bumped by the Sessions view's Refresh: each open group reads its E36 again. */
   const [sessionsAgain, setSessionsAgain] = useState(0);
+  /** The Snippets view (api.md §39.4): New snippet asked in its head; a snippet saved from a chat, so it reads E59 again. */
+  const [newSnippetAsked, setNewSnippetAsked] = useState(0);
+  const [snippetsAgain, setSnippetsAgain] = useState(0);
+  /** The last message box used: a click on a snippet inserts there. */
+  const lastSnippetBox = useRef<SnippetBox | null>(null);
+  /** The chat's and New run's Task box while they are drawn: a click before any box was used goes to the one in view. */
+  const snippetBoxes = useRef(new Map<SnippetBox, BoxPlace>());
   /** What a pipeline rename (E43) left naming the old name, said in the renamed builder tab; by `tabKey`. */
   const [pipeNote, setPipeNote] = useState<{ key: string; old: string; items: StillNamed[] } | null>(null);
 
@@ -1565,7 +1574,10 @@ export function App({
       {ws.view === 'sessions' && server && (
         <button type="button" className={styles.refresh} onClick={() => setSessionsAgain((n) => n + 1)}>Refresh</button>
       )}
-      {server && ws.view !== 'sessions' && (
+      {ws.view === 'snippets' && server && (
+        <button type="button" className={styles.refresh} onClick={() => setNewSnippetAsked((n) => n + 1)}>New snippet</button>
+      )}
+      {server && ws.view !== 'sessions' && ws.view !== 'snippets' && (
         <button ref={addOpener} type="button" className={styles.addProjectButton} aria-expanded={addOpen} onClick={() => setAddOpen((o) => !o)}>+ Add project</button>
       )}
       {server && projects.length > 0 && (
@@ -1575,7 +1587,7 @@ export function App({
   );
 
   /** "Add projects" under the side head (api.md §35.4): siblings of the active tab's project. Open while none is listed. */
-  const sideAdd = server && ws.view !== 'sessions' && (addOpen || projects.length === 0) && (
+  const sideAdd = server && ws.view !== 'sessions' && ws.view !== 'snippets' && (addOpen || projects.length === 0) && (
     <AddProjects
       className={styles.sideAdd}
       projects={projects}
@@ -1797,6 +1809,13 @@ export function App({
     </SideGroup>
   ));
 
+  /** The Snippets view's project (api.md §39.4): New run's chosen one while New run shows, else the active tab's. */
+  const snippetProject = newRunOpen && newRun ? newRun.project : project;
+  const savedSnippet = useCallback(() => setSnippetsAgain((n) => n + 1), []);
+  const snippetHub = useMemo<SnippetHub | null>(
+    () => (server ? { api: server.snippets, project, run: runId, projectName: projectLabel, last: lastSnippetBox, boxes: snippetBoxes, saved: savedSnippet } : null),
+    [server, project, runId, projectLabel, savedSnippet],
+  );
   const withPanel = building ? newRunOpen : (block && !focus) || showStart || newRunOpen || showResult;
   const builderInitial = building ? initials.current.get(tabKey(building)) ?? null : null;
   // E26's answer is only where the builder starts: a later visit to the tab reads E27.
@@ -1807,6 +1826,7 @@ export function App({
 
   return (
     <BackContext.Provider value={back}>
+    <SnippetsContext.Provider value={snippetHub}>
     {stopped && (
       <p className={styles.stoppedLine} role="status">
         <strong>{STOPPED}</strong> Open Tako.app, or run <code>tako serve</code> in a terminal. This page reconnects by itself.
@@ -1829,6 +1849,15 @@ export function App({
           {ws.view === 'pipelines' && pipelinesView}
           {ws.view === 'history' && historyView}
           {ws.view === 'sessions' && sessionsView}
+          {ws.view === 'snippets' && server && (
+            <SnippetsView
+              api={server.snippets}
+              project={snippetProject}
+              projectName={snippetProject === null ? null : projectLabel(snippetProject)}
+              newAsked={newSnippetAsked}
+              again={snippetsAgain}
+            />
+          )}
         </nav>
         {server?.kind === 'fixtures' && <p className={styles.recorded}>recorded runs</p>}
         {server && (
@@ -2255,6 +2284,7 @@ export function App({
       )}
       {!focus && panel}
     </div>
+    </SnippetsContext.Provider>
     </BackContext.Provider>
   );
 }

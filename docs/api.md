@@ -112,6 +112,13 @@ arrives on the stream, never from the POST response.
 | E56 | `GET /api/folders` | The subfolders of one folder, git repos and listed ones marked, for adding projects (section 35) |
 | E57 | `POST /api/quit` | Stop this Tako: `202`, or `409` naming the work unless `force` (section 37) |
 | E58 | `GET /api/presence` | SSE, pings only: one held per browser says a page is open (section 37) |
+| E59 | `GET /api/snippets?project=&q=` | Personal snippets and one project's, searched (section 39) |
+| E60 | `GET /api/snippets/{scope}/{name}?project=` | One snippet with its `version` (section 39) |
+| E61 | `POST /api/snippets/{scope}` | Create a snippet from a title and a text (section 39) |
+| E62 | `POST /api/snippets/{scope}/{name}` | Replace a snippet's text if `version` matches (section 39) |
+| E63 | `POST /api/snippets/{scope}/{name}/rename` | A new title and the name made from it (section 39) |
+| E64 | `POST /api/snippets/{scope}/{name}/delete` | Delete a snippet (section 39) |
+| E65 | `GET /api/commands?project=&run=` | The Claude Code commands and skills a chat there can run (section 39) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -450,6 +457,7 @@ Recorded runs for building the frontend with no backend:
 | `web/fixtures/bugfix-tkt-1300/` | `run.tako` that does not parse and its `problems.json` (E2 `problems`); no graph. A run with problems |
 | `web/fixtures/projects.json` | E13 response: the example in section 9.1 |
 | `web/fixtures/folders.json` | E56 responses for a `shop-*` family (section 35.6) |
+| `web/fixtures/snippets/` | E59 and E65 responses: `list.json`, `empty.json`, `commands.json` (section 39.6) |
 | `web/fixtures/templates.json` | E15 response for the first project: the five shipped templates and some agents |
 | `web/fixtures/bugfix-tkt-1234/blocks/fix.2.live.jsonl` | E12 for `fix` exec 2: one `{"id", "parts"}` per line, as in section 9.3. Next to it `fix.2.stream.jsonl`, the trimmed stream it comes from (backend test) |
 | `web/fixtures/solo-chat/` (to be recorded) | A `solo` chat: the events of section 10.5, `blocks/work.1.live.jsonl` with `delta`, `parts`, `turn`, `blocks/work.1.turn-2.diff`, `attachments/1-login-error.png` |
@@ -6662,3 +6670,141 @@ end quit
 | 1 | Dock Quit while Tako runs from a terminal | **a. Closes only the applet; the terminal Tako runs on**: the dot was only a page opener; Ctrl+C belongs to the terminal. b. Stops it too through E57, as the rail's Quit does. c. The applet quits right after opening the page: no dot for a terminal Tako, as today |
 | 2 | Who sends E57 on Quit | **a. `curl` in the applet; `plutil` reads the 409's `error`**: no Raku start, the dot goes at once. b. A new `tako app quit` the applet runs: tested by prove6, ~0.5 s slower, one more command |
 | 3 | How often the applet checks the server | **a. Every 5 s**: the dot lingers at most 5 s (10 s for a terminal Tako). b. Every 1 s: a quicker dot, five times the `kill -0` and `curl` calls |
+
+## 39. Text snippets: a Snippets view, `#` in the message boxes, Claude Code commands beside them
+
+**Accepted 2026-12-02** (maintainer approved the feature and answered the three questions of [snippets-constraints.md](notes/snippets-constraints.md)) ([ADR-038](decisions/ADR-038-text-snippets.md)). Reusable texts inserted instead of retyped. Seven endpoints, E59 to E65; no event, no language item, no store but the snippet files. Inserted text is logged as typed text, in `human-answered` or `block-continued` (`message`), so no run depends on a snippet file.
+
+### 39.1 Files
+
+| Scope | Folder | Tag |
+|---|---|---|
+| `mine` | `~/.tako/snippets/` | mine |
+| `project` | `<project main folder>/.tako/snippets/`, committed (`.tako/.gitignore` keeps ignoring only `runs/`, `tmp/`) | project |
+
+- **One `<name>.md` per snippet**, flat. The first line is the title (a leading `# ` dropped); the text is the rest, leading blank lines and trailing newlines dropped. A one-line file is title and text at once. Tako writes `# <title>`, a blank line, the text, a newline.
+- **Project snippets: main folder only**, the path E13 gives; never a run's worktree (frozen at run start; a write there lands in the run's diff). Tako never commits them; they show in Changes (§29) like any file.
+- **Name** = the file name without `.md`, checked by Server.rakumod:2475's rule (`^[a-zA-Z0-9._-]+$`, no leading dot), moved into one shared sub. Names differing only in case are one name (APFS). From a title: NFKD, marks dropped, lower-case, each run of other characters → `-`, `-` and `.` trimmed at the ends, cut to 60. Nothing left: `400`.
+- **Skipped** (listed in `skipped`): a bad name, over 64 KB, not UTF-8; in `project`, a link that resolves outside the main folder (a committed link must not show a file from elsewhere). Dot-files, other extensions and folders are ignored silently.
+- **Writes** under the server lock: the case-free name check, then a temp file in the same folder and a rename (`rename` overwrites without asking). A personal snippet that is a link is written through it (the link stays, so dotfiles keep it); a project write when `.tako/snippets` resolves outside the main folder: `409`. The first write makes the folder; in a project through Runner.rakumod:167-185's `.tako/` setup, so `.gitignore` exists.
+- **Cap:** 64 KB (65,536 bytes) per file, title included; more: `413`.
+
+### 39.2 Endpoints E59 to E64
+
+| # | Method and path | Does |
+|---|---|---|
+| E59 | `GET /api/snippets?project=&q=` | Personal snippets and, with `project`, that project's; `q` searches |
+| E60 | `GET /api/snippets/{scope}/{name}?project=` | One snippet, fresh, with its `version` |
+| E61 | `POST /api/snippets/{scope}` | Create from `title` and `text`; Tako makes the name |
+| E62 | `POST /api/snippets/{scope}/{name}` | Replace the text if `version` still matches |
+| E63 | `POST /api/snippets/{scope}/{name}/rename` | A new title, and the name made from it |
+| E64 | `POST /api/snippets/{scope}/{name}/delete` | Delete the file |
+
+`scope` is `mine` or `project`. `project` (an E13 id; in the body for POSTs) is required with `project`, ignored with `mine`. No path crosses the API. Errors: `400` bad scope, title or text, or no `project`; `404` unknown project or snippet; `409` name taken or `version` stale; `413` over 64 KB. A snippet is `scope`, `name`, `title`, `text`, `version` (`sha256:` of the file, as E27).
+
+**E59.** No `q`: all, by title (case-free), `project` first on a tie. With `q`: every word of `q` occurs in the title or the text, case-free; title starts with it first, then title contains it, then text only. `text` is whole: a drag needs it at once (39.4). `folders` feeds the empty state.
+
+```
+GET /api/snippets?project=-Users-you-dev-Tako&q=agents
+200 {"snippets": [{"scope": "project", "name": "leverage-our-agents", "title": "Leverage our agents",
+                   "text": "Use the agents in .claude/agents for this; …", "version": "sha256:1c9e…"},
+                  {"scope": "mine", "name": "leverage-our-agents", …}],
+     "folders": {"mine": "~/.tako/snippets", "project": "/Users/you/dev/Tako/.tako/snippets"},
+     "skipped": [{"scope": "mine", "file": "My notes.md", "why": "File names take letters, digits, . _ - only."}]}
+```
+
+```
+GET /api/snippets/mine/feedback-flow                                                         (E60)
+200 {"scope": "mine", "name": "feedback-flow", "title": "Feedback flow", "text": "…", "version": "sha256:7a01…"}
+POST /api/snippets/project  {"project": "-Users-you-dev-Tako", "title": "We have 3 repos",
+                             "text": "Check shop-web, shop-api and shop-infra."}                (E61)
+201 {"scope": "project", "name": "we-have-3-repos", "title": "We have 3 repos", "text": "…", "version": "sha256:02bd…"}
+POST /api/snippets/mine/feedback-flow  {"text": "The feedback flow: …", "version": "sha256:7a01…"}   (E62)
+200 {…, "version": "sha256:e4f2…"}
+409 {"error": "Feedback flow changed on disk since you opened it.", "snippet": {…}}
+POST /api/snippets/mine/feedback-flow/rename  {"title": "How feedback works"}                 (E63)
+200 {"scope": "mine", "name": "how-feedback-works", "title": "How feedback works", …}
+POST /api/snippets/mine/how-feedback-works/delete  {}                                         (E64)
+200 {"deleted": "how-feedback-works"}
+```
+
+- **E61:** `409` when the made name exists in that scope, in any case.
+- **E62:** the title stays. A stale `version` (changed on disk, say in an editor) gets `409` with the current snippet.
+- **E63:** rewrites the first line, then renames the file (`:createonly`). The same name made again (only case or punctuation changed): only the line.
+- **E64:** no undo; a committed project snippet stays in git history.
+
+### 39.3 E65 `GET /api/commands?project=&run=`: what a chat there can run
+
+Read-only. The tree is the run's (its worktree, else the main folder) when `run` is given, because Claude runs there; else the main folder. Only what loads under Tako's `--setting-sources project,local` (ADR-006) is listed:
+
+| Read from | Kind | Inserted as | Listed |
+|---|---|---|---|
+| `<tree>/.claude/commands/**/*.md` | command | `/<file name>`; in a subfolder `/<folder>:<file name>` (`sub/deep.md` → `/sub:deep`, runner.md V28) | Always |
+| `<tree>/.claude/skills/<dir>/SKILL.md` | skill | `/<name:>` from front matter, else `/<dir>` | Unless `user-invocable: false` |
+| `~/.claude/skills/<dir>/SKILL.md` | skill | `/tako-user:<name>` (Tako's plugin, runner.md V6) | When `user_skills` is true: the run's `run-started` framework, else the project's (E23) |
+| `~/.claude/commands/*.md` | command | — | Never: they do not load under `project,local` (runner.md V28, probed 2026-12-02) |
+
+Project rows read nothing that resolves outside the tree (a committed link is left out), and a linked folder under `commands/` is not entered (a loop). A row: `name`, `kind`, `scope`, `description` (front matter `description:`, else the first non-empty body line; cut to 120), `hint` (`argument-hint:`, else `null`). By name; the same name in both scopes shows twice. Plugin commands and built-ins (`/compact`) are out.
+
+```
+GET /api/commands?project=-Users-you-dev-Tako&run=2026-11-27-solo-add-the-discount-field
+200 {"commands": [{"name": "/review", "kind": "command", "scope": "project", "description": "Review the diff against main", "hint": "[path]"},
+                  {"name": "/tako-user:walkthrough", "kind": "skill", "scope": "mine", "description": "Tour of a finished change", "hint": null}]}
+```
+
+### 39.4 The Snippets view
+
+A fifth rail item, **Snippets**, after Sessions (Rail.tsx, `VIEWS` in workspace.ts). Its side column:
+
+- **Head:** "Snippets" · a search field (E59 `q`, 150 ms after typing) · **New snippet**.
+- **Project:** the active tab's; New run's chosen one while New run shows. None: personal only, and "Open a run or a pipeline to see its project's snippets."
+- **Rows:** title, a `mine` or `project` tag, the text's first line muted. Hover or focus: Edit, Rename (NameEdit.tsx), Delete ("Delete <title>? This cannot be undone.").
+- **Click** inserts the text at the cursor of the last 39.5 box used, and focuses it. None open: "Click in a message box first, or drag the snippet."
+- **Drag** sets `text/plain` (the text) and `application/x-tako-snippet` (`{scope, name}`). The browser drops the text at the pointer, in any box, builder included; no attachment (no `Files`, AttachedFiles.tsx:97-108).
+- **New snippet, Edit:** a form in place of the list: Title (new only), Text, Scope (new only; **Mine** by default, or Project · <name>), Save, Cancel. A `409` shows under it in the server's words.
+- **Refresh:** E59 on opening the view, on window focus, after each POST.
+- **Empty** (no snippets, no `q`): "No snippets yet. Select text in a chat and choose **Save as snippet**, use **New snippet**, or put a `.md` file in `~/.tako/snippets/` or `<project>/.tako/snippets/`. Its first line is the title." (paths from `folders`). A `q` with none: "No snippet has "<q>"." `skipped`: one muted line per file, "Skipped My notes.md: <why>".
+
+**Save as snippet.** Text selected inside one chat message shows a small **Save as snippet** button by the selection. It opens the form as a dialog: Text = the selection, Title = its first line cut to 60.
+
+### 39.5 `#` and `/` in a message box
+
+One hook, `useSnippetPicker`, on three boxes: the chat message (ChatView.tsx:725), New run's Task and More information (NewRunPanel.tsx:531, :560). Not the builder (TaskBox; in CodeMirror `#` starts a comment, takoEditor.ts:42).
+
+- **Opens** when the text before the cursor ends in `#` + a letter (`\p{L}`), that `#` starting the box or following white space. `# `, `#1`, `C#` stay plain.
+- **Query:** the characters after `#` up to the cursor; a space closes the picker. Sent as E59 `q`.
+- **Picker:** a listbox above or below the box, whichever side has more room, its height capped to fit; it opens only when a row matches (no "no match" line). The textarea keeps its textbox role with `aria-autocomplete="list"`, `aria-controls` and `aria-activedescendant`. **Snippets** (title, tag, first line; at most 8), then, in the chat box only and under its own heading, **Claude Code commands** (`/name` in monospace, description, kind, tag; E65 filtered by the query on the name; at most 5).
+- **Keys:** ↑ ↓ move; Enter or Tab inserts (Enter never sends while open); Escape closes and keeps `#query`. A click inserts.
+- **A snippet** replaces `#query`; the cursor goes after its text. **A command** removes `#query` and puts `/name ` at the start of the message, replacing a `/word` already there; the cursor goes after it. Both stay editable until Send.
+- **`/` at the start of the chat box** opens the same picker with commands only (`/` alone lists them all; `/re` filters). Enter or Tab puts `/name ` in place, so arguments can follow; the next Enter sends, as in Claude Code. A `/` later in the message, `/Users/…` or `/` in New run opens nothing.
+- **A click on a snippet** inserts at the cursor of the last box used; when none was used yet, into the open chat's box, else New run's Task.
+- Commands only in the chat box: a New run Task becomes part of a stage's prompt, where a leading `/name` is not a command.
+
+### 39.6 Fixtures
+
+`web/fixtures/snippets/`: `list.json` (E59 for `-Users-you-dev-Tako`: three project and three personal snippets, `leverage-our-agents` in both, one `skipped`), `empty.json` (E59 with none), `commands.json` (E65: two project commands, one with `hint`, one project skill, one `tako-user:` skill). The fixture server answers E59 (same search rule) and E60 to E64 in memory, E65 from `commands.json`. No `events.jsonl`.
+
+### 39.7 Build checklist
+
+Both sides build against 39.2's examples and 39.6's fixtures, in parallel.
+
+**raku-engineer**
+- **Probe first** (a runner.md V row, haiku): a chat's init line `slash_commands` with a project command in a subfolder, a project skill, `~/.claude/commands/x.md`, a personal skill with `user_skills` on. It settles 39.3's subfolder names and the `~/.claude/commands` row. **Done 2026-12-02 (runner.md V28):** subfolder `sub/deep.md` is `sub:deep`; `~/.claude/commands` does not load; `user-invocable: false` is not offered.
+- `Tako::Snippets`: folders by scope (main folder from the project list, never a worktree), parse, name from title, the shared name check, the cap, writes under the lock.
+- E59 to E65 routes; POSTs take `json-body` and the §37.4 `Origin` check.
+- Tests: a name differing only in case is `409`; `..`, `.x`, `a%2Fb` are `400` or `404` and touch nothing; 64 KB + 1 is `413`; a stale `version` is `409`; a run with a worktree: E61 `project` writes only in the main folder; no `events.jsonl` changes; E65 honours `user-invocable: false` and `user_skills`.
+
+**react-engineer**
+- `contract.ts` types, `data.ts` calls, `fixtureSnippets.ts`, 39.6's fixtures.
+- `snippets.ts` (pure), table-tested: `#a` opens; `# `, `#1`, `C#`, `x#a` do not; Escape keeps `#query`; Enter inserts, never sends, while open; a command replaces a leading `/word`.
+- The rail item and the Snippets view (39.4); `useSnippetPicker` on the three boxes (39.5); Save as snippet.
+- A drag sets both types and adds no attachment (jsdom). **Manual, Chromium and Safari:** a drop on the chat box fires `onChange` and the text is sent. If not: an `onDrop` for the custom type inserts at the cursor.
+
+### 39.8 Decided
+
+- **Maintainer, 2026-12-02:** storage as 39.1; the same name in both scopes shows twice, tagged; `#` in the chat and New run boxes, not the builder; commands and skills in the picker as `/name`, apart from snippets; no placeholders in v1.
+- **Architect, 2026-12-02 (veto here):** commands only in the chat box; new snippets default to Mine; the view follows the active tab's project; `~/.claude/commands` listed only if they load; editing in the side column, no snippet tab kind.
+
+### 39.9 Out
+
+Placeholders; snippet subfolders; `#` in the builder; plugin commands and built-ins in the picker; sharing a snippet across projects (copy the file); undo for Delete.

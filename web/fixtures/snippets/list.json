@@ -1,0 +1,12 @@
+{
+ "snippets": [
+  {"scope": "mine", "name": "feedback-flow", "title": "Feedback flow", "text": "The feedback flow: a user reports in the app, the report lands in Linear with a screenshot, and support answers within a day.\nKeep that path working end to end.", "version": "sha256:7a01c3e9d4b2f80516a9e7c4d3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4"},
+  {"scope": "project", "name": "leverage-our-agents", "title": "Leverage our agents", "text": "Use the agents in .claude/agents for this; hand each part to the one whose lane it is, and review with qa-engineer before you call it done.", "version": "sha256:1c9e0b7a6f5e4d3c2b1a09f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8"},
+  {"scope": "mine", "name": "leverage-our-agents", "title": "Leverage our agents", "text": "Use the agents you have for this; plan first, then build, then review.", "version": "sha256:5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c"},
+  {"scope": "mine", "name": "plain-words", "title": "Plain words", "text": "Answer in plain words: one idea per sentence, no jargon, the outcome first.", "version": "sha256:9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a"},
+  {"scope": "project", "name": "run-the-tests", "title": "Run the tests", "text": "Run prove6 -I. t xt and cd web && npm run test before you hand over; report each exit code.", "version": "sha256:3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d"},
+  {"scope": "project", "name": "we-have-3-repos", "title": "We have 3 repos", "text": "Check shop-web, shop-api and shop-infra.", "version": "sha256:02bd4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f4a6c8e0b2d"}
+ ],
+ "folders": {"mine": "~/.tako/snippets", "project": "/Users/you/dev/Tako/.tako/snippets"},
+ "skipped": [{"scope": "mine", "file": "My notes.md", "why": "File names take letters, digits, . _ - only."}]
+}

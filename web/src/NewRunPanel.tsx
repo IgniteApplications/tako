@@ -20,6 +20,8 @@ import { ATTACH_HINT, AttachButton, AttachedList, useAttachments, withoutPasted 
 import { AddProjects, useFocusBack, type AddedBy } from './AddProjects';
 import { TicketField, TicketOpener, useCursorAtEnd, useTicketTask, type TicketApi } from './LinearTicket';
 import { loadLastStarts, saveLastStarts, withStart } from './lastStart';
+import { useSnippetPicker } from './useSnippetPicker';
+import snippetStyles from './Snippets.module.css';
 import styles from './DetailPanel.module.css';
 import { ConductorChoice } from './ConductorChoice';
 import { choicesRefusal } from './conduct';
@@ -335,6 +337,16 @@ export function NewRunPanel({
   /** The files attached so far, under Task (under More information when there is no Task), never hidden in a closed section. */
   const attached = <AttachedList files={attach.files} problem={attach.problem} onRemove={attach.remove} attachInstead={attach.attachInstead} />;
   const values = current?.draft.values ?? {};
+  /** `#` in Task and More information (api.md §39.5): snippets only; a leading `/name` is no command in a stage's prompt. */
+  const taskPicker = useSnippetPicker({
+    ref: taskBox, value: t?.task ? values[t.task] ?? '' : '', setValue: (x) => t?.task && setValue(t.task, x), project: projectId,
+    place: 'task', onDrop: attach.handlers.onDrop,
+  });
+  const moreBox = useRef<HTMLTextAreaElement>(null);
+  const morePicker = useSnippetPicker({
+    ref: moreBox, value: t?.context ? values[t.context] ?? '' : '', setValue: (x) => t?.context && setValue(t.context, x), project: projectId,
+    onDrop: attach.handlers.onDrop,
+  });
   /** The model choice's rows (api.md §24.6): E38's for this template. Just Claude's one stage is `work` until E38 names it. */
   const solo = t?.name === 'solo';
   const known: EstimateStage[] = t !== null && rows.template === t.name ? rows.rows.map((r) => r.stage) : [];
@@ -528,17 +540,22 @@ export function NewRunPanel({
                 <AttachButton onFiles={attach.add} />
               </span>
             </span>
-            <textarea
-              id={taskId}
-              ref={taskBox}
-              rows={3}
-              required
-              autoFocus
-              value={values[t.task] ?? ''}
-              onChange={(ev) => setValue(t.task ?? '', ev.target.value)}
-              placeholder={`What should Claude do? ${ATTACH_HINT}`}
-              {...filesInto(t.task)}
-            />
+            <div className={snippetStyles.anchor}>
+              {taskPicker.picker}
+              <textarea
+                id={taskId}
+                ref={taskBox}
+                rows={3}
+                required
+                autoFocus
+                value={values[t.task] ?? ''}
+                onChange={(ev) => setValue(t.task ?? '', ev.target.value)}
+                placeholder={`What should Claude do? ${ATTACH_HINT}`}
+                {...filesInto(t.task)}
+                {...taskPicker.boxProps}
+                onKeyDown={(ev) => void taskPicker.keyDown(ev)}
+              />
+            </div>
             {/* Opened, the ticket field, its chip and forms sit under the task, not between its label and the box. */}
             {tickets && ticketOpen && (
               <TicketField
@@ -557,7 +574,19 @@ export function NewRunPanel({
         {t !== null && t.context !== null && (
           <details className={styles.more} open={(values[t.context] ?? '') !== '' || problem?.field === t.context || undefined}>
             <summary>+ More information</summary>
-            <textarea aria-label="More information" rows={6} value={values[t.context] ?? ''} onChange={(ev) => setValue(t.context ?? '', ev.target.value)} {...filesInto(t.context)} />
+            <div className={snippetStyles.anchor}>
+              {morePicker.picker}
+              <textarea
+                ref={moreBox}
+                aria-label="More information"
+                rows={6}
+                value={values[t.context] ?? ''}
+                onChange={(ev) => setValue(t.context ?? '', ev.target.value)}
+                {...filesInto(t.context)}
+                {...morePicker.boxProps}
+                onKeyDown={(ev) => void morePicker.keyDown(ev)}
+              />
+            </div>
             {t.task === null && <AttachButton onFiles={attach.add} />}
             {t.task === null && attached}
             {fieldError(t.context)}

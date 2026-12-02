@@ -9,6 +9,7 @@ import {
   type Budget, type BudgetReached, type DailyBudget, type DailyReached, type UsagePace, DAILY_BUDGET_MODES, WEEKDAYS, type StageChoice, type Estimate, type Range, type RunPause, ESTIMATE_BASES, ESTIMATE_FROM,
   type Ticket, type TicketInfo, type TicketSetup, type JiraSite, type JiraKey, type LinearKey, TRACKERS, type TemplateRenamed,
   GIT_ACTIONS, GIT_INDEX, GIT_TREE, type GitCommit, type GitDraft, type GitFile, type GitRefusal, type GitStatus, type QuitWorking,
+  SNIPPET_SCOPES, COMMAND_KINDS, type Snippet, type SkippedSnippet, type SnippetList, type ClaudeCommand,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -1206,4 +1207,55 @@ export function parseQuitWorking(v: unknown): QuitWorking {
       return { runProject: str(row, 'run_project', path), run: str(row, 'run', path), block: nullable(row, 'block', path, str) };
     }),
   };
+}
+
+// ---- Text snippets (api.md §39) ----
+
+/** One snippet: E60 to E63's 200, a row of E59, and the `snippet` of E62's 409. */
+export function parseSnippet(v: unknown, path = 'snippet'): Snippet {
+  const o = obj(v, path);
+  return {
+    scope: oneOf(o, 'scope', SNIPPET_SCOPES, path), name: str(o, 'name', path), title: str(o, 'title', path),
+    text: str(o, 'text', path), version: str(o, 'version', path),
+  };
+}
+
+function skippedSnippet(v: unknown, path: string): SkippedSnippet {
+  const o = obj(v, path);
+  return { scope: oneOf(o, 'scope', SNIPPET_SCOPES, path), file: str(o, 'file', path), why: str(o, 'why', path) };
+}
+
+/** E59's 200. `skipped` and `folders.project` may be left out. */
+export function parseSnippetList(v: unknown, path = 'snippets response'): SnippetList {
+  const o = obj(v, path);
+  const folders = obj(o.folders, `${path}.folders`);
+  return {
+    snippets: list(o, 'snippets', path, parseSnippet),
+    folders: { mine: str(folders, 'mine', `${path}.folders`), project: nullable(folders, 'project', `${path}.folders`, str) },
+    skipped: o.skipped === undefined ? [] : list(o, 'skipped', path, skippedSnippet),
+  };
+}
+
+/** E62's 409: the snippet as it is now on disk; null when the body has none. */
+export function parseStaleSnippet(v: unknown): Snippet | null {
+  if (!isObj(v) || v.snippet === undefined) return null;
+  return parseSnippet(v.snippet, 'snippet 409.snippet');
+}
+
+/** E64's 200. */
+export function parseDeletedSnippet(v: unknown, path = 'delete response'): string {
+  return str(obj(v, path), 'deleted', path);
+}
+
+function claudeCommand(v: unknown, path: string): ClaudeCommand {
+  const o = obj(v, path);
+  return {
+    name: str(o, 'name', path), kind: oneOf(o, 'kind', COMMAND_KINDS, path), scope: oneOf(o, 'scope', SNIPPET_SCOPES, path),
+    description: str(o, 'description', path), hint: nullable(o, 'hint', path, str),
+  };
+}
+
+/** E65's 200. */
+export function parseCommands(v: unknown, path = 'commands response'): ClaudeCommand[] {
+  return list(obj(v, path), 'commands', path, claudeCommand);
 }

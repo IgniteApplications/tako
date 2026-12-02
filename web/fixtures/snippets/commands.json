@@ -1,0 +1,8 @@
+{
+ "commands": [
+  {"name": "/release-notes", "kind": "command", "scope": "project", "description": "Draft release notes from the commits since the last tag", "hint": null},
+  {"name": "/review", "kind": "command", "scope": "project", "description": "Review the diff against main", "hint": "[path]"},
+  {"name": "/tako-user:walkthrough", "kind": "skill", "scope": "mine", "description": "Tour of a finished change", "hint": null},
+  {"name": "/write-adr", "kind": "skill", "scope": "project", "description": "Write a one-page ADR in docs/decisions/", "hint": null}
+ ]
+}

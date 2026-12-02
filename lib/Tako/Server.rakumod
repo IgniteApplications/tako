@@ -22,6 +22,8 @@ use Tako::Jira;
 use Tako::Graph;
 use Tako::GitPanel;
 use Tako::Conductor;
+use Tako::Snippets;
+use Tako::Commands;
 
 #| The local HTTP API (docs/api.md, ADR-004): plain Raku on
 #| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
@@ -89,7 +91,7 @@ method jira-memo(--> Tako::Jira::Memo) { $!jira }
 #| E33's memos, for tests: how many logs it folded, how many lists it read.
 method attention-memo(--> Tako::Attention) { $!attention }
 
-my %STATUS = 200 => 'OK', 202 => 'Accepted', 204 => 'No Content', 400 => 'Bad Request', 403 => 'Forbidden',
+my %STATUS = 200 => 'OK', 201 => 'Created', 202 => 'Accepted', 204 => 'No Content', 400 => 'Bad Request', 403 => 'Forbidden',
              404 => 'Not Found', 405 => 'Method Not Allowed', 409 => 'Conflict', 413 => 'Payload Too Large',
              431 => 'Request Header Fields Too Large', 500 => 'Internal Server Error', 502 => 'Bad Gateway';
 
@@ -646,6 +648,11 @@ method !route(%req --> Hash) {
         return error(404, 'No such endpoint.') unless @p.elems == 1;
         return $method eq 'GET' ?? self!frameworks !! error(405, 'Use GET.');
     }
+    return self!snippet-route(@p[1..*].List, %req, $query) if @p[0] eq 'snippets';
+    if @p[0] eq 'commands' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return $method eq 'GET' ?? self!commands($query) !! error(405, 'Use GET.');
+    }
     return error(404, 'No such endpoint.') unless @p[0] eq 'projects';
     if @p.elems == 1 {
         return self!list-projects if $method eq 'GET';
@@ -908,6 +915,207 @@ method !frameworks(--> Hash) {
 }
 
 method !home(--> IO::Path) { ($!home // $*HOME).IO }
+
+# --- Snippets and commands (api.md §39, ADR-038) ------------------------------------
+
+#| E59 to E64. `scope` is `mine` or `project`; `project` (an E13 id) comes in
+#| the query for GETs and in the body for POSTs. No path crosses the API.
+method !snippet-route(@p, %req, Str $query --> Hash) {
+    my $method = %req<method>;
+    if !@p {
+        return $method eq 'GET' ?? self!snippets($query) !! error(405, 'Use GET.');
+    }
+    my $scope = @p[0];
+    return error(400, 'scope must be mine or project.') unless $scope eq any <mine project>;
+    given @p.elems {
+        when 1 { return $method eq 'POST' ?? self!new-snippet($scope, %req) !! error(405, 'Use POST.') }
+        when 2 {
+            return self!snippet($scope, @p[1], $query) if $method eq 'GET';
+            return self!edit-snippet($scope, @p[1], %req) if $method eq 'POST';
+            return error(405, 'Use GET or POST.');
+        }
+        when 3 {
+            return error(404, 'No such endpoint.') unless @p[2] eq any <rename delete>;
+            return error(405, 'Use POST.') unless $method eq 'POST';
+            return @p[2] eq 'rename' ?? self!rename-snippet($scope, @p[1], %req) !! self!delete-snippet($scope, @p[1], %req);
+        }
+    }
+    error(404, 'No such endpoint.')
+}
+
+#| The folder of `scope`, or an error response (it has `bytes`). A project
+#| scope needs `project`: its main folder from the project list, never a
+#| run's worktree (§39.1).
+method !snippet-dir(Str $scope, $project) {
+    return snippets-dir('mine', home => self!home) if $scope eq 'mine';
+    return error(400, 'project is required for project snippets: the id E13 gives.')
+        unless $project ~~ Str && $project.chars;
+    my %proj = self!project($project) // return error(404, "There is no project $project.");
+    snippets-dir('project', home => self!home, main => %proj<path>)
+}
+
+#| The body of a snippet POST and its folder, or an error response.
+method !snippet-body(Str $scope, %req --> List) {
+    my $body = json-body(%req);
+    return ($body,) if $body<bytes>:exists;
+    my $dir = self!snippet-dir($scope, $body<project>);
+    return ($dir,) if $dir ~~ Hash;
+    # §39.1: a committed link must not make a project write land elsewhere.
+    return (error(409, "This project's .tako/snippets is a link to outside the project; "
+                       ~ 'Tako writes project snippets only inside it.'),)
+        if $scope eq 'project' && !inside($dir, $dir.parent.parent);
+    ($body, $dir)
+}
+
+#| Where E62 and E63 write: a personal snippet through its link (dotfiles
+#| keep it), a project snippet as it is (its links stay inside, §39.1).
+sub target(Str $scope, IO::Path $file --> IO::Path) { $scope eq 'mine' ?? $file.resolve !! $file }
+
+sub no-snippet(Str $name --> Hash) { error(404, "There is no snippet $name.") }
+
+#| The file a snippet would be after the write, or a `413`.
+sub too-big(Blob $bytes) {
+    $bytes.elems > MAX-SNIPPET
+        ?? error(413, "A snippet holds at most 64 KB; this one has {$bytes.elems} bytes.") !! Nil
+}
+
+#| The first project write makes `.tako/` as a run does (Runner.rakumod
+#| `ignore-runs`), so its .gitignore exists before `snippets/` does.
+method !snippet-folder(Str $scope, IO::Path $dir) {
+    ignore-runs($dir.parent.parent) if $scope eq 'project' && !$dir.d;
+}
+
+#| E59.
+method !snippets(Str $query --> Hash) {
+    my $project = query-param($query, 'project');
+    my (@all, @skipped);
+    my %folders = mine => '~/.tako/snippets', project => Nil;
+    my %mine = folder-snippets(snippets-dir('mine', home => self!home), 'mine');
+    if $project.defined && $project.chars {
+        my $dir = self!snippet-dir('project', $project);
+        return $dir if $dir ~~ Hash;
+        my %p = folder-snippets($dir, 'project');
+        @all.append: %p<snippets>.list; @skipped.append: %p<skipped>.list;
+        %folders<project> = $dir.absolute;
+    }
+    @all.append: %mine<snippets>.list; @skipped.append: %mine<skipped>.list;
+    json(200, { snippets => search-snippets(@all, query-param($query, 'q')).Array,
+                folders => %folders, skipped => @skipped })
+}
+
+#| E60.
+method !snippet(Str $scope, Str $name, Str $query --> Hash) {
+    my $dir = self!snippet-dir($scope, query-param($query, 'project'));
+    return $dir if $dir ~~ Hash;
+    my %s = find-snippet($dir, $scope, $name) // return no-snippet($name);
+    return error(404, "Snippet $name cannot be read: %s<why>") if %s<why>;
+    json(200, %s)
+}
+
+#| E61: the name made from the title; `409` when it is taken in any case.
+method !new-snippet(Str $scope, %req --> Hash) {
+    my ($body, $dir) = self!snippet-body($scope, %req);
+    return $body if $body<bytes>:exists;
+    with title-problem($body<title>) { return error(400, $_) }
+    with text-problem($body<text>) { return error(400, $_) }
+    my $title = $body<title>.trim;
+    # 413 before naming: name-from-title takes seconds per MB of title.
+    my $bytes = snippet-bytes($title, $body<text>);
+    with too-big($bytes) { return $_ }
+    my $name = name-from-title($title);
+    return error(400, 'The title must have a letter or digit to make a file name from.') unless $name.chars;
+    $!lock.protect: {
+        with snippet-file($dir, $name) {
+            return error(409, "There is a snippet {.basename.subst(/ '.md' $ /, '')} already; choose another title.")
+        }
+        self!snippet-folder($scope, $dir);
+        write-snippet($dir.add("$name.md"), $bytes);
+        json(201, find-snippet($dir, $scope, $name))
+    }
+}
+
+#| E62: the text replaced, the title kept, if `version` still matches.
+method !edit-snippet(Str $scope, Str $name, %req --> Hash) {
+    my ($body, $dir) = self!snippet-body($scope, %req);
+    return $body if $body<bytes>:exists;
+    with text-problem($body<text>) { return error(400, $_) }
+    return error(400, 'version must be the version E60 gave, like "sha256:7a01…".')
+        unless $body<version> ~~ Str && $body<version>.starts-with('sha256:');
+    $!lock.protect: {
+        my $file = snippet-file($dir, $name) // return no-snippet($name);
+        my %now = find-snippet($dir, $scope, $name);
+        return error(409, "Snippet $name cannot be read: %now<why>") if %now<why>;
+        return json(409, { error => "%now<title> changed on disk since you opened it.", snippet => %now })
+            if %now<version> ne $body<version>;
+        my $bytes = snippet-bytes(%now<title>, $body<text>);
+        with too-big($bytes) { return $_ }
+        write-snippet(target($scope, $file), $bytes);
+        json(200, find-snippet($dir, $scope, %now<name>))
+    }
+}
+
+#| E63: the first line rewritten, then the file renamed to the name the new
+#| title makes (`:createonly`); the same name again: only the line.
+method !rename-snippet(Str $scope, Str $name, %req --> Hash) {
+    my ($body, $dir) = self!snippet-body($scope, %req);
+    return $body if $body<bytes>:exists;
+    with title-problem($body<title>) { return error(400, $_) }
+    my $title = $body<title>.trim;
+    # A title over the cap on its own: 413 before naming (seconds per MB).
+    with too-big(snippet-bytes($title, '')) { return $_ }
+    my $new = name-from-title($title);
+    return error(400, 'The title must have a letter or digit to make a file name from.') unless $new.chars;
+    $!lock.protect: {
+        my $file = snippet-file($dir, $name) // return no-snippet($name);
+        my %now = find-snippet($dir, $scope, $name);
+        return error(409, "Snippet $name cannot be read: %now<why>") if %now<why>;
+        my $same = $new.fc eq %now<name>.fc;
+        unless $same {
+            with snippet-file($dir, $new) {
+                return error(409, "There is a snippet {.basename.subst(/ '.md' $ /, '')} already; choose another title.")
+            }
+        }
+        my $bytes = snippet-bytes($title, %now<text>);
+        with too-big($bytes) { return $_ }
+        write-snippet(target($scope, $file), $bytes);
+        return json(200, find-snippet($dir, $scope, %now<name>)) if $same;
+        $file.rename($dir.add("$new.md"), :createonly);
+        json(200, find-snippet($dir, $scope, $new))
+    }
+}
+
+#| E64: the file deleted; no undo.
+method !delete-snippet(Str $scope, Str $name, %req --> Hash) {
+    my ($body, $dir) = self!snippet-body($scope, %req);
+    return $body if $body<bytes>:exists;
+    $!lock.protect: {
+        my $file = snippet-file($dir, $name) // return no-snippet($name);
+        $file.unlink;
+        json(200, { deleted => $file.basename.subst(/ '.md' $ /, '') })
+    }
+}
+
+#| E65 (§39.3): what a chat there can run. The tree is the run's worktree
+#| when `run` is given and it has one, else the main folder; user skills
+#| when the run's frozen framework (else the project's, E23) has them.
+method !commands(Str $query --> Hash) {
+    my $project = query-param($query, 'project');
+    return error(400, 'project is required: /api/commands?project=<id>.') unless $project.defined && $project.chars;
+    my %proj = self!project($project) // return error(404, "There is no project $project.");
+    my $tree = %proj<path>;
+    my Bool $user-skills;
+    with query-param($query, 'run') -> $id {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        with (%run<state><worktree> // {})<path> { $tree = .IO if .IO.d }
+        my $fw = ((%run<events> // []).first({ .<type> eq 'run-started' }) // {})<framework>;
+        $user-skills = $fw ~~ Associative ?? so $fw<user_skills> !! so %LEGACY<user_skills>;
+    }
+    else {
+        my $fw = find-framework(project-framework(%proj<path>.Str, :$!home), home => self!home) // {};
+        $user-skills = so $fw<user_skills>;
+    }
+    json(200, { commands => list-commands(:$tree, home => self!home, :$user-skills).Array })
+}
 
 #| E35 (api.md §20, §31.2): `claude -p "/usage"` in `~/.tako/tmp/usage`,
 #| free; its reading goes to `~/.tako/usage.json` and is returned as
@@ -1648,6 +1856,9 @@ sub json-body(%req --> Hash) {
         unless (%req<headers><content-type> // '') ~~ /^ \s* 'application/json' \s* [ ';' | $ ] /;
     my $body = try from-json(%req<body>.decode('utf8'));
     return error(400, 'The body must be a JSON object, like {}.') unless $body ~~ Associative;
+    # Callers tell an error from a body by `bytes`: a body with that key would
+    # be sent back raw as the response, and the request hung.
+    return error(400, 'No request takes a "bytes" field.') if $body<bytes>:exists;
     $body.Hash
 }
 
@@ -2472,7 +2683,7 @@ method !restore-template(%proj, Str $file, %req --> Hash) {
 method !attachment(%proj, Str $id, Str $name --> Hash) {
     my %run = self!load(%proj, $id) // return no-run($id);
     my $missing = error(404, "Run $id has no attachment $name.");
-    return $missing unless $name ~~ /^ <[a..zA..Z0..9._-]>+ $/ && !$name.starts-with('.');
+    return $missing unless plain-file-name($name);
     my $file = %run<dir>.add("attachments/$name");
     return $missing unless $file.f;
     response(200, $file.slurp(:bin), %TYPES{$file.extension.lc} // 'application/octet-stream')

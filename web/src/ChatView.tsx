@@ -20,6 +20,9 @@ import { subagentNumbers, subagentSign, type SubagentCard } from './subagents';
 import { elapsedSeconds } from './card';
 import { EFFORT_ASKED, SWITCH_NOTE, modelForm, unknownModel } from './models';
 import { EffortPicker, ModelPicker } from './ModelPickers';
+import { useSnippetHub, useSnippetPicker } from './useSnippetPicker';
+import { SaveAsSnippet } from './SnippetsView';
+import snippetStyles from './Snippets.module.css';
 import styles from './Chat.module.css';
 import diffStyles from './DetailPanel.module.css';
 
@@ -345,7 +348,7 @@ function Item({ item, props, sentFor, onChoose, onAnswers, marked }: {
     case 'you':
       if (item.text === null && item.attachments.length === 0) return null;
       return (
-        <li className={styles.you} aria-label="You">
+        <li className={styles.you} aria-label="You" data-message>
           {item.text !== null && <p>{item.text}</p>}
           {item.attachments.length > 0 && (
             <ul className={styles.sentFiles} aria-label="Attachments">
@@ -363,7 +366,7 @@ function Item({ item, props, sentFor, onChoose, onAnswers, marked }: {
       );
     case 'claude':
       return (
-        <li className={`${styles.claude} ${item.draft ? styles.draft : ''}`} aria-label="Claude">
+        <li className={`${styles.claude} ${item.draft ? styles.draft : ''}`} aria-label="Claude" data-message>
           <Markdown text={item.text} />
         </li>
       );
@@ -506,6 +509,9 @@ export function ChatView(props: ChatViewProps) {
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
+  /** `#` in the message box (api.md §39.5): snippets, and the commands the chat can run, in the run's tree. */
+  const hub = useSnippetHub();
+  const snippets = useSnippetPicker({ ref: input, value: text, setValue: setText, project: hub?.project ?? null, run: hub?.run ?? null, commands: true, place: 'chat' });
 
   /** Where Send goes now; `withComments`: comments go along (they may open a finished stage as a chat). */
   const destination = (withComments: boolean): 'continue' | 'answer' | null =>
@@ -668,6 +674,8 @@ export function ChatView(props: ChatViewProps) {
         )}
       </ol>
 
+      <SaveAsSnippet within={list} onClosed={() => input.current?.focus()} />
+
       {drafted > 0 && !composing && <p className={styles.hint}>{commentCount(drafted)} not sent. {commentsBlocked}</p>}
 
       {!composing && canContinue && view.status === 'done' && (
@@ -722,19 +730,24 @@ export function ChatView(props: ChatViewProps) {
             </label>
           </div>
           <AttachedList files={attach.files} problem={attach.problem} onRemove={attach.remove} attachInstead={attach.attachInstead} />
-          <textarea
-            ref={input}
-            value={text}
-            rows={3}
-            aria-label="Your message"
-            placeholder={`${continuing && !view.chat ? 'Continue this stage as a chat' : 'Message Claude'}. ${ATTACH_HINT}`}
-            onChange={(ev) => setText(ev.target.value)}
-            onKeyDown={(ev) => {
-              if (ev.key !== 'Enter' || ev.shiftKey || ev.nativeEvent.isComposing) return;
-              ev.preventDefault();
-              send();
-            }}
-          />
+          <div className={snippetStyles.anchor}>
+            {snippets.picker}
+            <textarea
+              ref={input}
+              value={text}
+              rows={3}
+              aria-label="Your message"
+              placeholder={`${continuing && !view.chat ? 'Continue this stage as a chat' : 'Message Claude'}. ${ATTACH_HINT}`}
+              onChange={(ev) => setText(ev.target.value)}
+              {...snippets.boxProps}
+              onKeyDown={(ev) => {
+                if (snippets.keyDown(ev)) return;
+                if (ev.key !== 'Enter' || ev.shiftKey || ev.nativeEvent.isComposing) return;
+                ev.preventDefault();
+                send();
+              }}
+            />
+          </div>
           {switching && <p className={styles.hint}>{SWITCH_NOTE}</p>}
           <div className={styles.actions}>
             <button type="submit" className={styles.send} disabled={!canSend}>Send</button>

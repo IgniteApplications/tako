@@ -1,0 +1,337 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Server;
+use Tako::EventLog;
+use Tako::Snippets;
+use Tako::Commands;
+
+# api.md §39 (ADR-038): text snippets E59 to E64 and the commands list E65.
+# Scratch HOME and repos, free ports, the fake claude; never port 8256 or
+# the real ~/.tako or ~/.claude.
+
+sub start-server(IO::Path :$repo!, IO::Path :$home! --> Tako::Server) {
+    Tako::Server.new(repo => $repo, port => 0, :$home, claude => fake-command(),
+                     dist => temp-dir('tako-dist'), poll => 0.2, ping => 0.2).start
+}
+sub post(Tako::Server $s, Str $path, $body = {}, :%headers) { http-request($s.port, 'POST', $path, :$body, :%headers) }
+sub get(Tako::Server $s, Str $path) { http-request($s.port, 'GET', $path) }
+sub project-of(Tako::Server $s) { get($s, '/api/projects')<json><projects>[0]<id> }
+
+#| Every file under `dir` with its bytes, to show a request touched nothing.
+sub tree-of(IO::Path $dir --> Hash) {
+    return {} unless $dir.d;
+    my %out;
+    for $dir.dir -> $f {
+        if $f.d { %out{"$f/"} = tree-of($f) } else { %out{~$f} = $f.slurp(:bin).list.join(',') }
+    }
+    %out
+}
+
+#| A finished run folder with `run.tako` and the events given (seq and time added).
+sub make-run(IO::Path $repo, Str $id, **@events) {
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir(:p);
+    $dir.add('run.tako').spurt("start solo \{\n  task \"x\"\n}\n\npipeline solo(task: text) \{\n"
+                               ~ "  interactive stage work: claude <- task\n}\n");
+    my $seq = 0;
+    $dir.add('events.jsonl').spurt(@events.map({
+        event-line(%( seq => ++$seq, time => '2026-12-02T09:00:00+01:00', |$_ )) ~ "\n" }).join);
+    $dir
+}
+
+subtest 'names, parsing and the file-name rule (§39.1)' => {
+    is name-from-title('We have 3 repos'), 'we-have-3-repos', 'words → dashes, lower case';
+    is name-from-title('Café Über — Ärger!'), 'cafe-uber-arger', 'marks dropped, runs of others one dash, ends trimmed';
+    is name-from-title('.hidden. title.'), 'hidden.-title', 'leading and trailing . and - trimmed';
+    is name-from-title('v1.2 notes'), 'v1.2-notes', 'dots kept inside';
+    is name-from-title('a - b'), 'a-b', 'a run of space and dash is one dash';
+    is name-from-title('!!! ???'), '', 'nothing left: empty';
+    is name-from-title('x' x 80).chars, 60, 'cut to 60';
+    is name-from-title('ab ' x 30), ('ab-' x 20).substr(0, 59), 'cut, then trimmed again';
+
+    is-deeply parse-snippet("# Feedback flow\n\n\nThe flow.\nLine 2\n\n\n"), %( title => 'Feedback flow', text => "The flow.\nLine 2" ),
+        'title from the heading; leading blank lines and trailing newlines dropped';
+    is-deeply parse-snippet("Just one line\n"), %( title => 'Just one line', text => 'Just one line' ), 'one line: title and text';
+    is-deeply parse-snippet("\x[FEFF]#Title\r\n\r\nText\r\n"), %( title => '#Title', text => 'Text' ),
+        'BOM and CRLF; only "# " is dropped';
+    is snippet-bytes('T', "x\n\n").decode, "# T\n\nx\n", 'written as # title, blank line, text, newline';
+
+    ok plain-file-name('a.b_c-1'), 'letters, digits, . _ -';
+    nok plain-file-name($_), "$_.raku() refused" for '..', '.x', 'a/b', 'a b', '', 'ä';
+}
+
+subtest 'E59 to E64 in mine: create, read, list, edit, rename, delete' => {
+    my $home = temp-home();
+    my $repo = make-repo();
+    my $s = start-server(:$repo, :$home);
+    LEAVE .stop with $s;
+    my $dir = $home.add('.tako/snippets');
+
+    my $r = post($s, '/api/snippets/mine', { title => 'Feedback flow', text => "The feedback flow: …\n" });
+    is $r<status>, 201, 'E61: 201';
+    is $r<json><name>, 'feedback-flow', 'the name made from the title';
+    is $r<json><scope>, 'mine', 'scope';
+    is $dir.add('feedback-flow.md').slurp, "# Feedback flow\n\nThe feedback flow: …\n", 'the file as §39.1 says';
+    like $r<json><version>, /^ 'sha256:' <xdigit>**64 $/, 'version';
+    my $v1 = $r<json><version>;
+
+    is post($s, '/api/snippets/mine', { title => 'FEEDBACK   Flow', text => 'x' })<status>, 409,
+        'E61: a name differing only in case is taken: 409';
+    is post($s, '/api/snippets/mine', { title => '???', text => 'x' })<status>, 400, 'a title with no letter: 400';
+    is post($s, '/api/snippets/mine', { title => "Two\nlines", text => 'x' })<status>, 400, 'a two-line title: 400';
+    is post($s, '/api/snippets/mine', { title => 'T', text => '  ' })<status>, 400, 'blank text: 400';
+    is post($s, '/api/snippets/other', { title => 'T', text => 'x' })<status>, 400, 'bad scope: 400';
+    is post($s, '/api/snippets/project', { title => 'T', text => 'x' })<status>, 400, 'project scope without project: 400';
+    is post($s, '/api/snippets/project', { project => 'nope', title => 'T', text => 'x' })<status>, 404, 'unknown project: 404';
+
+    $r = get($s, '/api/snippets/mine/Feedback-Flow');
+    is $r<status>, 200, 'E60: found without case';
+    is $r<json><title>, 'Feedback flow', 'title';
+    is $r<json><text>, 'The feedback flow: …', 'text';
+    is get($s, '/api/snippets/mine/nothing')<status>, 404, 'E60 unknown: 404';
+
+    $r = post($s, '/api/snippets/mine/feedback-flow', { text => 'New text.', version => 'sha256:0' });
+    is $r<status>, 409, 'E62 stale version: 409';
+    like $r<json><error>, /'Feedback flow changed on disk'/, 'says why';
+    is $r<json><snippet><version>, $v1, 'with the current snippet';
+    $r = post($s, '/api/snippets/mine/feedback-flow', { text => 'New text.', version => $v1 });
+    is $r<status>, 200, 'E62: 200';
+    is $r<json><title>, 'Feedback flow', 'the title stays';
+    isnt $r<json><version>, $v1, 'a new version';
+    $dir.add('feedback-flow.md').spurt("# Feedback flow\n\nChanged in an editor.\n");
+    is post($s, '/api/snippets/mine/feedback-flow', { text => 'Mine.', version => $r<json><version> })<status>, 409,
+        'E62 after an edit on disk: 409';
+    is $dir.add('feedback-flow.md').slurp, "# Feedback flow\n\nChanged in an editor.\n", 'the editor’s text stays';
+    is post($s, '/api/snippets/mine/feedback-flow', { text => 'x' })<status>, 400, 'E62 without version: 400';
+
+    post($s, '/api/snippets/mine', { title => 'Other one', text => 'x' });
+    $r = post($s, '/api/snippets/mine/feedback-flow/rename', { title => 'Other ONE' });
+    is $r<status>, 409, 'E63 to a taken name: 409';
+    ok $dir.add('feedback-flow.md').e, 'nothing renamed';
+    $r = post($s, '/api/snippets/mine/feedback-flow/rename', { title => 'How feedback works' });
+    is $r<status>, 200, 'E63: 200';
+    is $r<json><name>, 'how-feedback-works', 'the new name';
+    nok $dir.add('feedback-flow.md').e, 'old file gone';
+    is $dir.add('how-feedback-works.md').slurp, "# How feedback works\n\nChanged in an editor.\n", 'line rewritten, text kept';
+    $r = post($s, '/api/snippets/mine/how-feedback-works/rename', { title => 'How Feedback Works!' });
+    is $r<json><name>, 'how-feedback-works', 'only case and punctuation: the same name';
+    is $dir.add('how-feedback-works.md').lines[0], '# How Feedback Works!', 'only the line';
+
+    $r = post($s, '/api/snippets/mine/how-feedback-works/delete');
+    is $r<status>, 200, 'E64: 200';
+    is-deeply $r<json>, { deleted => 'how-feedback-works' }, 'says which';
+    nok $dir.add('how-feedback-works.md').e, 'file gone';
+    is post($s, '/api/snippets/mine/how-feedback-works/delete')<status>, 404, 'again: 404';
+    is get($s, '/api/snippets/mine/x/delete')<status>, 405, 'delete by GET: 405';
+}
+
+subtest 'bad names touch nothing; 64 KB + 1 is 413; Origin of another site is 403' => {
+    my $home = temp-home();
+    my $repo = make-repo();
+    my $s = start-server(:$repo, :$home);
+    LEAVE .stop with $s;
+    my $dir = $home.add('.tako/snippets');
+    post($s, '/api/snippets/mine', { title => 'Keep', text => 'kept' });
+    $home.add('.tako/x.md').spurt("# Outside\n\nOutside the folder.\n");
+    $dir.add('a').mkdir;
+    $dir.add('a/b.md').spurt("# Sub\n\nIn a subfolder.\n");
+    my %before = tree-of($home.add('.tako'));
+    for '..', '.x', 'a%2Fb', '..%2Fx', '%2E%2E', 'keep%00', '%00' -> $bad {
+        my $g = get($s, "/api/snippets/mine/$bad")<status>;
+        ok $g == 400 | 404, "GET $bad: $g";
+        for "/api/snippets/mine/$bad", "/api/snippets/mine/$bad/rename", "/api/snippets/mine/$bad/delete" -> $path {
+            my $p = post($s, $path, { text => 'evil', title => 'evil', version => 'sha256:0' })<status>;
+            ok $p == 400 | 404, "POST $path: $p";
+        }
+    }
+    is-deeply tree-of($home.add('.tako')), %before, 'no file written, renamed or deleted';
+
+    my $base = "# T\n\n\n".encode.elems;
+    is post($s, '/api/snippets/mine', { title => 'T', text => 'x' x (MAX-SNIPPET - $base + 1) })<status>, 413,
+        '64 KB + 1 as written: 413';
+    nok $dir.add('t.md').e, 'nothing written';
+    is post($s, '/api/snippets/mine', { title => 'T', text => 'x' x (MAX-SNIPPET - $base) })<status>, 201, 'exactly 64 KB: 201';
+    is $dir.add('t.md').s, MAX-SNIPPET, 'the file is 65,536 bytes';
+    my $huge = 'T' x (MAX-SNIPPET + 1);
+    is post($s, '/api/snippets/mine', { title => $huge, text => 'x' })<status>, 413, 'E61 a title over the cap: 413';
+    is post($s, '/api/snippets/mine/keep/rename', { title => $huge })<status>, 413, 'E63 a title over the cap: 413';
+    my $v = get($s, '/api/snippets/mine/keep')<json><version>;
+    is post($s, '/api/snippets/mine/keep', { text => 'y' x MAX-SNIPPET, :version($v) })<status>, 413, 'E62 over the cap: 413';
+
+    my %evil = Origin => 'https://evil.example';
+    is post($s, '/api/snippets/mine', { title => 'Evil', text => 'x' }, headers => %evil)<status>, 403, 'E61 from another site: 403';
+    is post($s, '/api/snippets/mine/keep/delete', {}, headers => %evil)<status>, 403, 'E64 from another site: 403';
+    ok $dir.add('keep.md').e, 'still there';
+    nok $dir.add('evil.md').e, 'nothing made';
+    is http-request($s.port, 'POST', '/api/snippets/mine', body => '{"title":"F","text":"x"}', type => 'text/plain')<status>,
+        400, 'not application/json: 400';
+    is post($s, '/api/snippets/mine', { bytes => 'HTTP/1.1 200 OK', title => 'B', text => 'x' })<status>, 400,
+        'a body with a "bytes" key is refused, not sent back as the response';
+}
+
+subtest 'E59: both scopes, search, skipped files; project snippets only in the main folder' => {
+    my $home = temp-home();
+    my $repo = make-repo();
+    my $wt = temp-dir('tako-wt');
+    my $id = '2026-12-02-solo-wt';
+    make-run($repo, $id,
+        %( type => 'run-started', pipeline => 'solo', parameters => { task => 'x' }, skipped => [], conductor => 'tako' ),
+        %( type => 'worktree-created', path => ~$wt, branch => "tako/$id", base => 'abc' ),
+        %( type => 'run-finished' ));
+    my $s = start-server(:$repo, :$home);
+    LEAVE .stop with $s;
+    my $project = project-of($s);
+    my @logs = $repo.add('.tako/runs').dir.map(*.add('events.jsonl'));
+    my %logs = @logs.map({ ~$_ => .slurp });
+    is get($s, "/api/projects/$project/runs/$id")<json><worktree><path>, ~$wt, 'the run has a worktree';
+
+    my $r = post($s, '/api/snippets/project', { :$project, title => 'Leverage our agents', text => 'Use the agents in .claude/agents.' });
+    is $r<status>, 201, 'E61 project: 201';
+    ok $repo.add('.tako/snippets/leverage-our-agents.md').e, 'written in the main folder';
+    nok $wt.add('.tako').e, 'nothing in the worktree';
+    is $repo.add('.tako/.gitignore').slurp, "runs/\ntmp/\n", '.tako/.gitignore as a run makes it';
+    is-deeply @logs.map({ ~$_ => .slurp }).Hash, %logs, 'no events.jsonl changed';
+
+    post($s, '/api/snippets/mine', { title => 'Leverage our agents', text => 'Personal copy.' });
+    post($s, '/api/snippets/mine', { title => 'Agents and repos', text => 'Check shop-web.' });
+    post($s, '/api/snippets/project', { :$project, title => 'We have 3 repos', text => 'Ask the agents about shop-api.' });
+    my $mine = $home.add('.tako/snippets');
+    $mine.add('My notes.md').spurt("# Notes\n");
+    $mine.add('.draft.md').spurt("# Draft\n");
+    $mine.add('readme.txt').spurt("x\n");
+    $mine.add('folder').mkdir;
+    $mine.add('big.md').spurt('x' x (MAX-SNIPPET + 1));
+    $mine.add('latin.md').spurt(Blob.new(0x23, 0x20, 0xE9, 0x0A));
+
+    $r = get($s, "/api/snippets?project=$project");
+    is $r<status>, 200, 'E59: 200';
+    is-deeply $r<json><snippets>.map({ "{.<scope>}:{.<name>}" }).List,
+        <mine:agents-and-repos project:leverage-our-agents mine:leverage-our-agents project:we-have-3-repos>,
+        'by title, project first on a tie; the same name twice';
+    ok $r<json><snippets>[0]<text>, 'text is whole';
+    is $r<json><folders><project>, $repo.resolve.add('.tako/snippets').absolute, 'folders.project';
+    is $r<json><folders><mine>, '~/.tako/snippets', 'folders.mine';
+    is-deeply $r<json><skipped>.map({ "{.<file>}: {.<why>}" }).sort.List,
+        ('My notes.md: File names take letters, digits, . _ - only.', 'big.md: Over 64 KB.', 'latin.md: Not UTF-8 text.'),
+        'skipped: bad name, over 64 KB, not UTF-8; dot-files, other extensions and folders silently';
+
+    $r = get($s, "/api/snippets?project=$project&q=AGENTS");
+    is-deeply $r<json><snippets>.map({ "{.<scope>}:{.<name>}" }).List,
+        <mine:agents-and-repos project:leverage-our-agents mine:leverage-our-agents project:we-have-3-repos>,
+        'q: title starts with it, then title has it, then text only';
+    $r = get($s, "/api/snippets?project=$project&q=shop%20check");
+    is-deeply $r<json><snippets>.map(*<name>).List, ('agents-and-repos',), 'every word, in any order';
+    is get($s, '/api/snippets')<json><snippets>.map(*<scope>).unique.List, ('mine',), 'no project: personal only';
+    is get($s, '/api/snippets?project=nope')<status>, 404, 'unknown project: 404';
+    is get($s, "/api/snippets/project/we-have-3-repos?project=$project")<json><text>, 'Ask the agents about shop-api.', 'E60 project';
+    is get($s, "/api/snippets/project/we-have-3-repos")<status>, 400, 'E60 project without project: 400';
+}
+
+subtest 'E65: commands and skills a chat there can run (§39.3, V28)' => {
+    my $home = temp-home();
+    my $repo = make-repo();
+    $repo.add('.claude/commands/sub').mkdir(:p);
+    $repo.add('.claude/commands/review.md').spurt("---\ndescription: Review the diff against main\nargument-hint: [path]\n---\nReview.\n");
+    $repo.add('.claude/commands/sub/deep.md').spurt("\nFirst body line.\nSecond.\n");
+    $repo.add('.claude/skills/projskill').mkdir(:p);
+    $repo.add('.claude/skills/projskill/SKILL.md').spurt("---\nname: proj-skill\ndescription: >\n  Folded\n  text\n---\nP.\n");
+    $repo.add('.claude/skills/hidden').mkdir(:p);
+    $repo.add('.claude/skills/hidden/SKILL.md').spurt("---\ndescription: Hidden\nuser-invocable: false\n---\nH.\n");
+    $home.add('.claude/commands').mkdir(:p);
+    $home.add('.claude/commands/homex.md').spurt("Home command.\n");
+    $home.add('.claude/skills/walkthrough').mkdir(:p);
+    $home.add('.claude/skills/walkthrough/SKILL.md').spurt("---\nname: walkthrough\ndescription: Tour of a finished change\n---\nW.\n");
+    my $wt = temp-dir('tako-wt');
+    $wt.add('.claude/commands').mkdir(:p);
+    $wt.add('.claude/commands/wt-only.md').spurt("---\ndescription: \"In the worktree\"\n---\n");
+    my %start = type => 'run-started', pipeline => 'solo', parameters => { task => 'x' }, skipped => [], conductor => 'tako';
+    make-run($repo, '2026-12-02-solo-wt', %( |%start, framework => { name => 'default', user_skills => False } ),
+             %( type => 'worktree-created', path => ~$wt, branch => 'tako/x', base => 'abc' ), %( type => 'run-finished' ));
+    make-run($repo, '2026-12-02-solo-legacy', %start, %( type => 'run-finished' ));
+    my $s = start-server(:$repo, :$home);
+    LEAVE .stop with $s;
+    my $project = project-of($s);
+
+    is post($s, "/api/projects/$project/framework", { framework => 'full' })<status>, 200, 'project framework full (user skills)';
+    my $r = get($s, "/api/commands?project=$project");
+    is $r<status>, 200, 'E65: 200';
+    is-deeply $r<json><commands>.List, (
+        { name => '/proj-skill', kind => 'skill', scope => 'project', description => 'Folded text', hint => Any },
+        { name => '/review', kind => 'command', scope => 'project', description => 'Review the diff against main', hint => '[path]' },
+        { name => '/sub:deep', kind => 'command', scope => 'project', description => 'First body line.', hint => Any },
+        { name => '/tako-user:walkthrough', kind => 'skill', scope => 'mine', description => 'Tour of a finished change', hint => Any },
+    ), 'subfolder as sub:deep; front-matter name; user-invocable: false and ~/.claude/commands left out';
+
+    post($s, "/api/projects/$project/framework", { framework => 'default' });
+    nok get($s, "/api/commands?project=$project")<json><commands>.first(*<scope> eq 'mine'), 'framework default: no user skills';
+    ok get($s, "/api/commands?project=$project&run=2026-12-02-solo-legacy")<json><commands>.first(*<name> eq '/tako-user:walkthrough'),
+        'a run without framework (legacy): user skills';
+    $r = get($s, "/api/commands?project=$project&run=2026-12-02-solo-wt");
+    is-deeply $r<json><commands>.map(*<name>).List, ('/wt-only',), "the run's worktree, its frozen framework without user skills";
+    is $r<json><commands>[0]<description>, 'In the worktree', 'quotes dropped';
+    is get($s, "/api/commands?project=$project&run=nope")<status>, 404, 'unknown run: 404';
+    is get($s, '/api/commands')<status>, 400, 'no project: 400';
+    is get($s, '/api/commands?project=nope')<status>, 404, 'unknown project: 404';
+    is post($s, "/api/commands?project=$project")<status>, 405, 'POST: 405';
+}
+
+subtest 'links: no loop, nothing read outside the project (§39.1, §39.3)' => {
+    if $*DISTRO.is-win { skip 'symlinks need rights on Windows'; return }
+    my $outside = temp-dir('tako-outside');
+    $outside.add('secret.md').spurt("# Secret\n\nOutside the project.\n");
+    $outside.add('skill').mkdir;
+    $outside.add('skill/SKILL.md').spurt("---\ndescription: Outside\n---\n");
+    my $home = temp-home();
+    my $main = make-repo();
+
+    my $dir = $main.add('.tako/snippets');
+    $dir.mkdir(:p);
+    $main.add('note.md').spurt("# Note\n\nIn the project.\n");
+    $outside.add('secret.md').symlink($dir.add('leak.md'));
+    $main.add('note.md').symlink($dir.add('note.md'));
+    my %p = folder-snippets($dir, 'project');
+    is-deeply %p<snippets>.map(*<name>).List, ('note',), 'a link inside the project is read';
+    is-deeply %p<skipped>.map({ "{.<file>}: {.<why>}" }).List, ('leak.md: A link to outside the project.',),
+        'a link to outside the project is skipped, its text not read';
+    my $mine = $home.add('.tako/snippets');
+    $mine.mkdir(:p);
+    $outside.add('secret.md').symlink($mine.add('dotfiles.md'));
+    is folder-snippets($mine, 'mine')<snippets>.map(*<name>).List, ('dotfiles',), 'mine: a link anywhere is read (stow)';
+
+    my $commands = $main.add('.claude/commands');
+    $commands.mkdir(:p);
+    $commands.add('a.md').spurt("A.\n");
+    $commands.symlink($commands.add('loop'));
+    $commands.symlink($commands.add('loop2'));
+    $outside.symlink($commands.add('out'));
+    $outside.add('secret.md').symlink($commands.add('leak.md'));
+    $main.add('.claude/skills').mkdir;
+    $outside.add('skill').symlink($main.add('.claude/skills/ext'));
+    is-deeply list-commands(tree => $main, :$home).map(*<name>).List, ('/a',),
+        'linked folders not entered (a loop once, not 2^n); a file or skill linked outside left out';
+
+    # Writes through links: mine keeps its link; a project folder linked outside is refused.
+    my $other = make-repo();
+    $outside.add('shared').mkdir;
+    $other.add('.tako').mkdir;
+    $outside.add('shared').symlink($other.add('.tako/snippets'));
+    my $s = start-server(repo => $other, :$home);
+    LEAVE .stop with $s;
+    my $v = get($s, '/api/snippets/mine/dotfiles')<json><version>;
+    is post($s, '/api/snippets/mine/dotfiles', { text => 'Edited.', version => $v })<status>, 200, 'E62 on a linked mine: 200';
+    ok $mine.add('dotfiles.md').l, 'still a link';
+    is $outside.add('secret.md').slurp, "# Secret\n\nEdited.\n", 'the text written through the link';
+    is post($s, '/api/snippets/mine/dotfiles/rename', { title => 'Dot files' })<json><name>, 'dot-files', 'E63 on a linked mine';
+    ok $mine.add('dot-files.md').l, 'the renamed file is still the link';
+    is $outside.add('secret.md').lines[0], '# Dot files', 'the title written through the link';
+
+    my $project = project-of($s);
+    my $r = post($s, '/api/snippets/project', { :$project, title => 'Leak', text => 'x' });
+    is $r<status>, 409, 'E61 into a project whose .tako/snippets links outside: 409';
+    like $r<json><error>, /'link to outside the project'/, 'says why';
+    is-deeply $outside.add('shared').dir.List, (), 'nothing written outside';
+}
+
+done-testing;

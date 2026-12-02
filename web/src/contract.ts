@@ -661,3 +661,28 @@ export interface QuitWork { runProject: string; run: string; block: string | nul
 export interface QuitWorking { stopping: false; message: string; working: QuitWork[] }
 /** E57's answer: `202 {"stopping": true}`, or the 409 that names the work. */
 export type QuitAnswer = { stopping: true } | QuitWorking;
+
+// ---- Text snippets (api.md §39) ----
+
+export const SNIPPET_SCOPES = ['mine', 'project'] as const;
+/** `mine`: `~/.tako/snippets/`; `project`: `<project main folder>/.tako/snippets/` (api.md §39.1). */
+export type SnippetScope = (typeof SNIPPET_SCOPES)[number];
+/** One snippet (E59 to E63): `name` is its file name without `.md`; `version` the file's `sha256:` (api.md §39.2). */
+export interface Snippet { scope: SnippetScope; name: string; title: string; text: string; version: string }
+/** A file E59 left out, with why in the server's words. */
+export interface SkippedSnippet { scope: SnippetScope; file: string; why: string }
+/** E59's 200: the snippets in order; `folders.project` only with `project`. */
+export interface SnippetList {
+  snippets: Snippet[];
+  folders: { mine: string; project: string | null };
+  skipped: SkippedSnippet[];
+}
+/** The body of E61 (create) and of E62 (replace the text if `version` still matches). */
+export interface NewSnippet { title: string; text: string }
+export interface SnippetText { text: string; version: string }
+
+export const COMMAND_KINDS = ['command', 'skill'] as const;
+/** One row of E65 (api.md §39.3): what a chat there can run, inserted as `name` (`/review`). `scope` `mine`: personal. */
+export interface ClaudeCommand {
+  name: string; kind: (typeof COMMAND_KINDS)[number]; scope: SnippetScope; description: string; hint: string | null;
+}

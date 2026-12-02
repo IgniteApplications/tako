@@ -77,7 +77,18 @@ tako serve
 Open <http://127.0.0.1:8256>.
 
 - **The rail** on the far left switches between **Runs**, **Pipelines**,
-  **History** and **Sessions**.
+  **History**, **Sessions** and **Snippets**.
+- **Snippets** are text you'd otherwise type again and again ("use our
+  agents", "check these repos"). Open **Snippets** in the rail next to a chat
+  and drag one into the message box, or click it to insert it at the cursor.
+  Or type `#` and a letter in the chat box or New run's Task to search them.
+  The text stays editable before you send. Make one with **New snippet**, or
+  select text in a chat and pick **Save as snippet**. Yours live in
+  `~/.tako/snippets/` (every project); a project's live in
+  `<repo>/.tako/snippets/` (commit them to share), each one a Markdown file
+  whose first line is its title. Tagged `mine` or `project`.
+- **`/` at the start of the chat box** lists the repo's Claude Code
+  commands and skills; Enter fills one in, the next Enter sends.
 - **The list** shows the runs of all your projects at once, each project
   under a two-letter badge. Projects with runs that need you come first.
 - **Tabs** on top hold the runs you opened. A single click opens a

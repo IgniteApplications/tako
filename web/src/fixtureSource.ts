@@ -31,7 +31,8 @@ import { isName } from './builderRules';
 import { isEffort, modelForm } from './models';
 import { stageBlocks } from './start';
 import type { JiraKey, JiraKeyBody, JiraSite, LinearKey, Ticket, TicketInfo, TicketSetup } from './contract';
-import { parseGitDraft, parseGitStatus, parseRecordedTickets } from './parse';
+import { parseCommands, parseGitDraft, parseGitStatus, parseRecordedTickets, parseSnippetList } from './parse';
+import { fixtureSnippets } from './fixtureSnippets';
 import { fixtureGit } from './fixtureGit';
 import { listFolders, parseFolderTree, pathRefusal, projectId, realPath } from './fixtureFolders';
 import { foldTicket, jiraSiteOf, readTicketRef, refreshed, ticketSite, trackerOf } from './linear';
@@ -1205,6 +1206,13 @@ export function fixtureServer(): Server {
       draft: parseGitDraft(JSON.parse(fixtureFile('git/draft.json')), 'git/draft.json'),
       pushRefused: JSON.parse(fixtureFile('git/push-refused.json')),
     }),
+    // E59 to E65 (api.md §39.6): list.json is the first project's and the personal snippets, changed in memory.
+    snippets: fixtureSnippets(
+      parseSnippetList(JSON.parse(fixtureFile('snippets/list.json')), 'snippets/list.json'),
+      parseCommands(JSON.parse(fixtureFile('snippets/commands.json')), 'snippets/commands.json'),
+      projects[0].id,
+      (id) => project(id).path,
+    ),
   };
 }
 

@@ -29,12 +29,17 @@ const ICONS: Record<View, ReactElement> = {
       <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" />
     </svg>
   ),
+  snippets: (
+    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+      <path d="M6 2.5 4.5 13.5M11.5 2.5 10 13.5M2.5 6h11M2 10.5h11" />
+    </svg>
+  ),
 };
 
-const WORDS: Record<View, string> = { runs: 'Runs', pipelines: 'Pipelines', history: 'History', sessions: 'Sessions' };
+const WORDS: Record<View, string> = { runs: 'Runs', pipelines: 'Pipelines', history: 'History', sessions: 'Sessions', snippets: 'Snippets' };
 export const viewWord = (v: View) => WORDS[v];
 
-/** The thin rail (api.md §18.5, §27.5): Runs, Pipelines, History, Sessions; one view at a time. While another view shows, Runs carries
+/** The thin rail (api.md §18.5, §27.5, §39.4): Runs, Pipelines, History, Sessions, Snippets; one view at a time. While another view shows, Runs carries
  *  `! N`: the runs that need you over all projects. At its foot Quit Tako (api.md §37.6), with a live server only. */
 export function Rail({ view, needs, onView, quit, projectName = (id) => id, runName = (_p, id) => id }: {
   view: View; needs: number; onView: (v: View) => void; quit?: (force: boolean) => Promise<QuitAnswer>; projectName?: (id: string) => string;

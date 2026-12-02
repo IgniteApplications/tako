@@ -5,6 +5,7 @@ import type {
   AnswerBody, BlockFileKind, FolderQuery, Folders, ChatBody, DailyBudget, Framework, LiveMessage, MergeCheck, NewRunBody, Project, RunCommand, RunDetail, RunList, SessionImport, Sessions, StartBody, TakoEvent,
   Templates, Estimate, EstimateBody, ResumeBody, LinearKey, TemplateRenamed, TicketInfo, TicketSetup, JiraKey, JiraKeyBody,
   GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
+  ClaudeCommand, NewSnippet, Snippet, SnippetList, SnippetScope, SnippetText,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -14,6 +15,7 @@ import {
   parseProjectFramework, parseProjects, parseRunDetail, parseRunList, parseSessionImport, parseSessions, parseTemplateMove, parseTemplates,
   parseEstimate, parseTicketInfo, parseTicketSetup, parseJiraKey, parseLinearKey, parseRenamed, parseTemplateRenamed,
   parseGitDraft, parseGitRefusal, parseGitStatus, parseQuitStopping, parseQuitWorking,
+  parseCommands, parseDeletedSnippet, parseSnippet, parseSnippetList, parseStaleSnippet,
 } from './parse';
 import { STOPPED, holdPresence, type ReachSignal } from './presence';
 
@@ -70,6 +72,33 @@ export interface GitApi {
   push(project: string): Promise<GitStatus>;
   /** E53: one Haiku call drafts a message for what is staged; writes nothing. */
   draft(project: string): Promise<GitDraft>;
+}
+
+/** E62's 409 (api.md §39.2): the text changed on disk since it was opened; `now` is the snippet as it is now. */
+export class StaleSnippet extends Refused {
+  constructor(message: string, readonly now: Snippet) {
+    super(409, message);
+  }
+}
+
+/** E59 to E65 (api.md §39): text snippets by scope and name, and the Claude Code commands a chat can run. `project` (an
+ *  E13 id) is needed with scope `project`; with `mine` it is left out. Refused, each throws a `Refused` with the server's
+ *  words (400, 404, 409 name taken, 413 over 64 KB); a stale `version` a `StaleSnippet`. */
+export interface SnippetApi {
+  /** E59: personal snippets and, with `project`, that project's; `q` searches. */
+  list(project: string | null, q?: string): Promise<SnippetList>;
+  /** E60: one snippet, fresh, with its version. */
+  get(scope: SnippetScope, name: string, project: string | null): Promise<Snippet>;
+  /** E61: a new snippet; the server makes its name from the title. */
+  create(scope: SnippetScope, body: NewSnippet, project: string | null): Promise<Snippet>;
+  /** E62: the text replaced if `version` still matches; the title stays. */
+  save(scope: SnippetScope, name: string, body: SnippetText, project: string | null): Promise<Snippet>;
+  /** E63: a new title, and the name made from it. */
+  rename(scope: SnippetScope, name: string, title: string, project: string | null): Promise<Snippet>;
+  /** E64: the file deleted; no undo. */
+  remove(scope: SnippetScope, name: string, project: string | null): Promise<void>;
+  /** E65: what a chat in the project (in `run`'s tree when given) can run, as `/name`. */
+  commands(project: string, run: string | null): Promise<ClaudeCommand[]>;
 }
 
 /** The server: its projects (E13 to E15), a new run (E11), and each project's runs. */
@@ -140,6 +169,8 @@ export interface Server {
   saveJiraKey(body: JiraKeyBody): Promise<JiraKey>;
   /** E46 to E53 (api.md §29). */
   git: GitApi;
+  /** E59 to E65 (api.md §39). */
+  snippets: SnippetApi;
   /** E57 (api.md §37.4): `force` quits even while Claude works. 202 also tells `watch` (`quit`); a 409 answers the work.
    *  Any other refusal throws a `Refused`. The recorded runs never quit. */
   quit(force: boolean): Promise<QuitAnswer>;
@@ -445,6 +476,42 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
     saveLinearKey: async (key) => parseLinearKey(await postJson(fetchImpl, '/api/linear/key', { key }, 'Saving the key refused')),
     saveJiraKey: async (body) => parseJiraKey(await postJson(fetchImpl, '/api/jira/key', body, 'Saving the token refused')),
     git: liveGit(fetchImpl),
+    snippets: liveSnippets(fetchImpl),
+  };
+}
+
+/** A query string; a space as %20: the server's query decoding reads `+` as itself (a literal `+` is already %2B). */
+const query = (pairs: [string, string][]) => (pairs.length === 0 ? '' : `?${new URLSearchParams(pairs)}`.replace(/\+/g, '%20'));
+
+export function liveSnippets(fetchImpl: Fetch = defaultFetch): SnippetApi {
+  const base = (scope: SnippetScope, name?: string) =>
+    `/api/snippets/${encodeURIComponent(scope)}${name === undefined ? '' : `/${encodeURIComponent(name)}`}`;
+  /** `project` goes in the body with scope `project` only (api.md §39.2). */
+  const inBody = (scope: SnippetScope, project: string | null) => (scope === 'project' && project !== null ? { project } : {});
+  return {
+    list: async (project, q) =>
+      parseSnippetList(await getJson(fetchImpl, `/api/snippets${query([...(project === null ? [] : [['project', project] as [string, string]]), ...(q ? [['q', q] as [string, string]] : [])])}`)),
+    get: async (scope, name, project) =>
+      parseSnippet(await getJson(fetchImpl, `${base(scope, name)}${query(scope === 'project' && project !== null ? [['project', project]] : [])}`)),
+    create: async (scope, body, project) =>
+      parseSnippet(await postJson(fetchImpl, base(scope), { ...inBody(scope, project), ...body }, 'New snippet refused')),
+    async save(scope, name, body, project) {
+      const res = await fetchImpl(base(scope, name), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...inBody(scope, project), ...body }),
+      });
+      const answer: unknown = await res.json().catch(() => null);
+      if (res.ok) return parseSnippet(answer);
+      const text = parseErrorBody(answer) ?? `Saving the snippet refused: HTTP ${res.status}`;
+      const now = res.status === 409 ? parseStaleSnippet(answer) : null;
+      throw now !== null ? new StaleSnippet(text, now) : new Refused(res.status, text);
+    },
+    rename: async (scope, name, title, project) =>
+      parseSnippet(await postJson(fetchImpl, `${base(scope, name)}/rename`, { ...inBody(scope, project), title }, 'Rename refused')),
+    async remove(scope, name, project) {
+      parseDeletedSnippet(await postJson(fetchImpl, `${base(scope, name)}/delete`, inBody(scope, project), 'Delete refused'));
+    },
+    commands: async (project, run) =>
+      parseCommands(await getJson(fetchImpl, `/api/commands${query([['project', project], ...(run === null ? [] : [['run', run] as [string, string]])])}`)),
   };
 }
 
