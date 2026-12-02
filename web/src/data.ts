@@ -4,7 +4,7 @@ import type {
   Agents, AllRuns, ClaudeUsage, EditBody, NewTemplateBody, TemplateFile, TemplateMove, TemplateState, TextBody,
   AnswerBody, BlockFileKind, FolderQuery, Folders, ChatBody, DailyBudget, Framework, LiveMessage, MergeCheck, NewRunBody, Project, RunCommand, RunDetail, RunList, SessionImport, Sessions, StartBody, TakoEvent,
   Templates, Estimate, EstimateBody, ResumeBody, LinearKey, TemplateRenamed, TicketInfo, TicketSetup, JiraKey, JiraKeyBody,
-  GitDraft, GitRefusal, GitStatus, RerunBody,
+  GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -13,8 +13,9 @@ import {
   parseAddedProject, parseAddedProjects, parseFolders, parseAgents, parseAllRuns, parseUsageAnswer, parseDailyBudgetAnswer, parseEdited, parseRefusedOp, parseTemplateFile, parseTemplateState, parseBusyRun, parseBusyRunProject, parseCreated, parseDirtyWorktree, parseErrorBody, parseErrorCode, parseEvent, parseFrameworks, parseHidden, parseLiveMessage, parseMergeCheck,
   parseProjectFramework, parseProjects, parseRunDetail, parseRunList, parseSessionImport, parseSessions, parseTemplateMove, parseTemplates,
   parseEstimate, parseTicketInfo, parseTicketSetup, parseJiraKey, parseLinearKey, parseRenamed, parseTemplateRenamed,
-  parseGitDraft, parseGitRefusal, parseGitStatus,
+  parseGitDraft, parseGitRefusal, parseGitStatus, parseQuitStopping, parseQuitWorking,
 } from './parse';
+import { STOPPED, holdPresence, type ReachSignal } from './presence';
 
 /** A request the server refused, with its status (api.md §1: 400 bad body or problems, 409 not now).
  *  `run`: the project's running run a 409 names (E4, E11); `runProject`: the E13 id of the project it belongs to (api.md
@@ -139,6 +140,14 @@ export interface Server {
   saveJiraKey(body: JiraKeyBody): Promise<JiraKey>;
   /** E46 to E53 (api.md §29). */
   git: GitApi;
+  /** E57 (api.md §37.4): `force` quits even while Claude works. 202 also tells `watch` (`quit`); a 409 answers the work.
+   *  Any other refusal throws a `Refused`. The recorded runs never quit. */
+  quit(force: boolean): Promise<QuitAnswer>;
+  /** What every request and E58 learn about the server (api.md §37.5). Returns a stop function. */
+  watch(listener: (s: ReachSignal) => void): () => void;
+  /** E58 held once per browser while the page shows (api.md §37.2); what it learns goes to `watch`. Returns a stop
+   *  function. The recorded runs hold nothing. */
+  holdPresence(): () => void;
 }
 
 /** `leaving`: the page is being hidden or closed; the write should outlive it (fetch `keepalive`). */
@@ -259,6 +268,8 @@ export async function connect(fetchImpl: Fetch = defaultFetch, fixtures = true):
 // ---- Live ----
 
 const openEventSource = (url: string): Stream => new EventSource(url);
+/** `navigator.locks` where the browser has it (127.0.0.1 is a secure context); without, each tab holds its own E58. */
+const browserLocks = () => (typeof navigator !== 'undefined' && 'locks' in navigator ? navigator.locks : null);
 
 async function getJson(fetchImpl: Fetch, url: string, init?: RequestInit): Promise<unknown> {
   const res = await fetchImpl(url, init);
@@ -298,10 +309,52 @@ const inProject = (project: string | undefined) => (project === undefined ? '' :
 /** `{p}` of api.md §9: every run path lives under its project. */
 const projectPath = (project: string) => `/api/projects/${encodeURIComponent(project)}`;
 
+/** The dev proxy's own answer while the server is gone (Vite: `502`, `text/plain`); the server answers JSON. */
+const proxyGone = (res: Response) => res.status === 502 && !(res.headers.get('content-type')?.includes('application/json') ?? false);
+
+/** `fetchImpl` that tells `emit` whether the server answered (api.md §37.5). A network error (not a status, not a
+ *  timeout) is `down` and throws `STOPPED`: an action fails into the page's "Tako is stopped" line. */
+function watchedFetch(fetchImpl: Fetch, emit: (s: ReachSignal) => void): Fetch {
+  return async (input, init) => {
+    let res: Response;
+    try {
+      res = await fetchImpl(input, init);
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+      emit('down');
+      throw new Error(STOPPED);
+    }
+    emit(proxyGone(res) ? 'down' : 'up');
+    return res;
+  };
+}
+
 export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: string) => Stream = openEventSource): Server {
   const sources = new Map<string, Source>();
+  const listeners = new Set<(s: ReachSignal) => void>();
+  const emit = (s: ReachSignal) => {
+    for (const l of [...listeners]) l(s);
+  };
+  // Every request below, the run sources' and git's too, tells `watch` whether the server answered.
+  fetchImpl = watchedFetch(fetchImpl, emit);
   return {
     kind: 'live',
+    async quit(force) {
+      const res = await fetchImpl('/api/quit', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(force ? { force: true } : {}),
+      });
+      const answer: unknown = await res.json().catch(() => null);
+      if (res.status === 409) return parseQuitWorking(answer);
+      if (!res.ok) throw new Refused(res.status, parseErrorBody(answer) ?? `Quit refused: HTTP ${res.status}`);
+      const stopping = parseQuitStopping(answer);
+      emit('quit');
+      return stopping;
+    },
+    watch(listener) {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    holdPresence: () => holdPresence(() => openStream('/api/presence'), browserLocks(), window, emit),
     listProjects: async () => parseProjects(await getJson(fetchImpl, '/api/projects')),
     addProject: async (path) => parseAddedProject(await postJson(fetchImpl, '/api/projects', { path }, 'Adding the project refused')),
     addProjects: async (paths) => parseAddedProjects(await postJson(fetchImpl, '/api/projects', { paths }, 'Adding the projects refused')),
@@ -326,12 +379,12 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
     allRuns: async () =>
       parseAllRuns(await getJson(fetchImpl, '/api/all-runs', { signal: AbortSignal.timeout(connectTimeout(import.meta.env.DEV)) })),
     async refreshUsage(maxAge) {
-      // No body: the button (api.md §20); `{"max_age": …}`: a poll (§31.2). A poll gives up after one turn, so a hung one
-      // (a laptop asleep mid-request) cannot keep the next ones from being asked.
-      const poll = maxAge === undefined ? {} : {
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ max_age: maxAge }), signal: AbortSignal.timeout(USAGE_POLL_MS),
-      };
-      const res = await fetchImpl('/api/usage/refresh', { method: 'POST', ...poll });
+      // `{}`: the button (api.md §20); `{"max_age": …}`: a poll (§31.2). Always a JSON body (§37.4). A poll gives up after
+      // one turn, so a hung one (a laptop asleep mid-request) cannot keep the next ones from being asked.
+      const res = await fetchImpl('/api/usage/refresh', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        ...(maxAge === undefined ? { body: '{}' } : { body: JSON.stringify({ max_age: maxAge }), signal: AbortSignal.timeout(USAGE_POLL_MS) }),
+      });
       const answer: unknown = await res.json().catch(() => null);
       if (!res.ok) throw new Refused(res.status, parseErrorBody(answer) ?? `The usage refresh failed: HTTP ${res.status}`);
       return parseUsageAnswer(answer);
@@ -376,8 +429,8 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
     restoreTemplate: async (project, file) =>
       parseTemplateMove(await postJson(fetchImpl, `${projectPath(project)}/archive/${encodeURIComponent(file)}/restore`, {}, 'Restore refused')),
     async hideProject(project) {
-      // No body (api.md §9.1).
-      const res = await fetchImpl(`${projectPath(project)}/hide`, { method: 'POST' });
+      // `{}` (api.md §9.1): a JSON body like every POST (§37.4).
+      const res = await fetchImpl(`${projectPath(project)}/hide`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const answer: unknown = await res.json().catch(() => null);
       if (!res.ok) throw new Refused(res.status, parseErrorBody(answer) ?? `Remove from list refused: HTTP ${res.status}`);
       parseHidden(answer);

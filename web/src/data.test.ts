@@ -6,6 +6,8 @@ import { fixtureServer, fixtureSource } from './fixtureSource';
 import { quiet } from './worktree';
 import { needsYou } from './status';
 import allRunsJson from '../fixtures/all-runs.json';
+import workingText from '../fixtures/quit/working.json?raw';
+import stoppingText from '../fixtures/quit/stopping.json?raw';
 
 const P = '-Users-me-shop';
 const RUNS = `/api/projects/${P}/runs`;
@@ -396,7 +398,7 @@ describe('liveServer', () => {
     expect(urls).toEqual(['/api/all-runs']);
   });
 
-  it('E35: POST /api/usage/refresh without a body; a 409 or 500 throws the server\'s words (api.md §20)', async () => {
+  it('E35: POST /api/usage/refresh with `{}` as JSON (api.md §20, §37.4); a 409 or 500 throws the server\'s words', async () => {
     const calls: [string, string | undefined, unknown][] = [];
     const answers = [
       json({ usage: { five_hour: { used: 0.44, resets_at: null }, seven_day: null, seen_at: 't' } }),
@@ -410,7 +412,7 @@ describe('liveServer', () => {
     expect(await s.refreshUsage()).toEqual({ fiveHour: { used: 0.44, resetsAt: null }, sevenDay: null, seenAt: 't', pace: null });
     await expect(s.refreshUsage()).rejects.toMatchObject({ status: 409, message: 'A usage refresh is already running. Wait for it to finish.' });
     await expect(s.refreshUsage()).rejects.toMatchObject({ status: 500, message: expect.stringContaining('Claude Code not found') });
-    expect(calls).toEqual([0, 1, 2].map(() => ['/api/usage/refresh', 'POST', undefined]));
+    expect(calls).toEqual([0, 1, 2].map(() => ['/api/usage/refresh', 'POST', '{}']));
   });
 
   it('E35 poll: `{"max_age": 300}` as JSON (api.md §31.2); E55: POST /api/usage/daily-budget, a 400 throws the server\'s words', async () => {
@@ -461,7 +463,7 @@ describe('liveServer', () => {
     ]);
   });
 
-  it('E34 "Remove from list": a POST with no body; 409 throws the server\'s words; E13 reads `label`, else the name', async () => {
+  it('E34 "Remove from list": a POST with `{}` as JSON (api.md §37.4); 409 throws the server\'s words; E13 reads `label`, else the name', async () => {
     const calls: { url: string; init?: RequestInit }[] = [];
     const s = liveServer((url, init) => {
       calls.push({ url, init });
@@ -470,8 +472,8 @@ describe('liveServer', () => {
     });
     await s.hideProject(P);
     await expect(s.hideProject('-Users-me-blog')).rejects.toMatchObject({ status: 409, message: expect.stringContaining('running, waiting or paused (r)') });
-    expect(calls.map((c) => [c.url, c.init?.method, c.init?.body])).toEqual([
-      [`/api/projects/${P}/hide`, 'POST', undefined], ['/api/projects/-Users-me-blog/hide', 'POST', undefined],
+    expect(calls.map((c) => [c.url, c.init?.method, c.init?.body, new Headers(c.init?.headers).get('content-type')])).toEqual([
+      [`/api/projects/${P}/hide`, 'POST', '{}', 'application/json'], ['/api/projects/-Users-me-blog/hide', 'POST', '{}', 'application/json'],
     ]);
   });
 
@@ -731,5 +733,86 @@ describe('fixtureServer: renames (api.md §27)', () => {
     expect(names).toContain('build-and-check');
     expect(names).not.toContain('review-fix');
     await expect(s.template(T, 'review-fix')).rejects.toMatchObject({ status: 404 });
+  });
+});
+
+describe('Quit Tako and "Tako is stopped" over HTTP (api.md §37)', () => {
+  const working: unknown = JSON.parse(workingText);
+  const stopping: unknown = JSON.parse(stoppingText);
+
+  it('E57: `{}` first; a 409 answers the work, `force` sends `{"force": true}`, and the 202 tells `watch`', async () => {
+    const bodies: unknown[] = [];
+    const s = liveServer((url, init) => {
+      expect(url).toBe('/api/quit');
+      expect(new Headers(init?.headers).get('content-type')).toBe('application/json');
+      bodies.push(JSON.parse(String(init?.body)));
+      return Promise.resolve(bodies.length === 1 ? json(working, 409) : json(stopping, 202));
+    });
+    const heard: string[] = [];
+    s.watch((x) => heard.push(x));
+    expect(await s.quit(false)).toEqual({
+      stopping: false,
+      message: 'Claude is working in 2 runs: shop · 2026-12-02-fix-login (review), Tako · bugfix-tkt-1300 (fix). Quit anyway?',
+      working: [
+        { runProject: '-Users-you-dev-shop', run: '2026-12-02-fix-login', block: 'review' },
+        { runProject: '-Users-you-dev-Tako', run: 'bugfix-tkt-1300', block: 'fix' },
+      ],
+    });
+    expect(await s.quit(true)).toEqual({ stopping: true });
+    expect(bodies).toEqual([{}, { force: true }]);
+    expect(heard).toEqual(['up', 'up', 'quit']);
+  });
+
+  it('E57\'s 409 row names only the run when the server knows no block (`block: null`)', async () => {
+    const s = liveServer(() => Promise.resolve(json({ error: 'Claude is working in 1 run: shop · r. Quit anyway?', working: [{ run_project: 'shop', run: 'r', block: null }] }, 409)));
+    expect(await s.quit(false)).toMatchObject({ stopping: false, working: [{ runProject: 'shop', run: 'r', block: null }] });
+  });
+
+  it('E57 refused otherwise (403) throws the server\'s words', async () => {
+    const s = liveServer(() => Promise.resolve(json({ error: 'A POST from another site is refused.' }, 403)));
+    await expect(s.quit(false)).rejects.toMatchObject({ status: 403, message: 'A POST from another site is refused.' });
+  });
+
+  it('a request that meets no server is `down` and throws "Tako is stopped."; a timeout is neither; the dev proxy\'s 502 is `down`', async () => {
+    const answers: (() => Promise<Response>)[] = [
+      () => Promise.reject(new TypeError('Failed to fetch')),
+      () => Promise.reject(new DOMException('The operation timed out.', 'TimeoutError')),
+      () => Promise.resolve(new Response('', { status: 502, headers: { 'Content-Type': 'text/plain' } })),
+      () => Promise.resolve(json({ error: 'Linear could not be reached; the key was not saved.' }, 502)),
+    ];
+    const s = liveServer(() => answers.shift()!());
+    const heard: string[] = [];
+    const unwatch = s.watch((x) => heard.push(x));
+    await expect(s.listProjects()).rejects.toThrow('Tako is stopped.');
+    await expect(s.listProjects()).rejects.toThrow('timed out');
+    await expect(s.listProjects()).rejects.toThrow();
+    await expect(s.saveLinearKey('k')).rejects.toMatchObject({ status: 502 });
+    unwatch();
+    expect(heard).toEqual(['down', 'down', 'up']);
+  });
+
+  it('E58 is held at /api/presence; its open and error reach `watch`', () => {
+    const opened: Stream[] = [];
+    const urls: string[] = [];
+    const s = liveServer(() => Promise.reject(new Error('no fetch')), (url) => {
+      urls.push(url);
+      const stream: Stream = { onmessage: null, onerror: null, onopen: null, readyState: 0, close: () => {} };
+      opened.push(stream);
+      return stream;
+    });
+    const heard: string[] = [];
+    s.watch((x) => heard.push(x));
+    const release = s.holdPresence();
+    expect(urls).toEqual(['/api/presence']);
+    opened[0].onopen?.(new Event('open'));
+    opened[0].onerror?.(new Event('error'));
+    expect(heard).toEqual(['up', 'down']);
+    release();
+  });
+
+  it('the recorded runs hold nothing and never quit', async () => {
+    const s = fixtureServer();
+    s.holdPresence()();
+    await expect(s.quit(false)).rejects.toThrow();
   });
 });

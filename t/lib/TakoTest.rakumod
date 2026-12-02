@@ -28,6 +28,46 @@ my $awake = do if '/usr/bin/caffeinate'.IO.x {
 
 my $fake = $?FILE.IO.parent.parent.add('bin/fake-claude.raku').absolute;
 
+# No test reaches the user's ~/.tako, ~/.claude or ~/Applications (api.md §37.7:
+# `Proc::Async.new(:ENV)`, which Rakudo ignores, let a child write the real
+# ~/.tako/usage.jsonl). This process and every child it starts, with or
+# without its own ENV, get a scratch HOME; `$*HOME` too, which a Runner or
+# Server takes by default. `real-home` is the one found at start-up.
+my $real-home = %*ENV<HOME> // ~($*HOME // '');
+PROCESS::<$HOME> = temp-home();
+%*ENV<HOME> = ~$*HOME;
+die "TakoTest: HOME is still the real one ($real-home); a test would write there."
+    if $real-home && ($*HOME.Str | %*ENV<HOME>) eq $real-home;
+
+#| The HOME this test process was started with (fixtures scrub it); never
+#| hand it to a server, a runner or a child.
+sub real-home(--> Str) is export { $real-home }
+
+# Every server process a test starts ends with the test, even when the test
+# dies or fails half-way (api.md §37.7: one ran 12 h after its test).
+my @children;
+my $children-lock = Lock.new;
+
+#| Kills `child` when this test process exits, however it exits: a
+#| Proc::Async, or the pid of a detached process (a `tako serve` that
+#| `app-open` started). Use it beside a LEAVE that stops it sooner.
+sub kill-at-exit($child) is export { $children-lock.protect: { @children.push: $child } }
+
+END {
+    for $children-lock.protect({ @children.List }) -> $c {
+        if $c ~~ Proc::Async { try $c.kill(SIGKILL) }
+        elsif $c ~~ Int && !$*DISTRO.is-win {
+            # Only while that pid is still a `serve`: by now it may have ended and been reused.
+            try {
+                my $ps = run 'ps', '-o', 'command=', '-p', ~$c, :out, :err;
+                my $cmd = $ps.out.slurp(:close); $ps.err.slurp(:close);
+                next unless $cmd ~~ / « 'serve' » /;
+                my $p = run 'kill', '-9', ~$c, :out, :err; $p.out.slurp(:close); $p.err.slurp(:close)
+            }
+        }
+    }
+}
+
 sub temp-dir(Str $name = 'tako' --> IO::Path) is export {
     my $dir = $*TMPDIR.add("$name-{$*PID}-{(^1_000_000_000).pick}");
     $dir.mkdir;

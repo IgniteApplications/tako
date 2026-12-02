@@ -4,7 +4,7 @@ import type { Graph, RunPause, RunStatus, Wait, WorktreeState } from './contract
 import { isBudgetPause, isDailyPause, pauseWords } from './budget';
 import { findBlock } from './graph';
 import type { RunView } from './fold';
-import { RUN_ICON, runWords } from './labels';
+import { ON_HOLD, RUN_ICON, runWords } from './labels';
 import { QUESTION_TOOL } from './questions';
 
 /** One worktree of a run as §15.1 reads it: its state and the files its end commit changed (null: unknown, an older
@@ -22,6 +22,8 @@ export interface RunFacts {
   home?: string;
   /** Why a `paused` run is paused (api.md §23.4); absent or null: not known, read as a pause from E6. */
   pause?: RunPause | null;
+  /** Tako is stopped (api.md §37.5): a running run reads "on hold". */
+  held?: boolean;
 }
 
 /** A result to merge: committed, and its end commit changes a file. Files not known count as changes, so nothing is
@@ -124,6 +126,7 @@ export function runStatus(f: RunFacts, name: (block: string) => string = (id) =>
     const result = settled === null ? '' : ` · ${settled}`;
     return { icon: RUN_ICON[f.state], words: `${base}${result}`, needsYou: false, problem: false };
   }
+  if (f.held && f.state === 'running') return { icon: ON_HOLD.icon, words: ON_HOLD.words, needsYou: false, problem: false };
   return { icon: RUN_ICON[f.state], words: runWords(f.state), needsYou: false, problem: false };
 }
 

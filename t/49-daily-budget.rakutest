@@ -375,7 +375,7 @@ subtest 'E35 poll: fresh, free /usage read, failed then back-off; the button fal
     ok 1700 < $retry.Instant - now <= 1800, 'retry_at about 30 min ahead';
 
     fake-calls([{ lines => [init-line(), rate-limit-line(five => 0.12, week => 0.34), result-line(cost => 0.002)] },]);
-    my $button = http-request($port, 'POST', '/api/usage/refresh');
+    my $button = http-request($port, 'POST', '/api/usage/refresh', body => {});
     is-deeply ($button<status>, $button<json><refreshed>, $button<json><usage><seven_day><used>), (200, True, 0.34),
         'the button ignores the back-off and falls back to haiku';
     put-reading($home, week(0.22, seen => ago(1200)));
@@ -406,12 +406,12 @@ subtest 'E35 poll while a refresh runs: busy, never 409' => {
                              dist => temp-dir('tako-dist'), poll => 0.2).start;
     LEAVE $s.stop;
     my $log = fake-calls([{ lines => [init-line()], sleep => 2 },]);
-    my $first = start http-request($s.port, 'POST', '/api/usage/refresh');
+    my $first = start http-request($s.port, 'POST', '/api/usage/refresh', body => {});
     sleep 0.1 until fake-args($log).elems || $first;
     my $p = http-request($s.port, 'POST', '/api/usage/refresh', body => { max_age => 300 });
     is-deeply ($p<status>, $p<json><why>), (200, 'busy'), 'busy';
-    is http-request($s.port, 'POST', '/api/usage/refresh')<status>, 409, 'a second button after the busy poll: 409';
-    is http-request($s.port, 'POST', '/api/usage/refresh')<status>, 409, 'and after that 409: still 409';
+    is http-request($s.port, 'POST', '/api/usage/refresh', body => {})<status>, 409, 'a second button after the busy poll: 409';
+    is http-request($s.port, 'POST', '/api/usage/refresh', body => {})<status>, 409, 'and after that 409: still 409';
     is http-request($s.port, 'POST', '/api/usage/refresh', body => { max_age => 300 })<json><why>, 'busy',
         'a poll after them: still busy';
     is (await $first)<status>, 500, 'the button: no numbers from either call, 500';

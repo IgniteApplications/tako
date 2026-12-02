@@ -8,6 +8,8 @@ import { commentCount, commentPlace, formatComments, stillShown, type LineCommen
 import { diffLines } from './diff';
 import { merging, shortCommit, type Worktree } from './worktree';
 import styles from './DetailPanel.module.css';
+import { STOPPED, shownError } from './presence';
+import { useAgain } from './useBack';
 
 /** Every callback takes the repository it acts on: `project`, the handle of another project's worktree (api.md §19.12);
  *  null for home. */
@@ -96,8 +98,11 @@ function ResultSection({
   const [error, setError] = useState<string | null>(null);
   /** E19, read again when a new end is committed. */
   const [diff, setDiff] = useState<{ text: string | null } | null>(null);
+  /** E19 or E20 failed while Tako was stopped: both read again once it is back (api.md §37.5). */
+  const readBack = useAgain(error === STOPPED);
   useEffect(() => {
     let live = true;
+    if (readBack > 0) setError((e) => shownError(e));
     loadDiff(project).then(
       (text) => {
         if (live) setDiff({ text });
@@ -111,7 +116,7 @@ function ResultSection({
     return () => {
       live = false;
     };
-  }, [loadDiff, project, worktree.end]);
+  }, [loadDiff, project, worktree.end, readBack]);
   const talk = useResultComments(comments, project, worktree.state, diff);
   /** Merge asked with comments waiting: once, "Merge and drop N comments?". */
   const [dropAsk, setDropAsk] = useState(false);
@@ -156,7 +161,8 @@ function ResultSection({
   // On opening, and whenever another run of the project ends: it may have changed the main folder.
   useEffect(() => {
     if (toMerge) recheck();
-  }, [toMerge, recheck, recheckWhen]);
+    // `readBack`: Tako is back after a read failed while it was stopped.
+  }, [toMerge, recheck, recheckWhen, readBack]);
 
   /** E21 or E22 on its way: a second click sends nothing. Cleared on a refusal; on success the event ends the panel's buttons. */
   const sending = useRef(false);
@@ -235,8 +241,8 @@ function ResultSection({
         </p>
       )}
       {worktree.handEdits && <p className={styles.none}>Your hand edits were added to the result</p>}
-      {error && <p role="alert" className={styles.error}>{error}</p>}
-      {refusal && <p role="alert" className={styles.error}>{refusal}</p>}
+      {shownError(error) && <p role="alert" className={styles.error}>{error}</p>}
+      {shownError(refusal) && <p role="alert" className={styles.error}>{refusal}</p>}
 
       {empty && (
         <div className={styles.result}>
@@ -397,7 +403,8 @@ function useResultComments(
     readOnly: gone,
   };
   const buttons = [...groups].map(([stage, list]) => ({ label: `Send ${commentCount(list.length)} to ${stage}`, onSend: () => send(stage), busy: sending !== null }));
-  const bar = groups.size === 0 ? null : <CommentBar buttons={buttons} blocked={blocked} error={error} />;
+  const said = shownError(error);
+  const bar = groups.size === 0 ? null : <CommentBar buttons={buttons} blocked={blocked} error={said} />;
   const old = store.drafts.comments.filter((c) => !shown(c));
   const outdated = old.length === 0 ? null : (
     <section className={styles.outdated} aria-label="Outdated comments">
@@ -426,10 +433,10 @@ function useResultComments(
         })}
       </ul>
       {groups.size === 0 && blocked && <p className={styles.none}>{blocked}</p>}
-      {groups.size === 0 && error && <p role="alert" className={styles.error}>{error}</p>}
+      {groups.size === 0 && said && <p role="alert" className={styles.error}>{said}</p>}
     </section>
   );
-  return { api, bar, outdated, buttons, blocked, error, pending: store.drafts.comments.length, drop: store.clear };
+  return { api, bar, outdated, buttons, blocked, error: said, pending: store.drafts.comments.length, drop: store.clear };
 }
 
 const NO_TALK = {
@@ -544,7 +551,7 @@ function AskClaude({ label, task, onAsk }: { label: string; task: string; onAsk:
   return (
     <>
       <button type="button" className={styles.discard} disabled={busy} onClick={ask}>{label}</button>
-      {error && <p role="alert" className={styles.error}>{error}</p>}
+      {shownError(error) && <p role="alert" className={styles.error}>{error}</p>}
     </>
   );
 }

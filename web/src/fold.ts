@@ -38,6 +38,9 @@ export interface BlockView {
   /** The block's latest event was a limit-wait: it is still `running`, but waits for the usage limit to reset.
    *  Display only (api.md §6); cleared by the block's next event. */
   limitWait: LimitWaitEvent | null;
+  /** Tako is stopped while the block runs: on hold, its clock still. Display only (api.md §37.5): set by `onHold` over a
+   *  fold, never by the fold itself. */
+  held?: boolean;
   /** What the latest launch of the current execution asked for (api.md §24.5): its block-started, or a chat turn's
    *  block-continued (`chat` true). Null on runs from before, which record none. */
   asked: Asked | null;

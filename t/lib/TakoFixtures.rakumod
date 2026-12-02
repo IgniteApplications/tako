@@ -6,7 +6,7 @@ use TakoTest;
 use Test;
 
 my $checkout  = $?FILE.IO.parent.parent.parent.resolve.Str;
-my $real-home = $*HOME.Str;        # read at start-up, before a test points HOME elsewhere
+my $real-home = real-home();       # TakoTest has pointed HOME at a scratch folder already
 my $web       = $?FILE.IO.parent.parent.parent.add('web/fixtures');
 
 sub fixtures-dir(--> IO::Path) is export { $web }

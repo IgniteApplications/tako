@@ -18,7 +18,7 @@ use JSON::Fast;
 my %*SUB-MAIN-OPTS = :named-anywhere;
 
 # Accept `--port 8256` as well as `--port=8256` for the options that take a value.
-my @value-options = <--port --repo --claude --max-turns --web --name>;
+my @value-options = <--port --repo --claude --max-turns --web --name --idle-stop>;
 @*ARGS = gather {
     my @a = @*ARGS;
     while @a {
@@ -230,7 +230,14 @@ multi MAIN('serve',
            Str :$repo = '.',    #= the git repository listed first (and behind /api/runs)
            Str :$web,           #= the built web app (web/dist); else TAKO_WEB, else the checkout's
            Str :$claude = %*ENV<TAKO_CLAUDE> // 'claude',  #= command that starts Claude Code
+           Real :$idle-stop,    #= stop once no page has been open and nothing worked for SECONDS (tako app open: 60)
 ) {
+    # SIGINT is caught from here on, not only once the server runs: started by
+    # `app open` (sh's `&`), the process begins with SIGINT ignored, so an
+    # `app stop` during the start (recovery can take seconds) was lost.
+    my $interrupted = Promise.new;
+    signal(SIGINT).tap({ try $interrupted.keep });
+    if $idle-stop.defined && $idle-stop <= 0 { note "--idle-stop takes seconds above 0, like --idle-stop 60."; exit 1 }
     my $path = $repo.IO.absolute.IO;
     my $git = try { my $p = run (git-bin() // die), 'rev-parse', '--is-inside-work-tree', :cwd($path), :out, :err;
                     $p.out.slurp(:close); $p.err.slurp(:close); $p.exitcode == 0 };
@@ -239,13 +246,17 @@ multi MAIN('serve',
         unless $git || $path.resolve eq $*HOME.resolve;
     note "Claude Code not found: chats and stages can't start. Install it, or pass --claude."
         unless command-found($claude.words.head // '');
-    my $server = Tako::Server.new(repo => $path, :$port, claude => $claude.words,
+    my $server = Tako::Server.new(repo => $path, :$port, claude => $claude.words, :$idle-stop,
                                   |(dist => $web.IO.absolute.IO with $web));
     $server.start;
     CATCH { default { note "Tako: {.message}"; exit 1 } }
     say "Tako serves $path at http://127.0.0.1:{$server.port}";
     $*OUT.flush;
-    react { whenever signal(SIGINT) { $server.stop; done } }
+    # Ctrl+C or `tako app stop`; or the server stopped itself (E57, --idle-stop, api.md §37.3).
+    react {
+        whenever $interrupted { $server.stop; done }
+        whenever $server.stopped -> $why { say "--- {DateTime.now.truncated-to('second')} $why"; done }
+    }
 }
 
 # --- tako app (api.md §36, macOS) ----------------------------------------------------
@@ -286,7 +297,7 @@ multi MAIN('app', 'open',
     my $checkout = app-checkout();
     my $cwd = $repo.defined ?? $repo.IO.absolute.IO !! $*HOME;
     my @serve = $*EXECUTABLE.absolute, "-I{$checkout.add('lib')}", ~$checkout.add('bin/tako'),
-                'serve', '--port', ~$port, |($repo.defined ?? ('--repo', ~$cwd) !! ());
+                'serve', '--port', ~$port, '--idle-stop', '60', |($repo.defined ?? ('--repo', ~$cwd) !! ());
     my $code = app-open(:$port, home => $*HOME, :$cwd, :@serve, checkout => ~$checkout, :&tell,
                         open-url => -> $url { run 'open', $url });
     exit $gui ?? 0 !! $code;

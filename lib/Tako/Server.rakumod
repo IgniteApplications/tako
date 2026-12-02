@@ -47,6 +47,9 @@ has Real $.chat-idle = 1800;        #= seconds a chat's process may idle on "you
 #| reset). Tests pass one that fires at once and notes the seconds.
 has &.timer = -> Real $seconds, &then { Promise.in($seconds).then({ then() }); Nil };
 has &.clock = { DateTime.now };     #= the local time the pace is computed at (api.md §32.3; tests fake it)
+#| `--idle-stop` (api.md §37.3): stop once no page has been open and
+#| nothing has worked for this many seconds; undefined: never by itself.
+has Real $.idle-stop;
 
 has $!tap;
 has Int $!bound;
@@ -55,6 +58,10 @@ has %!drivers;                      # "project id\0run id" -> { active, again }
 has Lock $!lock  = Lock.new;        # one command at a time; guards the hashes above
 has Lock $!drive = Lock.new;
 has atomicint $!streams = 0;
+has atomicint $!presence = 0;       # open E58 streams: pages open (api.md §37.2)
+has Promise $!stopped = Promise.new; # kept, with the line that says why, when the server stops itself (§37.3)
+has atomicint $!ending = 0;          # 1 once `!end` began: it runs once
+has %!armed;                        # "project id\0run id" -> seq of the run-paused whose reset timer has not fired
 has Tako::Attention $!attention;    # E33's memos
 has atomicint $!refreshing = 0;     # 1 while E35's call runs
 has $!backoff;                      # api.md §31.2: no poll calls before this Instant (memory only)
@@ -82,7 +89,7 @@ method jira-memo(--> Tako::Jira::Memo) { $!jira }
 #| E33's memos, for tests: how many logs it folded, how many lists it read.
 method attention-memo(--> Tako::Attention) { $!attention }
 
-my %STATUS = 200 => 'OK', 204 => 'No Content', 400 => 'Bad Request', 403 => 'Forbidden',
+my %STATUS = 200 => 'OK', 202 => 'Accepted', 204 => 'No Content', 400 => 'Bad Request', 403 => 'Forbidden',
              404 => 'Not Found', 405 => 'Method Not Allowed', 409 => 'Conflict', 413 => 'Payload Too Large',
              431 => 'Request Header Fields Too Large', 500 => 'Internal Server Error', 502 => 'Bad Gateway';
 
@@ -120,6 +127,7 @@ method start(--> Tako::Server) {
     $!bound = $!tap.socket-port.result;
     remove-mcp-leftovers(home => ($!home // $*HOME).IO);
     $!lock.protect: { self!recover-all };
+    self!watch-idle if $!idle-stop;
     self
 }
 
@@ -129,12 +137,105 @@ method port(--> Int) { $!bound // $!port }
 #| closed, and its MCP file goes with it (api.md §10.1: the sessions stay).
 #| The runner locks are given up, so another server may take the runs.
 method stop() {
-    .close with $!tap;
-    for $!lock.protect({ %!runners.values.List }) { .close-chats; .release }
+    # Once: a second close of the listener never returns (E57, --idle-stop, then a test's LEAVE).
+    my $tap = $!tap;
+    $tap.close if $tap && cas($!tap, $tap, Nil) === $tap;
+    # halt first: a stage's ended call is written as nothing, not as a failure (§37.4).
+    for $!lock.protect({ %!runners.values.List }) { .halt; .close-chats; .release }
+    end-calls(home => self!home);     # E35's read, E53's draft: nothing would take them up (§37.3)
 }
 
 #| How many SSE streams are open right now.
 method streams(--> Int) { ⚛$!streams }
+
+#| How many E58 presence streams are open: pages open (api.md §37.2).
+method presence(--> Int) { ⚛$!presence }
+
+#| Kept when the server stopped itself (E57, `--idle-stop`), with the line
+#| that says why; `tako serve` ends on it (api.md §37.3). Never by `stop`.
+method stopped(--> Promise) { $!stopped }
+
+#| api.md §37.3, §37.4: the same stop as SIGINT, once. First the
+#| `~/.tako/serve.pid` that names this process goes (what `app stop`
+#| expects), then the listener and the chats, then `stopped` is kept.
+method !end(Str $why) {
+    return unless cas($!ending, 0, 1) == 0;
+    my $pid = self!home.add('.tako/serve.pid');
+    try $pid.unlink if ((try $pid.slurp.trim) // '') eq ~$*PID;
+    # Kept even when a runner does not let go: else `tako serve` would live on
+    # with no listener and no serve.pid, where `app stop` cannot find it.
+    try self.stop;
+    note "Tako server: stopping: $!" if $!;
+    try $!stopped.keep($why);
+}
+
+#| api.md §37.3: one check every `idle-stop`/12 seconds; the 12th check in
+#| a row that finds no page and nothing working stops the server. Each
+#| check sets the timer for the next, so a sleeping Mac neither counts nor
+#| catches up: sleep is never idle time.
+method !watch-idle() {
+    my $every = $!idle-stop / 12;
+    my $quiet = 0;
+    my sub check() {
+        return if $!stopped || !$!tap;      # stopped: by itself, or by `stop` (SIGINT, a test)
+        CATCH { default { note "Tako server: idle check: {.message}"; Promise.in($every).then({ check }) } }
+        $quiet = self.presence || self!working-at-all ?? 0 !! $quiet + 1;
+        if $quiet >= 12 { self!end("Tako stopped: no page open for {span($!idle-stop)}.") }
+        else            { Promise.in($every).then({ check }) }
+    }
+    Promise.in($every).then({ check });
+}
+
+sub span(Real $s --> Str) {
+    $s %% 60 ?? "{$s div 60} minute{$s == 60 ?? '' !! 's'}" !! "{+$s.round(0.1)} second{$s == 1 ?? '' !! 's'}"
+}
+
+#| api.md §37.3 "Working", in memory: a driver is active, a budget reset
+#| timer is armed for a pause that still holds, or a git action or draft
+#| is in flight. Not `busy-ids`: a gate left waiting would keep Tako up.
+method !working-at-all(--> Bool) {
+    return True if $!drive.protect({ so %!drivers.values.first(*<active>) });
+    return True if $!git-lock.protect({ %!git-actions || %!drafts });
+    for $!drive.protect({ %!armed.pairs.List }) -> (:key($k), :value($seq)) {
+        my $runner = $!lock.protect({ %!runners{$k} }) // next;
+        return True if ((try $runner.reset-due) // {})<seq> ~~ $seq;
+    }
+    False
+}
+
+#| E57's rows (api.md §37.4): one per block a driven run is working on.
+method !working-rows(--> List) {
+    my @keys = $!drive.protect({ %!drivers.grep(*.value<active>)».key.sort.List });
+    eager @keys.map(-> $key {
+        my ($p, $id) = $key.split("\0", 2);
+        my $runner = $!lock.protect({ %!runners{$key} });
+        my $name = (self!project($p) // {})<name> // $p;
+        my %blocks = $runner ?? ((try $runner.state) // {})<blocks> // {} !! {};
+        my @b = %blocks.grep({ .value<state> eq 'running' && .value<started>.defined })».key.sort;
+        @b ?? @b.map({ %( run_project => $name, run => $id, block => $_ ) }).Slip
+           !! %( run_project => $name, run => $id, block => Any )
+    })
+}
+
+#| E57 (api.md §37.4): 202 and stop after the answer is sent; 409 naming
+#| the work while Claude works, unless `force`.
+method !quit(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $force = $body<force> // False;
+    return error(400, 'force must be true or false, like {"force": true}.') unless $force ~~ Bool;
+    unless $force {
+        if self!working-rows -> @rows {
+            my %by-run;
+            for @rows { %by-run{"{.<run_project>} · {.<run>}"}.push: .<block> // () }
+            my $n = %by-run.elems;
+            my $what = %by-run.sort.map({ .value ?? "{.key} ({.value.join(', ')})" !! .key }).join('; ');
+            return json(409, %( error => "Claude is working in $n run{$n == 1 ?? '' !! 's'}: $what. Quit anyway?",
+                                working => @rows.Array ));
+        }
+    }
+    %( |json(202, { stopping => True }), after => { self!end('Tako stopped from the page.') } )
+}
 
 #| True while a background task drives the run (of the first project, or
 #| of the project with id `project`).
@@ -255,8 +356,8 @@ method !connection($conn) {
                         }
                     }
                     if %r<sse> -> %sse {
-                        $stream = True;
-                        atomic-inc-fetch($!streams);
+                        $stream = %sse<presence> ?? 'presence' !! 'stream';
+                        atomic-inc-fetch(%sse<presence> ?? $!presence !! $!streams);
                         my &pull = %sse<pull>;
                         my sub send(Str $text) {
                             done unless try { await $conn.print($text); True }
@@ -271,12 +372,14 @@ method !connection($conn) {
                         send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                              ~ "Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n");
                         push-new;
-                        if %sse<watch>.d { whenever %sse<watch>.watch { push-new } }
-                        whenever Supply.interval($!poll, $!poll) { push-new }
+                        if %sse<watch> && %sse<watch>.d { whenever %sse<watch>.watch { push-new } }
+                        unless %sse<presence> { whenever Supply.interval($!poll, $!poll) { push-new } }
                         whenever Supply.interval($!ping, $!ping) { send(": ping\n\n") }
                     }
                     else {
                         try await $conn.write(%r<bytes>);
+                        # E57's stop, once the answer is out (before `done`, which leaves this block).
+                        with %r<after> -> &then { start then() }
                         done;
                     }
                 }
@@ -285,7 +388,8 @@ method !connection($conn) {
             QUIT { default { done } }
         }
     }
-    atomic-dec-fetch($!streams) if $stream;
+    atomic-dec-fetch($!presence) if $stream eq 'presence';
+    atomic-dec-fetch($!streams)  if $stream eq 'stream';
     $conn.close;
 }
 
@@ -338,6 +442,13 @@ sub complete-lines(IO::Path $path --> List) {
 sub seq-of(Str $line) {
     my $e = try from-json($line);
     $e ~~ Associative && $e<seq> ~~ Int ?? $e<seq> !! Nil
+}
+
+#| E58 (api.md §37.2): `retry: 1000` once, then nothing; the connection
+#| sends the pings and never ends the stream.
+sub presence-pull(--> Callable) {
+    my $sent = False;
+    sub () { $sent ?? ((), False) !! do { $sent = True; (("retry: 1000\n\n",), False) } }
 }
 
 #| E3: the log's lines with `seq` greater than `after`, as SSE messages.
@@ -469,6 +580,12 @@ method !route(%req --> Hash) {
     my $host = %req<headers><host> // '';
     return error(403, 'Tako answers only requests for 127.0.0.1 or localhost.')
         unless $host eq "127.0.0.1:{self.port}" | "localhost:{self.port}";
+    # api.md §37.4: a page of another site (CSRF) or a sandboxed frame
+    # (`null`). Tako's own page sends its own origin or none (a GET).
+    with %req<headers><origin> -> $origin {
+        return error(403, 'Tako answers only its own page; a request from another site is refused.')
+            unless $origin eq "http://127.0.0.1:{self.port}" | "http://localhost:{self.port}";
+    }
     my ($path, $query) = %req<target>.split('?', 2);
     $query //= '';
     my @raw = $path.split('/', :skip-empty);
@@ -509,6 +626,15 @@ method !route(%req --> Hash) {
         return error(405, 'Use POST.') unless $method eq 'POST';
         return @p[1] eq 'refresh' ?? self!refresh-usage(%req) !! self!daily-budget(%req);
     }
+    if @p[0] eq 'presence' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return error(405, 'Use GET.') unless $method eq 'GET';
+        return { sse => { presence => True, pull => presence-pull() } };
+    }
+    if @p[0] eq 'quit' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return $method eq 'POST' ?? self!quit(%req) !! error(405, 'Use POST.');
+    }
     if @p[0] eq 'folders' {
         return error(404, 'No such endpoint.') unless @p.elems == 1;
         return $method eq 'GET' ?? self!folders($query) !! error(405, 'Use GET.');
@@ -532,7 +658,7 @@ method !route(%req --> Hash) {
     }
     if @p[2] eq 'hide' {
         return error(404, 'No such endpoint.') unless @p.elems == 3;
-        return $method eq 'POST' ?? self!hide-project(%proj) !! error(405, 'Use POST.');
+        return $method eq 'POST' ?? self!hide-project(%proj, %req) !! error(405, 'Use POST.');
     }
     if @p[2] eq 'archive' {
         return error(404, 'No such endpoint.') unless @p.elems == 5 && @p[4] eq 'restore';
@@ -706,7 +832,10 @@ method !folders(Str $query --> Hash) {
 #| E34: "Remove from list": the project's id goes on `hidden` in
 #| ~/.tako/projects.json; nothing is deleted. Refused for the `--repo`
 #| folder and while one of its runs is running, waiting or paused (api.md §9.1).
-method !hide-project(%proj --> Hash) {
+#| Body `{}` (json-body, api.md §37.4: a cross-site form cannot send it).
+method !hide-project(%proj, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
     $!lock.protect: {
         return error(409, "Tako was started on {%proj<name>} (--repo), so it stays in the list.")
             if is-project($!repo) && project-id($!repo.resolve.Str) eq %proj<id>;
@@ -779,18 +908,15 @@ method !home(--> IO::Path) { ($!home // $*HOME).IO }
 
 #| E35 (api.md §20, §31.2): `claude -p "/usage"` in `~/.tako/tmp/usage`,
 #| free; its reading goes to `~/.tako/usage.json` and is returned as
-#| `{usage, refreshed}`. No body: the button, which falls back to the haiku
+#| `{usage, refreshed}`. `{}`: the button, which falls back to the haiku
 #| call (about $0.002), 409 while a refresh runs, 500 in plain words when
 #| Claude Code is missing or gives no reading. `{"max_age": s}`: a poll,
 #| never 409 and never the fallback; it calls only when the reading is
 #| older than `max_age`, no refresh runs and no back-off holds (30 min
 #| after a read without numbers, in memory).
 method !refresh-usage(%req --> Hash) {
-    my $body = {};
-    if %req<body> && %req<body>.elems {
-        $body = json-body(%req);
-        return $body if $body<bytes>:exists;
-    }
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
     return self!refresh-call unless $body ~~ Associative && ($body<max_age>:exists);
     my $age = $body<max_age>;
     return error(400, 'max_age: seconds between 60 and 3600, e.g. 300.')
@@ -2417,9 +2543,10 @@ method !arm-reset(%proj, Str $id, $runner) {
     my $due = $runner.reset-due // return;
     my $key = "{%proj<id>}\0$id";
     return if $!drive.protect: {
-        (%!resets{$key} // 0) == $due<seq> ?? True !! do { %!resets{$key} = $due<seq>; False }
+        (%!resets{$key} // 0) == $due<seq> ?? True !! do { %!resets{$key} = %!armed{$key} = $due<seq>; False }
     };
     &!timer(max(0, $due<at>.Instant - now).Real, {
+        $!drive.protect: { %!armed{$key}:delete if (%!armed{$key} // 0) == $due<seq> };
         my $e = try $!lock.protect({ $runner.window-reset($due<seq>) });
         note "Tako server: {%proj<name>}: run $id: $!" if $!;
         self!kick(%proj, $id) if $e;

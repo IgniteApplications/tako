@@ -1,6 +1,6 @@
 #!/usr/bin/env raku
 # A stand-in for `tako serve` (t/52-app.rakutest): `serve --port N --mode M`.
-# tako: answers GET /api/projects with {"projects":[]}, ends on SIGINT.
+# tako: answers GET /api/projects with {"projects":[]}, ends on SIGINT or after 5 min.
 # crash: prints a line and exits 1. stubborn: like tako, but ignores SIGINT.
 my %*SUB-MAIN-OPTS = :named-anywhere;
 sub MAIN('serve', Int :$port!, Str :$mode = 'tako') {
@@ -14,5 +14,8 @@ sub MAIN('serve', Int :$port!, Str :$mode = 'tako') {
             whenever $conn.Supply.lines { if /^ \s* $/ { $conn.print($answer).then({ $conn.close }) } }
         }
         whenever signal(SIGINT) { done unless $mode eq 'stubborn' }
+        # Started detached by app-open: a test killed half-way (Ctrl+C reaches no
+        # background job) must not leave it running (api.md §37.7).
+        whenever Promise.in(300) { done }
     }
 }

@@ -1,0 +1,371 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Server;
+use Tako::EventLog;
+use Tako::Usage;
+
+# api.md §37 (ADR-036): E58 presence, `--idle-stop`, E57 quit, and the
+# Origin check on every request. Scratch HOME and repos, free ports, the
+# fake claude; never port 8256 or the real ~/.tako.
+
+#| A repository with the template `two`; one per subtest that runs, so a
+#| run left working by one is not recovered by the next server.
+sub two-repo(--> IO::Path) {
+    my $r = make-repo();
+    $r.add('.tako/runs').mkdir;
+    $r.add('.tako/.gitignore').spurt("*\n");
+    $r.add('.tako/two.tako').spurt(q:to/END/);
+        pipeline two(task: text) {
+          stage a: builder <- task
+          stage b: builder <- task
+        }
+        END
+    $r
+}
+my $repo = two-repo();
+
+sub start-server(IO::Path :repo($r) = $repo, *%more --> Tako::Server) {
+    my $s = Tako::Server.new(repo => $r, port => 0, home => %more<home> // temp-home(), claude => fake-command(),
+                             dist => temp-dir('tako-dist'), poll => 0.2, ping => 0.2, |%more.grep(*.key ne 'home').Hash).start;
+    $s
+}
+sub post(Tako::Server $s, Str $path, $body = {}, :%headers, Str :$type = 'application/json') {
+    http-request($s.port, 'POST', $path, :$body, :%headers, :$type)
+}
+sub get(Tako::Server $s, Str $path, :%headers) { http-request($s.port, 'GET', $path, :%headers) }
+sub wait-for(&cond, Real $s = 15 --> Bool) {
+    my $until = now + $s;
+    until cond() { return False if now > $until; sleep 0.05 }
+    True
+}
+sub run-state(Tako::Server $s, Str $id) { get($s, "/api/runs/$id")<json><state> }
+
+#| An open E58 stream: the connection and what it has received so far.
+sub presence(Tako::Server $s, :%headers) {
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $s.port);
+    my $got = '';
+    $conn.Supply.tap({ $got ~= $_ }, done => -> { Nil }, quit => -> $ { Nil });
+    await $conn.print("GET /api/presence HTTP/1.1\r\nHost: 127.0.0.1:{$s.port}\r\n"
+                      ~ %headers.map({ "{.key}: {.value}\r\n" }).join ~ "\r\n");
+    %( :$conn, got => -> { $got } )
+}
+
+subtest 'Origin: a page of another site is refused (§37.4)' => {
+    my $home = temp-home();
+    my $s = start-server(:$home);
+    LEAVE .stop with $s;
+    my $other = make-repo();
+    my $id = post($s, '/api/projects', { path => ~$other })<json><project><id>;
+    ok $id, 'a second project to hide';
+    my $log = fake-calls([ok-call('usage', so => {})]);
+    my %evil = Origin => 'https://evil.example';
+
+    # A cross-site form: urlencoded, and text/plain with JSON in it.
+    my $r = post($s, "/api/projects/$id/hide", 'x=1', headers => %evil, type => 'application/x-www-form-urlencoded');
+    is $r<status>, 403, 'E34 hide, form from another site: 403';
+    like $r<json><error>, /'another site'/, 'says why';
+    $r = post($s, '/api/usage/refresh', '{}', headers => %evil, type => 'text/plain');
+    is $r<status>, 403, 'usage/refresh, text/plain from another site: 403';
+    is fake-args($log).elems, 0, 'claude never ran';
+    is post($s, '/api/quit', '{}', headers => %evil, type => 'text/plain')<status>, 403, 'E57 from another site: 403';
+    nok $s.stopped, 'not stopped';
+    is post($s, "/api/projects/$id/hide", {}, headers => { Origin => 'null' })<status>, 403,
+        'Origin: null (a sandboxed frame) is foreign too';
+    is get($s, '/api/presence', headers => %evil)<status>, 403, 'E58 from another site: 403';
+    is post($s, "/api/projects/$id/hide", {}, headers => { Origin => "http://127.0.0.1:{$s.port + 1}" })<status>, 403,
+        'another port is another site';
+
+    # Bodyless POSTs no longer act (json-body).
+    is post($s, "/api/projects/$id/hide", '', type => '')<status>, 400, 'E34 without a JSON body: 400';
+    is post($s, '/api/usage/refresh', '', type => '')<status>, 400, 'usage/refresh without a JSON body: 400';
+    is fake-args($log).elems, 0, 'claude never ran';
+    ok get($s, '/api/projects')<json><projects>.first(*<id> eq $id), 'the project is still listed';
+
+    # Tako's own page, on either host name; and no Origin (curl, the CLI).
+    is post($s, '/api/projects', { path => ~$other }, headers => { Origin => "http://localhost:{$s.port}" })<status>, 200,
+        'Origin http://localhost:PORT: allowed';
+    $r = post($s, "/api/projects/$id/hide", {}, headers => { Origin => "http://127.0.0.1:{$s.port}" });
+    is $r<status>, 200, 'Origin http://127.0.0.1:PORT, JSON body: hidden';
+    is get($s, '/api/runs')<status>, 200, 'a GET without Origin: as before';
+}
+
+subtest 'E58 GET /api/presence: pings only, counted apart from the run streams (§37.2)' => {
+    my $s = start-server();
+    LEAVE .stop with $s;
+    is $s.presence, 0, 'no page';
+    my %p = presence($s);
+    ok wait-for({ %p<got>().contains(": ping\n\n") }), 'a ping arrives';
+    my $got = %p<got>();
+    like $got, /^ 'HTTP/1.1 200 OK' .* 'Content-Type: text/event-stream' .* "\r\n\r\nretry: 1000\n\n"/, 'SSE, retry 1000 first';
+    unlike $got, /'data:'/, 'no data, ever';
+    is $s.presence, 1, 'one page open';
+    is $s.streams, 0, 'not a run stream';
+    my %q = presence($s);
+    ok wait-for({ $s.presence == 2 }), 'two';
+    %p<conn>.close; %q<conn>.close;
+    ok wait-for({ $s.presence == 0 }, 5), 'closed: counted down at once';
+    is post($s, '/api/presence')<status>, 405, 'POST: 405';
+}
+
+subtest '--idle-stop: 12 quiet checks in a row; a page resets the count (§37.3)' => {
+    my $home = temp-home();
+    $home.add('.tako').mkdir;
+    my $pid = $home.add('.tako/serve.pid');
+    $pid.spurt("$*PID\n");
+    my $t0 = now;
+    my $s = start-server(:$home, idle-stop => 1.2);
+    LEAVE .stop with $s;
+    my %p = presence($s);
+    ok wait-for({ $s.presence == 1 }), 'a page open';
+    sleep 2.5;
+    nok $s.stopped, 'a page open for twice the idle time: still serving';
+    %p<conn>.close;
+    my $closed = now;
+    ok wait-for({ $s.stopped }, 10), 'the last page gone: it stops';
+    my $took = now - $closed;
+    ok 1.0 < $took < 6, "after about 1.2 s ({$took.round(0.1)} s)";
+    is $s.stopped.result, 'Tako stopped: no page open for 1.2 seconds.', 'why, for serve.log';
+    nok $pid.e, 'serve.pid named this process: removed';
+    nok (try IO::Socket::Async.connect('127.0.0.1', $s.port).result), 'no longer listens';
+
+    my $h2 = temp-home();
+    $h2.add('.tako').mkdir;
+    $h2.add('.tako/serve.pid').spurt("999999\n");
+    my $quiet = start-server(home => $h2, idle-stop => 0.6);
+    LEAVE .stop with $quiet;
+    ok wait-for({ $quiet.stopped }, 10), 'nobody ever opened it: it stops too';
+    ok $h2.add('.tako/serve.pid').e, "another process's serve.pid is left alone";
+
+    my $none = start-server();
+    LEAVE .stop with $none;
+    sleep 1;
+    nok $none.stopped, 'no --idle-stop: never stops by itself';
+}
+
+subtest 'working keeps it up; E57 409 names the work, force quits (§37.3, §37.4)' => {
+    # Works for 8 s, then ends without a result: the run waits for the human (nothing works then).
+    fake-calls([{ lines => [init-line(), text-line('A')], sleep => 8 },]);
+    my $s = start-server(idle-stop => 1.2);
+    LEAVE .stop with $s;
+    my %page = presence($s);     # the page that starts the run
+    my $id = post($s, '/api/runs', { template => 'two', parameters => { task => 'x' } })<json><id>;
+    ok $id, 'a run started';
+    ok wait-for({ $s.driving($id) }), 'driven';
+    %page<conn>.close;
+    sleep 2.5;
+    nok $s.stopped, 'no page, but Claude works: still serving';
+    my $r = post($s, '/api/quit', {});
+    is $r<status>, 409, 'E57 {}: 409';
+    my $name = $repo.resolve.basename;
+    is-deeply $r<json><working>, [{ run_project => $name, run => $id, block => 'a' },], 'one row per driven block';
+    is $r<json><error>, "Claude is working in 1 run: $name · $id (a). Quit anyway?", 'the question';
+    nok $s.stopped, 'nothing stops';
+    is post($s, '/api/quit', { force => 'yes' })<status>, 400, 'force must be true or false';
+    ok wait-for({ !$s.driving($id) }, 30), 'the call ends; the run waits for a human';
+    ok wait-for({ $s.stopped }, 10), 'a waiting run is not working, no page: it stops';
+
+    fake-calls([{ lines => [init-line(), text-line('A')], sleep => 10 },]);
+    my $f = start-server(repo => two-repo());
+    LEAVE .stop with $f;
+    my $id2 = post($f, '/api/runs', { template => 'two', parameters => { task => 'y' } })<json><id>;
+    ok wait-for({ $f.driving($id2) }), 'driven';
+    $r = post($f, '/api/quit', { force => True }, headers => { Origin => "http://127.0.0.1:{$f.port}" });
+    is-deeply ($r<status>, $r<json>), (202, { stopping => True }), 'force: 202 {"stopping": true}';
+    ok wait-for({ $f.stopped }, 5), 'it stops';
+    is $f.stopped.result, 'Tako stopped from the page.', 'why';
+}
+
+subtest 'a draft in flight counts as working (§37.3)' => {
+    my $r = make-repo();
+    $r.add('late.txt').spurt("l\n");
+    run 'git', 'add', 'late.txt', :cwd($r);
+    fake-calls([{ stdin => True, lines => [init-line(), result-line(text => 'Add late.txt', cost => 0.001)], sleep => 3 },]);
+    my $s = start-server(repo => $r, idle-stop => 0.6);
+    LEAVE .stop with $s;
+    my $pid = get($s, '/api/projects')<json><projects>[0]<id>;
+    my $draft = start post($s, "/api/projects/$pid/git/draft");
+    sleep 1.5;
+    nok $s.stopped, 'no page, a draft is being written: still serving';
+    is (await $draft)<status>, 200, 'the draft ends';
+    ok wait-for({ $s.stopped }, 10), 'then it stops';
+}
+
+subtest 'a stop that fails half-way still ends tako serve (§37.3)' => {
+    my class Stubborn is Tako::Server { method stop() { callsame; die 'a runner would not let go' } }
+    my $s = Stubborn.new(repo => make-repo(), port => 0, home => temp-home(), claude => fake-command(),
+                         dist => temp-dir('tako-dist'), idle-stop => 0.6).start;
+    LEAVE try .stop with $s;
+    ok wait-for({ $s.stopped }, 10), 'stopped is kept, so serve exits';
+}
+
+subtest 'TakoTest: this process and its children never see the real HOME (§37.7)' => {
+    isnt $*HOME.Str, real-home(), '$*HOME (a Runner\'s and a Server\'s default) is a scratch folder';
+    isnt %*ENV<HOME>, real-home(), 'so is HOME';
+    my $p = Proc::Async.new('sh', '-c', 'printf %s "$HOME"', :ENV(HOME => real-home()));   # ENV ignored here
+    my $out = '';
+    $p.stdout.tap({ $out ~= $_ });
+    await $p.start;
+    is $out, %*ENV<HOME>, 'a child started with the ignored Proc::Async.new(:ENV) gets the scratch HOME';
+}
+
+subtest 'every stop ends the calls no runner owns: E35 and E53 (§37.3)' => {
+    my $home = temp-home();
+    my $r = make-repo();
+    $r.add('late.txt').spurt("l\n");
+    run 'git', 'add', 'late.txt', :cwd($r);
+    my $mark = temp-dir('tako-term').add('ended');
+    $mark.spurt('ended');
+    my $log = fake-calls([{ lines => [init-line()], sleep => 60, on-term => ~$mark },
+                          { stdin => True, lines => [init-line()], sleep => 60, on-term => ~$mark },]);
+    my $s = start-server(:$home, repo => $r);
+    LEAVE .stop with $s;
+    my $pid = get($s, '/api/projects')<json><projects>[0]<id>;
+    my $usage = start post($s, '/api/usage/refresh');
+    ok wait-for({ fake-args($log).elems == 1 }), 'a usage read runs';
+    my $draft = start post($s, "/api/projects/$pid/git/draft");
+    ok wait-for({ fake-args($log).elems == 2 }), 'a draft runs';
+    my $t0 = now;
+    $s.stop;    # the stop of SIGINT, E57 and --idle-stop alike
+    ok now - $t0 < 10, 'the stop does not wait for them';
+    ok wait-for({ "$log.term".IO.e }, 10), 'SIGTERM reached them';
+    ok wait-for({ $usage && $draft }, 10), 'both requests end, not 60 s later: both calls ended';
+}
+
+subtest 'bin/tako serve: a SIGINT during the start is not lost (§37.3)' => {
+    plan :skip-all('needs sh and kill') if $*DISTRO.is-win;
+    my $home = temp-home();
+    my $port = do { my $t = IO::Socket::Async.listen('127.0.0.1', 0).tap; my $p = await $t.socket-port; $t.close; $p };
+    # As `app open` starts it: sh's `&` hands SIGINT on ignored (`trap '' INT` here).
+    my $proc = Proc::Async.new('sh', '-c', q[trap '' INT; exec "$@"], 'sh', $*EXECUTABLE.absolute, '-I.', 'bin/tako', 'serve',
+                               '--port', $port, '--repo', two-repo().absolute, '--claude', 'tako-no-such-claude',
+                               '--idle-stop', '300');
+    kill-at-exit($proc);
+    LEAVE $proc.kill(SIGKILL);
+    my $out = '';
+    my $warned = Promise.new;
+    $proc.stdout.tap({ $out ~= $_ });
+    $proc.stderr.tap({ $warned.keep if !$warned && .contains('Claude Code not found') });
+    my $done = $proc.start(ENV => %(%*ENV, HOME => $home.absolute));
+    my $pid = await $proc.pid;
+    # The warning comes after MAIN began and before the server starts: the SIGINT
+    # lands in the start (before the fix it was lost whenever the start was slower).
+    await Promise.anyof($warned, Promise.in(120));
+    ok $warned, 'serve began';
+    run 'kill', '-INT', ~$pid;
+    await Promise.anyof($done, Promise.in(60));
+    ok $done, 'it ended (not 300 s later, by the idle stop)';
+    is $done.result.exitcode, 0, 'exit 0' if $done;
+}
+
+subtest 'E57 force while a stage works: its claude ends, nothing is written, the next start resumes (§37.4)' => {
+    my $r = two-repo();
+    my $mark = temp-dir('tako-term').add('ended');
+    $mark.spurt('ended');
+    my $log = fake-calls([{ lines => [init-line(), text-line('A')], sleep => 60, on-term => ~$mark },
+                          ok-call('A done'), ok-call('B done')]);
+    my $s = start-server(repo => $r);
+    LEAVE .stop with $s;
+    my $id = post($s, '/api/runs', { template => 'two', parameters => { task => 'x' } })<json><id>;
+    ok wait-for({ fake-args($log).elems == 1 }), "stage a's claude works";
+    my $events = $r.add(".tako/runs/$id/events.jsonl");
+    my @before = $events.lines;
+    is post($s, '/api/quit', { force => True })<status>, 202, 'force: 202';
+    ok wait-for({ $s.stopped }, 15), 'stopped';
+    ok wait-for({ "$log.term".IO.e }, 10), 'its claude got SIGTERM';
+    sleep 1;    # the driver sees its call end
+    is $events.lines.join("\n"), @before.join("\n"), 'nothing written: no block-failed, no retry, no wait';
+    is from-json(@before.tail)<type>, 'block-started', 'the log ends at block-started, as after a crash';
+
+    my $again = start-server(repo => $r);
+    LEAVE .stop with $again;
+    ok wait-for({ run-state($again, $id) eq 'finished' }, 60), 'the next start: recovered, it finishes';
+    my @args = fake-args($log)[1].list;
+    my $session = from-json(@before.tail)<session>;
+    is @args[(@args.first('--resume', :k) // 0) + 1], $session, 'stage a resumed its session';
+}
+
+subtest 'E57 with nothing working: 202, then it stops' => {
+    my $s = start-server();
+    LEAVE .stop with $s;
+    is post($s, '/api/quit', '', type => '')<status>, 400, 'a JSON body is required';
+    is get($s, '/api/quit')<status>, 405, 'GET: 405';
+    my $r = post($s, '/api/quit', {});
+    is-deeply ($r<status>, $r<json>), (202, { stopping => True }), '202 {"stopping": true}';
+    ok wait-for({ $s.stopped }, 5), 'stopped';
+}
+
+subtest 'a run paused at its budget, its reset armed, counts as working (§37.9 #3)' => {
+    fake-calls([ok-call('B', so => {})]);
+    my $home = temp-home();
+    my $resets = time + 3600;
+    my $id = '2026-12-02-two-paused';
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir;
+    $dir.add('run.tako').spurt("start two \{\n  task \"p\"\n}\n\npipeline two(task: text) \{\n  stage a: builder <- task\n  stage b: builder <- task\n}\n");
+    my $log = Tako::EventLog.new(path => $dir.add('events.jsonl'));
+    $log.append(%( type => 'run-started', pipeline => 'two', parameters => { task => 'p' }, skipped => [], conductor => 'tako',
+                   budget => { five_hour => 0.7 } ));
+    $log.append(%( type => 'block-started', block => 'a', exec => 1, performer => 'builder', session => 's' ));
+    $log.append(%( type => 'block-finished', block => 'a', exec => 1, cost => 0.1 ));
+    $log.append(%( type => 'run-paused', reason => 'budget', budget => { five_hour => 0.7 },
+                   reached => { five_hour => 0.72, seen_at => DateTime.now.truncated-to('second').Str }, next => 'b',
+                   resumes_at => DateTime.new($resets, timezone => $*TZ).Str ));
+    $home.add('.tako').mkdir;
+    usage-file($home).spurt(to-json({ five_hour => { used => 0.72, resets_at => DateTime.new($resets, timezone => $*TZ).Str },
+                                      seen_at => DateTime.now.truncated-to('second').Str }));
+    my @fire;
+    my $s = start-server(:$home, idle-stop => 0.6, timer => -> $seconds, &then { @fire.push: &then; Nil });
+    LEAVE { .stop with $s; $dir.add('events.jsonl').unlink }
+    ok wait-for({ @fire.elems == 1 }), 'the reset timer is armed from the log';
+    sleep 1.5;
+    nok $s.stopped, 'no page, the run waits for its reset: still serving';
+    usage-file($home).spurt(to-json({ five_hour => { used => 0.1, resets_at => DateTime.new(time + 18000, timezone => $*TZ).Str },
+                                      seen_at => DateTime.now.truncated-to('second').Str }));
+    @fire[0]();
+    ok wait-for({ run-state($s, $id) eq 'finished' }, 30), 'the reset: it resumes and finishes';
+    ok wait-for({ $s.stopped }, 10), 'then it stops';
+}
+
+subtest 'bin/tako serve --idle-stop: ends by itself, says why, removes its serve.pid' => {
+    my $home = temp-home();
+    my $repo = two-repo();
+    my $port = do { my $t = IO::Socket::Async.listen('127.0.0.1', 0).tap; my $p = await $t.socket-port; $t.close; $p };
+    my $proc = Proc::Async.new($*EXECUTABLE, '-I.', 'bin/tako', 'serve', '--port', $port, '--repo', $repo.absolute,
+                               '--idle-stop', '2', '--claude', fake-command().join(' '));
+    kill-at-exit($proc);
+    LEAVE $proc.kill(SIGKILL);
+    my $out = '';
+    my $err = '';
+    $proc.stdout.tap({ $out ~= $_ });
+    $proc.stderr.tap({ $err ~= $_ });
+    my $done = $proc.start(ENV => %(%*ENV, HOME => $home.absolute));   # ENV goes to start, not new
+    $home.add('.tako').mkdir;
+    $home.add('.tako/serve.pid').spurt("{await $proc.pid}\n");
+    await Promise.anyof($done, Promise.in(120));    # the first start may precompile
+    ok $done, 'it ended by itself' or diag $err;
+    is $done.result.exitcode, 0, 'exit 0' or diag $err if $done;
+    like $out, /^^ '--- ' \d**4 '-' \S+ ' Tako stopped: no page open for 2 seconds.' $$/, 'one line saying why';
+    nok $home.add('.tako/serve.pid').e, 'serve.pid removed';
+
+    $port = do { my $t = IO::Socket::Async.listen('127.0.0.1', 0).tap; my $p = await $t.socket-port; $t.close; $p };
+    # The flag only as a safety net for a SIGKILLed test: E57 is what ends it here.
+    my $q = Proc::Async.new($*EXECUTABLE, '-I.', 'bin/tako', 'serve', '--port', $port, '--repo', $repo.absolute,
+                            '--claude', fake-command().join(' '), '--idle-stop', '300');
+    kill-at-exit($q);
+    LEAVE $q.kill(SIGKILL);
+    my $ready = Promise.new;
+    my $qout = '';
+    $q.stdout.tap({ $qout ~= $_; $ready.keep if !$ready && $qout.contains('http://127.0.0.1') });
+    $q.stderr.tap(-> $ { });
+    my $qdone = $q.start(ENV => %(%*ENV, HOME => $home.absolute));   # ENV goes to start, not new
+    await Promise.anyof($ready, Promise.in(60));
+    ok $ready, 'a terminal tako serve is up';
+    is http-request($port, 'POST', '/api/quit', body => {})<status>, 202, 'E57: 202';
+    await Promise.anyof($qdone, Promise.in(15));
+    ok $qdone, 'it ended';
+    like $qout, /'Tako stopped from the page.'/, 'says so';
+}
+
+done-testing;

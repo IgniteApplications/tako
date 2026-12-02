@@ -418,14 +418,31 @@ sub read-stream(IO::Path $file --> List) is export {
 #| On Windows, a command that does not start is tried once more as
 #| `<command>.cmd` (an npm install of Claude Code). With `home`, each
 #| usage reading goes to `<home>/.tako/usage.json` (Tako::Usage).
+#| `stoppable`: a call no runner owns, which `end-calls` ends.
 sub invoke(@command, @args, IO::Path :$cwd!, IO::Path :$stream!,
-           Real :$no-progress = 600, IO::Path :$home, Str :$input --> Hash) is export {
-    my %call = invoke-once(@command, @args, :$cwd, :$stream, :$no-progress, :$home, :$input);
+           Real :$no-progress = 600, IO::Path :$home, Str :$input, Bool :$stoppable --> Hash) is export {
+    my %call = invoke-once(@command, @args, :$cwd, :$stream, :$no-progress, :$home, :$input, :$stoppable);
     if %call<spawn-error> && windows-fallback(@command) -> @cmd {
-        my %again = invoke-once(@cmd, @args, :$cwd, :$stream, :$no-progress, :$home, :$input);
+        my %again = invoke-once(@cmd, @args, :$cwd, :$stream, :$no-progress, :$home, :$input, :$stoppable);
         %call = %again unless %again<spawn-error>;
     }
     %call
+}
+
+# Calls no runner owns (E35's read, E53's draft): nothing takes them up
+# again, so they end with the server (api.md §37.3). A stage's call is not
+# here: the next start recovers it (runner.md §6).
+my Lock $calls-lock .= new;
+my %calls;                          # home path -> { WHICH of the Proc::Async -> (it, its start Promise) }
+
+#| Ends HOME's stoppable calls: SIGTERM, then SIGKILL for any still
+#| running 2 s later. Returns how many there were.
+sub end-calls(IO::Path :$home! --> Int) is export {
+    my @c = $calls-lock.protect({ (%calls{$home.absolute}:delete // {}).values.List });
+    try .[0].kill(SIGTERM) for @c;
+    await Promise.anyof(Promise.allof(@c.map(*[1])), Promise.in(2)) if @c;
+    try .[0].kill(SIGKILL) for @c.grep({ .[1].status ~~ Planned });
+    @c.elems
 }
 
 #| E35's read (api.md §31.1), also made by the runner before a budget check
@@ -483,7 +500,7 @@ sub usage-read(@claude, IO::Path :$home!, Bool :$fallback! --> Hash) {
 #| One call of E35's in `cwd`; its stream file is deleted after.
 sub usage-call(@claude, @args, IO::Path :$cwd!, IO::Path :$home! --> Hash) {
     my $stream = $cwd.add("stream-{$*PID}-{(^1_000_000_000).pick}.jsonl");
-    my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home);
+    my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home, :stoppable);
     try $stream.unlink;
     %call
 }
@@ -533,7 +550,7 @@ sub not-installed(@command, Str $why --> Str) {
 }
 
 sub invoke-once(@command, @args, IO::Path :$cwd!, IO::Path :$stream!,
-                Real :$no-progress!, IO::Path :$home, Str :$input --> Hash) {
+                Real :$no-progress!, IO::Path :$home, Str :$input, Bool :$stoppable --> Hash) {
     my %call = lines => [], stderr => '';
     my @start = start-command(@command);
     unless @start {
@@ -544,6 +561,8 @@ sub invoke-once(@command, @args, IO::Path :$cwd!, IO::Path :$stream!,
     my $proc = Proc::Async.new(:w, |@start, |@args);
     my $fh = $stream.open(:a);
     LEAVE { $fh.close if $fh }
+    my $key = $stoppable && $home ?? $home.absolute !! Nil;   # in %calls only then
+    LEAVE { $calls-lock.protect({ %calls{$key}{$proc.WHICH}:delete }) if $key }
     my $last = now;
     my $tick = min($no-progress / 4, 5);
     try {
@@ -562,7 +581,9 @@ sub invoke-once(@command, @args, IO::Path :$cwd!, IO::Path :$stream!,
                 my $written = $input.defined ?? $proc.write($input.encode).then({ True }) !! Promise.kept;
                 whenever $written { $proc.close-stdin }
             }
-            whenever $proc.start(:cwd($cwd), :ENV(claude-env())) -> $done {
+            my $run = $proc.start(:cwd($cwd), :ENV(claude-env()));
+            $calls-lock.protect({ %calls{$key}{$proc.WHICH} = ($proc, $run) }) if $key;
+            whenever $run -> $done {
                 %call<exit> = $done.exitcode;
                 done;
             }

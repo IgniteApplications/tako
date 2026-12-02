@@ -662,8 +662,8 @@ export function ChatView(props: ChatViewProps) {
         ))}
         {working && !asking && !chat.items.some((i) => i.kind === 'claude' && i.draft) && (
           <li className={styles.note}>
-            {view.interrupted || stopping ? 'Stopping Claude…' : 'Claude is working…'}
-            {!view.interrupted && !stopping && chat.since !== null && <WorkingFor since={chat.since} />}
+            {view.held ? 'On hold.' : view.interrupted || stopping ? 'Stopping Claude…' : 'Claude is working…'}
+            {!view.held && !view.interrupted && !stopping && chat.since !== null && <WorkingFor since={chat.since} />}
           </li>
         )}
       </ol>

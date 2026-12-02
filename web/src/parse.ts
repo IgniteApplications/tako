@@ -8,7 +8,7 @@ import {
   type Archived, type ArchivedTemplate, type TemplateMove, type Agents, type RowWorktree, type Session, type SessionImport, type Sessions,
   type Budget, type BudgetReached, type DailyBudget, type DailyReached, type UsagePace, DAILY_BUDGET_MODES, WEEKDAYS, type StageChoice, type Estimate, type Range, type RunPause, ESTIMATE_BASES, ESTIMATE_FROM,
   type Ticket, type TicketInfo, type TicketSetup, type JiraSite, type JiraKey, type LinearKey, TRACKERS, type TemplateRenamed,
-  GIT_ACTIONS, GIT_INDEX, GIT_TREE, type GitCommit, type GitDraft, type GitFile, type GitRefusal, type GitStatus,
+  GIT_ACTIONS, GIT_INDEX, GIT_TREE, type GitCommit, type GitDraft, type GitFile, type GitRefusal, type GitStatus, type QuitWorking,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -1186,5 +1186,24 @@ export function parseGitRefusal(v: unknown): GitRefusal {
     diverged: o.diverged === true,
     changing: Array.isArray(o.changing) ? o.changing.filter((x): x is string => typeof x === 'string') : [],
     gitAction: GIT_ACTIONS.find((a) => a === o.git_action) ?? null,
+  };
+}
+
+/** E57's 202 (api.md §37.4). */
+export function parseQuitStopping(v: unknown): { stopping: true } {
+  const o = obj(v, 'quit response');
+  return o.stopping === true ? { stopping: true } : fail('quit response.stopping', 'true');
+}
+
+/** E57's 409: the server's words and one row per block Claude drives (api.md §37.4). */
+export function parseQuitWorking(v: unknown): QuitWorking {
+  const o = obj(v, 'quit 409');
+  return {
+    stopping: false,
+    message: str(o, 'error', 'quit 409'),
+    working: list(o, 'working', 'quit 409', (w, path) => {
+      const row = obj(w, path);
+      return { runProject: str(row, 'run_project', path), run: str(row, 'run', path), block: nullable(row, 'block', path, str) };
+    }),
   };
 }

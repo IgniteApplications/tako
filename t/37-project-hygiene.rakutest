@@ -132,7 +132,7 @@ subtest 'E13 and E33: left out; E13 labels' => {
 
 subtest 'E34 POST /api/projects/{p}/hide' => {
     my $id = project-id(real($live17));
-    my $r = http('POST', "/api/projects/$id/hide");
+    my $r = http('POST', "/api/projects/$id/hide", '{}');
     is $r<status>, 200, '200';
     is-deeply $r<json>, { hidden => $id }, '{"hidden": id}';
     ok $id ∈ from-json($home.add('.tako/projects.json').slurp)<hidden>.list, 'recorded in projects.json';
@@ -140,10 +140,10 @@ subtest 'E34 POST /api/projects/{p}/hide' => {
     nok real($live17) ∈ e13-paths(), 'E13 leaves it out';
     is http('GET', '/api/projects')<json><projects>.first(*<path> eq real($live16))<label>, 'repo',
         'the other "repo" is unique now: label is the name';
-    is http('POST', "/api/projects/$id/hide")<status>, 404, 'hidden: no longer a project (404)';
+    is http('POST', "/api/projects/$id/hide", '{}')<status>, 404, 'hidden: no longer a project (404)';
     is http('GET', "/api/projects/{project-id(real($keep))}/hide")<status>, 405, 'GET: 405';
-    is http('POST', "/api/projects/{project-id(real($keep))}/hide/x")<status>, 404, 'nothing below it';
-    my $s = http('POST', "/api/projects/{project-id(real($serve))}/hide");
+    is http('POST', "/api/projects/{project-id(real($keep))}/hide/x", '{}')<status>, 404, 'nothing below it';
+    my $s = http('POST', "/api/projects/{project-id(real($serve))}/hide", '{}');
     is $s<status>, 409, 'the --repo folder: 409';
     like $s<json><error>, /'Tako was started on Tako'/, '...in plain words';
 
@@ -170,19 +170,19 @@ subtest 'E34 refuses a project with a running, waiting or paused run' => {
              %( type => 'block-started', block => 'approve', exec => 1 ),
              %( type => 'block-waiting', block => 'approve', exec => 1, reason => 'gate', choices => [<approve reject>] ));
     run-with('2026-11-28-p-done', %start, %( type => 'run-finished' ));
-    my $r = http('POST', "/api/projects/$id/hide");
+    my $r = http('POST', "/api/projects/$id/hide", '{}');
     is $r<status>, 409, 'a waiting run: 409';
     like $r<json><error>, /'keep has runs that are running, waiting or paused (2026-11-28-p-waits)'/, 'names the run, plain words';
     ok real($keep) ∈ e13-paths(), 'still listed';
 
     my $log = $keep.add('.tako/runs/2026-11-28-p-waits/events.jsonl');
     $log.spurt(event-line(%( seq => 4, time => '2026-11-28T10:01:00+01:00', type => 'run-paused' )) ~ "\n", :append);
-    $r = http('POST', "/api/projects/$id/hide");
+    $r = http('POST', "/api/projects/$id/hide", '{}');
     is $r<status>, 409, 'a paused run: 409 too';
     like $r<json><error>, /'(2026-11-28-p-waits)'/, '...naming it';
     ok real($keep) ∈ e13-paths(), 'still listed';
     $log.spurt(event-line(%( seq => 5, time => '2026-11-28T10:02:00+01:00', type => 'run-stopped' )) ~ "\n", :append);
-    is http('POST', "/api/projects/$id/hide")<status>, 200, 'stopped and finished runs only: 200';
+    is http('POST', "/api/projects/$id/hide", '{}')<status>, 200, 'stopped and finished runs only: 200';
     nok real($keep) ∈ e13-paths(), 'left out';
 }
 

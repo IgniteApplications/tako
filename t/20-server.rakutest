@@ -456,13 +456,16 @@ subtest 'bin/tako serve' => {
     my $probe = IO::Socket::Async.listen('127.0.0.1', 0).tap;
     my $free = await $probe.socket-port;
     $probe.close;
+    # --idle-stop: a test killed by SIGKILL (no LEAVE, no END) leaves no server for long (api.md §37.7).
     my $proc = Proc::Async.new($*EXECUTABLE, '-I.', 'bin/tako', 'serve', '--port', $free, '--repo', $repo.absolute,
-                               :ENV(%*ENV, HOME => $home.absolute));
+                               '--idle-stop', '300');
+    kill-at-exit($proc);
+    LEAVE $proc.kill(SIGKILL);
     my $ready = Promise.new;
     $proc.stdout.tap({ $ready.keep if !$ready && .contains('http://127.0.0.1') });
     my $err = '';
     $proc.stderr.tap({ $err ~= $_ });
-    my $done = $proc.start;
+    my $done = $proc.start(ENV => %(%*ENV, HOME => $home.absolute));   # ENV goes to start, not new
     await Promise.anyof($ready, Promise.in(120));    # the first start may precompile
     unless ok $ready, 'serve says where it listens' {
         diag $err;
@@ -485,12 +488,14 @@ subtest 'bin/tako serve without Claude Code: a warning, and it still starts' => 
     my $free = await $probe.socket-port;
     $probe.close;
     my $proc = Proc::Async.new($*EXECUTABLE, '-I.', 'bin/tako', 'serve', '--port', $free, '--repo', $repo.absolute,
-                               '--claude', 'tako-no-such-claude --flag', :ENV(%*ENV, HOME => $home.absolute));
+                               '--claude', 'tako-no-such-claude --flag', '--idle-stop', '300');
+    kill-at-exit($proc);
+    LEAVE $proc.kill(SIGKILL);
     my $ready = Promise.new;
     $proc.stdout.tap({ $ready.keep if !$ready && .contains('http://127.0.0.1') });
     my $err = '';
     $proc.stderr.tap({ $err ~= $_ });
-    my $done = $proc.start;
+    my $done = $proc.start(ENV => %(%*ENV, HOME => $home.absolute));   # ENV goes to start, not new
     await Promise.anyof($ready, Promise.in(120));
     ok $ready, 'it still starts' or diag $err;
     like $err, /"Claude Code not found: chats and stages can't start. Install it, or pass --claude."/,

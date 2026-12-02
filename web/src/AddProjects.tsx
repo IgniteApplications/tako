@@ -2,6 +2,8 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import type { Folder, FolderQuery, Folders, Project } from './contract';
 import { addedWords, completedPath, completionQuery, markListed, siblingPrefix, siblingsQuery, startPoints, tabCompletion } from './projectPaths';
 import styles from './AddProjects.module.css';
+import { STOPPED, shownError } from './presence';
+import { useAgain } from './useBack';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -67,6 +69,8 @@ export function AddProjects({ projects, next, folders, onAdd, onClose, siblingsF
   const preTicked = useRef<string | null>(null);
   const addSelected = useRef<HTMLButtonElement>(null);
   const [focusAdd, setFocusAdd] = useState(false);
+  /** E56 next to the project failed while Tako was stopped: read again once it is back (api.md §37.5). */
+  const siblingsBack = useAgain(siblings?.error === STOPPED);
   useEffect(() => {
     if (nearName === null || nearPath === null) return;
     let live = true;
@@ -87,7 +91,7 @@ export function AddProjects({ projects, next, folders, onAdd, onClose, siblingsF
     return () => {
       live = false;
     };
-  }, [nearName, nearPath, all, siblingsAgain]);
+  }, [nearName, nearPath, all, siblingsAgain, siblingsBack]);
   useEffect(() => {
     if (focusAdd) addSelected.current?.focus();
   }, [focusAdd]);
@@ -105,6 +109,7 @@ export function AddProjects({ projects, next, folders, onAdd, onClose, siblingsF
   const [said, setSaid] = useState<{ text: string; added: boolean } | null>(null);
 
   const query = completionQuery(typed);
+  const answerBack = useAgain(answer?.error === STOPPED);
   useEffect(() => {
     if (query === null) return;
     let live = true;
@@ -118,7 +123,7 @@ export function AddProjects({ projects, next, folders, onAdd, onClose, siblingsF
       live = false;
       clearTimeout(timer);
     };
-  }, [query?.path, query?.prefix]); // asked again only when the folder or the prefix changes
+  }, [query?.path, query?.prefix, answerBack]); // asked again only when the folder or the prefix changes, or Tako is back
 
   // The last answer for this folder, narrowed at once by what is typed since; E56 answers the rest 150 ms later.
   const current = query !== null && answer?.path === query.path ? answer : null;
@@ -252,8 +257,8 @@ export function AddProjects({ projects, next, folders, onAdd, onClose, siblingsF
           ))}
         </ul>
       )}
-      {current?.error && <p className={styles.note}>{current.error}</p>}
-      {error?.by === 'path' && <p role="alert" className={styles.error}>{error.text}</p>}
+      {shownError(current?.error ?? null) && <p className={styles.note}>{current?.error}</p>}
+      {error?.by === 'path' && shownError(error.text) && <p role="alert" className={styles.error}>{error.text}</p>}
 
     </>
   );
@@ -300,13 +305,13 @@ export function AddProjects({ projects, next, folders, onAdd, onClose, siblingsF
             ))}
           </ul>
         )}
-        {rows?.error && <p className={styles.note}>{rows.error}</p>}
+        {shownError(rows?.error ?? null) && <p className={styles.note}>{rows?.error}</p>}
         {near && (
           <button ref={addSelected} type="button" className={styles.addSelected} disabled={picked.length === 0 || busy} onClick={() => add(picked, 'siblings')}>
             Add selected ({picked.length})
           </button>
         )}
-        {error?.by === 'siblings' && <p role="alert" className={styles.error}>{error.text}</p>}
+        {error?.by === 'siblings' && shownError(error.text) && <p role="alert" className={styles.error}>{error.text}</p>}
       </div>
   );
 

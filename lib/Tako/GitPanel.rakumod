@@ -382,7 +382,7 @@ sub draft-message(@claude, IO::Path $dir, %env, %status, IO::Path :$home! --> Ha
     $cwd.mkdir;
     my $stream = $cwd.add("stream-{$*PID}-{(^1_000_000_000).pick}.jsonl");
     my %call = invoke(@claude, refresh-args(DRAFT-PROMPT), :$cwd, :$stream, :no-progress(60), :$home,
-                      input => %in<input>);
+                      input => %in<input>, :stoppable);
     try $stream.unlink;
     return %( error => %call<spawn-error> ) if %call<spawn-error>;
     my $cost = exec-totals(%call<lines>)<cost>;

@@ -1,6 +1,6 @@
 // Words and signs the screen uses. Status is always icon + word, never colour alone.
 import type { Block, BlockStatus, Choice, Graph, Problem, RunStatus, Start } from './contract';
-import type { BlockView, Totals } from './fold';
+import type { BlockView, RunView, Totals } from './fold';
 import { QUESTION_TOOL } from './questions';
 
 export const BLOCK_ICON: Record<BlockStatus, string> = {
@@ -112,9 +112,20 @@ export function localClock(iso: string): string | null {
   return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
 }
 
-/** The state's sign: a limit wait shows ⏸, not the running sign. */
+/** A running block or run while Tako is stopped (api.md §37.5): nothing works until Tako starts again, and then it goes
+ *  on (runner.md §6). Display only. */
+export const ON_HOLD = { icon: '‖', words: 'on hold' } as const;
+
+/** The run as shown while Tako is stopped: every running block `held` (no "running", no ticking clock). The fold is
+ *  not changed; the same run when nothing runs. */
+export function onHold(run: RunView): RunView {
+  if (![...run.blocks.values()].some((v) => v.status === 'running')) return run;
+  return { ...run, blocks: new Map([...run.blocks].map(([id, v]) => [id, v.status === 'running' ? { ...v, held: true } : v])) };
+}
+
+/** The state's sign: a limit wait shows ⏸, not the running sign; on hold ‖. */
 export function statusIcon(view: BlockView): string {
-  return limitWaiting(view) ? '⏸' : BLOCK_ICON[view.status];
+  return view.held ? ON_HOLD.icon : limitWaiting(view) ? '⏸' : BLOCK_ICON[view.status];
 }
 
 /** A chat's waits in plain words (api.md §10.6): "your turn", "asks to run Bash", "plan ready for approval". */
@@ -129,6 +140,7 @@ function chatWaitWords(view: BlockView): string | null {
 /** The state as words: "done · clean", "waiting · question", "waiting · approval", "your turn", "pending",
  *  "limit wait · resets 14:00". */
 export function statusWords(view: BlockView): string {
+  if (view.held) return ON_HOLD.words;
   const chat = chatWaitWords(view);
   if (chat !== null) return chat;
   if (limitWaiting(view)) {

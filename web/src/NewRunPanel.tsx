@@ -13,6 +13,7 @@ import { EstimateLine, useEstimate } from './EstimateLine';
 import { StageModels } from './StageModels';
 import { stageRows, sessionChoice, stagesField, withGeneral, type StageRow } from './models';
 import { errorField } from './start';
+import { shownError } from './presence';
 import { DailyStartGuard } from './BudgetPauseCard';
 import { frameworkOption } from './framework';
 import { ATTACH_HINT, AttachButton, AttachedList, useAttachments, withoutPasted } from './AttachedFiles';
@@ -411,7 +412,7 @@ export function NewRunPanel({
       {framework !== projectFramework && (
         <button type="button" onClick={makeDefault} disabled={defaulting.sending}>Always use {framework} for {project}</button>
       )}
-      {defaulting.error && <p role="alert" className={styles.error}>{defaulting.error}</p>}
+      {shownError(defaulting.error) && <p role="alert" className={styles.error}>{defaulting.error}</p>}
     </div>
   );
 
@@ -516,7 +517,7 @@ export function NewRunPanel({
               : <span className={styles.purpose}>{t.purpose}</span>}
           </div>
         )}
-        {t && editing?.name === t.name && editing.error && <p role="alert" className={styles.error}>{editing.error}</p>}
+        {t && editing?.name === t.name && shownError(editing.error) && <p role="alert" className={styles.error}>{editing.error}</p>}
 
         {t !== null && t.task !== null && (
           <div className={styles.field}>

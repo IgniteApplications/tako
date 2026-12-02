@@ -55,6 +55,57 @@
 
 .railItem:hover { background: var(--hover); }
 
+/* Quit Tako (api.md §37.6): at the rail's foot, apart from the views; a 409 asks in a small dialog. */
+.railFoot { margin-top: auto; padding-bottom: 6px; }
+
+.quitBack {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.3);
+}
+
+.quitAsk {
+  max-width: 420px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.quitAsk p, .quitAsk ul { margin: 0 0 12px; }
+.quitAsk ul { padding-left: 18px; }
+.quitButtons { display: flex; gap: 8px; }
+
+/* "Tako is stopped" (api.md §37.5): one solid line laid over the top of every view; nothing below moves. It covers the
+   whole header row: as tall as its tallest part, the side column's head (.sideHead, 38px). */
+.stoppedLine {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  box-sizing: border-box;
+  height: 38px;
+  margin: 0;
+  padding: 0 12px;
+  overflow: hidden;
+  background: var(--stopped-bg);
+  color: var(--on-stopped);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  line-height: 38px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.stoppedLine code { color: inherit; }
+
 .railItem[aria-pressed='true'] {
   background: var(--sel);
   color: var(--text);

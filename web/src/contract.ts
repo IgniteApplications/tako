@@ -651,3 +651,13 @@ export interface GitDraft { message: string; cost: number; cut: boolean }
 export interface GitRefusal {
   output: string | null; diverged: boolean; changing: string[]; gitAction: GitAction | null;
 }
+
+// ---- Quit Tako (api.md §37.4) ----
+
+/** One row of E57's 409 `working`: a block Claude drives now; `block` null when the server names only the run.
+ *  `runProject`: the run's project as the server names it. A row does not say whether the block is a stage or a chat. */
+export interface QuitWork { runProject: string; run: string; block: string | null }
+/** E57's 409: the server's words (`error`) and the work; nothing stopped. */
+export interface QuitWorking { stopping: false; message: string; working: QuitWork[] }
+/** E57's answer: `202 {"stopping": true}`, or the 409 that names the work. */
+export type QuitAnswer = { stopping: true } | QuitWorking;

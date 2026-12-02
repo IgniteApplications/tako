@@ -42,7 +42,7 @@ a UI per slash command.
 | Run id | The run's folder name in `<project>/.tako/runs/`; unique within its project. `/build-prompt` creates the folder with `run.tako` in it ([ADR-007](decisions/ADR-007-one-folder-per-run.md)), E11 does it from the UI |
 | Frontend | The server also serves the built `web/dist` at `/`. In development, Vite proxies `/api` to the server |
 | Host check | Requests whose `Host` is not `127.0.0.1:PORT` or `localhost:PORT` get `403` (DNS rebinding) |
-| POST | Must send `Content-Type: application/json`. No CORS headers are ever sent, so other sites cannot post. Files travel as base64 inside the JSON (section 10.2): a cross-site form can post `multipart/form-data` without a preflight, JSON it cannot |
+| POST | Must send `Content-Type: application/json`; a present `Origin` must be `http://127.0.0.1:PORT` or `http://localhost:PORT`, else `403` (§37.4; until built, E34 hide and `usage/refresh` accept a cross-site form). No CORS headers are ever sent. Files travel as base64 inside the JSON (section 10.2): a cross-site form can post `multipart/form-data` without a preflight, JSON it cannot |
 | Body size | At most 32 MiB (32 × 1024 × 1024 bytes) per request, else `413` |
 | Errors | `400` bad body, `403` host, `404` unknown project or run, `409` not allowed in the run's current state, `413` body too large. Body: `{"error": "text for a human"}` |
 
@@ -110,6 +110,8 @@ arrives on the stream, never from the POST response.
 | E54 | `POST /api/runs/{id}/rerun` | Run a finished or stopped run again from a stage, earlier results kept; writes `run-rewound` (section 30) |
 | E55 | `POST /api/usage/daily-budget` | Set the working days and mode of the weekly pace (section 32) |
 | E56 | `GET /api/folders` | The subfolders of one folder, git repos and listed ones marked, for adding projects (section 35) |
+| E57 | `POST /api/quit` | Stop this Tako: `202`, or `409` naming the work unless `force` (section 37) |
+| E58 | `GET /api/presence` | SSE, pings only: one held per browser says a page is open (section 37) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -6400,3 +6402,119 @@ the logo changes, with the logo.
 | 3 | How does one quit Tako? | **a. `tako app stop`**, **and c. "Quit Tako.app"** (maintainer), same icon, says it in a notification. b. Also a "Quit Tako" button in the UI with a new `POST /api/quit`: no terminal needed, but a new endpoint and UI. c. A second app, "Quit Tako.app" |
 | 4 | The port is taken by another program | **a. Alert and stop**, naming `--port`: one fixed origin keeps the browser's workspace. b. Take the next free port: always starts, but each port is an empty workspace |
 | 5 | How does the app get the shell's tools? | **a. Record the install shell's `PATH` and `LANG`** (and Tako's own variables): fixed, fast, no secrets; switching Raku or Node versions (rakubrew, nvm) needs `tako app install` again. b. Ask `zsh -lc` for `PATH` at each start: follows version switches and picks up variables like `ANTHROPIC_API_KEY`, but slower, runs rc files, and misses what only `.zshrc` sets |
+
+## 37. Tako stops when its last page closes; a page says when Tako is stopped; Quit Tako in the rail
+
+**Accepted 2026-12-02** (maintainer: all five defaults in 37.9) ([ADR-036](decisions/ADR-036-stop-when-idle-and-quit.md)). The maintainer's asks
+(2026-12-02): #1 closing the last Tako page stops the server after 1 minute,
+never while Claude works; #2 every page says plainly when Tako is gone and
+recovers by itself; #3 a Quit Tako control in the UI. Amends §36.4 ("the
+server keeps running"), §36.7 ("a Quit button: out") and §1's POST row. Limits measured in
+[quit-constraints.md](notes/quit-constraints.md). Two endpoints, E57 and E58; no event, no store.
+
+### 37.1 Facts
+
+| Fact | Kind | Source |
+|---|---|---|
+| A page holds a stream only for the active, unfinished run; E33 and usage polls skip hidden tabs. A hidden home tab sends nothing | our code today | App.tsx:393, 418, 505-511; F1 |
+| Hidden-tab timers run once a minute after 5 min hidden (Chrome); an open `EventSource` is not throttled | platform, documented, unverified here | F1 |
+| The server sees a closed stream in < 0.2 s; a frozen client (SIGSTOP 20 s) stays connected | measured | F2 |
+| HTTP/1.1: six connections per host per browser, over all tabs. A run view holds 1 + 2 per working block | platform; our code | F3; data.ts:445-520 |
+| `navigator.locks`: one holder per name per origin over all tabs, released when its page goes. 127.0.0.1 is a secure context | platform, documented | MDN Web Locks |
+| **CSRF today:** a cross-site form POST to E34 hide answered 200 and hid the project; one to `usage/refresh` ran `claude`. Both skip `json-body`. §1's "other sites cannot post" is wrong for them | measured | F4; Server.rakumod:709, 788-830 |
+| Same-origin GETs send no `Origin`; every browser POST does; a request from another site does. The Vite proxy passes `Origin: http://127.0.0.1:5173` on | platform; our code | Fetch standard; vite.config.ts:10 |
+| `tako serve` ends only on SIGINT: listener closed, chats closed, runners released | our code today | bin/tako:246; Server.rakumod:131-134 |
+| "A run works" is `%!drivers{*}<active>`, in memory: a stage or chat turn is driven. `busy-ids` also counts waiting and paused runs | our code today | F5; Server.rakumod:54, 140-143 |
+| Quit Tako.app stopped the server, but its notification did not show on the real Mac | maintainer, 2026-12-02 | §36.5 |
+| A test left `tako serve --port 59282` running 12 h with `HOME=…/T/tako-home-95590-*`; its command matches t/52-app.rakutest:407 | measured 2026-12-02 | `ps -E` |
+
+### 37.2 E58 `GET /api/presence`: a held stream says "a page is open"
+
+An SSE stream that sends `retry: 1000`, then only the usual `: ping` every 15 s, and never ends by itself.
+The server counts open presence streams apart from `$!streams`; that count is "pages open".
+
+- **One per browser (37.9 #1):** the page holds `navigator.locks.request('tako-presence', …)` and opens E58 while it has it. Other tabs wait in line; when the holder goes, the next takes over in milliseconds. One of the six connections in all (`tako app open` opens a new tab per click). No `navigator.locks`: each tab opens its own.
+- **Closed on `pagehide`** (stream closed, lock let go), **reopened on `pageshow`**: bfcache and Safari behave alike.
+- **Not throttled:** a hidden tab runs no timer; the open socket is the signal.
+- Refused like every request with a foreign `Origin` (37.4), so another site cannot keep Tako up.
+
+```
+GET /api/presence            -> 200 text/event-stream
+retry: 1000
+
+: ping
+```
+
+### 37.3 `tako serve --idle-stop SECONDS`: stop after the last page (#1)
+
+`tako app open` passes `--idle-stop 60` (§36.4). A `tako serve` typed in a terminal has no flag and runs until Ctrl+C, as today.
+
+- **Rule:** the server checks every SECONDS/12 (5 s). It stops at the 12th check in a row that finds no presence stream and nothing working. One page, or anything working, sets the count to 0. A server nobody opens stops 1 minute after its start.
+- **Working:** a driver is active (`%!drivers{*}<active>`), a budget reset timer is armed (`%!resets`, 37.9 #3), or a git action or draft is in flight. Not `busy-ids`: a gate left waiting overnight would keep Tako up forever. A waiting or paused run comes back on the next start (runner.md §6).
+- **Counted in checks, not in clock time:** a sleeping Mac runs no checks, so sleep is never idle time; after wake the browser has a full minute to reconnect. A reload, a lid, a flaky connection close E58 for seconds only.
+- **Stopping** is the SIGINT path (bin/tako:246), nothing new: the server keeps a `stopped` promise and `serve`'s `react` also ends on it. A `Tako::Server` made in a test never exits. Before it ends the server removes `~/.tako/serve.pid` when that names its own pid, and writes one line to `~/.tako/serve.log`: `--- <time> Tako stopped: no page open for 1 minute.`
+
+### 37.4 E57 `POST /api/quit` (#3), and the Origin check for every POST
+
+**Every POST, in `!route`:** `403` when `Origin` is present and is not `http://127.0.0.1:PORT` or `http://localhost:PORT`. E34 hide and `usage/refresh` take `json-body` like the others. The Vite proxy sets `Origin` to its target. §1's POST row says so.
+
+E57 stops this Tako, started from a terminal or the app. Body by `json-body`.
+
+| Body | Answer |
+|---|---|
+| `{}`, nothing works | `202 {"stopping": true}`; then the server stops (37.3 path; log `Tako stopped from the page.`) |
+| `{}`, something works | `409` with `working`: one row per driven block, `run_project`, `run`, `block`. Nothing stops |
+| `{"force": true}` | `202`, works or not. Claude is ended at once; a stage resumes its session on the next start; a chat turn in progress is lost and says so (runner.md §6) |
+
+Force on a working stage (and every stop: SIGINT, E57): the runner writes nothing more, its `claude` is ended (SIGTERM, then SIGKILL), so the log ends at `block-started` as after a crash and the next start resumes the session (runner.md §6); git actions run to their end.
+
+```
+POST /api/quit  {}
+409 {"error": "Claude is working in 1 run: shop · 2026-12-02-fix-login (review). Quit anyway?",
+     "working": [{"run_project": "shop", "run": "2026-12-02-fix-login", "block": "review"}]}
+POST /api/quit  {"force": true}
+202 {"stopping": true}
+```
+
+### 37.5 "Tako is stopped" on every page (#2)
+
+- **When:** E58 errors while CONNECTING, any API request fails with a network error (not an HTTP status, not a timeout; the E33 poll notices within 5 s), or E57 answered `202`.
+- **What:** one line across the top of the page, in every view:
+  "**Tako is stopped.** Open Tako.app, or run `tako serve` in a terminal. This page reconnects by itself."
+  One wording for app and terminal users. The page keeps what it shows; an action fails into the same line. The run view's "Lost the live connection" line is hidden meanwhile.
+- **Recovery:** E58 `onopen`, or the E33 poll's first answer (every 5 s while visible, at once when shown), removes the line. The page reads E33 and the open run again and reopens any stream the browser gave up on (`after` = the last `seq`, §3).
+- **A reload while stopped** shows the browser's own "can't connect" page; Tako.app starts and opens Tako again.
+- Quit Tako.app keeps its notification (§36.5); the page's line is the feedback relied on.
+
+### 37.6 Quit Tako in the rail
+
+At the rail's foot (`Rail.tsx`), apart from the four views: a power icon, `title` and `aria-label` "Quit Tako", not a view (no `aria-pressed`). Only with a live server, never on fixtures.
+
+1. Click: `POST /api/quit {}`. No confirm when nothing works (37.9 #5).
+2. `409`: a small dialog with the error's text and the rows; "Quit anyway" sends `{"force": true}`, "Cancel" does nothing.
+3. `202`: the page shows 37.5's line at once.
+
+### 37.7 Build checklist
+
+- **Find and fix the test that leaked `tako serve`** (37.1, last row; likely t/52-app.rakutest:403-414: no `LEAVE` kills the server when `app-stop` fails). Every test that starts a server kills it in a `LEAVE`. Kill the leftover pid 99418.
+- Cross-site POSTs to E34 hide, `usage/refresh` and E57 (form and `text/plain`, foreign `Origin`) get 403; a test per route kind. Dev mode (Vite) still posts.
+- `env -i open ~/Applications/Tako.app`, close the tab: the server ends within ~70 s with the log line; a reload instead: it stays.
+- Chrome and Safari: a hidden Tako tab keeps E58 open for 15 min (Memory Saver, tab freezing); bfcache back and forth reopens it.
+- Lid closed 5 min with a page open: the server lives, E58 reopens. With no page: still up 30 s after wake (missed checks do not burst).
+- `EventSource` keeps retrying after "connection refused" for 10 min, or the page reopens it on recovery (37.5).
+
+### 37.8 Out
+
+- Bringing an open Tako tab to the front instead of a new tab on each `tako app open`.
+- Telling the page who started the server (one wording serves both).
+- A `BroadcastChannel` from the E58 holder to other tabs: they learn from their own E33 poll within 5 s.
+
+### 37.9 Decided (maintainer, 2026-12-02: all bold defaults)
+
+| # | Question | Options |
+|---|---|---|
+| 1 | How does the server know a page is open? (How many Tako tabs do you keep open?) | **a. One E58 stream per browser through `navigator.locks`**: one connection whatever the tabs; ~15 lines more in the page. b. One E58 per tab: simplest, fine with two tabs or fewer; three tabs on live runs starve every fetch. c. A heartbeat POST: flaps against 60 s in hidden tabs |
+| 2 | Which server stops when idle? | **a. `tako serve --idle-stop 60`, passed by `tako app open`**: logic and tests in the server; a terminal server keeps Ctrl+C as its one control. b. Any server named in `serve.pid`: the server would read the launcher's file. c. Every `tako serve`: a terminal server would vanish under its user |
+| 3 | A run paused at its budget, waiting for the reset: does it count as working? | **a. Yes**: Tako stays up until the run resumes (up to 5 h), as you'd expect from a run you started. b. No: it resumes only when Tako is next opened |
+| 4 | Quit while Claude works? | **a. 409 naming the work; the UI asks "Quit anyway?", then `force`**: the stage resumes on the next start. b. Refuse: stop the runs first. c. Never ask |
+| 5 | Confirm a quit when nothing works? | **a. No, as ⌘Q**: nothing is lost, one click restarts it. b. Always confirm |

@@ -44,7 +44,7 @@ export function elapsedSeconds(fromIso: string, nowMs: number): number {
 export function cardText(view: BlockView, worker: string | null, nowMs: number, repo: string | null = null): CardText {
   const time =
     view.status === 'done' ? formatTotals(view.totals) || null
-    : view.status === 'running' && view.startedAt !== null && !limitWaiting(view) ? formatDuration(elapsedSeconds(view.startedAt, nowMs))
+    : view.status === 'running' && view.startedAt !== null && !limitWaiting(view) && !view.held ? formatDuration(elapsedSeconds(view.startedAt, nowMs))
     : null;
   return {
     worker,

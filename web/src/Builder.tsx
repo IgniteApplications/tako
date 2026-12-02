@@ -20,6 +20,8 @@ import { stillNamedLead, type StillNamed } from './rename';
 import { TextEditor } from './TextEditor';
 import type { BoxSaved } from './useSavedBox';
 import styles from './Builder.module.css';
+import { STOPPED, shownError } from './presence';
+import { useAgain } from './useBack';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -229,6 +231,23 @@ export function Builder({
     );
     // Once per template: `initial` is only where it starts, so it is not a dependency.
   }, [server, project, name, framework]);
+
+  // Tako back after it was stopped (api.md §37.5): what could not be read meanwhile is read again.
+  const fileBack = useAgain(loadError === STOPPED);
+  useEffect(() => {
+    if (fileBack === 0) return;
+    setLoadError(null);
+    void queue.current.then(reload);
+    // Once per return, not again when `reload` changes.
+  }, [fileBack]);
+  const agentsBack = useAgain(agents.error === STOPPED);
+  useEffect(() => {
+    if (agentsBack === 0) return;
+    server.agents(project).then(
+      (list) => setAgents({ list, error: null }),
+      (err: unknown) => setAgents({ list: null, error: message(err) }),
+    );
+  }, [agentsBack]);
 
   /** Every write to the file goes on one queue, one after the other, each on the version the one before returned:
    *  the canvas's gestures and the card's text (E28), and the Text panel (E30) (api.md §16.4). */
@@ -522,12 +541,12 @@ export function Builder({
           <button type="button" onClick={() => !held.current && onClose()}>Close</button>
         </span>
       </header>
-      {notice && !near && (
+      {notice && !near && shownError(notice.text) && (
         <p role="alert" className={styles.notice}>
           {notice.stale && !notice.text.startsWith('The file changed on disk') ? `The file changed on disk. ${notice.text}` : refusalText(notice.text)}
         </p>
       )}
-      {loadError && <p role="alert" className={styles.notice}>{loadError}</p>}
+      {shownError(loadError) && <p role="alert" className={styles.notice}>{loadError}</p>}
       {stillNamed && (
         <p role="status" className={styles.notice}>
           {stillNamedLead(stillNamed.old)}
@@ -587,7 +606,7 @@ export function Builder({
 
       <nav className={styles.agents} aria-label="Agents">
         <h3>Agents</h3>
-        {agents.error && <p role="alert" className={styles.notice}>{agents.error}</p>}
+        {shownError(agents.error) && <p role="alert" className={styles.notice}>{agents.error}</p>}
         {groups.map((g) => {
           const list = (
             <ul>
@@ -674,7 +693,7 @@ export function Builder({
                   onEdit={(ops, follow) => void gesture(ops, barIds, follow)} />
               ),
             } : null}
-            nearNotice={near && notice ? { ids: near, text: refusalText(notice.text) } : null}
+            nearNotice={near && notice && shownError(notice.text) ? { ids: near, text: refusalText(notice.text) } : null}
             history={editable ? { undo: steps.undo, redo: steps.redo, onUndo: () => void replay(true), onRedo: () => void replay(false) } : null}
           />
         )}

@@ -17,7 +17,7 @@ use TakoFixtures;
 # TAKO_RECORD_FIXTURES=1 records web/fixtures/solo-model-switch/ and
 # web/fixtures/bugfix-stage-models/ from the real server.
 
-my $real-home = $*HOME.Str;                            # never in a fixture (checked below)
+my $real-home = real-home();                           # never in a fixture (checked below)
 %*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
 %*ENV<GIT_CONFIG_NOSYSTEM> = '1';
 

@@ -1,0 +1,7 @@
+{
+  "error": "Claude is working in 2 runs: shop · 2026-12-02-fix-login (review), Tako · bugfix-tkt-1300 (fix). Quit anyway?",
+  "working": [
+    { "run_project": "-Users-you-dev-shop", "run": "2026-12-02-fix-login", "block": "review" },
+    { "run_project": "-Users-you-dev-Tako", "run": "bugfix-tkt-1300", "block": "fix" }
+  ]
+}

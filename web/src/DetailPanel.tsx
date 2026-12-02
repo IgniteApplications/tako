@@ -13,6 +13,8 @@ import { Markdown } from './Markdown';
 import { detailModel, runChoice } from './models';
 import { RunAgain } from './RunAgain';
 import styles from './DetailPanel.module.css';
+import { STOPPED, shownError } from './presence';
+import { useAgain } from './useBack';
 
 export type { LoadFile } from './ChatView';
 
@@ -104,6 +106,8 @@ function ResultFile({ title, repo = null, handle, block, exec, kind, load }: {
   // A diff shown at a waiting gate takes comments (they become Reject's message); elsewhere it shows its numbers only.
   const key = `${block}/${exec}/${kind}`;
   const [file, setFile] = useState<{ key: string; text: string | null; error: string | null } | null>(null);
+  /** Read again once Tako is back, when it failed only because Tako was stopped (api.md §37.5). */
+  const fileBack = useAgain(file?.error === STOPPED);
   useEffect(() => {
     let live = true;
     load(block, exec, kind).then(
@@ -113,9 +117,9 @@ function ResultFile({ title, repo = null, handle, block, exec, kind, load }: {
     return () => {
       live = false;
     };
-  }, [load, block, exec, kind, key]);
+  }, [load, block, exec, kind, key, fileBack]);
 
-  if (!file || file.key !== key || (file.text === null && file.error === null)) return null;
+  if (!file || file.key !== key || (file.text === null && shownError(file.error) === null)) return null;
   return (
     <section aria-label={repo === null ? title : `${title} · ${repo}`}>
       <h3>{title}{repo !== null && <> · <Badge name={repo} /> {repo}</>}</h3>
@@ -359,7 +363,7 @@ export function DetailPanel(props: DetailPanelProps) {
             ))}
           </div>
         )}
-        {actionError && <p role="alert" className={styles.error}>{actionError}</p>}
+        {shownError(actionError) && <p role="alert" className={styles.error}>{actionError}</p>}
         {onRunAgain && <RunAgain key={block.id} stage={block.name ?? block.id} version={events.length} onRun={onRunAgain} />}
 
         {conversation ? (

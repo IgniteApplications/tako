@@ -9,7 +9,7 @@ import type { BlockView, RunView } from './fold';
 import { cardHeight, cardText } from './card';
 import { BLOCK_W, layout, rowWidthFor, type PlacedNode } from './layout';
 import { READABLE, fitOn, intoView } from './builderRules';
-import { blockProject, blockTitle, blockWorker, limitWaiting, loopRounds, statusIcon, statusWords, withoutProject } from './labels';
+import { ON_HOLD, blockProject, blockTitle, blockWorker, limitWaiting, loopRounds, statusIcon, statusWords, withoutProject } from './labels';
 import { Badge } from './Badge';
 import { CHILD_CAP, childLines, subagentSign, type SubagentCard } from './subagents';
 import { flowOf, placeFlow, type PlacedFlow } from './flow';
@@ -101,7 +101,11 @@ function FlowToggle({ block, open, onFlow }: { block: string; open: boolean; onF
 }
 
 /** The stage's children under its card: at most 3 and "+N more"; a click opens the stage's view at that card. */
-function ChildStrip({ block, cards, onChild }: { block: string; cards: SubagentCard[]; onChild: (block: string, subagent: string | null) => void }) {
+function ChildStrip({ block, cards, onChild, held }: {
+  block: string; cards: SubagentCard[]; onChild: (block: string, subagent: string | null) => void;
+  /** The stage is on hold (Tako is stopped): so are its working subagents. */
+  held: boolean;
+}) {
   const { shown, more } = childLines(cards);
   const lines = shown.length + (more > 0 ? 1 : 0);
   const open = (subagent: string | null) => (ev: { stopPropagation: () => void }) => {
@@ -111,7 +115,7 @@ function ChildStrip({ block, cards, onChild }: { block: string; cards: SubagentC
   return (
     <ul className={styles.children} aria-label={`Subagents of ${block}`}>
       {shown.map((c, i) => {
-        const { sign, word } = subagentSign(c);
+        const { sign, word } = held && (c.status === 'running' || c.status === 'starting') ? { sign: ON_HOLD.icon, word: ON_HOLD.words } : subagentSign(c);
         return (
           <li key={c.key}>
             <button
@@ -145,10 +149,10 @@ function ChildStrip({ block, cards, onChild }: { block: string; cards: SubagentC
 function BlockCard({ data }: NodeProps<BlockNode>) {
   const { block, view, worker, repo, selected, subagents, cardHeight: height, onChild, flow, onFlow, inferred, onGate, gateSent } = data;
   const limit = limitWaiting(view);
-  const text = cardText(view, worker, useNow(view.status === 'running' && !limit), repo?.handle ?? null);
+  const text = cardText(view, worker, useNow(view.status === 'running' && !limit && !view.held), repo?.handle ?? null);
   const card = (
     <div
-      className={`${styles.block} ${styles[view.status]} ${limit ? styles.limitWait : ''} ${selected ? styles.selected : ''} ${inferred && !inferred.exact ? styles.inferred : ''} ${inferred?.neutral ? styles.neutral : ''}`}
+      className={`${styles.block} ${styles[view.status]} ${limit || view.held ? styles.limitWait : ''} ${selected ? styles.selected : ''} ${inferred && !inferred.exact ? styles.inferred : ''} ${inferred?.neutral ? styles.neutral : ''}`}
       data-status={view.status}
       data-wait={view.status === 'waiting' ? view.wait?.reason : undefined}
       data-inferred={inferred && !inferred.exact ? true : undefined}
@@ -201,7 +205,7 @@ function BlockCard({ data }: NodeProps<BlockNode>) {
           <FlowDrawing placed={flow} onCall={(key) => onChild(block.id, key)} label={`Flow of ${block.id}`} />
         </div>
       ) : (
-        <ChildStrip block={block.id} cards={subagents} onChild={onChild} />
+        <ChildStrip block={block.id} cards={subagents} onChild={onChild} held={view.held === true} />
       )}
       {onFlow && <FlowToggle block={block.id} open={flow !== null} onFlow={onFlow} />}
     </div>

@@ -49,6 +49,7 @@ has %!chats;                        # block id -> Tako::Claude::Chat: the proces
 has Lock $!chat-lock = Lock.new;    # a turn's end against Stop (E17)
 has $!shell;                        # the Proc::Async of a running `run` block: Stop ends its tree
 has Lock $!shell-lock = Lock.new;   # its start against Stop
+has Bool $!interrupted = False;     # Tako is stopping under this run (halt): nothing more is written
 
 #| Run folders this process holds the runner lock of. The OS lock on
 #| runner.lock keeps other processes out; this keeps out a second Runner
@@ -241,6 +242,7 @@ method release() {
 #| not write its end. Returns {} then. `run-rewound` (E54) is written by
 #| `rerun` itself, under the runner lock.
 method !emit(*%fields --> Hash) {
+    return {} if $!interrupted;
     return {} if !%fields<type>.starts-with('worktree-')
                  && (run-ending($!log.events) // '') eq 'stopped';
     $!log.append(%fields)
@@ -789,6 +791,17 @@ method !reached-already(%b, %s --> Str) {
     }
     Nil
 }
+#| Tako stops while this run works (E57 `force`, SIGINT; api.md §37.4).
+#| From now on nothing is written, and the Claude processes of its running
+#| stages are ended: the log reads as a crash, and the next start resumes
+#| each session (runner.md §6). Chats are closed by `close-chats`.
+method halt() {
+    $!interrupted = True;
+    my %s = self.state;
+    end-processes(%s<blocks>.values.grep({ .<session> && .<state> eq 'running' && !.<chat> })
+        .map({ (session-processes(.<session>, @!claude.tail.IO.basename) // ()).list }).flat.List);
+}
+
 method stop(--> Hash) {
     my %e = self!control('stop', 'run-stopped', <running waiting paused>);
     .kill for $!chat-lock.protect({ my @c = %!chats.values; %!chats = (); @c });
@@ -829,6 +842,7 @@ method run(--> Str) {
 
 #| One step: fold, plan, write, act. Returns the action taken.
 method step(--> Hash) {
+    return %( do => 'none' ) if $!interrupted;
     self!lock;
     my %s = self.state;
     my %a = next-action(self!plan-graph, %s);
@@ -1213,9 +1227,9 @@ method !drive(Str $id, Int $exec, Str $session, Str $mode is copy,
     loop {
         # A stopped run is final (api.md E8): its ended process is not
         # continued, and nothing more is written for it.
-        return if self!stopped;
+        return if self!stopped || $!interrupted;
         my %call = self!call($session, $mode, $message, $full-message, %p, $stream, :$required, :$where);
-        return if self!stopped;
+        return if self!stopped || $!interrupted;    # interrupted: its ended call is no failure
         my %c = classify(%call, @verdicts);
         given %c<kind> {
             when 'finished' { return self!finish-stage($id, $exec) }
@@ -1317,6 +1331,7 @@ method !call(Str $session, Str $mode, Str $message, Str $full-message, %p,
         %c
     };
     my %call = once($mode, $message);
+    return %call if $!interrupted;
     my $kind = classify(%call, %p<verdicts>.list)<kind>;
     if $kind eq 'no-conversation' && $mode eq 'resume' {
         my $msg = $message eq $full-message ?? $full-message !! "$full-message\n\n$message";

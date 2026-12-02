@@ -1187,6 +1187,10 @@ export function fixtureServer(): Server {
     ticket: (ref) => Promise.resolve().then(() => askTicket(ref)),
     saveLinearKey: (key) => Promise.resolve().then(() => saveLinearKey(key)),
     saveJiraKey: (body) => Promise.resolve().then(() => saveJiraKey(body)),
+    // Recorded runs: no server to quit, nothing to hold or hear (api.md §37.6).
+    quit: () => Promise.reject(new Error('The recorded runs have no server to quit.')),
+    watch: () => () => {},
+    holdPresence: () => () => {},
     // E46 to E53 (api.md §29.11): the first project as status.json; the others with a Claude turn running (status-turn.json).
     git: fixtureGit({
       start: (id) => {

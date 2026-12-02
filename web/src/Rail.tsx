@@ -1,5 +1,7 @@
 import type { ReactElement } from 'react';
 import { VIEWS, type View } from './workspace';
+import type { QuitAnswer } from './contract';
+import { QuitTako } from './QuitTako';
 import styles from './App.module.css';
 
 /** Inline 16px icons: nothing is loaded (style.md "Rail"). */
@@ -33,8 +35,12 @@ const WORDS: Record<View, string> = { runs: 'Runs', pipelines: 'Pipelines', hist
 export const viewWord = (v: View) => WORDS[v];
 
 /** The thin rail (api.md §18.5, §27.5): Runs, Pipelines, History, Sessions; one view at a time. While another view shows, Runs carries
- *  `! N`: the runs that need you over all projects. */
-export function Rail({ view, needs, onView }: { view: View; needs: number; onView: (v: View) => void }) {
+ *  `! N`: the runs that need you over all projects. At its foot Quit Tako (api.md §37.6), with a live server only. */
+export function Rail({ view, needs, onView, quit, projectName = (id) => id, runName = (_p, id) => id }: {
+  view: View; needs: number; onView: (v: View) => void; quit?: (force: boolean) => Promise<QuitAnswer>; projectName?: (id: string) => string;
+  /** How a run is named (api.md §27.1), for Quit Tako's list of the work. */
+  runName?: (project: string, run: string) => string;
+}) {
   return (
     <nav className={styles.rail} aria-label="Views">
       <img className={styles.railLogo} src="/favicon.svg" alt="Tako" width="24" height="24" />
@@ -52,6 +58,11 @@ export function Rail({ view, needs, onView }: { view: View; needs: number; onVie
           {v === 'runs' && view !== 'runs' && needs > 0 && <span className={styles.railNeeds} aria-hidden="true">! {needs}</span>}
         </button>
       ))}
+      {quit && (
+        <div className={styles.railFoot}>
+          <QuitTako quit={quit} projectName={projectName} runName={runName} />
+        </div>
+      )}
     </nav>
   );
 }

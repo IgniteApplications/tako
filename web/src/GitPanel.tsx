@@ -8,6 +8,8 @@ import {
   skippedWords, stagesOnClick, stateWords, tickOf, type CommitBox,
 } from './git';
 import styles from './Git.module.css';
+import { STOPPED, shownError } from './presence';
+import { useAgain } from './useBack';
 
 /** E46 again while the tab shows and the page is visible (api.md §29.10). */
 export const GIT_REFRESH_MS = 5000;
@@ -19,6 +21,7 @@ type Where = 'head' | 'files' | 'commit';
 interface Said { where: Where; message: string; output: string | null; task: string | null }
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+// "Tako is stopped" is the page's one line (api.md §37.5): never repeated here; E46's poll reads again by itself.
 /** `command`: the git command the action ran; `diverged`: the branch and upstream, for a diverged pull's task. */
 function said(where: Where, err: unknown, command: string | null = null, diverged: { branch: string; upstream: string } | null = null): Said {
   const refusal = err instanceof GitRefused ? err.refusal : null;
@@ -159,7 +162,7 @@ export function GitPanel({
   if (!status) {
     return (
       <section className={styles.panel} aria-label={`Changes · ${label}`}>
-        {loadError ? <p role="alert" className={styles.refused}>{loadError}</p> : <p className={styles.muted}>Reading git…</p>}
+        {shownError(loadError) ? <p role="alert" className={styles.refused}>{loadError}</p> : <p className={styles.muted}>Reading git…</p>}
       </section>
     );
   }
@@ -167,7 +170,7 @@ export function GitPanel({
   const file = selected === null ? null : status.files.find((f) => f.path === selected) ?? null;
   const staged = stagedCount(status);
   const runProject = status.runProject ?? project;
-  const refusalAt = (where: Where) => (refusal?.where === where ? <Refusal key={refusal.task ?? refusal.message} said={refusal} onAskClaude={onAskClaude} /> : null);
+  const refusalAt = (where: Where) => (refusal?.where === where && shownError(refusal.message) ? <Refusal key={refusal.task ?? refusal.message} said={refusal} onAskClaude={onAskClaude} /> : null);
 
   return (
     <section className={styles.panel} aria-label={`Changes · ${label}`}>
@@ -201,8 +204,8 @@ export function GitPanel({
           </button>
         </span>
       </header>
-      {fetchFailed && <p className={styles.quiet}>{fetchFailed}</p>}
-      {loadError && <p role="alert" className={styles.refused}>{loadError}</p>}
+      {shownError(fetchFailed) && <p className={styles.quiet}>{fetchFailed}</p>}
+      {shownError(loadError) && <p role="alert" className={styles.refused}>{loadError}</p>}
       {refusalAt('head')}
       {status.run !== null && (
         <p id={workingId} className={styles.working}>
@@ -364,6 +367,7 @@ function FileDiff({ api, project, file, written }: { api: GitApi; project: strin
   const parts = diffsOf(file);
   const shape = parts.map((p) => p.label).join('+');
   const [texts, setTexts] = useState<{ label: string; text: string | null; error: string | null }[] | null>(null);
+  const textsBack = useAgain(texts?.some((t) => t.error === STOPPED) ?? false);
   useEffect(() => {
     let on = true;
     Promise.all(diffsOf(file).map(({ staged, label }) => api.diff(project, file.path, staged).then(
@@ -374,13 +378,13 @@ function FileDiff({ api, project, file, written }: { api: GitApi; project: strin
       on = false;
     };
     // The file's state, not the object: a poll answers a new object for the same file.
-  }, [api, project, file.path, shape, file.index, file.tree, written]);
+  }, [api, project, file.path, shape, file.index, file.tree, written, textsBack]);
   return (
     <section className={styles.right} aria-label={`Diff of ${file.path}`}>
       {texts === null ? <p className={styles.muted}>Reading the diff…</p> : texts.map((t) => (
         <div key={t.label}>
           {texts.length > 1 && <h3 className={styles.title}>{t.label}</h3>}
-          {t.error !== null ? <p role="alert" className={styles.refused}>{t.error}</p> : <DiffText text={t.text ?? ''} />}
+          {t.error !== null ? (shownError(t.error) && <p role="alert" className={styles.refused}>{t.error}</p>) : <DiffText text={t.text ?? ''} />}
         </div>
       ))}
     </section>
@@ -408,7 +412,7 @@ function Refusal({ said: s, onAskClaude }: { said: Said; onAskClaude?: (task: st
           }}>
             Ask Claude
           </button>
-          {askError && <span className={styles.refused}> {askError}</span>}
+          {shownError(askError) && <span className={styles.refused}> {askError}</span>}
         </p>
       )}
     </div>

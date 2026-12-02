@@ -26,7 +26,7 @@ export function streamedStages(graph: Graph | null, run: RunView | null, events:
   });
 }
 
-export function useSubagentLines({ source, runId, graph, run, events, panel, enabled, full = null }: {
+export function useSubagentLines({ source, runId, graph, run, events, panel, enabled, full = null, again }: {
   source: Source | null; runId: string | null; graph: Graph | null; run: RunView | null; events: readonly TakoEvent[];
   /** The stage whose view is open, and its execution: its messages come from the view (`fromPanel`). */
   panel: { block: string; exec: number } | null;
@@ -35,6 +35,8 @@ export function useSubagentLines({ source, runId, graph, run, events, panel, ena
   /** The stage whose whole E12 the canvas needs, not only its subagents: a conducted run's `conductor`, whose main
    *  thread's `Bash` parts are its `run` blocks (api.md §34.6). */
   full?: string | null;
+  /** Bumped when Tako is back after it was stopped (api.md §37.5): the live streams open again. */
+  again: number;
 }) {
   const held = useRef(new Map<string, Held>());
   const [version, setVersion] = useState(0);
@@ -73,7 +75,8 @@ export function useSubagentLines({ source, runId, graph, run, events, panel, ena
       return read(runId, block, exec, h && h.exec === exec ? h.last : 0, (m) => take(block, exec, m));
     });
     return () => stops.forEach((stop) => stop());
-  }, [source, runId, liveKey, take, full]);
+    // `again`: Tako is back; a stream the browser gave up on opens again after the last id held.
+  }, [source, runId, liveKey, take, full, again]);
 
   // Read once: the next stage that does not run and has nothing held, in block order; one request at a time.
   const next = enabled && source && runId

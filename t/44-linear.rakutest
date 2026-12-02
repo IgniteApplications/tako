@@ -118,11 +118,13 @@ sub wait-turn(Str $id) {
     sleep 0.1 until now > $end || ((events($id).tail // {})<reason> // '') eq 'turn' && !$server.driving($id);
 }
 
-subtest 'the Mac stays awake: a sleep would repeat a GET, and the call counts below with it' => {
-    plan :skip-all('caffeinate is macOS only') unless '/usr/bin/caffeinate'.IO.x;
+# A sleep would repeat a GET, and the call counts below with it. (`plan :skip-all`
+# inside a subtest ends the whole file on Linux, so this skips with `skip`.)
+if '/usr/bin/caffeinate'.IO.x {
     my $p = run '/usr/bin/pgrep', '-f', "caffeinate -i -s -w $*PID", :out;
-    ok $p.out.slurp(:close).trim, 'TakoTest holds an idle-sleep assertion for this process';
+    ok $p.out.slurp(:close).trim, 'the Mac stays awake: TakoTest holds an idle-sleep assertion for this process';
 }
+else { skip 'caffeinate is macOS only', 1 }
 
 subtest 'E39 and E40 without a key, then saving it' => {
     is-deeply get('/api/linear')<json>, { key => False }, 'E39: no key';

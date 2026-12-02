@@ -237,12 +237,17 @@ sub tell($m, :$log) { @told.push: $m }
 sub open-url($u) { @opened.push: $u }
 sub serve(Int $port, Str $mode = 'tako') { ($*EXECUTABLE.absolute, ~$fake, 'serve', "--port=$port", "--mode=$mode") }
 sub reset() { @told = (); @opened = () }
+#| api.md §37.7: the `tako serve` that `app-open` started (detached, so it
+#| outlives this test unless killed) ends with the subtest, even on failure.
+sub kill-recorded(IO::Path $h) { with recorded-pid($h) { run 'kill', '-9', ~$_, :out, :err if alive($_) && is-tako-serve($_) } }
 
 subtest 'open: start once, then only open; stop' => {
     my $port = free-port();
     $dot.mkdir;
     $dot.add('serve.log').spurt('x' x (Tako::App::LOG-MAX + 1));
+    LEAVE kill-recorded($home);
     is app-open(:$port, :$home, serve => serve($port), checkout => '/c', :&tell, :&open-url), 0, 'exit 0';
+    kill-at-exit($_) with recorded-pid($home);
     is @opened, ["http://127.0.0.1:$port/"], 'opens the page on 127.0.0.1';
     is @told.elems, 0, 'says nothing';
     my $pid = recorded-pid($home);
@@ -290,7 +295,9 @@ subtest 'open: the server ends at once, or does not answer' => {
 
     reset;
     my $quiet = (~$*EXECUTABLE.absolute, '-e', 'sleep 30; # tako serve');
+    LEAVE kill-recorded($home);
     is app-open(:$port, :$home, serve => $quiet, :&tell, :&open-url, timeout => 1), 1, 'exit 1';
+    kill-at-exit($_) with recorded-pid($home);
     like @told[0], /^ 'Tako did not answer in 1 s. See ' .* 'serve.log.' $/, 'names the log';
     my $pid = recorded-pid($home);
     ok alive($pid), 'the process is left running';
@@ -306,6 +313,8 @@ subtest 'stop: stale, foreign, stubborn, a Tako from a terminal' => {
     nok $dot.add('serve.pid').e, 'stale pid file removed';
 
     my $sleeper = Proc::Async.new('sleep', '30');
+    kill-at-exit($sleeper);
+    LEAVE $sleeper.kill(SIGKILL);
     my $done = $sleeper.start;
     my $spid = await $sleeper.pid;
     $dot.add('serve.pid').spurt("$spid\n");
@@ -316,6 +325,8 @@ subtest 'stop: stale, foreign, stubborn, a Tako from a terminal' => {
     $sleeper.kill(SIGKILL);
 
     my $stub = Proc::Async.new(|serve($port, 'stubborn'));
+    kill-at-exit($stub);
+    LEAVE $stub.kill(SIGKILL);
     $stub.stdout.tap(-> $ {}); $stub.stderr.tap(-> $ {});
     $stub.start;
     my $tpid = await $stub.pid;
@@ -380,12 +391,23 @@ if $mac {
         $other.close;
 
         my $stub = Proc::Async.new(|serve($port));
+        kill-at-exit($stub);
+        LEAVE $stub.kill(SIGKILL);
         $stub.stdout.tap(-> $ {}); $stub.stderr.tap(-> $ {});
         $stub.start;
         ok wait-for({ probe($port, wait => 1) eq 'tako' }), 'fake Tako up';
         is cli-open($port), 0, 'Tako runs: exit 0';
         is $calls.lines, ["open http://127.0.0.1:$port/"], 'opens the page (the fake open)';
         $stub.kill(SIGINT);
+
+        # Nothing listens: it starts the real tako serve, with --idle-stop 60 (api.md §37.3).
+        my $free = free-port();
+        LEAVE kill-recorded($chome);
+        is cli-open($free), 0, 'nothing listens: Tako started';
+        my $spid = recorded-pid($chome);
+        kill-at-exit($_) with $spid;
+        like sh-out('ps', '-o', 'command=', '-p', ~$spid), / "serve --port $free --idle-stop 60" /, 'with --idle-stop 60';
+        is app-stop(home => $chome, port => $free, :&tell), 0, 'stopped';
     }
 
     subtest 'CLI: tako app stop says every error' => {
@@ -404,9 +426,12 @@ if $mac {
         my $shome = temp-home();
         temp %*ENV<HOME> = ~$shome;
         my $port = free-port();
-        my @serve = $*EXECUTABLE.absolute, "-I$root/lib", "$root/bin/tako", 'serve', '--port', ~$port;
+        # --idle-stop: even a SIGKILLed test leaves no server for long (api.md §37.7).
+        my @serve = $*EXECUTABLE.absolute, "-I$root/lib", "$root/bin/tako", 'serve', '--port', ~$port, '--idle-stop', '120';
         reset;
+        LEAVE kill-recorded($shome);
         is app-open(:$port, home => $shome, :@serve, :&tell, :&open-url), 0, 'started and answered' or diag @told;
+        kill-at-exit($_) with recorded-pid($shome);
         my $log = $shome.add('.tako/serve.log').slurp;
         like $log, /'Tako serves'/, 'it serves';
         unlike $log, /'not a git repository'/, 'no warning about ~';

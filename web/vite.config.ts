@@ -1,13 +1,17 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 
+/** The Tako server (`tako serve`'s default port). */
+const TAKO = 'http://127.0.0.1:8256';
+
 export default defineConfig({
   plugins: [react()],
   server: {
     host: '127.0.0.1',
     // The Tako server (docs/api.md §1). When it is not running, the app falls back to web/fixtures/.
-    // changeOrigin: the server's Host check (api.md §1) only accepts its own host.
-    proxy: { '/api': { target: 'http://127.0.0.1:8256', changeOrigin: true } },
+    // changeOrigin: the server's Host check (api.md §1) only accepts its own host. `origin`: its POST check (§37.4) only
+    // accepts its own origin, and the browser sends Vite's (lower case: it replaces the browser's header).
+    proxy: { '/api': { target: TAKO, changeOrigin: true, headers: { origin: TAKO } } },
   },
   test: {
     environment: 'jsdom',

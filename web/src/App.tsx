@@ -4,6 +4,9 @@ import type {
   RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
+import { STOPPED, STOPPED_GRACE_MS, shownError } from './presence';
+import { useStopped } from './useStopped';
+import { BackContext } from './useBack';
 import { appendEvents, fold, foldName, movesRun, waitingBlocks, type RunView } from './fold';
 import { CONDUCTOR, CONDUCTS_WORDS, hasStageAgents, inPipeline, inferStates, isConducted, withConductor } from './conduct';
 import { flowOf, placeFlow } from './flow';
@@ -17,7 +20,7 @@ import { stillNamedItems, type StillNamed } from './rename';
 import { findBlock, liveReopens, gateInputs, latestFinishedExec, lineFile, loopsAround, rejectRetries, rewoundSince, shownExec } from './graph';
 import { changedBy, resultSendBlocked, stageIds, withHandles } from './comments';
 import { stageMode } from './chat';
-import { RUN_ICON, ageWords, blockProject, formatCost, parameterValues, problemText, runWords } from './labels';
+import { ON_HOLD, RUN_ICON, ageWords, onHold, blockProject, formatCost, parameterValues, problemText, runWords } from './labels';
 import { NEEDS_YOU, blockNamer, foldedWaits, runStatus, settledWords, toMerge, type ResultFacts, type RunStatusView } from './status';
 import { Canvas } from './Canvas';
 import { DetailPanel } from './DetailPanel';
@@ -139,9 +142,11 @@ function typesHere(target: EventTarget | null): boolean {
 
 export function App({
   connectTo = connect, pollMs = RUN_LIST_EVERY_MS, noteMs = MOVED_NOTE_MS, gitPollMs = GIT_REFRESH_MS, gitFetchMs = AUTO_FETCH_MS,
-  usagePollMs = USAGE_POLL_MS,
+  usagePollMs = USAGE_POLL_MS, stoppedGraceMs = STOPPED_GRACE_MS,
 }: {
   connectTo?: () => Promise<Server>; pollMs?: number; noteMs?: number;
+  /** How long a first sign of a gone server is held before "Tako is stopped" shows (api.md §37.5). */
+  stoppedGraceMs?: number;
   /** E35's poll while the page is visible (api.md §31.3). */
   usagePollMs?: number;
   /** The Changes tab's E46 refresh and its background fetch (api.md §29.10). */
@@ -356,6 +361,36 @@ export function App({
   }, []);
   /** E33 again now: after a run moves, an Archive, a Restore or a new run. */
   const refreshRuns = useCallback(() => (server ? readAll(server, () => mounted.current) : Promise.resolve()), [server, readAll]);
+  /** "Tako is stopped" (api.md §37.5): E58 held, every request heard; a doubt is checked with an E33 read. */
+  const probe = useCallback(() => void refreshRuns(), [refreshRuns]);
+  const stopped = useStopped(server, probe, stoppedGraceMs);
+  /** Reads the open run again after Tako was stopped and its stream reopened (api.md §37.5); null with no run open. */
+  const readRunAgain = useRef<(() => void) | null>(null);
+  /** What an open panel could not read while Tako was stopped, read again once it is back (New run's E24 and E15). */
+  const readPanelsAgain = useRef<() => void>(() => {});
+  /** Bumped when the open run could not be read and Tako is back: it is read anew. */
+  const [readAgain, setReadAgain] = useState(0);
+  /** Times Tako came back after it was stopped: the live text (E12) streams the browser gave up on open again. */
+  const [back, setBack] = useState(0);
+  const wasStopped = useRef(false);
+  useEffect(() => {
+    if (stopped) {
+      wasStopped.current = true;
+      return;
+    }
+    if (!wasStopped.current) return;
+    wasStopped.current = false;
+    void refreshRuns();
+    readRunAgain.current?.();
+    setBack((n) => n + 1);
+    // An error that only said Tako was stopped is no longer true (api.md §37.5).
+    const stale = <T extends { message: string }>(e: T | null) => (e?.message === STOPPED ? null : e);
+    setError((e) => (e === STOPPED ? null : e));
+    setActionError(stale);
+    setArchiveError(stale);
+    setStartError(stale);
+    readPanelsAgain.current();
+  }, [stopped, refreshRuns]);
 
   // The server, its projects, and the tabs kept last time; the URL's tab is activated, or added as the preview.
   useEffect(() => {
@@ -506,6 +541,15 @@ export function App({
         };
         // E16, E21 and E22 open an ended run again: its stream is opened anew after the last event held.
         followAgain.current = () => live && followFrom(lastSeq.current);
+        // Tako back after it was stopped: what was written meanwhile, and the stream again unless the run is quiet.
+        readRunAgain.current = () => {
+          source.loadRun(runId).then((again) => {
+            if (!live) return;
+            held = appendEvents(held, again.events);
+            setEvents((have) => appendEvents(have, again.events));
+            if (!quiet(held)) followFrom(held.at(-1)?.seq ?? 0);
+          }, () => {});
+        };
         // An ended run gets nothing new; its stream would only answer 204 (api.md §3). With a worktree it still
         // gets worktree-committed after run-stopped.
         if (!quiet(run.events)) followFrom(run.events.at(-1)?.seq ?? 0);
@@ -514,14 +558,18 @@ export function App({
         if (!live) return;
         // A run that is not there any more closes its tab (api.md §18.6).
         if (err instanceof Refused && err.status === 404) closeWhere((t) => sameTab(t, address));
-        else setError(message(err));
+        else {
+          setError(message(err));
+          readRunAgain.current = () => setReadAgain((n) => n + 1);
+        }
       });
     return () => {
       live = false;
       followAgain.current = null;
+      readRunAgain.current = null;
       stop();
     };
-  }, [source, project, runId, refreshRuns, closeWhere]);
+  }, [source, project, runId, refreshRuns, closeWhere, readAgain]);
 
   // The tab's view, kept for this session while it is shown.
   useEffect(() => {
@@ -536,7 +584,9 @@ export function App({
   const conducted = useMemo(() => isConducted(events), [events]);
   const pipelineGraph = loaded?.graph ?? null;
   const graph = useMemo(() => (pipelineGraph && conducted ? withConductor(pipelineGraph) : pipelineGraph), [pipelineGraph, conducted]);
-  const run = useMemo(() => (graph ? fold(graph, events) : null), [graph, events]);
+  const folded = useMemo(() => (graph ? fold(graph, events) : null), [graph, events]);
+  /** While Tako is stopped its running blocks are on hold: no "running", no ticking clock (api.md §37.5). */
+  const run = useMemo(() => (folded && stopped ? onHold(folded) : folded), [folded, stopped]);
   const values = useMemo(() => (graph ? parameterValues(graph, loaded?.start ?? null) : new Map<string, string>()), [graph, loaded]);
   const waits = useMemo(() => (graph && run ? waitingBlocks(graph, run) : []), [graph, run]);
   /** The open waits as E1 sends them (api.md §15.1), for the header's words. */
@@ -787,6 +837,15 @@ export function App({
     (q: FolderQuery) => (server ? server.folders(q) : Promise.reject(new Error(SERVER_DOWN))),
     [server],
   );
+
+  // Tako back (api.md §37.5): New run's lists that failed while it was stopped are read again.
+  readPanelsAgain.current = () => {
+    if (!server) return;
+    if (frameworks.error === STOPPED) {
+      server.frameworks().then((list) => setFrameworks({ list, error: null }), (err: unknown) => setFrameworks({ list: null, error: message(err) }));
+    }
+    if (templates !== null && templates.error === STOPPED) loadTemplates(templates.project, templates.framework);
+  };
 
   /** One path added by "Add projects" (E14): New run opens on it. */
   const addProject = useCallback(async (path: string) => {
@@ -1080,14 +1139,14 @@ export function App({
   const rowOf = useCallback((p: string, r: RunSummary): Row => {
     if (p === project && r.id === runId && run && graph) {
       const cost = r.cost === null ? null : [...run.blocks.values()].reduce((sum, v) => sum + v.totals.cost, 0);
-      const facts = { state: run.status, waits: foldedWaits(run), worktrees: results, problems: r.problems, home: homeHandle(p), pause };
+      const facts = { state: run.status, waits: foldedWaits(run), worktrees: results, problems: r.problems, home: homeHandle(p), pause, held: stopped };
       // Its name too, from the log: a rename shows on its row with its event, before E33 is read again (api.md §27.3).
       return { summary: { ...r, name }, state: run.status, status: runStatus(facts, blockNamer(graph)), cost, archive: archivable({ ...facts, archived }) };
     }
-    const facts = { state: r.state, waits: r.waits, worktrees: r.worktrees, problems: r.problems, home: homeHandle(p), pause: r.pause };
+    const facts = { state: r.state, waits: r.waits, worktrees: r.worktrees, problems: r.problems, home: homeHandle(p), pause: r.pause, held: stopped };
     const archive = archivable({ ...facts, archived: r.archived });
     return { summary: r, state: r.state, status: runStatus(facts, blockNamer(graphs.get(runKey(p, r.id)))), cost: r.cost, archive };
-  }, [project, runId, run, graph, results, archived, graphs, homeHandle, pause, name]);
+  }, [project, runId, run, graph, results, archived, graphs, homeHandle, pause, name, stopped]);
   const groups: Group[] = useMemo(() => (allRuns ?? []).map((p) => {
     const rows = p.runs.map((r) => rowOf(p.id, r));
     return { project: p, rows, needs: rows.filter((r) => r.status.needsYou).length };
@@ -1200,7 +1259,8 @@ export function App({
   // Pending again after a run again from a stage (api.md §30): its last execution is history now, not the current one.
   const rewound = selected !== null && rewoundSince(selected, events);
   const liveExec = isStage && !rewound ? shownExec(selected, events) : null;
-  const liveAgain = selected && liveExec !== null ? liveReopens(selected, liveExec, events) : 0;
+  // Both only grow: their sum changes whenever either does.
+  const liveAgain = selected && liveExec !== null ? liveReopens(selected, liveExec, events) + back : 0;
   const openLive = useCallback<OpenLiveText>(
     (after, onMessage) => (source && runId && selected && liveExec !== null
       ? source.liveText(runId, selected, liveExec, after, onMessage)
@@ -1210,7 +1270,7 @@ export function App({
   // Each stage's subagents under its card on the canvas (api.md §25.7); the open stage's from its view's live text.
   const subagents = useSubagentLines({
     source, runId: foldedId === undefined ? null : runId, graph, run, events, panel: selected && liveExec !== null ? { block: selected, exec: liveExec } : null,
-    enabled: !building && !focus, full: conducted ? CONDUCTOR : null,
+    enabled: !building && !focus, full: conducted ? CONDUCTOR : null, again: back,
   });
   // A conducted run (api.md §34.6): each pipeline block's state inferred from the conductor's calls, and its calls to
   // agents not in the pipeline.
@@ -1346,7 +1406,7 @@ export function App({
 
   /** A tab's status sign: the active run's from its fold, any other's from E33's row; none for a run not listed. */
   const activeSign = run && graph
-    ? runStatus({ state: run.status, waits: foldedWaits(run), worktrees: results, problems: 0, home: project === null ? undefined : homeHandle(project), pause }, blockNamer(graph))
+    ? runStatus({ state: run.status, waits: foldedWaits(run), worktrees: results, problems: 0, home: project === null ? undefined : homeHandle(project), pause, held: stopped }, blockNamer(graph))
     : null;
   const signOf = useCallback((t: Tab): TabSign | null => {
     if (t.kind !== 'run') return null;
@@ -1449,7 +1509,7 @@ export function App({
       layout={focus ? 'focus' : 'side'}
       loadFile={loadFile}
       sentFor={sentFor}
-      actionError={actionError?.block === block.id ? actionError.message : null}
+      actionError={actionError?.block === block.id ? shownError(actionError.message) : null}
       focusFirst={focusPanel}
       onClose={close}
       onExpand={() => setExpanded(true)}
@@ -1536,7 +1596,7 @@ export function App({
         <p role="status" className={styles.movedNote}>
           {runName(moved.id)} moved to History ·{' '}
           <button type="button" onClick={() => undoMoved(moved.project, moved.id)}>Undo</button>
-          {moved.error && <span className={styles.movedError}> {moved.error}</span>}
+          {shownError(moved.error) && <span className={styles.movedError}> {moved.error}</span>}
         </p>
       )}
       {groupList(groups.filter((g) => g.rows.length > 0 || g.project.unreadable.length > 0 || (projectOf(g.project.id)?.orphans.count ?? 0) > 0), (g) => g.project.id, (g) => g.needs > 0, ({ project: p, rows, needs }, drag) => (
@@ -1603,7 +1663,7 @@ export function App({
                           Archive
                         </button>
                       )}
-                      {archiveError?.key === key && <p role="alert" className={styles.rowError}>{archiveError.message}</p>}
+                      {archiveError?.key === key && shownError(archiveError.message) && <p role="alert" className={styles.rowError}>{archiveError.message}</p>}
                     </li>
                   );
                 })}
@@ -1746,8 +1806,21 @@ export function App({
   }, [buildingKey]);
 
   return (
+    <BackContext.Provider value={back}>
+    {stopped && (
+      <p className={styles.stoppedLine} role="status">
+        <strong>{STOPPED}</strong> Open Tako.app, or run <code>tako serve</code> in a terminal. This page reconnects by itself.
+      </p>
+    )}
     <div className={`${styles.app} ${withPanel ? styles.withPanel : ''}`}>
-      <Rail view={ws.view} needs={needsTotal} onView={setView} />
+      <Rail
+        view={ws.view}
+        needs={needsTotal}
+        onView={setView}
+        quit={server?.kind === 'live' ? (force) => server.quit(force) : undefined}
+        projectName={projectName}
+        runName={(p, id) => runLabel(id, rowsOf(p).find((r) => r.summary.id === id)?.summary.name ?? null)}
+      />
       <div className={styles.side}>
         <nav className={styles.runs} aria-label={viewWord(ws.view)}>
           {sideHead}
@@ -1846,7 +1919,8 @@ export function App({
             }}
           />
         )}
-        {!building && error && <p role="alert" className={styles.error}>{error}</p>}
+        {/* Hidden while Tako is stopped: the line above says it (api.md §37.5). */}
+        {!building && shownError(error) && !stopped && <p role="alert" className={styles.error}>{error}</p>}
         {tab === null && server && <p className={styles.nothingOpen}>Nothing open. Pick a run on the left, or New run.</p>}
         {!building && loaded && project !== null && (
           <header className={styles.runHead}>
@@ -1932,7 +2006,9 @@ export function App({
                 )
               : run && (
                   <span className={styles.runState}>
-                    <span aria-hidden="true">{RUN_ICON[run.status]}</span> {runWords(run.status)}
+                    {stopped && run.status === 'running'
+                      ? <><span aria-hidden="true">{ON_HOLD.icon}</span> {ON_HOLD.words}</>
+                      : <><span aria-hidden="true">{RUN_ICON[run.status]}</span> {runWords(run.status)}</>}
                   </span>
                 )}
             {byHand ? (
@@ -1951,7 +2027,7 @@ export function App({
                 >
                   Restore
                 </button>
-                {headRestore.error && <span role="alert" className={styles.controlError}> {headRestore.error}</span>}
+                {shownError(headRestore.error) && <span role="alert" className={styles.controlError}> {headRestore.error}</span>}
               </span>
             ) : archived && <span>in History</span>}
             {whereShown && <span className={styles.clip} title={whereShown.title}>{whereShown.text}</span>}
@@ -2098,9 +2174,9 @@ export function App({
           folders={folders}
           projectPath={newRunProject.path}
           templates={templates?.project === newRun.project ? templates.list : null}
-          loadError={templates?.project === newRun.project ? templates.error : null}
+          loadError={templates?.project === newRun.project ? shownError(templates.error) : null}
           frameworks={frameworks.list}
-          frameworksError={frameworks.error}
+          frameworksError={shownError(frameworks.error)}
           framework={templates?.project === newRun.project ? templates.framework : newRunProject.framework}
           projectFramework={newRunProject.framework}
           onFramework={(name) => loadTemplates(newRun.project, name)}
@@ -2148,7 +2224,7 @@ export function App({
             keepRun();
           }}
           sending={starting}
-          error={startError}
+          error={startError && shownError(startError.message) ? startError : null}
           focusFirst={focusStart}
           onClose={close}
           onStart={startRun}
@@ -2179,6 +2255,7 @@ export function App({
       )}
       {!focus && panel}
     </div>
+    </BackContext.Provider>
   );
 }
 

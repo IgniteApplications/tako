@@ -30,6 +30,8 @@
   --done: #23833c;
   --error: #c9283b;
   --error-bg: rgba(201, 40, 59, 0.08);
+  --stopped-bg: #a61e2e;     /* "Tako is stopped": one solid line over the page */
+  --on-stopped: #ffffff;
   --diff-add: #dcf1e1;
   --diff-del: #fbe1e3;
   /* Project badges (style.md "Project badge"): one value per token in both themes, away from the signal hues. */
@@ -84,6 +86,8 @@
     --done: #5fb865;
     --error: #f75464;
     --error-bg: rgba(247, 84, 100, 0.1);
+    --stopped-bg: #ffb3ba;
+    --on-stopped: #1e1f22;
     --diff-add: #253c2c;
     --diff-del: #4a2a2e;
     --code-keyword: #c77dbb;

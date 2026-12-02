@@ -158,8 +158,12 @@ tako app install
   `raku -I<checkout>/lib <checkout>/bin/tako app install` instead.
 - **Click Tako.app:** it starts `tako serve` if it isn't running, then opens
   <http://127.0.0.1:8256>. A second click only opens the page. The server
-  logs to `~/.tako/serve.log` and keeps running after you close the tab.
-- **Click Quit Tako.app** (or run `tako app stop`) to stop it.
+  logs to `~/.tako/serve.log`.
+- **Stopping:** click **Quit Tako** at the foot of the page's left rail,
+  click Quit Tako.app, or run `tako app stop`. Closing the last Tako tab also
+  stops it after a minute, but never while Claude works. A page whose server
+  is gone says "Tako is stopped" and reconnects by itself. A `tako serve`
+  started in a terminal stops only with Ctrl+C or Quit Tako.
 - The app uses the `PATH` and `LANG` of the shell you installed from. Run
   `tako app install` again after you move the checkout or switch Raku, Node or
   Claude Code. `tako app uninstall` removes both apps.
