@@ -1,0 +1,30 @@
+{
+  "*": {
+    "cost": 0.0009,
+    "suggestion": {
+      "template": "none"
+    },
+    "why": "Cannot be enforced: not a tool call."
+  },
+  "Do": {
+    "cost": 0.001,
+    "suggestion": {
+      "template": "commit-guard"
+    },
+    "why": "The commit guard already does this."
+  },
+  "Never": {
+    "cost": 0.0011,
+    "suggestion": {
+      "template": "no-command",
+      "value": "git push"
+    }
+  },
+  "No": {
+    "cost": 0.0012,
+    "suggestion": {
+      "template": "co-author"
+    },
+    "why": "Remove co-author line takes it out of Claude's instructions; Ask before commits lets you read the message and refuse."
+  }
+}

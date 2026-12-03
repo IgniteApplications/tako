@@ -2,14 +2,28 @@ use JSON::Fast;
 use Tako::Claude;
 use Tako::Framework;
 use Tako::Git :on-path;
+use Tako::Usage;
 
-#| The rules a run or chat is under (docs/api.md §40, ADR-039): the two
-#| switches and where each came from, the hooks they add to Tako's one
-#| `--settings`, the rows read from the settings files and agents (frozen
-#| in `run-started.rules`), and E66's rows. Reads files; starts nothing.
+#| The rules a run or chat is under (docs/api.md §40, ADR-039; §41,
+#| ADR-040): the three switches and where each came from, the musts and
+#| the sandbox's allow lists, what they add to Tako's one `--settings`, the
+#| rows read from the settings files and agents (frozen in
+#| `run-started.rules`), and E66's rows. Starts only E68's short call.
 unit module Tako::Rules;
 
-our @SWITCHES is export = <no_coauthor commit_guard>;
+our @SWITCHES is export = <no_coauthor commit_guard sandbox>;
+my %DEFAULT = no_coauthor => True, commit_guard => True, sandbox => False;
+
+#| The five templates of a must (api.md §41.1), nothing else.
+our @TEMPLATES is export = <no-command ask-command no-write no-read no-host>;
+
+#| Always allowed with the sandbox on (api.md §41.2, runner.md V30).
+our @BUILTIN-WRITE is export = '~/.npm', '~/.raku', '~/.cache';
+our @BUILTIN-HOSTS is export = 'registry.npmjs.org',;
+my constant MAX-ALLOW = 50;
+my constant VALUE-CUT = 200;
+my constant FROM-CUT = 200;
+our constant MAX-MUSTS is export = 50;        # per file: --settings and the hook's argument stay far below Windows' 32K command line
 
 my constant MAX-ROWS = 200;
 my constant HOOK-CUT = 300;
@@ -17,7 +31,13 @@ my constant R2-TOOLS = 'Edit,Write,NotebookEdit';
 my constant MAX-BOUNDARIES = 40;
 my constant BOUNDARY-CUT = 200;
 
-our constant BAD-RULES is export = 'Rules take no_coauthor and commit_guard: true, false, or null to remove.';
+our constant BAD-RULES is export = 'Rules take no_coauthor, commit_guard and sandbox: true, false, or null to remove.';
+our constant BAD-TEMPLATE is export = 'template is one of no-command, ask-command, no-write, no-read, no-host.';
+our constant BAD-COMMAND is export = 'Command words are the start of a command, like git push: at most 200 characters, one line, no : or *.';
+our constant BAD-PATH is export = 'A path is a glob in the project, like prod/** — not /etc or ../x.';
+our constant BAD-HOST is export = 'A host is a name like api.stripe.com or *.stripe.com.';
+our constant BAD-SHELL is export = 'Use plain command words: quotes and shell characters cannot be matched.';
+our constant TOO-MANY-MUSTS is export = "A rules file holds at most {MAX-MUSTS} musts; remove one first.";
 
 # --- The switches (§40.1) -------------------------------------------------------
 
@@ -27,30 +47,283 @@ sub rules-path(Str $scope, IO::Path :$home!, IO::Path :$main --> IO::Path) is ex
     $scope eq 'mine' ?? $home.add('.tako/rules.json') !! $main.add('.tako/rules.json')
 }
 
-#| One rules file: `values` (the switches it sets, as Bool) and `problem`
-#| (Nil, or why it is ignored). A missing file sets nothing; so does one
-#| that is no plain file (a committed link to /dev/zero or a FIFO would hang).
+#| One rules file: `values` (the switches it sets, as Bool), `musts` (the
+#| ones that pass the checks), `allow` (`sandbox_allow`'s `write` and
+#| `hosts` that pass, §41.2) and `problem` (Nil, or what is ignored and
+#| why). A missing file sets nothing; so does one that is no plain file (a
+#| committed link to /dev/zero or a FIFO would hang).
 sub read-rules(IO::Path $file --> Hash) is export {
-    return %( values => {}, problem => Nil ) unless $file.f;
+    my %none = values => {}, musts => [], allow => { write => [], hosts => [] }, problem => Nil;
+    return %none unless $file.f;
     my $j = try from-json($file.slurp);
-    return %( values => {}, problem => "{$file.absolute} is not valid JSON; it is ignored." )
+    return %( |%none, problem => "{$file.absolute} is not valid JSON; it is ignored." )
         unless $j ~~ Associative;
-    %( values => %( @SWITCHES.grep({ $j{$_} ~~ Bool }).map({ $_ => $j{$_} }) ), problem => Nil )
+    my @problems;
+    my @musts;
+    if $j<musts>:exists {
+        if $j<musts> ~~ Positional {
+            for $j<musts>.list -> $m {
+                with must-problem($m) { @problems.push: "{$file.absolute}: a must is ignored: $_" }
+                else { @musts.push: %( id => $m<id>, template => $m<template>, value => $m<value>,
+                                       from => ($m<from>.defined && $m<from> ~~ Str ?? $m<from> !! Nil),
+                                       |(made => $m<made> if $m<made> ~~ Str) ) }
+            }
+        }
+        else { @problems.push: "{$file.absolute}: musts is not a list; it is ignored." }
+    }
+    if @musts > MAX-MUSTS {
+        @problems.push: "{$file.absolute}: more than {MAX-MUSTS} musts; these are ignored: "
+                      ~ @musts[MAX-MUSTS .. *].map(*<id>).join(', ') ~ '.';
+        @musts = @musts.head(MAX-MUSTS);
+    }
+    my %allow = sandbox-allow-of($j, $file, @problems);
+    %( values => %( @SWITCHES.grep({ $j{$_} ~~ Bool }).map({ $_ => $j{$_} }) ), :@musts, :%allow,
+       problem => (@problems ?? @problems.join(' ') !! Nil) )
 }
 
-#| The switches as they resolve now: the project's file, then the personal
-#| one, then on. `switches` (name -> {on, from}) and `problem` (the files
-#| that do not parse, or Nil). Without `main`: personal and default only.
+#| `sandbox_allow` of a parsed rules file (§41.2): each of `write` and
+#| `hosts` that passes the checks; one that fails is ignored and named in
+#| `problems`; more than 50 entries ignore the whole key.
+sub sandbox-allow-of($j, IO::Path $file, @problems --> Hash) {
+    my %out = write => [], hosts => [];
+    return %out unless $j<sandbox_allow>:exists;
+    my $a = $j<sandbox_allow>;
+    my $name = "{$file.absolute}: sandbox_allow";
+    unless $a ~~ Associative {
+        @problems.push: "$name is not an object; it is ignored.";
+        return %out;
+    }
+    my @keys = <write hosts>.grep({ $a{$_}:exists });
+    my $count = [+] @keys.map({ $a{$_} ~~ Positional ?? $a{$_}.elems !! 1 });
+    if $count > MAX-ALLOW {
+        @problems.push: "$name has $count entries, more than {MAX-ALLOW}; it is ignored.";
+        return %out;
+    }
+    for @keys -> $k {
+        my $list = $a{$k};
+        unless $list ~~ Positional {
+            @problems.push: "$name.$k is not a list; it is ignored.";
+            next;
+        }
+        with $list.first({ $k eq 'write' ?? !allow-write-ok($_) !! !host-ok($_) }, :p) {
+            my $what = $k eq 'write' ?? 'a folder under ~/ or an absolute path, never / or ~ alone' !! 'a host name';
+            @problems.push: "$name.$k: {to-json(.value, :!pretty)} is not $what; the list is ignored.";
+            next;
+        }
+        %out{$k} = $list.unique.Array;
+    }
+    %out
+}
+
+#| A folder under `~/` or an absolute path: never `/` or `~` alone, also not
+#| spelled `/.`, `~/..` or `~/*`; one line.
+sub allow-write-ok($e --> Bool) {
+    return False unless $e ~~ Str && $e !~~ / <:Cc> | <[*?[]> /;
+    my $rest = $e.starts-with('~/') ?? $e.substr(2) !! $e.starts-with('/') ?? $e.substr(1) !! return False;
+    my @parts = $rest.split('/').grep(*.trim.chars);
+    so @parts && @parts.none eq any <. ..>
+}
+
+sub host-ok($e --> Bool) {
+    $e ~~ Str && $e.chars <= 253 && so $e ~~ / ^ [ '*.' ]? <[A..Za..z0..9-]>+ [ '.' <[A..Za..z0..9-]>+ ]* $ /
+}
+
+# --- Musts (§41.1, §41.2) -------------------------------------------------------------
+
+#| The kind of value a template takes: `command`, `path` or `host`.
+sub value-kind(Str $template --> Str) {
+    $template eq 'no-command' | 'ask-command' ?? 'command' !! $template eq 'no-host' ?? 'host' !! 'path'
+}
+
+#| Why VALUE does not fit TEMPLATE (a 400's message), or Nil (§41.1):
+#| command words (at most 200 characters, one line, no `:` or `*`, no
+#| quotes or shell characters: `" ' ; | & ( ) $` backtick backslash); a glob
+#| relative to the tree (no `..`, no leading `/` or `~`, no `//`); a host.
+sub must-value-problem($template, $value --> Str) is export {
+    return BAD-TEMPLATE unless $template ~~ Str && $template ∈ @TEMPLATES;
+    given value-kind($template) {
+        when 'command' {
+            return BAD-COMMAND unless $value ~~ Str && $value.trim.chars && $value.chars <= VALUE-CUT
+                                      && $value !~~ / <[\n\r:*]> /;
+            # The hook compares plain words: `git "push"` would read Enforced and match nothing.
+            return BAD-SHELL if $value ~~ / <["';|&()$`\\]> /;
+        }
+        when 'path' {
+            return BAD-PATH unless $value ~~ Str && $value.trim.chars && $value.chars <= VALUE-CUT;
+            my $v = $value.trim;
+            return BAD-PATH if $v ~~ / <[\n\r\\]> / || $v.contains('..') || $v.starts-with('/' | '~') || $v.contains('//')
+                               || $v ~~ / ^ <[A..Za..z]> ':' /;      # C:/x is absolute on Windows
+        }
+        when 'host' { return BAD-HOST unless host-ok($value ~~ Str ?? $value.trim !! $value) }
+    }
+    Nil
+}
+
+#| A value as Tako stores it: command words with single spaces, a path
+#| trimmed, a host trimmed and in lower case.
+sub normal-value(Str $template, Str $value --> Str) is export {
+    given value-kind($template) {
+        when 'command' { $value.words.join(' ') }
+        when 'host'    { $value.trim.lc }
+        default        { $value.trim }
+    }
+}
+
+#| Why a must read from a file (or a frozen log) is not used, or Nil.
+sub must-problem($m --> Str) is export {
+    return 'it is not an object' unless $m ~~ Associative;
+    return 'its id is not m- and 4 hex characters' unless $m<id> ~~ Str && $m<id> ~~ / ^ 'm-' <xdigit> ** 4 $ /;
+    return "{$m<id>}: $_" with must-value-problem($m<template>, $m<value>);
+    return "{$m<id>}: its value is not as Tako writes it"
+        unless $m<value> eq normal-value($m<template>, $m<value>);
+    return "{$m<id>}: from is not text" if $m<from>.defined && $m<from> !~~ Str;
+    Nil
+}
+
+#| The line a must is made from: trimmed, cut to 200 characters, or Nil.
+sub must-from($from --> Str) is export {
+    return Str unless $from ~~ Str && $from.trim.chars;
+    my $f = $from.trim;
+    $f.chars > FROM-CUT ?? $f.substr(0, FROM-CUT) !! $f
+}
+
+#| What one must compiles to (§41.1): its `permissions` rules, its words
+#| for the `must` hook, and a host must's `deniedDomains` entry.
+sub compile-must(%m --> Hash) {
+    my $v = %m<value>;
+    given %m<template> {
+        when 'no-command'  { %( deny => ["Bash($v:*)"], hook => { deny => [$v] } ) }
+        when 'ask-command' { %( ask => ["Bash($v:*)"], hook => { ask => [$v] } ) }
+        # No sandbox path list: a relative denyWrite in --settings blocks nothing, the
+        # Edit/Read deny reaches the sandbox itself (runner.md V31, api.md §41.1).
+        when 'no-write'    { %( deny => ["Edit($v)"] ) }
+        when 'no-read'     { %( deny => ["Read($v)"] ) }
+        when 'no-host'     { %( deny => ["WebFetch(domain:$v)"], hook => { hosts => [$v] }, sandbox => { deniedDomains => [$v] } ) }
+    }
+}
+
+my %SANDBOX-KEY = deniedDomains => 'sandbox.network.deniedDomains';
+
+#| The exact rules of one must, as E69's `rules` and the frozen record
+#| list them: permissions, the hook's answer, and the sandbox lines when
+#| the sandbox is on.
+sub must-rule-lines(%m, Bool :$sandbox --> List) is export {
+    my %c = compile-must(%m);
+    my @out;
+    @out.push: "permissions.deny: $_" for (%c<deny> // []).list;
+    @out.push: "permissions.ask: $_" for (%c<ask> // []).list;
+    with %c<hook> -> %h {
+        @out.push: "tako-hook must: deny $_" for (%h<deny> // []).list;
+        @out.push: "tako-hook must: ask $_" for (%h<ask> // []).list;
+        @out.push: "tako-hook must: deny commands that name $_" for (%h<hosts> // []).list;
+    }
+    if $sandbox {
+        for (%c<sandbox> // {}).sort(*.key) -> (:key($k), :value(@v)) { @out.push: "%SANDBOX-KEY{$k}: $_" for @v }
+    }
+    @out.List
+}
+
+my %CORE = 'no-command' => 'Claude may not run %s', 'ask-command' => 'Claude must ask before running %s',
+           'no-write' => 'Claude may not change files in %s', 'no-read' => 'Claude may not read files in %s',
+           'no-host' => 'Claude may not reach %s';
+
+my %STAGES = 'no-command' => 'Stages cannot run %s. A stage whose work needs it will fail its task without saying so.',
+             'ask-command' => 'Stages never run %s: nobody can answer there. A stage whose work needs it will fail its task without saying so.',
+             'no-write' => 'Stages cannot write in %s. A stage whose work is there will fail its task without saying so.',
+             'no-read' => 'Stages cannot read %s. A stage whose work needs it will fail its task without saying so.',
+             'no-host' => 'Stages cannot reach %s. A stage whose work needs it will fail its task without saying so.';
+
+#| 41.1's label limit: the caveat of an E66 must row. Path and host musts
+#| have none with the sandbox on.
+sub must-caveat(Str $template, Bool :$sandbox --> Str) is export {
+    given $template {
+        when 'no-command'  { 'It sees the command, not what a script runs' }
+        when 'ask-command' { 'Stages: never, nobody can answer. It sees the command, not what a script runs' }
+        when 'no-write'    { $sandbox ?? Str !! 'Enforced for file edits and shell writes; a program can still write' }
+        when 'no-read'     { $sandbox ?? Str !! 'Enforced for file reads and shell reads; a program can still read' }
+        when 'no-host'     { $sandbox ?? Str !! 'Enforced for web fetches and commands that name the host; a program can still connect' }
+    }
+}
+
+#| E69's sentences, made by the server only (§41.5): `words`, `rules`,
+#| `stages`, `limit`. `sandbox`: whether it is on where the must applies;
+#| `project`: the project's name for the limit's advice, if any.
+sub must-preview(%m, Bool :$sandbox, :$project --> Hash) is export {
+    my $v = %m<value>;
+    my $core = sprintf(%CORE{%m<template>}, $v);
+    my $turn-on = "Turn on the sandbox{$project ?? " for $project" !! ''} to close that.";
+    my $limit = do given %m<template> {
+        when 'no-command' | 'ask-command' { "The hook sees the command, not what a script runs: a script (sh ./x.sh) can still run $v." }
+        when 'no-write' { $sandbox ?? Str !! "Without the sandbox, a program (python3, a script) can still write here. $turn-on" }
+        when 'no-read'  { $sandbox ?? Str !! "Without the sandbox, a program (python3, a script) can still read here. $turn-on" }
+        when 'no-host'  { $sandbox ?? Str !! "Without the sandbox, a program (python3, a script) can still connect to $v. $turn-on" }
+    };
+    %( words => "$core, in chats and stages, from the next run or chat.",
+       rules => must-rule-lines(%m, :$sandbox).Array,
+       stages => sprintf(%STAGES{%m<template>}, $v), :$limit )
+}
+
+#| The text of an E66 must row: the first part of its `words`.
+sub must-text(%m --> Str) { sprintf(%CORE{%m<template>}, %m<value>) }
+
+#| The id of the must with TEMPLATE and VALUE in FILE, or Nil.
+sub find-must(IO::Path $file, Str $template, Str $value) is export {
+    (read-rules($file)<musts>.first({ .<template> eq $template && .<value> eq $value }) // {})<id>
+}
+
+#| E69's write: the must appended to FILE's `musts` with a new id (unique
+#| in the file) and `made`; the file's other keys kept. Returns the id. The
+#| caller holds the server lock.
+sub add-must(IO::Path $file, %m --> Str) is export {
+    my @raw = raw-musts($file);
+    my %ids = @raw.grep(Associative).map({ (.<id> // '') => True });
+    my $id;
+    repeat { $id = 'm-' ~ (^65536).pick.fmt('%04x') } while %ids{$id};
+    @raw.push: %( :$id, template => %m<template>, value => %m<value>, from => %m<from>,
+                  made => DateTime.now.truncated-to('second').Str );
+    write-rules($file, { musts => @raw });
+    $id
+}
+
+#| E70's write: the must ID taken out of FILE's `musts`. False when the
+#| file has no such id. The caller holds the server lock.
+sub remove-must(IO::Path $file, Str $id --> Bool) is export {
+    my @raw = raw-musts($file);
+    my @kept = @raw.grep({ !($_ ~~ Associative && ($_<id> // '') eq $id) });
+    return False if @kept.elems == @raw.elems;
+    write-rules($file, { musts => @kept });
+    True
+}
+
+#| A rules file's `musts` as written, checked or not.
+sub raw-musts(IO::Path $file --> Array) {
+    my $j = $file.f ?? (try from-json($file.slurp)) !! Nil;
+    $j ~~ Associative && $j<musts> ~~ Positional ?? $j<musts>.Array !! []
+}
+
+#| The rules as they resolve now (§40.1, §41.2): `switches` (name ->
+#| {on, from}: the project's file, then the personal one, then the
+#| default: on, `sandbox` off); `musts` of both files, each with its
+#| `scope`, the same template and value once (the project's); `allow`, the
+#| sandbox's lists, built-in first, then both files' `sandbox_allow`; and
+#| `problem` (what is ignored, or Nil). Without `main`: personal and default.
 sub resolve-switches(IO::Path :$main, IO::Path :$home! --> Hash) is export {
     my %mine = read-rules(rules-path('mine', :$home));
-    my %proj = $main.defined ?? read-rules(rules-path('project', :$home, :$main)) !! %( values => {}, problem => Nil );
+    my %proj = $main.defined ?? read-rules(rules-path('project', :$home, :$main))
+                             !! %( values => {}, musts => [], allow => { write => [], hosts => [] }, problem => Nil );
     my %switches = @SWITCHES.map(-> $k {
         $k => (%proj<values>{$k}:exists) ?? %( on => %proj<values>{$k}, from => 'project' )
            !! (%mine<values>{$k}:exists) ?? %( on => %mine<values>{$k}, from => 'mine' )
-           !! %( on => True, from => 'default' )
+           !! %( on => %DEFAULT{$k}, from => 'default' )
     });
+    my (%seen, @musts);
+    for |%proj<musts>.map({ %( |$_, scope => 'project' ) }), |%mine<musts>.map({ %( |$_, scope => 'mine' ) }) -> %m {
+        @musts.push: %m unless %seen{"%m<template>\0%m<value>"}++;
+    }
+    my %allow = write => (|@BUILTIN-WRITE, |%proj<allow><write>, |%mine<allow><write>).unique.Array,
+                hosts => (|@BUILTIN-HOSTS, |%proj<allow><hosts>, |%mine<allow><hosts>).unique.Array;
     my @problems = (%proj<problem>, %mine<problem>).grep(*.defined);
-    %( :%switches, problem => (@problems ?? @problems.join(' ') !! Nil) )
+    %( :%switches, :@musts, :%allow, problem => (@problems ?? @problems.join(' ') !! Nil) )
 }
 
 #| Why E67's body cannot be written, or Nil: only `scope`, `project` and
@@ -62,10 +335,20 @@ sub rules-body-problem(%body --> Str) is export {
     Nil
 }
 
+#| Why FILE must not be written (E67, E69, E70 answer 409), or Nil: it is
+#| a plain file but not a JSON object. Tako never overwrites what it cannot
+#| read. Something that is no plain file (a FIFO) is replaced, never read.
+sub rules-file-broken(IO::Path $file --> Str) is export {
+    return Nil unless $file.f;
+    (try from-json($file.slurp)) ~~ Associative ?? Nil !! "{$file.absolute} is not valid JSON; fix or delete it first."
+}
+
 #| E67's write: each switch of `changes` set, or removed when undefined
 #| (JSON null); the file's other keys kept. A temporary file, then rename.
-#| A file that does not parse is replaced. The caller holds the server lock.
+#| A file that does not parse is never replaced: it dies (rules-file-broken
+#| says why first). The caller holds the server lock.
 sub write-rules(IO::Path $file, %changes --> Nil) is export {
+    with rules-file-broken($file) { die $_ }
     my $old = $file.f ?? (try from-json($file.slurp)) !! Nil;
     my %j = $old ~~ Associative ?? $old.Hash !! {};
     for %changes.kv -> $k, $v {
@@ -94,21 +377,71 @@ sub sh-quote(Str $s --> Str) { "'" ~ $s.subst("'", "'\\''", :g) ~ "'" }
 #| nor a missing shebang (an installed resource, Windows) switches it off.
 sub hook-command(IO::Path $hook, *@args --> Str) is export {
     ('perl', sh-quote($hook.absolute.subst('\\', '/', :g)),
-     |@args.map({ $_ ~~ /^ <[\w-]>+ $/ ?? $_ !! sh-quote($_) })).join(' ')
+     |@args.map({ $_ ~~ /^ <[\w\-+/=]>+ $/ ?? $_ !! sh-quote($_) })).join(' ')
 }
 
 #| The keys a run's frozen `rules` add to every Claude process's
 #| `--settings`: always the `InstructionsLoaded` hook writing to
 #| `instructions` and `disableAllHooks: false`; `attribution` when
-#| `no_coauthor` is on; the commit guard when `commit_guard` is on. A run
-#| without `rules` (before §40, imported) gets nothing.
+#| `no_coauthor` is on; the commit guard when `commit_guard` is on; the
+#| musts and the sandbox (must-settings). A run without `rules` (before
+#| §40, imported) gets nothing.
 sub rule-settings($rules, IO::Path :$instructions!, IO::Path :$hook = hook-path() --> Hash) is export {
     return {} unless $rules ~~ Associative;
     my %hooks = InstructionsLoaded => [%( hooks => [%( type => 'command',
         command => hook-command($hook, 'instructions', $instructions.absolute) ),] ),];
     %hooks<PreToolUse> = [%( matcher => 'Bash', hooks => [%( type => 'command',
         command => hook-command($hook, 'commit-guard') ),] ),] if switch-on($rules, 'commit_guard');
-    %( disableAllHooks => False, :%hooks, |attribution-settings($rules) )
+    merge-settings(%( disableAllHooks => False, :%hooks, |attribution-settings($rules) ), must-settings($rules, :$hook))
+}
+
+#| What a frozen `rules`' musts and sandbox add (§41.1 to §41.3): the
+#| `permissions` rules; a second PreToolUse entry on Bash, `tako-hook must
+#| <base64>`, when there is a command or host must; with `sandbox` on, the
+#| sandbox block: it fails rather than run unsandboxed, never
+#| `excludedCommands`, never a removed prompt, the host musts'
+#| `deniedDomains` and the frozen allow lists. A must that fails the
+#| checks (a log edited by hand) is left out.
+sub must-settings($rules, IO::Path :$hook = hook-path() --> Hash) is export {
+    return {} unless $rules ~~ Associative;
+    my @musts = $rules<musts> ~~ Positional ?? $rules<musts>.grep({ !must-problem($_) }) !! ();
+    my (@deny, @ask, %hook, %sb);
+    for @musts -> %m {
+        my %c = compile-must(%m);
+        @deny.append: (%c<deny> // []).list;
+        @ask.append: (%c<ask> // []).list;
+        %hook{.key}.append: .value.list for (%c<hook> // {}).pairs;
+        %sb{.key}.append: .value.list for (%c<sandbox> // {}).pairs;
+    }
+    my %s;
+    %s<permissions><deny> = @deny.unique.Array if @deny;
+    %s<permissions><ask> = @ask.unique.Array if @ask;
+    if %hook {
+        my $arg = base64(to-json(%( <deny ask hosts>.map({ $_ => (%hook{$_} // []).unique.Array }) ),
+                                 :!pretty, :sorted-keys).encode('utf8'));
+        %s<hooks><PreToolUse> = [%( matcher => 'Bash', hooks => [%( type => 'command',
+            command => hook-command($hook, 'must', $arg) ),] ),];
+    }
+    if switch-on($rules, 'sandbox') {
+        my $allow = $rules<sandbox><allow>;
+        my @write = $allow ~~ Associative && $allow<write> ~~ Positional ?? $allow<write>.list !! @BUILTIN-WRITE;
+        my @hosts = $allow ~~ Associative && $allow<hosts> ~~ Positional ?? $allow<hosts>.list !! @BUILTIN-HOSTS;
+        my sub list($k) { %sb{$k} ?? ($k => %sb{$k}.unique.Array) !! Empty }
+        %s<sandbox> = %( enabled => True, failIfUnavailable => True, allowUnsandboxedCommands => False,
+                         autoAllowBashIfSandboxed => False, filesystem => %( allowWrite => @write.Array ),
+                         network => %( list('deniedDomains'), allowedDomains => @hosts.Array ) );
+    }
+    %s
+}
+
+#| Base64 of BYTES (the `must` hook's argument: no file, no shell quoting).
+sub base64(Blob $bytes --> Str) is export {
+    my @c = |('A' .. 'Z'), |('a' .. 'z'), |('0' .. '9'), '+', '/';
+    $bytes.list.rotor(3, :partial).map(-> @t {
+        my $n = (@t[0] +< 16) +| ((@t[1] // 0) +< 8) +| (@t[2] // 0);
+        @c[($n +> 18) +& 63] ~ @c[($n +> 12) +& 63]
+            ~ (@t > 1 ?? @c[($n +> 6) +& 63] !! '=') ~ (@t > 2 ?? @c[$n +& 63] !! '=')
+    }).join
 }
 
 #| `attribution` (commit and PR line empty) when `no_coauthor` is on in
@@ -241,16 +574,22 @@ sub configured-rows(IO::Path :$main!, IO::Path :$home!, :%switches!, :@performer
     %( :@read, :%files )
 }
 
-#| `run-started.rules` (api.md §40.4): the switches as they resolve now,
-#| the configured rows (at most 200, then `cut`), the files' hashes, and
-#| `perl: false` when the guard's perl is not on PATH (it cannot run).
+#| `run-started.rules` (api.md §40.4, §41.2): the switches as they resolve
+#| now (`sandbox` with its resolved `allow` lists when on), the musts with
+#| their scope and compiled rules, the configured rows (at most 200, then
+#| `cut`), the files' hashes, and `perl: false` when the hook's perl is not
+#| on PATH (it cannot run).
 sub freeze-rules(IO::Path :$main!, IO::Path :$home!, :@performers, :$managed = managed-settings(),
                  Bool :$perl = perl-found() --> Hash) is export {
-    my %switches = resolve-switches(:$main, :$home)<switches>;
+    my %live = resolve-switches(:$main, :$home);
+    my %switches = %live<switches>;
+    my $sandbox = so %switches<sandbox><on>;
+    %switches<sandbox> = %( |%switches<sandbox>, allow => %live<allow> ) if $sandbox;
+    my @musts = %live<musts>.map({ %( |$_, rules => must-rule-lines($_, :$sandbox).Array ) });
     my %c = configured-rows(:$main, :$home, :%switches, :@performers, :$managed);
     my @read = %c<read>.list;
     my $cut = @read.elems > MAX-ROWS;
-    %( |%switches, files => %c<files>, read => @read.head(MAX-ROWS).Array, :$cut, |(perl => False unless $perl) )
+    %( |%switches, :@musts, files => %c<files>, read => @read.head(MAX-ROWS).Array, :$cut, |(perl => False unless $perl) )
 }
 
 #| Whether perl, which runs Tako's hook, is on PATH now.
@@ -259,9 +598,10 @@ sub perl-found(--> Bool) is export { so on-path('perl') }
 # --- E66 (§40.5) --------------------------------------------------------------------
 
 # Each group (enforced, advice) starts with its switch rows.
-my %ORDER = 'switch:commit_guard' => 0, 'switch:no_coauthor' => 0, mode => 1, 'permission:deny' => 2,
-            'permission:ask' => 3, 'permission:allow' => 4, hook => 5, setting => 7, tools => 8,
-            instructions => 9, agent => 10, boundary => 11, framework => 12;
+# Musts come right after the commit guard (§41.7), then the sandbox switch.
+my %ORDER = 'switch:commit_guard' => 0, 'switch:no_coauthor' => 0, must => 1, 'switch:sandbox' => 2, mode => 3,
+            'permission:deny' => 4, 'permission:ask' => 5, 'permission:allow' => 6, hook => 7, setting => 9,
+            tools => 10, instructions => 11, agent => 12, boundary => 13, framework => 14;
 
 sub order-of(%r --> Int) {
     %ORDER{"%r<kind>:{%r<name> // %r<effect> // ''}"} // %ORDER{%r<kind>} // 99
@@ -277,7 +617,7 @@ sub allows-git(%r --> Bool) {
 #| git through, for the caveat of a guard that is off. `perl`: whether the
 #| guard's perl was found (frozen at start); without it the guard cannot
 #| run and its row is not labelled enforced.
-sub switch-rows(%switches, :$allow, Bool :$perl = True --> List) {
+sub switch-rows(%switches, :$allow, Bool :$perl = True, :@sandbox-allow --> List) {
     my sub source(%s) {
         given %s<from> {
             when 'project' { '.tako/rules.json' }
@@ -298,7 +638,44 @@ sub switch-rows(%switches, :$allow, Bool :$perl = True --> List) {
      %( force => 'advice', kind => 'switch', name => 'no_coauthor',
         text => %n<on> ?? 'Co-author line: removed' !! 'Co-author line: Claude adds it',
         caveat => %n<on> ?? "Removed from Claude's instructions; Claude could still write one" !! Nil,
-        where => Nil, source => source(%n), changed => Nil )).List
+        where => Nil, source => source(%n), changed => Nil ),
+     sandbox-row(%switches<sandbox> // { on => False, from => 'default' }, source(%switches<sandbox> // {}),
+                 @sandbox-allow)).List
+}
+
+#| The caveat of the sandbox row when on (§41.7), also E66's
+#| `switches.sandbox.caveat_on`. `allow`: the resolved allow lists, as a
+#| map `{write, hosts}` or a flat list; the entries beyond the built-in
+#| ones are named.
+sub sandbox-caveat($allow --> Str) is export {
+    my @all = $allow ~~ Associative ?? (|($allow<write> // []), |($allow<hosts> // [])) !! ($allow // ()).list;
+    my @extra = @all.grep({ $_ ∉ (|@BUILTIN-WRITE, |@BUILTIN-HOSTS) });
+    'Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. '
+        ~ (@extra ?? "Also allowed: {@extra.join(', ')}"
+                  !! 'Installs from other registries need an entry in .tako/rules.json sandbox_allow')
+}
+
+#| E66's sandbox switch row (§41.7). `allow`: the resolved allow lists.
+sub sandbox-row(%s, Str $source, @allow --> Hash) {
+    %( force => %s<on> ?? 'enforced' !! 'advice', kind => 'switch', name => 'sandbox',
+       text => %s<on> ?? 'Sandbox: on' !! 'Sandbox: off',
+       caveat => %s<on> ?? sandbox-caveat(@allow) !! Nil,
+       where => Nil, :$source, changed => Nil )
+}
+
+#| E66's must rows (§41.7): enforced, with 41.1's label limit as caveat.
+#| A command or host must works through the hook: without perl it is
+#| advice and says why.
+sub must-rows(@musts, Bool :$sandbox, Bool :$perl = True --> List) {
+    @musts.map(-> %m {
+        my $hooked = %m<template> ∈ <no-command ask-command no-host>;
+        my $runs = $perl || !$hooked;
+        %( force => $runs ?? 'enforced' !! 'advice', kind => 'must', id => %m<id>, template => %m<template>,
+           scope => %m<scope>, text => must-text(%m),
+           caveat => $runs ?? must-caveat(%m<template>, :$sandbox) !! 'perl not found: the must hook cannot run',
+           from => %m<from>, where => Nil,
+           source => (%m<scope> // '') eq 'mine' ?? '~/.tako/rules.json' !! '.tako/rules.json', changed => Nil )
+    }).List
 }
 
 #| E66's rows in order, each with every field (§40.5). `switches`: Nil for
@@ -307,8 +684,12 @@ sub switch-rows(%switches, :$allow, Bool :$perl = True --> List) {
 #| `record`: the rows from the run's record (mode, instructions, framework).
 #| `perl`: whether the guard's perl is there (a run's frozen `perl`, else
 #| now). Every absolute `source` under HOME is shown as `~/…`.
+#| `musts`: the musts in force (frozen or live), each with its `scope`;
+#| `allow`: the sandbox's resolved allow lists. A boundary row whose text
+#| is a must's `from` names it; every other advice row but a switch, the
+#| framework and the musts can be made a must (`can_must`, §41.7).
 sub rule-rows(:$switches, :@read, :$files, :@record, IO::Path :$home!, IO::Path :$main,
-              Bool :$perl = True --> List) is export {
+              Bool :$perl = True, :@musts, :$allow --> List) is export {
     my $guard = switch-on($switches, 'commit_guard') && $perl;
     my sub changed(%r) {
         return Nil unless $files ~~ Associative && ($files{%r<source>}:exists) && $main.defined;
@@ -322,9 +703,21 @@ sub rule-rows(:$switches, :@read, :$files, :@record, IO::Path :$home!, IO::Path 
            :$caveat, where => %r<where>, source => %r<source>, changed => changed(%r) )
     });
     if $switches ~~ Associative {
-        @rows.append: switch-rows($switches.Hash, allow => @read.first(&allows-git), :$perl);
+        my @sandbox-allow = $allow ~~ Associative ?? (|($allow<write> // []), |($allow<hosts> // [])) !! ();
+        @rows.append: switch-rows($switches.Hash, allow => @read.first(&allows-git), :$perl, :@sandbox-allow);
+        @rows.append: must-rows(@musts, sandbox => switch-on($switches, 'sandbox'), :$perl);
     }
     @rows.append: @record.map({ %( caveat => Nil, changed => Nil, |$_ ) });
+    my %made = @musts.grep({ .<from>.defined && .<from> ~~ Str }).map({ .<from> => .<id> }).reverse;     # the first must wins
+    @rows = @rows.map(-> %r {
+        my %o = %r;
+        if %o<kind> eq 'boundary' && (%made{%o<text>}:exists) {
+            %o<must> = %made{%o<text>};
+            %o<caveat> = 'Made a must';
+        }
+        %o<can_must> = True if %o<force> eq 'advice' && %o<kind> ∉ <switch framework must> && !%o<must>;
+        %o
+    });
     @rows.map({ %( |$_, source => tilde(.<source>, $home) ) })
          .sort({ (.<force> eq 'enforced' ?? 0 !! 1, order-of($_)) }).List   # sort is stable
 }
@@ -468,4 +861,77 @@ sub not-in-force($framework --> List) is export {
 #| The rows cut to 200: `(rows, cut)`.
 sub cut-rows(@rows --> List) is export {
     (@rows.head(MAX-ROWS).Array, @rows.elems > MAX-ROWS)
+}
+
+# --- E68 (§41.4) ---------------------------------------------------------------------
+
+our constant CO-AUTHOR-WHY is export = "Remove co-author line takes it out of Claude's instructions; "
+    ~ 'Ask before commits lets you read the message and refuse.';
+
+my constant SUGGEST-PROMPT = 'Tako turns one line of advice into one enforced rule, using one of five templates. '
+    ~ 'Read the line and the templates below. Pick the one template that enforces the line, with its value. '
+    ~ 'Pick co-author when the line is about the Co-Authored-By line or AI attribution in commits or pull requests. '
+    ~ 'Pick commit-guard when the line is about other commits or seeing the commit message first. '
+    ~ 'Pick none when no template fits: most lines are not about a tool call. Never make up a rule.';
+
+sub suggest-schema(--> Str) { to-json(%(
+    type => 'object', required => <template value why>.Array,
+    properties => %(
+        template => %( type => 'string', enum => (|@TEMPLATES, 'co-author', 'commit-guard', 'none').Array ),
+        value => %( type => 'string', description => 'The command words, the glob or the host; empty for co-author, commit-guard and none.' ),
+        why => %( type => 'string', description => 'One short sentence.' ) ) ), :!pretty, :sorted-keys) }
+
+#| E68's input: the line and the five templates with one example each.
+sub suggest-input(Str $text --> Str) {
+    "The line: $text\n\nThe templates:\n"
+    ~ "- no-command: Claude may not run a command. value: the command words, e.g. \"git push\" for \"Never push to main.\"\n"
+    ~ "- ask-command: Claude must ask before a command. value: the command words, e.g. \"npm publish\" for \"Ask me before you publish.\"\n"
+    ~ "- no-write: no changes in a path. value: a glob relative to the project, e.g. \"prod/**\" for \"Do not touch prod/.\"\n"
+    ~ "- no-read: no reads in a path. value: a glob relative to the project, e.g. \"secrets/**\" for \"Never read the secrets folder.\"\n"
+    ~ "- no-host: no network to a host. value: a host name, e.g. \"api.stripe.com\" for \"Never call the Stripe API.\"\n"
+    ~ "- co-author: the line is about the Co-Authored-By line or AI attribution in commits, e.g. \"No Claude co-author line in commits.\" value: \"\"\n"
+    ~ "- commit-guard: the line is about other commits or seeing the commit message first, e.g. \"Show me the commit message first.\" value: \"\"\n"
+    ~ "- none: anything else, e.g. \"Write simply.\" value: \"\"\n"
+}
+
+#| E68 (§41.4): one cheap call pre-picks a template for TEXT. E53's
+#| isolation (refresh-args: haiku, no tools, no session, `project,local`),
+#| `--json-schema`, TEXT on stdin, cwd ~/.tako/tmp/suggest; `settings` is
+#| Tako's `--settings` (the live `attribution`). The model never writes a
+#| rule: a pick whose value fails 41.1's check is no pick. `{suggestion,
+#| why?, cost}`: a pick `{template, value}` without `why`; `{template:
+#| none}`, `{template: co-author}` or `{template: commit-guard}` with `why`; Claude Code missing, a
+#| failed or unusable call `suggestion: Nil` with `why` in plain words.
+#| The cost goes to usage.jsonl.
+sub suggest-must(@claude, Str $text, IO::Path :$home!, :%settings --> Hash) is export {
+    return %( suggestion => Nil, cost => 0,
+              why => "Claude Code not found (\"{@claude.join(' ')}\"). Pick a template yourself." )
+        unless @claude && command-found(@claude[0]);
+    my $cwd = $home.add('.tako/tmp/suggest');
+    $cwd.mkdir;
+    my $stream = $cwd.add("stream-{$*PID}-{(^1_000_000_000).pick}.jsonl");
+    my @args = |refresh-args(SUGGEST-PROMPT), '--json-schema', suggest-schema(),
+               |(('--settings', to-json(%settings, :!pretty, :sorted-keys)) if %settings);
+    my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home, input => suggest-input($text), :stoppable);
+    try $stream.unlink;
+    return %( suggestion => Nil, cost => 0, why => "Claude Code did not start: {%call<spawn-error>} Pick a template yourself." )
+        if %call<spawn-error>;
+    my $cost = (try exec-totals(%call<lines>)<cost>) // 0;     # a cost that is no number: 0, never a 500
+    record-cost($cost, :$home);
+    $cost = ($cost * 1_000_000).round / 1_000_000;
+    my $result = %call<lines>.grep({ $_ ~~ Associative && ($_<type> // '') eq 'result' }).tail;
+    my $so = $result && !$result<is_error> ?? $result<structured_output> !! Nil;
+    unless $so ~~ Associative && $so<template> ~~ Str {
+        my $why = (%call<stderr> // '').trim.lines.head // "exit {%call<exit> // '?'}";
+        return %( suggestion => Nil, :$cost, why => "Claude gave no pick ($why). Pick a template yourself." );
+    }
+    my $t = $so<template>;
+    return %( suggestion => { template => 'none' }, :$cost, why => 'Cannot be enforced: not a tool call.' ) if $t eq 'none';
+    return %( suggestion => { template => 'commit-guard' }, :$cost, why => 'The commit guard already does this.' )
+        if $t eq 'commit-guard';
+    # Asking before commits does not stop the line being written: the co-author switch does (§41.4).
+    return %( suggestion => { template => 'co-author' }, :$cost, why => CO-AUTHOR-WHY ) if $t eq 'co-author';
+    return %( suggestion => Nil, :$cost, why => 'Pick a template yourself.' )
+        if $t ∉ @TEMPLATES || must-value-problem($t, $so<value>);
+    %( suggestion => { template => $t, value => normal-value($t, $so<value>) }, :$cost )
 }

@@ -6,7 +6,7 @@ import type {
   Templates, Estimate, EstimateBody, ResumeBody, LinearKey, TemplateRenamed, TicketInfo, TicketSetup, JiraKey, JiraKeyBody,
   GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
   ClaudeCommand, NewSnippet, Snippet, SnippetList, SnippetScope, SnippetText,
-  RuleSwitches, RulesAnswer, RulesBody,
+  RuleSwitches, RulesAnswer, RulesBody, MustBody, MustPreview, MustSuggest, RuleScope,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -17,7 +17,7 @@ import {
   parseEstimate, parseTicketInfo, parseTicketSetup, parseJiraKey, parseLinearKey, parseRenamed, parseTemplateRenamed,
   parseGitDraft, parseGitRefusal, parseGitStatus, parseQuitStopping, parseQuitWorking,
   parseCommands, parseDeletedSnippet, parseSnippet, parseSnippetList, parseStaleSnippet,
-  parseRules, parseRuleSet,
+  parseRules, parseRuleSet, parseMustSuggest, parseMustPreview, parseMustDeleted,
 } from './parse';
 import { STOPPED, holdPresence, type ReachSignal } from './presence';
 
@@ -103,14 +103,20 @@ export interface SnippetApi {
   commands(project: string, run: string | null): Promise<ClaudeCommand[]>;
 }
 
-/** E66 and E67 (api.md §40): the rules a run, or a new run in a project, is under; and the two switches. Refused, each
- *  throws a `Refused` with the server's words (400, 404). */
+/** E66 to E70 (api.md §40, §41): the rules a run, or a new run in a project, is under; the switches; and the musts.
+ *  Refused, each throws a `Refused` with the server's words (400, 404). */
 export interface RulesApi {
   /** E66: with `run`, that run's frozen rules; without, what a new run in `project` would get now; without `project`
    *  too, the personal switches only. */
   read(project: string | null, run: string | null): Promise<RulesAnswer>;
   /** E67: sets (or with `null` removes) a switch for you or the project; answers the switches as they now resolve. */
   set(body: RulesBody): Promise<RuleSwitches>;
+  /** E68: a cheap Claude call pre-picks a template for the line; never refused for a failed call. */
+  suggest(project: string, text: string): Promise<MustSuggest>;
+  /** E69: previews (`dryRun`) or saves a must; every sentence of the answer is the server's. */
+  must(body: MustBody): Promise<MustPreview>;
+  /** E70: removes a must from the file of `scope`; started runs keep it. */
+  removeMust(id: string, scope: RuleScope, project: string): Promise<void>;
 }
 
 /** The server: its projects (E13 to E15), a new run (E11), and each project's runs. */
@@ -502,6 +508,13 @@ export function liveRules(fetchImpl: Fetch = defaultFetch): RulesApi {
         ...(project === null ? [] : [['project', project] as [string, string]]), ...(run === null ? [] : [['run', run] as [string, string]]),
       ])}`)),
     set: async (body) => parseRuleSet(await postJson(fetchImpl, '/api/rules', body, 'Changing the rule refused')),
+    suggest: async (project, text) => parseMustSuggest(await postJson(fetchImpl, '/api/rules/suggest', { project, text }, 'Suggesting refused')),
+    must: async ({ dryRun, ...rest }) => parseMustPreview(await postJson(fetchImpl, '/api/rules/musts', { ...rest, dry_run: dryRun }, 'Making the must refused')),
+    removeMust: async (id, scope, project) => {
+      parseMustDeleted(await postJson(
+        fetchImpl, `/api/rules/musts/${encodeURIComponent(id)}/delete`, scope === 'project' ? { scope, project } : { scope }, 'Removing the must refused',
+      ));
+    },
   };
 }
 

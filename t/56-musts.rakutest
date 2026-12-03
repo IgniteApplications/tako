@@ -1,0 +1,531 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Claude;
+use Tako::Rules;
+use Tako::Runner;
+use Tako::Server;
+use Tako::EventLog;
+use Tako::Git :on-path;
+
+# api.md §41 (ADR-040): the five templates and their compile, the musts and
+# the sandbox switch in the two rules files, `tako-hook must`, E68 to E70,
+# E66 and E67 grown, the freeze in `run-started.rules`. Scratch HOME and
+# repos, the fake claude, free ports; never port 8256 or the real ~/.tako.
+
+sub arg(@a, Str $flag) { with @a.first($flag, :k) { @a[$_ + 1] } else { Nil } }
+sub settings-of(@a --> Hash) { from-json(arg(@a, '--settings') // '{}') }
+my $none = '/nonexistent/managed-settings.json'.IO;
+
+# --- The hook (§41.3) ---------------------------------------------------------------
+
+subtest 'tako-hook must: deny, ask, hosts, never fails open (§41.3)' => {
+    my $perl = on-path('perl');
+    unless $perl { skip 'perl is not on PATH', 1; return }
+    my $hook = hook-path.absolute;
+    my sub b64(%m) { base64(to-json(%m, :!pretty).encode('utf8')) }
+    my sub must(Str $arg, $input) {
+        my $p = run $perl, $hook, 'must', $arg, :in, :out, :err;
+        $p.in.spurt($input ~~ Str ?? $input !! to-json({ tool_name => 'Bash', tool_input => { command => $input<c> } }), :close);
+        my $out = $p.out.slurp(:close); $p.err.slurp(:close);
+        ($p.exitcode, $out.trim ?? from-json($out)<hookSpecificOutput> !! Nil)
+    }
+    my sub cmd(Str $c) { { c => $c } }
+    my $push = b64({ deny => ['git push'], ask => [], hosts => [] });
+    my %deny = hookEventName => 'PreToolUse', permissionDecision => 'deny',
+               permissionDecisionReason => 'Tako: a must forbids `git push`.';
+    # The 13 push forms of must-rules-constraints finding 1: 12 refused, a script's file not seen.
+    my @forms = 'git push -q origin main', 'git push', 'git -C /r/repo push -q', 'git -c core.x=1 push -q',
+                'cd /r/repo && git push -q', 'GIT_TRACE=0 git push -q', 'env git push -q', '/usr/bin/git push -q',
+                "bash -c 'git push -q'", 'true; git push -q', 'git  push -q', 'git push --force -q';
+    is +@forms, 12, '12 forms that name the command';
+    is-deeply must($push, cmd($_)), (0, %deny), "deny: $_" for @forms;
+    is-deeply must($push, cmd('sh ./p.sh')), (0, Nil), 'sh ./p.sh goes through: the hook sees text (§41.3)';
+    # QA: forms the shell runs as git push that the first reading missed.
+    is must($push, cmd($_))[1]<permissionDecision>, 'deny', "deny: $_"
+        for "gi''t push", 'g\\it push', 'git p"u"sh', 'timeout -s KILL 5 git push', 'sudo -n git push',
+            '/usr/bin/env git push', 'env -C /tmp git push', "fish -c 'git push'";
+    for 'git status', 'git log --grep=push', 'git pushx', 'echo push', 'git stash push', 'echo "git push"' -> $c {
+        is-deeply must($push, cmd($c)), (0, Nil), "no answer: $c";
+    }
+    my $both = b64({ deny => ['git push'], ask => ['npm publish'], hosts => ['api.stripe.com', '*.example.org'] });
+    my %ask = hookEventName => 'PreToolUse', permissionDecision => 'ask',
+              permissionDecisionReason => 'Tako: a must asks before `npm publish`.';
+    is-deeply must($both, cmd($_)), (0, %ask), "ask: $_"
+        for 'npm publish', 'cd web && npm publish --tag beta', '/usr/local/bin/npm publish', 'env CI=1 npm publish';
+    is must($both, cmd($_))[1]<permissionDecision>, 'ask', "ask: $_ (macOS and Windows find it as npm)"
+        for 'NPM publish', 'npm.cmd publish', 'C:/nodejs/npm.CMD publish';
+    is-deeply must($both, cmd('npm test')), (0, Nil), 'npm test: no answer';
+    is-deeply must($both, cmd('npm publish && git push')), (0, %deny), 'deny beats ask';
+    my %host = hookEventName => 'PreToolUse', permissionDecision => 'deny',
+               permissionDecisionReason => 'Tako: a must forbids `api.stripe.com`.';
+    is-deeply must($both, cmd($_)), (0, %host), "host: $_"
+        for 'curl https://api.stripe.com/v1/charges', 'wget API.STRIPE.COM', 'echo api.stripe.com';
+    is-deeply must($both, cmd('curl https://xapi.stripe.com')), (0, Nil), 'another host that ends the same: no answer';
+    is must($both, cmd('curl https://a.b.example.org/x'))[1]<permissionDecision>, 'deny', '*.example.org: a subdomain';
+    is-deeply must($both, cmd('curl https://example.org/x')), (0, Nil), '*.example.org: not the bare domain';
+    for 'not json', '', '[]', '{"tool_input":{}}' -> $raw {
+        is must($both, $raw)[1]<permissionDecision>, 'deny', "unreadable input denies: '$raw'";
+    }
+    is must('%%%not-base64', cmd('ls'))[1]<permissionDecision>, 'deny', 'an unreadable argument denies';
+}
+
+# --- Values, compile, files (§41.1, §41.2) --------------------------------------------
+
+subtest 'the value checks (§41.1)' => {
+    is must-value-problem('no-write', $_), BAD-PATH, "a path: {.raku} refused"
+        for '../x', 'a/../b', '/etc/**', '~/x', 'a//b', '', "a\nb", 'C:\\x', 'C:/prod/**';
+    is must-value-problem('no-write', $_), Nil, "a path: '$_'" for 'prod/**', 'src/*.env', 'README.md';
+    is must-value-problem('no-command', $_), BAD-COMMAND, "a command: {.raku} refused"
+        for 'git push:*', 'rm *', "git\npush", '', 'x' x 201;
+    is must-value-problem('ask-command', 'npm publish'), Nil, 'command words';
+    is must-value-problem('no-host', $_), BAD-HOST, "a host: '$_' refused"
+        for 'https://x.com', 'x.com/path', 'a b', '*', '.x.com', 'x..com';
+    is must-value-problem('no-host', $_), Nil, "a host: $_" for 'api.stripe.com', '*.stripe.com', 'localhost';
+    is must-value-problem('no-everything', 'x'), BAD-TEMPLATE, 'a sixth template';
+    is normal-value('no-command', '  git   push '), 'git push', 'command words: single spaces';
+    is normal-value('no-host', ' API.Stripe.com '), 'api.stripe.com', 'a host: lower case';
+}
+
+subtest 'the compile: permissions, hook, sandbox only when on (§41.1, §41.2)' => {
+    my $hook = '/t/tako-hook'.IO;
+    my @musts = { id => 'm-0001', template => 'no-command', value => 'git push' },
+                { id => 'm-0002', template => 'no-write', value => 'prod/**' },
+                { id => 'm-0003', template => 'no-read', value => 'secrets/**' },
+                { id => 'm-0004', template => 'no-host', value => 'api.stripe.com' },
+                { id => 'm-0005', template => 'ask-command', value => 'npm publish' },
+                { id => 'm-0006', template => 'no-write', value => '/etc/**' };       # a hand edit: left out
+    my %off = must-settings({ musts => @musts, sandbox => { on => False } }, :$hook);
+    is-deeply %off<permissions>, { deny => ['Bash(git push:*)', 'Edit(prod/**)', 'Read(secrets/**)', 'WebFetch(domain:api.stripe.com)'],
+                                   ask => ['Bash(npm publish:*)'] }, 'permissions; a must that fails the checks is left out';
+    nok %off<sandbox>:exists, 'sandbox off: no sandbox block';
+    my $cmd = %off<hooks><PreToolUse>[0]<hooks>[0]<command>;
+    ok $cmd.starts-with("perl '/t/tako-hook' must "), 'a second PreToolUse entry: tako-hook must <base64>';
+    my $b = $cmd.words.tail;
+    ok $b ~~ / ^ <[A..Za..z0..9+/=]>+ $ /, 'the argument needs no quoting';
+    if on-path('perl') -> $perl {
+        my $decoded = run($perl, '-MMIME::Base64', '-e', 'print decode_base64($ARGV[0])', $b, :out).out.slurp(:close);
+        is-deeply from-json($decoded), { deny => ['git push'], ask => ['npm publish'], hosts => ['api.stripe.com'] }, 'base64 of the lists';
+    }
+    else { skip 'perl is not on PATH', 1 }
+    is-deeply must-settings({ musts => [@musts[1],], sandbox => { on => False } }, :$hook), { permissions => { deny => ['Edit(prod/**)'] } },
+        'a no-write must: Edit deny only, no hook';
+
+    my %on = must-settings({ musts => @musts, sandbox => { on => True, allow => { write => [|@BUILTIN-WRITE, '~/.gradle'],
+                                                                                  hosts => [|@BUILTIN-HOSTS, 'npm.pkg.github.com'] } } }, :$hook);
+    is-deeply %on<sandbox>, { enabled => True, failIfUnavailable => True, allowUnsandboxedCommands => False,
+        autoAllowBashIfSandboxed => False, filesystem => { allowWrite => ['~/.npm', '~/.raku', '~/.cache', '~/.gradle'] },
+        network => { deniedDomains => ['api.stripe.com'], allowedDomains => ['registry.npmjs.org', 'npm.pkg.github.com'] } },
+        'sandbox on: deniedDomains, the allow lists, never a removed prompt, never unsandboxed';
+    is-deeply %on<permissions><deny>, %off<permissions><deny>, 'the same permissions, sandbox on or off';
+    nok to-json(%on).contains('denyWrite') || to-json(%on).contains('denyRead') || to-json(%off).contains('denyWrite')
+        || to-json(%off).contains('denyRead'), 'never denyWrite or denyRead, sandbox on or off (V31)';
+    nok to-json(%off).contains('deniedDomains'), 'deniedDomains only with the sandbox on';
+    my %bare = must-settings({ musts => [], sandbox => { on => True } }, :$hook);
+    is-deeply (%bare<sandbox><allowUnsandboxedCommands>, %bare<sandbox><autoAllowBashIfSandboxed>, %bare<sandbox><failIfUnavailable>),
+        (False, False, True), 'no musts, sandbox on: allowUnsandboxedCommands and autoAllowBashIfSandboxed false, failIfUnavailable true';
+    is-deeply %bare<sandbox><filesystem><allowWrite>, [@BUILTIN-WRITE], 'without frozen lists: the built-in ones';
+    nok to-json(%on).contains('excludedCommands') || to-json(%bare).contains('excludedCommands'), 'never excludedCommands';
+    is-deeply must-rule-lines({ template => 'no-write', value => 'prod/**' }, :sandbox),
+        ('permissions.deny: Edit(prod/**)',), 'rule lines with the sandbox: no path list';
+    is-deeply must-rule-lines({ template => 'no-host', value => 'x.io' }, :sandbox),
+        ('permissions.deny: WebFetch(domain:x.io)', 'tako-hook must: deny commands that name x.io', 'sandbox.network.deniedDomains: x.io'),
+        'a host must with the sandbox: deniedDomains';
+    is must-caveat('no-write', :sandbox), Str, 'a path must with the sandbox: caveat null';
+    is-deeply must-rule-lines({ template => 'no-host', value => 'x.io' }, :!sandbox),
+        ('permissions.deny: WebFetch(domain:x.io)', 'tako-hook must: deny commands that name x.io'), 'rule lines without';
+    is-deeply rule-settings(Nil, instructions => '/r/i.jsonl'.IO), {}, 'a run without rules: nothing';
+}
+
+subtest 'two files, sandbox_allow, problems (§41.2)' => {
+    my $home = temp-home();
+    my $main = temp-dir('tako-main');
+    my %r = resolve-switches(:$main, :$home);
+    is-deeply %r<switches><sandbox>, { on => False, from => 'default' }, 'sandbox: off by default';
+    is-deeply %r<allow>, { write => [@BUILTIN-WRITE], hosts => [@BUILTIN-HOSTS] }, 'the built-in lists';
+    rules-path('project', :$home, :$main).parent.mkdir;
+    rules-path('project', :$home, :$main).spurt(to-json({ sandbox => True,
+        sandbox_allow => { write => ['~/.gradle', '/opt/cache'], hosts => ['npm.pkg.github.com'] },
+        musts => [{ id => 'm-0a0a', template => 'no-command', value => 'git push', from => 'Never push.' },
+                  { id => 'm-0b0b', template => 'no-write', value => 'prod/**', from => Any }] }));
+    $home.add('.tako').mkdir;
+    rules-path('mine', :$home).spurt(to-json({ sandbox => False, sandbox_allow => { write => ['~/.gradle', '~/.m2'] },
+        musts => [{ id => 'm-1111', template => 'no-command', value => 'git push', from => 'mine' },
+                  { id => 'm-2222', template => 'no-host', value => 'api.stripe.com', from => Any }] }));
+    %r = resolve-switches(:$main, :$home);
+    is-deeply %r<switches><sandbox>, { on => True, from => 'project' }, 'the project file wins';
+    is-deeply %r<allow>, { write => ['~/.npm', '~/.raku', '~/.cache', '~/.gradle', '/opt/cache', '~/.m2'],
+                           hosts => ['registry.npmjs.org', 'npm.pkg.github.com'] }, 'built-in first, both files, a duplicate once';
+    is-deeply %r<musts>.map({ "{.<scope>}:{.<id>}" }).List, <project:m-0a0a project:m-0b0b mine:m-2222>,
+        "both files' musts; the same template and value once";
+    nok %r<problem>, 'no problem';
+    my $mine = rules-path('mine', :$home);
+    for (['/'], 'not / alone'), (['~'], 'not ~ alone'), (['build/out'], 'not relative'), (['~/'], 'not ~/ alone'),
+        (['/..'], 'not / spelled /..'), (['/.'], 'not / spelled /.'), (['~/..'], 'not above ~'), (['/tmp/../'], 'not / by ..'),
+        (['~/*'], 'not ~ by a glob'), (['~/ /'], 'not ~ by a blank'), (["~/a\rb"], 'one line') -> ($w, $why) {
+        $mine.spurt(to-json({ sandbox_allow => { write => $w, hosts => ['ok.io'] } }));
+        %r = resolve-switches(:$home);
+        is-deeply %r<allow><write>, [@BUILTIN-WRITE], "write {to-json($w, :!pretty)} ignored: $why";
+        is-deeply %r<allow><hosts>, [|@BUILTIN-HOSTS, 'ok.io'], '...the other list still applies';
+        ok %r<problem> && %r<problem>.contains('sandbox_allow.write'), '...and named';
+    }
+    $mine.spurt(to-json({ sandbox_allow => { hosts => ['https://x.io'] } }));
+    %r = resolve-switches(:$home);
+    is-deeply (%r<allow><hosts>, so %r<problem>.contains('sandbox_allow.hosts')), ([@BUILTIN-HOSTS], True), 'a bad host: ignored, named';
+    $mine.spurt(to-json({ sandbox_allow => { write => (^30).map({ "~/c$_" }).Array, hosts => (^21).map({ "h$_.io" }).Array } }));
+    %r = resolve-switches(:$home);
+    is-deeply (%r<allow>, so %r<problem>.contains('51 entries')),
+        ({ write => [@BUILTIN-WRITE], hosts => [@BUILTIN-HOSTS] }, True), '51 entries: all ignored, named';
+    $mine.spurt(to-json({ musts => [{ id => 'm-3333', template => 'no-write', value => '../up' }, { id => 'zz', template => 'no-host', value => 'a.io' }] }));
+    %r = resolve-switches(:$home);
+    is +%r<musts>, 0, 'musts that fail the checks are not used';
+    ok %r<problem>.contains('a must is ignored'), '...and named';
+}
+
+subtest 'a rules file that is a FIFO or a link: E69 and E70 never hang (QA)' => {
+    my $dir = temp-dir('tako-fifo');
+    my $fifo = $dir.add('rules.json');
+    unless on-path('mkfifo') && run('mkfifo', $fifo.absolute).so { skip 'no mkfifo here', 3; return }
+    my $p = start { add-must($fifo, { template => 'no-command', value => 'git push', from => Str }) };
+    await Promise.anyof($p, Promise.in(10));
+    is-deeply ($p.status, $fifo.f, read-rules($fifo)<musts>.elems), (Kept, True, 1), 'a FIFO: replaced by a plain file, no hang';
+    my $target = $dir.add('elsewhere.json');
+    $target.spurt('{"no_coauthor": false}');
+    my $link = $dir.add('link.json');
+    try $target.symlink($link);     # on Windows a link needs rights
+    if $link.l {
+        add-must($link, { template => 'no-write', value => 'prod/**', from => Str });
+        is-deeply ($link.l, $target.slurp), (False, '{"no_coauthor": false}'), 'a link: replaced, its target untouched';
+    }
+    else { skip 'no symlink here', 1 }
+    nok remove-must($dir.add('none.json'), 'm-0000'), 'removing from a missing file: False, nothing made';
+}
+
+subtest 'the freeze: run-started.rules.sandbox and musts (§41.2)' => {
+    my $home = temp-home();
+    my $main = temp-dir('tako-main');
+    write-rules(rules-path('project', :$home, :$main), { sandbox => True, sandbox_allow => { hosts => ['npm.pkg.github.com'] } });
+    add-must(rules-path('project', :$home, :$main), { template => 'no-write', value => 'prod/**', from => 'Do not touch prod/.' });
+    add-must(rules-path('mine', :$home), { template => 'no-command', value => 'git push', from => Str });
+    my %f = freeze-rules(:$main, :$home, managed => $none);
+    is-deeply %f<sandbox>, { on => True, from => 'project', allow => { write => [@BUILTIN-WRITE],
+                                                                     hosts => ['registry.npmjs.org', 'npm.pkg.github.com'] } },
+        'sandbox with its resolved lists, built-in first';
+    is-deeply %f<musts>.map({ (.<scope>, .<template>, .<rules>) }).List,
+        (('project', 'no-write', ['permissions.deny: Edit(prod/**)']),
+         ('mine', 'no-command', ['permissions.deny: Bash(git push:*)', 'tako-hook must: deny git push'])),
+        'both musts, with scope and compiled rules';
+    ok %f<musts>[0]<made> ~~ / ^ \d**4 '-' .* <[+-]> \d\d ':' \d\d $ | 'Z' $ /, 'made, with zone';
+    write-rules(rules-path('project', :$home, :$main), { sandbox => False });
+    nok freeze-rules(:$main, :$home, managed => $none)<sandbox><allow>:exists, 'off: no allow';
+}
+
+# --- The runner ------------------------------------------------------------------
+
+my $repo = make-repo();
+my %contracts = builder => { task => Str, verdicts => [] };
+
+subtest 'the args: both files reach every process; a must made during a run does not (§41.2)' => {
+    my $home = temp-home();
+    my $pfile = rules-path('project', :$home, main => $repo);
+    write-rules($pfile, { sandbox => True, sandbox_allow => { write => ['~/.gradle'] } });
+    add-must($pfile, { template => 'no-write', value => 'prod/**', from => Str });
+    add-must(rules-path('mine', :$home), { template => 'no-command', value => 'git push', from => Str });
+    my $log = fake-calls([ok-call(so => { question => 'Which file?' }), ok-call(),]);
+    my $r = fake-runner($repo, graph(stage('build', 'builder', task => 'Fix it.')), :%contracts, :$home);
+    my %e = $r.start;
+    is %e<rules><musts>.elems, 2, 'run-started.rules: both musts';
+    is $r.run, 'waiting', 'a question';
+    add-must($pfile, { template => 'no-host', value => 'api.stripe.com', from => Str });
+    write-rules($pfile, { sandbox => False });
+    $r.answer(waiting => $r.log.events.first(*<type> eq 'block-waiting')<seq>, choice => 'answer', text => 'README.md');
+    is $r.run, 'finished', 'finished';
+    my @calls = fake-args($log);
+    is +@calls, 2, 'two calls, the second a resume';
+    for @calls.kv -> $i, @a {
+        my %s = settings-of(@a);
+        is-deeply %s<permissions><deny>.sort.List, ('Bash(git push:*)', 'Edit(prod/**)'), "call {$i + 1}: both files' musts";
+        ok %s<permissions><deny>.first('Bash(git push:*)') && %s<permissions><deny>.first('Edit(prod/**)'), "call {$i + 1}: project and personal";
+        nok %s<permissions><deny>.first('WebFetch(domain:api.stripe.com)'), "call {$i + 1}: not the must made during the run";
+        is %s<hooks><PreToolUse>.elems, 2, "call {$i + 1}: the guard and the must hook";
+        is-deeply (%s<sandbox><enabled>, %s<sandbox><allowUnsandboxedCommands>, %s<sandbox><autoAllowBashIfSandboxed>),
+            (True, False, False), "call {$i + 1}: the frozen sandbox";
+        is-deeply %s<sandbox><filesystem><allowWrite>, ['~/.npm', '~/.raku', '~/.cache', '~/.gradle'], "call {$i + 1}: the allow list";
+        nok %s<sandbox><filesystem><denyWrite>:exists, "call {$i + 1}: no denyWrite (V31)";
+        is %s<sandbox><failIfUnavailable>, True, "call {$i + 1}: failIfUnavailable";
+        nok @a.join(' ').contains('excludedCommands'), "call {$i + 1}: no excludedCommands";
+    }
+    nok $r.log.events.first({ .<type>.contains('must') || .<type>.contains('rule') }), 'no new event type';
+    $pfile.unlink;
+}
+
+# --- The server ----------------------------------------------------------------------
+
+my $home = temp-home();
+my $srepo = make-repo();
+my $server = Tako::Server.new(repo => $srepo, port => 0, :$home, claude => fake-command(),
+                              dist => temp-dir('tako-dist'), poll => 0.2).start;
+END { $server.stop if $server }
+my $port = $server.port;
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub post(Str $path, $body) { http-request($port, 'POST', $path, :$body) }
+my $pid = get('/api/projects')<json><projects>[0]<id>;
+my $pname = get('/api/projects')<json><projects>[0]<name>;
+
+subtest 'E69: preview, save, duplicate, refusals (§41.5)' => {
+    my %b = scope => 'project', project => $pid, template => 'no-write', value => 'prod/**', from => 'Do not touch prod/.', dry_run => True;
+    my $r = post('/api/rules/musts', %b);
+    is $r<status>, 200, 'dry_run: 200';
+    is-deeply $r<json>, { must => { id => Any, template => 'no-write', value => 'prod/**', from => 'Do not touch prod/.', scope => 'project' },
+        words => 'Claude may not change files in prod/**, in chats and stages, from the next run or chat.',
+        rules => ['permissions.deny: Edit(prod/**)'],
+        stages => 'Stages cannot write in prod/**. A stage whose work is there will fail its task without saying so.',
+        limit => "Without the sandbox, a program (python3, a script) can still write here. Turn on the sandbox for $pname to close that.",
+        duplicate => False }, "41.5's answer";
+    nok $srepo.add('.tako/rules.json').e, 'dry_run writes nothing';
+    $r = post('/api/rules/musts', %( |%b, dry_run => False ));
+    is $r<status>, 201, 'saved: 201';
+    my $id = $r<json><must><id>;
+    ok $id ~~ / ^ 'm-' <xdigit> ** 4 $ /, "an id: $id";
+    my $file = from-json($srepo.add('.tako/rules.json').slurp);
+    is-deeply $file<musts>[0]<id template value from>, ($id, 'no-write', 'prod/**', 'Do not touch prod/.'), 'in the project file';
+    $r = post('/api/rules/musts', %( |%b, dry_run => False ));
+    is-deeply ($r<status>, $r<json><duplicate>, $r<json><must><id>), (200, True, $id), 'a duplicate: 200, its id';
+    is from-json($srepo.add('.tako/rules.json').slurp)<musts>.elems, 1, '...and not written';
+    is post('/api/rules/musts', %b)<json><duplicate>, True, 'dry_run sees the duplicate too';
+
+    write-rules($srepo.add('.tako/rules.json'), { sandbox => True });
+    $r = post('/api/rules/musts', %b);
+    is-deeply ($r<json><limit>, $r<json><rules>), (Any, ['permissions.deny: Edit(prod/**)']),
+        'sandbox on: no limit, no path list';
+    write-rules($srepo.add('.tako/rules.json'), { sandbox => Any });
+    is-deeply from-json($srepo.add('.tako/rules.json').slurp)<musts>.elems, 1, 'E67-style writes keep the musts';
+
+    $r = post('/api/rules/musts', { scope => 'mine', template => 'ask-command', value => 'npm   publish', from => 'x' x 300, dry_run => False });
+    is $r<status>, 201, 'mine without project: 201';
+    is-deeply ($r<json><must><value>, $r<json><must><from>.chars), ('npm publish', 200), 'value normalised, from cut to 200';
+    is $r<json><stages>, 'Stages never run npm publish: nobody can answer there. A stage whose work needs it will fail its task without saying so.',
+        'ask-command: never in a stage';
+    is from-json($home.add('.tako/rules.json').slurp)<musts>[0]<template>, 'ask-command', 'in ~/.tako/rules.json';
+    is post('/api/rules/musts', %( |%b, scope => 'mine' ))<json><limit>,
+        'Without the sandbox, a program (python3, a script) can still write here. Turn on the sandbox to close that.',
+        'scope mine: the limit names no project';
+
+    for ('../x', BAD-PATH), ('/etc/**', BAD-PATH), ('~/x', BAD-PATH) -> ($v, $msg) {
+        $r = post('/api/rules/musts', %( |%b, value => $v ));
+        is-deeply ($r<status>, $r<json><error>), (400, $msg), "'$v': 400";
+    }
+    is post('/api/rules/musts', %( |%b, template => 'no-host', value => 'http://x' ))<status>, 400, 'a bad host: 400';
+    is post('/api/rules/musts', %( |%b, template => 'make-coffee' ))<json><error>, BAD-TEMPLATE, 'a sixth template: 400';
+    is post('/api/rules/musts', %( |%b, rule => 'Bash(*)' ))<status>, 400, 'rule text from the UI: 400';
+    is post('/api/rules/musts', %( |%b, project => Any ))<status>, 400, 'project scope without project: 400';
+    is post('/api/rules/musts', %( |%b, project => 'nope' ))<status>, 404, 'unknown project: 404';
+    is post('/api/rules/musts', %( |%b, dry_run => 'yes' ))<status>, 400, 'dry_run not a Bool: 400';
+}
+
+subtest 'E70: remove; 404 (§41.6)' => {
+    my $id = from-json($srepo.add('.tako/rules.json').slurp)<musts>[0]<id>;
+    is post("/api/rules/musts/m-ffff/delete", { scope => 'project', project => $pid })<status>, 404, 'no such id: 404';
+    is post("/api/rules/musts/$id/delete", { scope => 'mine' })<status>, 404, 'another file: 404';
+    my $r = post("/api/rules/musts/$id/delete", { scope => 'project', project => $pid });
+    is-deeply ($r<status>, $r<json>), (200, { deleted => $id }), 'deleted';
+    is-deeply from-json($srepo.add('.tako/rules.json').slurp)<musts>, [], 'gone from the file';
+    is post("/api/rules/musts/$id/delete", { scope => 'project', project => $pid })<status>, 404, 'twice: 404';
+    is http-request($port, 'GET', "/api/rules/musts/$id/delete")<status>, 405, 'GET: 405';
+
+    # QA: ten saves and their removals at once, under the lock: none lost.
+    my $mine = $home.add('.tako/rules.json');
+    my $before = from-json($mine.slurp)<musts>.elems;
+    my @ids = await (^10).map(-> $i { start post('/api/rules/musts', { scope => 'mine', template => 'no-command',
+                                                                       value => "tool$i run", dry_run => False })<json><must><id> });
+    is-deeply (from-json($mine.slurp)<musts>.elems, @ids.unique.elems), ($before + 10, 10), 'ten at once: ten musts, ten ids';
+    is-deeply (await @ids.map(-> $i { start post("/api/rules/musts/$i/delete", { scope => 'mine' })<status> })).unique.List, (200,),
+        'ten removals at once: 200 each';
+    is from-json($mine.slurp)<musts>.elems, $before, '...and all gone';
+}
+
+subtest 'E67 takes sandbox (§41.7)' => {
+    my $r = post('/api/rules', { scope => 'project', project => $pid, sandbox => True });
+    is-deeply ($r<status>, $r<json><switches><sandbox>), (200, { on => True, from => 'project' }), 'on for the project';
+    $r = post('/api/rules', { scope => 'project', project => $pid, sandbox => Any });
+    is-deeply $r<json><switches><sandbox>, { on => False, from => 'default' }, 'null: the default, off';
+    is post('/api/rules', { scope => 'mine', sandbox => 'on' })<json><error>, BAD-RULES, 'not a Bool: 400';
+}
+
+subtest 'E66: must rows, the sandbox row, boundary rows, can_must (§41.7)' => {
+    my $pf = $srepo.add('.tako/rules.json');
+    write-rules($pf, { musts => [] });
+    write-rules($home.add('.tako/rules.json'), { musts => [] });     # E69's personal must
+    add-must($pf, { template => 'no-command', value => 'git push', from => 'Never push to main.' });
+    add-must($pf, { template => 'no-write', value => 'prod/**', from => 'Do not touch prod/.' });
+    my $r = get("/api/rules?project=$pid");
+    my @rows = $r<json><rules>.list;
+    is-deeply @rows.head(3).map({ .<name> // .<template> }).List, <commit_guard no-command no-write>, 'musts right after the guard';
+    is-deeply @rows[1]<force kind scope text caveat from source changed where>,
+        ('enforced', 'must', 'project', 'Claude may not run git push', 'It sees the command, not what a script runs',
+         'Never push to main.', '.tako/rules.json', Any, Any), 'a no-command must row';
+    is @rows[2]<caveat>, 'Enforced for file edits and shell writes; a program can still write', 'no-write without the sandbox';
+    my %sb = @rows.first({ (.<name> // '') eq 'sandbox' });
+    is-deeply %sb<force text caveat source>, ('advice', 'Sandbox: off', Any, 'Tako'), 'sandbox off: advice, no caveat';
+    nok %sb<can_must>:exists, 'a switch row is never made a must';
+    my $installs = 'Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. '
+                 ~ 'Installs from other registries need an entry in .tako/rules.json sandbox_allow';
+    is-deeply $r<json><switches><sandbox>, { on => False, from => 'default', caveat_on => $installs },
+        'switches: sandbox, caveat_on while off';
+
+    write-rules($pf, { sandbox => True, sandbox_allow => { write => ['~/.gradle'], hosts => ['npm.pkg.github.com'] } });
+    @rows = get("/api/rules?project=$pid")<json><rules>.list;
+    my %on = @rows.first({ (.<name> // '') eq 'sandbox' });
+    is-deeply %on<force text caveat>, ('enforced', 'Sandbox: on', 'Network to unlisted hosts and writes outside the tree need approval; '
+        ~ 'in stages they are refused. Also allowed: ~/.gradle, npm.pkg.github.com'), 'sandbox on with entries: named';
+    is get("/api/rules?project=$pid")<json><switches><sandbox><caveat_on>, %on<caveat>, 'caveat_on: the row caveat, Also allowed form';
+    write-rules($pf, { sandbox => False });
+    is get("/api/rules?project=$pid")<json><switches><sandbox><caveat_on>, %on<caveat>, '...also while off';
+    write-rules($pf, { sandbox => True });
+    is @rows.first({ (.<template> // '') eq 'no-write' })<caveat>, Any, 'no-write with the sandbox: no caveat';
+    is-deeply @rows.head(4).map({ .<name> // .<template> }).List, <commit_guard no-command no-write sandbox>, 'then the sandbox';
+    write-rules($pf, { sandbox_allow => Any });
+    is get("/api/rules?project=$pid")<json><rules>.first({ (.<name> // '') eq 'sandbox' })<caveat>,
+        'Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. '
+        ~ 'Installs from other registries need an entry in .tako/rules.json sandbox_allow', 'sandbox on, no entries';
+    write-rules($pf, { sandbox_allow => { write => ['/'] } });
+    ok get("/api/rules?project=$pid")<json><problem>.contains('sandbox_allow.write'), "an invalid sandbox_allow: E66's problem";
+    write-rules($pf, { sandbox => Any, sandbox_allow => Any });
+
+    # A run started with these musts, a boundary section in its task.
+    my $dir = $srepo.add('.tako/runs/2026-12-03-test-musts');
+    $dir.mkdir(:p);
+    $dir.add('run.tako').spurt("start solo \{\n  task \"x\"\n}\n\npipeline solo(task: text) \{\n  stage fix: builder <- task\n}\n");
+    my %rules = freeze-rules(main => $srepo, :$home, managed => $none);
+    my $log = Tako::EventLog.new(path => $dir.add('events.jsonl'));
+    $log.append({ type => 'run-started', pipeline => 'solo', skipped => [], conductor => 'tako', :%rules,
+                  parameters => { task => "Fix it.\n<boundaries>\n- Never push to main.\n- Do not touch prod/.\n- Write simply.\n</boundaries>" } });
+    $log.append({ type => 'block-started', block => 'fix', exec => 1, session => 'S1', performer => 'builder', inputs => ['task'] });
+    add-must($pf, { template => 'no-host', value => 'api.stripe.com', from => 'Write simply.' });
+    $r = get("/api/rules?project=$pid&run=2026-12-03-test-musts");
+    @rows = $r<json><rules>.list;
+    is @rows.grep(*<kind> eq 'must').elems, 2, 'the frozen musts, not one made since';
+    my @b = @rows.grep(*<kind> eq 'boundary');
+    is-deeply @b.map({ (.<text>, .<must> // '-', .<caveat> // '-', .<can_must> // '-') }).List,
+        (('Never push to main.', @rows[1]<id>, 'Made a must', '-'), ('Do not touch prod/.', @rows[2]<id>, 'Made a must', '-'),
+         ('Write simply.', '-', '-', True)), 'boundary rows: made a must, or can_must';
+    is-deeply @b.map(*<force>).unique.List, ('advice',), '...still advice';
+    ok @rows.grep({ .<force> eq 'advice' && .<kind> ∉ <switch framework must> && !.<must> }).map(*<can_must>).all, 'every other advice row: can_must';
+    nok @rows.first({ .<kind> eq 'must' && (.<can_must>:exists) }), 'must rows: no can_must';
+    is-deeply $r<json><switches><sandbox>, { on => False, from => 'default', caveat_on => $installs },
+        'frozen switches: sandbox, caveat_on, no allow key';
+    is get('/api/rules')<json><switches><sandbox><caveat_on>, $installs, 'caveat_on without a project';
+    $pf.unlink;
+}
+
+subtest 'E66 without perl: hook musts are advice (§41.3)' => {
+    my @rows = rule-rows(switches => { commit_guard => { on => True, from => 'default' }, no_coauthor => { on => True, from => 'default' },
+                                       sandbox => { on => False, from => 'default' } },
+                         read => (), files => Nil, home => temp-home(), :!perl,
+                         musts => [{ id => 'm-0001', template => 'no-command', value => 'git push', scope => 'mine', from => Str },
+                                   { id => 'm-0002', template => 'no-write', value => 'a/**', scope => 'project', from => Str }]);
+    my %c = @rows.first({ (.<id> // '') eq 'm-0001' });
+    is-deeply %c<force caveat source>, ('advice', 'perl not found: the must hook cannot run', '~/.tako/rules.json'), 'a command must: advice';
+    is @rows.first({ (.<id> // '') eq 'm-0002' })<force>, 'enforced', 'a path must: no hook, still enforced';
+}
+
+subtest 'E68: pre-pick with the fake; the model never writes a rule (§41.4)' => {
+    my $log = fake-calls([ok-call(so => { template => 'no-command', value => 'git  push', why => 'x' }, cost => 0.0011, :stdin),
+                          ok-call(so => { template => 'none', value => '', why => 'x' }, cost => 0.0009),
+                          ok-call(so => { template => 'commit-guard', value => '', why => 'x' }, cost => 0.001),
+                          ok-call(so => { template => 'no-write', value => '/etc/**', why => 'x' }, cost => 0.001),
+                          { lines => [init-line(), result-line(is-error => True, cost => 0.0002)] }]);
+    my $r = post('/api/rules/suggest', { project => $pid, text => 'Never push to main.' });
+    is-deeply ($r<status>, $r<json>), (200, { suggestion => { template => 'no-command', value => 'git push' }, cost => 0.0011 }),
+        'a template and its value';
+    is-deeply post('/api/rules/suggest', { project => $pid, text => 'Write simply.' })<json>,
+        { suggestion => { template => 'none' }, why => 'Cannot be enforced: not a tool call.', cost => 0.0009 }, 'none: template none, never null';
+    is-deeply post('/api/rules/suggest', { project => $pid, text => 'Show me the commit message first.' })<json>,
+        { suggestion => { template => 'commit-guard' }, why => 'The commit guard already does this.', cost => 0.001 }, 'commit-guard';
+    is-deeply post('/api/rules/suggest', { text => 'Leave etc alone.' })<json><suggestion why>, (Any, 'Pick a template yourself.'),
+        'a value that fails the check: no pick';
+    $r = post('/api/rules/suggest', { text => 'Anything.' });
+    is-deeply ($r<status>, $r<json><suggestion>, so $r<json><why>.contains('Pick a template yourself')), (200, Any, True), 'a failed call: 200, why';
+    my @a = fake-args($log).head.list;
+    is-deeply (arg(@a, '--model'), arg(@a, '--tools'), so @a.first('--no-session-persistence'), arg(@a, '--setting-sources')),
+        ('haiku', '', True, 'project,local'), "E53's isolation";
+    my %schema = from-json(arg(@a, '--json-schema'));
+    is-deeply %schema<properties><template><enum>, [|@TEMPLATES, 'co-author', 'commit-guard', 'none'], '--json-schema: the five, co-author, commit-guard, none';
+    is-deeply settings-of(@a), { attribution => { commit => '', pr => '' } }, 'the live attribution';
+    ok "{$log}.stdin".IO.slurp.contains('The line: Never push to main.'), 'the line on stdin';
+    ok $home.add('.tako/usage.jsonl').slurp.contains('0.0011'), 'the cost in usage.jsonl';
+    fake-calls([{ lines => [init-line(), { type => 'result', is_error => False, total_cost_usd => 'abc', usage => { input_tokens => 'x' },
+                                           structured_output => { template => 'no-command', value => 'git push' } }] }]);
+    my $g = post('/api/rules/suggest', { text => 'Never push.' });
+    is-deeply ($g<status>, $g<json><suggestion>, $g<json><cost> == 0), (200, { template => 'no-command', value => 'git push' }, True),
+        'a cost that is no number: 0, never a 500';
+    is post('/api/rules/suggest', { text => '' })<status>, 400, 'empty text: 400';
+    is post('/api/rules/suggest', { text => 'x' x 501 })<status>, 400, '501 characters: 400';
+    is post('/api/rules/suggest', { text => 'x', project => 'nope' })<status>, 404, 'unknown project: 404';
+    is-deeply suggest-must(('/nonexistent/claude',), 'x', home => temp-home())<suggestion cost>, (Any, 0), 'Claude Code missing: no pick';
+}
+
+subtest 'command words the hook cannot match: 400, and ignored in a file (A)' => {
+    for 'git "push"', "git 'push'", 'git;push', 'git | tee', 'a & b', 'f(x)', 'echo $HOME', 'echo `x`', 'git\\push' -> $v {
+        is must-value-problem('no-command', $v), BAD-SHELL, "refused: {$v.raku}";
+    }
+    is must-value-problem('ask-command', 'npm publish --tag beta'), Nil, 'plain words with a dash: fine';
+    my $r = post('/api/rules/musts', { scope => 'project', project => $pid, template => 'no-command', value => 'git "push"', dry_run => True });
+    is-deeply ($r<status>, $r<json><error>), (400, BAD-SHELL), 'E69: 400 with the plain message';
+    my $f = temp-dir('tako-a').add('rules.json');
+    $f.spurt(to-json({ musts => [{ id => 'm-0a01', template => 'no-command', value => 'git "push"' },
+                                 { id => 'm-0a02', template => 'no-command', value => 'git push' }] }));
+    my %r = read-rules($f);
+    is-deeply %r<musts>.map(*<id>).List, ('m-0a02',), 'a must in a file with shell characters: ignored';
+    ok %r<problem>.contains('m-0a01') && %r<problem>.contains('quotes and shell characters'), '...and named in problem';
+}
+
+subtest 'at most 50 musts per file (B)' => {
+    my $f = temp-dir('tako-b').add('rules.json');
+    $f.spurt(to-json({ musts => (1 .. 51).map({ %( id => 'm-' ~ .fmt('%04x'), template => 'no-command', value => "cmd$_" ) }).Array }));
+    my %r = read-rules($f);
+    is %r<musts>.elems, 50, 'a file with 51: the first 50';
+    is %r<musts>.tail<id>, 'm-0032', '...in order';
+    ok %r<problem>.contains('more than 50 musts') && %r<problem>.contains('m-0033'), '...the 51st named in problem';
+    my $pf = $srepo.add('.tako/rules.json');
+    $pf.spurt(to-json({ musts => (1 .. 50).map({ %( id => 'm-' ~ .fmt('%04x'), template => 'no-command', value => "cmd$_" ) }).Array }));
+    my $r = post('/api/rules/musts', { scope => 'project', project => $pid, template => 'no-command', value => 'git push', dry_run => False });
+    is-deeply ($r<status>, $r<json><error>), (400, 'A rules file holds at most 50 musts; remove one first.'), 'a 51st save: 400';
+    is from-json($pf.slurp)<musts>.elems, 50, '...nothing written';
+    is post('/api/rules/musts', { scope => 'project', project => $pid, template => 'no-command', value => 'cmd7', dry_run => False })<json><duplicate>,
+        True, 'a duplicate in a full file is still a duplicate';
+    $pf.unlink;
+}
+
+subtest 'a rules file that does not parse: 409, never overwritten (C)' => {
+    for ('project', $srepo.add('.tako/rules.json')), ('mine', $home.add('.tako/rules.json')) -> ($scope, $file) {
+        $file.parent.mkdir;
+        $file.spurt('{oops');
+        my %scope = $scope eq 'project' ?? (:$scope, project => $pid) !! (:$scope,);
+        # The server names the file by its absolute path (on macOS /var is /private/var).
+        my sub names-it($r) { $r<status> == 409 && $r<json><error>.ends-with("/.tako/rules.json is not valid JSON; fix or delete it first.") }
+        ok names-it(post('/api/rules', %( |%scope, sandbox => True ))), "$scope: E67 409, the file named";
+        ok names-it(post('/api/rules/musts', %( |%scope, template => 'no-write', value => 'prod/**', dry_run => False ))),
+            "$scope: E69 save 409";
+        is post('/api/rules/musts', %( |%scope, template => 'no-write', value => 'prod/**', dry_run => True ))<status>, 200,
+            "$scope: E69 preview 200: it writes nothing";
+        is post('/api/rules/musts/m-0001/delete', %scope)<status>, 409, "$scope: E70 409";
+        is $file.slurp, '{oops', "$scope: the file is untouched";
+        dies-ok { write-rules($file, { sandbox => True }) }, "$scope: write-rules refuses too";
+        $file.unlink;
+    }
+}
+
+subtest 'E68: a co-author line is its own outcome, not the commit guard (§41.4)' => {
+    my $log = fake-calls([ok-call(so => { template => 'co-author', value => '', why => 'x' }, cost => 0.0012, :stdin),]);
+    my $r = post('/api/rules/suggest', { project => $pid, text => 'Never add a Claude co-author line to commits.' });
+    is-deeply ($r<status>, $r<json>), (200, { suggestion => { template => 'co-author' }, why => CO-AUTHOR-WHY, cost => 0.0012 }),
+        '{template: co-author} with why';
+    is CO-AUTHOR-WHY, "Remove co-author line takes it out of Claude's instructions; Ask before commits lets you read the message and refuse.",
+        'the why, word for word';
+    ok "{$log}.stdin".IO.slurp.contains('- co-author:'), 'the input lists co-author';
+    ok arg(fake-args($log).head.list, '-p').contains('Pick co-author'), 'the prompt says when to pick it';
+}
+
+done-testing;

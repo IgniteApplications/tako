@@ -131,13 +131,13 @@ subtest 'the switches: project, then mine, then on (§40.1)' => {
     my $home = temp-home();
     my $main = temp-dir('tako-main');
     my %r = resolve-switches(:$main, :$home);
-    is-deeply %r<switches>, { no_coauthor => { on => True, from => 'default' }, commit_guard => { on => True, from => 'default' } },
-        'no files: both on';
+    is-deeply %r<switches>, { no_coauthor => { on => True, from => 'default' }, commit_guard => { on => True, from => 'default' },
+                              sandbox => { on => False, from => 'default' } }, 'no files: both on, the sandbox off (§41.2)';
     write-rules(rules-path('mine', :$home), { commit_guard => False, no_coauthor => False });
     write-rules(rules-path('project', :$home, :$main), { no_coauthor => True });
     %r = resolve-switches(:$main, :$home);
-    is-deeply %r<switches>, { no_coauthor => { on => True, from => 'project' }, commit_guard => { on => False, from => 'mine' } },
-        'a project key beats a personal one';
+    is-deeply %r<switches>, { no_coauthor => { on => True, from => 'project' }, commit_guard => { on => False, from => 'mine' },
+                              sandbox => { on => False, from => 'default' } }, 'a project key beats a personal one';
     write-rules(rules-path('project', :$home, :$main), { no_coauthor => Any });
     is-deeply resolve-switches(:$main, :$home)<switches><no_coauthor>, { on => False, from => 'mine' }, 'null removes: the next level';
     is-deeply from-json(rules-path('project', :$home, :$main).slurp), {}, 'the key is gone from the file';
@@ -215,15 +215,15 @@ subtest 'E66 rows: order, caveats, changed (§40.5)' => {
                          record => [{ force => 'advice', kind => 'instructions', text => 'CLAUDE.md', where => ['w'], source => '/x' },
                                     { force => 'enforced', kind => 'mode', text => 'Permission mode: manual', where => ['w'], source => 'Tako' }]);
     is-deeply @rows.map({ .<kind> ~ (.<name> // .<effect> // '').&{ $_ ?? ":$_" !! '' } }).List,
-        <switch:commit_guard mode permission:deny permission:allow switch:no_coauthor instructions>,
+        <switch:commit_guard mode permission:deny permission:allow switch:no_coauthor switch:sandbox instructions>,
         'enforced first, in order; each group starts with its switch';
-    is-deeply @rows.map(*<force>).List, <enforced enforced enforced enforced advice advice>, 'no_coauthor is advice';
+    is-deeply @rows.map(*<force>).List, <enforced enforced enforced enforced advice advice advice>, 'no_coauthor is advice';
     is @rows.first({ (.<effect> // '') eq 'allow' })<caveat>, "Tako's hook still asks before a commit", 'an allow git rule under the guard';
     is-deeply @rows[0]<text caveat source>, ('Commits ask first: yes', 'It sees the command, not what a script runs', 'Tako'),
         'guard on, by default';
     is-deeply @rows.first({ (.<name> // '') eq 'no_coauthor' })<text caveat>,
         ('Co-author line: removed', "Removed from Claude's instructions; Claude could still write one"), 'no_coauthor on';
-    is-deeply @rows.map({ .<changed> // 'null' }).List, ('null', 'null', False, False, 'null', 'null'),
+    is-deeply @rows.map({ .<changed> // 'null' }).List, ('null', 'null', False, False, 'null', 'null', 'null'),
         'changed: false for hashed rows, null else';
     ok @rows.map({ .<force>.defined && .<text>.defined && (.<caveat>:exists) && (.<where>:exists) }).all, 'every field';
     $main.add('.claude/settings.json').spurt(to-json({ permissions => { allow => ['Bash(git:*)'] } }));
@@ -348,9 +348,10 @@ my $pid = get('/api/projects')<json><projects>[0]<id>;
 subtest 'E66 without run, and without project (§40.5)' => {
     my $r = get('/api/rules');
     is $r<status>, 200, 'no project, no run: 200';
-    is-deeply $r<json><switches>, { no_coauthor => { on => True, from => 'default' }, commit_guard => { on => True, from => 'default' } },
+    is-deeply $r<json><switches>, { no_coauthor => { on => True, from => 'default' }, commit_guard => { on => True, from => 'default' },
+                                    sandbox => { on => False, from => 'default', caveat_on => sandbox-caveat({}) } },
         'the personal switches (personal, then default)';
-    is-deeply $r<json><rules>.map(*<kind>).List, <switch switch>, 'rules: only the two switch rows';
+    is-deeply $r<json><rules>.map(*<kind>).List, <switch switch switch>, 'rules: only the three switch rows';
     is-deeply ($r<json><frozen>, $r<json><cut>, $r<json><problem>), (False, False, Any), 'not frozen';
     $srepo.add('.claude/settings.json').spurt(to-json({ permissions => { allow => ['Bash(git:*)'] } }));
     $r = get("/api/rules?project=$pid");
@@ -369,7 +370,7 @@ subtest 'E67 sets, removes and refuses; a started run keeps its switches (§40.6
     ok $srepo.add('.tako/.gitignore').e, '.tako/ made as a run makes it';
     $r = post({ scope => 'mine', commit_guard => False });
     is-deeply $r<json>, { switches => { no_coauthor => { on => True, from => 'default' },
-                                        commit_guard => { on => False, from => 'mine' } } }, 'mine: personal only';
+                                        commit_guard => { on => False, from => 'mine' }, sandbox => { on => False, from => 'default' } } }, 'mine: personal only';
     is-deeply from-json($home.add('.tako/rules.json').slurp), { commit_guard => False }, 'written';
     $r = post({ scope => 'project', project => $pid, no_coauthor => Any });
     is-deeply $r<json><switches><no_coauthor>, { on => True, from => 'default' }, 'null removes the key';

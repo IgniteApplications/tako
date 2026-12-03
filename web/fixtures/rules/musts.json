@@ -1,0 +1,152 @@
+{
+  "cut": false,
+  "frozen": true,
+  "not_in_force": [
+    "~/.claude/settings.json: Tako runs with project and local settings only."
+  ],
+  "problem": null,
+  "rules": [
+    {
+      "caveat": "It sees the command, not what a script runs",
+      "changed": null,
+      "force": "enforced",
+      "kind": "switch",
+      "name": "commit_guard",
+      "source": "Tako",
+      "text": "Commits ask first: yes",
+      "where": null
+    },
+    {
+      "caveat": "It sees the command, not what a script runs",
+      "changed": null,
+      "force": "enforced",
+      "from": "Never push to main.",
+      "id": "m-7c2a",
+      "kind": "must",
+      "scope": "project",
+      "source": ".tako/rules.json",
+      "template": "no-command",
+      "text": "Claude may not run git push",
+      "where": null
+    },
+    {
+      "caveat": "Enforced for file edits and shell writes; a program can still write",
+      "changed": null,
+      "force": "enforced",
+      "from": "Do not touch prod/.",
+      "id": "m-91be",
+      "kind": "must",
+      "scope": "project",
+      "source": ".tako/rules.json",
+      "template": "no-write",
+      "text": "Claude may not change files in prod/**",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": null,
+      "force": "enforced",
+      "kind": "mode",
+      "source": "Tako",
+      "text": "Permission mode: acceptEdits, nobody answers prompts",
+      "where": [
+        "fix"
+      ]
+    },
+    {
+      "caveat": "Removed from Claude's instructions; Claude could still write one",
+      "changed": null,
+      "force": "advice",
+      "kind": "switch",
+      "name": "no_coauthor",
+      "source": ".tako/rules.json",
+      "text": "Co-author line: removed",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "switch",
+      "name": "sandbox",
+      "source": "Tako",
+      "text": "Sandbox: off",
+      "where": null
+    },
+    {
+      "can_must": true,
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "instructions",
+      "source": "/Users/you/dev/shop/CLAUDE.md",
+      "text": "CLAUDE.md",
+      "where": [
+        "fix"
+      ]
+    },
+    {
+      "caveat": "Made a must",
+      "changed": null,
+      "force": "advice",
+      "kind": "boundary",
+      "must": "m-7c2a",
+      "source": "Task text",
+      "text": "Never push to main.",
+      "where": [
+        "fix"
+      ]
+    },
+    {
+      "caveat": "Made a must",
+      "changed": null,
+      "force": "advice",
+      "kind": "boundary",
+      "must": "m-91be",
+      "source": "Task text",
+      "text": "Do not touch prod/.",
+      "where": [
+        "fix"
+      ]
+    },
+    {
+      "can_must": true,
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "boundary",
+      "source": "Task text",
+      "text": "Do not commit.",
+      "where": [
+        "fix"
+      ]
+    },
+    {
+      "can_must": true,
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "boundary",
+      "source": "Task text",
+      "text": "Write simply.",
+      "where": [
+        "fix"
+      ]
+    }
+  ],
+  "switches": {
+    "commit_guard": {
+      "from": "default",
+      "on": true
+    },
+    "no_coauthor": {
+      "from": "project",
+      "on": true
+    },
+    "sandbox": {
+      "caveat_on": "Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. Installs from other registries need an entry in .tako/rules.json sandbox_allow",
+      "from": "default",
+      "on": false
+    }
+  }
+}

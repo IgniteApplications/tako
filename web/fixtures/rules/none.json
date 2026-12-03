@@ -1,40 +1,57 @@
 {
- "switches": {
-  "no_coauthor": {
-   "on": false,
-   "from": "default"
-  },
-  "commit_guard": {
-   "on": false,
-   "from": "default"
+  "cut": false,
+  "frozen": false,
+  "not_in_force": [
+    "~/.claude/settings.json: Tako runs with project and local settings only."
+  ],
+  "problem": null,
+  "rules": [
+    {
+      "caveat": null,
+      "changed": null,
+      "force": "enforced",
+      "kind": "mode",
+      "source": "Tako",
+      "text": "Permission mode: acceptEdits, nobody answers prompts",
+      "where": [
+        "work"
+      ]
+    },
+    {
+      "can_must": true,
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "instructions",
+      "source": "/Users/you/dev/shop/CLAUDE.md",
+      "text": "CLAUDE.md",
+      "where": [
+        "work"
+      ]
+    },
+    {
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "framework",
+      "source": "~/.claude/CLAUDE.md",
+      "text": "Framework full: appended prompt",
+      "where": null
+    }
+  ],
+  "switches": {
+    "commit_guard": {
+      "from": "default",
+      "on": false
+    },
+    "no_coauthor": {
+      "from": "default",
+      "on": false
+    },
+    "sandbox": {
+      "caveat_on": "Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. Installs from other registries need an entry in .tako/rules.json sandbox_allow",
+      "from": "default",
+      "on": false
+    }
   }
- },
- "frozen": false,
- "rules": [
-  {
-   "force": "enforced",
-   "kind": "mode",
-   "text": "Permission mode: acceptEdits, nobody answers prompts",
-   "caveat": null,
-   "where": [
-    "work"
-   ],
-   "source": "Tako",
-   "changed": null
-  },
-  {
-   "force": "advice",
-   "kind": "framework",
-   "text": "Framework full: appended prompt",
-   "caveat": null,
-   "where": null,
-   "source": "~/.claude/CLAUDE.md",
-   "changed": null
-  }
- ],
- "not_in_force": [
-  "~/.claude/settings.json: Tako runs with project and local settings only."
- ],
- "cut": false,
- "problem": null
 }

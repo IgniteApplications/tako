@@ -1,6 +1,7 @@
-// The Rules panel's words (api.md §40.7): every row in the group the server gives it (Enforced, Advice only), the
+// The Rules panel's words (api.md §40.7, §41.8): every row in the group the server gives it (Enforced, Advice only), the
 // "Not in force" lines at the foot; the UI words labels and sources, never a row's group, text or caveat. Plain functions; RulesPanel only draws them.
-import type { RuleForce, RuleFrom, RuleRow, RuleSwitchName, RulesAnswer } from './contract';
+import type { MustOfRow, MustSuggest, MustTemplate, RuleForce, RuleFrom, RuleRow, RuleSwitchName, RulesAnswer } from './contract';
+import { draftCost } from './git';
 
 export const FORCE_WORDS: Record<RuleForce, string> = { enforced: 'Enforced', advice: 'Advice only' };
 export const NOT_IN_FORCE = 'Not in force';
@@ -19,9 +20,11 @@ export function rowsHeading(run: string | null, frozen: boolean, chat: boolean, 
 }
 
 /** What ticking a switch's box does: the legend of its toggles under New runs. */
-export const SWITCH_ACTIONS: Record<RuleSwitchName, string> = { no_coauthor: 'Remove co-author line', commit_guard: 'Ask before commits' };
-/** The order the switches show in everywhere. */
-export const SWITCH_ORDER: readonly RuleSwitchName[] = ['no_coauthor', 'commit_guard'];
+export const SWITCH_ACTIONS: Record<RuleSwitchName, string> = { no_coauthor: 'Remove co-author line', commit_guard: 'Ask before commits', sandbox: 'Sandbox' };
+/** The order the switches' toggles show in under New runs. */
+export const SWITCH_ORDER: readonly RuleSwitchName[] = ['no_coauthor', 'commit_guard', 'sandbox'];
+/** New run's Options lists the two switches of §40.7. */
+export const NEW_RUN_SWITCHES: readonly RuleSwitchName[] = ['no_coauthor', 'commit_guard'];
 
 /** The file a switch's value came from, in words. */
 export function fromWords(from: RuleFrom, projectName: string): string {
@@ -38,6 +41,7 @@ const KIND_WORDS: Record<string, string> = {
   instructions: 'Instructions file',
   agent: 'Agent',
   framework: 'Framework',
+  must: 'Must',
 };
 /** Kinds whose text is a rule or a file name, shown in monospace; the others are words. */
 const CODE_KINDS = new Set(['permission', 'hook', 'setting', 'instructions']);
@@ -73,6 +77,13 @@ export interface RuleView {
   /** The source is a path, not a word (`Tako`, `default`). */
   sourceIsPath: boolean;
   changed: boolean;
+  /** A must row: its force with the caveat on one line ("Enforced · …"), the line it came from, and what E70 needs. */
+  status: string | null;
+  from: string | null;
+  must: MustOfRow | null;
+  /** The row offers Make it a must; `line` prefills the dialog (a boundary's own line, else empty). */
+  canMust: boolean;
+  line: string;
 }
 
 /** `sub`: a titled part after the rows (Advice only's boundaries), or null. */
@@ -99,11 +110,19 @@ export function ruleGroups(
       key: `${i}:${r.kind}:${r.text}`, label: agent ? 'Agent' : ruleLabel(r), text: agent ? r.text.slice('Agent '.length) : r.text,
       code: CODE_KINDS.has(r.kind), caveat: r.caveat,
       where: whereWords(r.where, nameOf), source, sourceIsPath: source !== 'Tako', changed: r.changed === true,
+      status: null, from: null, must: null, canMust: r.canMust, line: '',
     };
+    // A must: never a bare "Enforced"; its caveat says how far (api.md §41.8). Its file in the switches' words.
+    if (r.must !== null) {
+      return {
+        ...base, caveat: null, status: mustStatus(r), from: r.must.from === null ? null : `from: ${r.must.from}`, must: r.must,
+        source: switchSource(r.source, projectName), sourceIsPath: false, canMust: false,
+      };
+    }
     // A switch's text says itself ("Commits ask first: yes"); its source is who set it.
     if (r.kind === 'switch') return { ...base, label: null, code: false, source: switchSource(r.source, projectName), sourceIsPath: false };
-    // A boundary is a line of the prompt: no label; its source ("Task text") is a word.
-    if (r.kind === 'boundary') return { ...base, label: null, sourceIsPath: false };
+    // A boundary is a line of the prompt: no label; its source ("Task text") is a word; the dialog starts with it.
+    if (r.kind === 'boundary') return { ...base, label: null, sourceIsPath: false, line: r.text };
     return base;
   };
   const enforced: RuleView[] = [];
@@ -116,6 +135,7 @@ export function ruleGroups(
   });
   const lines: RuleView[] = answer.notInForce.map((text, i) => ({
     key: `not:${i}`, label: null, text, code: false, caveat: null, where: null, source: '', sourceIsPath: false, changed: false,
+    status: null, from: null, must: null, canMust: false, line: '',
   }));
   const groups: RuleGroup[] = [
     { title: FORCE_WORDS.enforced, rows: enforced, sub: null },
@@ -130,3 +150,68 @@ export function switchRowLine(rows: readonly RuleRow[], name: RuleSwitchName, pr
   const r = rows.find((x) => x.kind === 'switch' && x.name === name);
   return r ? { text: `${r.text}, ${switchSource(r.source, projectName)}`, caveat: r.caveat } : null;
 }
+
+/** A must row's one line (api.md §41.8): its force and the server's caveat, restyled ("Enforced for file edits…" reads
+ *  "Enforced · for file edits…"); null when the server gives no caveat, so the row never says a bare "Enforced". */
+export function mustStatus(r: Pick<RuleRow, 'force' | 'caveat'>): string | null {
+  if (r.caveat === null) return null;
+  const force = FORCE_WORDS[r.force];
+  const rest = r.caveat.startsWith(`${force} `) ? r.caveat.slice(force.length + 1) : r.caveat;
+  return `${force} · ${rest}`;
+}
+
+// ---- Make it a must (api.md §41.8) ----
+
+export const MAKE_MUST = 'Make it a must';
+export const CANNOT = 'Cannot be enforced';
+export const STAYS_ADVICE = 'It stays advice.';
+export const TYPE_LINE = 'Type the one line to enforce';
+/** Under the dialog's scope: when the must applies; inside a run or chat, that it keeps its rules (as the panel's heading). */
+export function whenWords(run: boolean, chat: boolean): string {
+  return run ? `From the next run or chat. This ${chat ? 'chat' : 'run'} keeps its rules.` : 'From the next run or chat.';
+}
+/** Where a must was made or removed from, in the row's place of its button: it reaches new runs only. */
+export const MADE_FOR_NEW = 'Made a must for new runs';
+export const REMOVED_FOR_NEW = 'Removed for new runs';
+/** E69 said `duplicate`: the same template and value are already in that file; nothing to save. */
+export const DUPLICATE = 'This must already exists there.';
+export const REMOVE_QUESTION = 'Remove this must? New runs and chats will not get it.';
+
+/** The menu: the five templates (api.md §41.1) and Cannot be enforced; each template with its value field. */
+export const TEMPLATE_CHOICES: readonly { template: MustTemplate; label: string; value: string; example: string }[] = [
+  { template: 'no-command', label: 'No command', value: 'Command words', example: 'git push' },
+  { template: 'ask-command', label: 'Ask before a command', value: 'Command words', example: 'npm publish' },
+  { template: 'no-write', label: 'No writes in a path', value: 'Path in the project', example: 'prod/**' },
+  { template: 'no-read', label: 'No reads in a path', value: 'Path in the project', example: 'secrets/**' },
+  { template: 'no-host', label: 'No network host', value: 'Host', example: 'api.stripe.com' },
+];
+
+/** What the dialog has picked: a template, Cannot be enforced, or a switch that already does it (E68's `commit-guard`:
+ *  Ask before commits; `co-author`: Remove co-author line); null: none yet. */
+export type MustChoice = MustTemplate | 'cannot' | 'commit-guard' | 'co-author';
+/** The switch E68's answer points at instead of a must (api.md §41.4), or null. */
+export function switchOfChoice(c: MustChoice | null): 'commit_guard' | 'no_coauthor' | null {
+  return c === 'commit-guard' ? 'commit_guard' : c === 'co-author' ? 'no_coauthor' : null;
+}
+
+/** E68's answer as the dialog's pick (api.md §41.4): its template and value, the commit guard, Cannot be enforced for
+ *  `none`, or nothing preselected when the call failed or found nothing usable (`null`). */
+export function pickOf(s: MustSuggest): { choice: MustChoice | null; value: string | null } {
+  if (s.suggestion === null) return { choice: null, value: null };
+  if (s.suggestion.template === 'commit-guard') return { choice: 'commit-guard', value: null };
+  if (s.suggestion.template === 'co-author') return { choice: 'co-author', value: null };
+  if (s.suggestion.template === 'none') return { choice: 'cannot', value: null };
+  return { choice: s.suggestion.template, value: s.suggestion.value };
+}
+
+/** E68's line, muted under the line: who picked, and what the call cost. */
+export function suggestWords(picked: boolean, dollars: number): string {
+  return `${picked ? 'Picked by Claude' : 'Asked Claude'} · ${draftCost(dollars)}`;
+}
+
+/** E68 said a switch already does the line (api.md §41.4): the switch by its name ("Ask before commits", never "commit
+ *  guard"), on or off. `who`: the project's name, or "me". */
+export function switchDoesWords(name: 'commit_guard' | 'no_coauthor', on: boolean, who: string): string {
+  return on ? `${SWITCH_ACTIONS[name]}: on for ${who}` : `${SWITCH_ACTIONS[name]} does this; it is off for ${who}.`;
+}
+export const guardWords = (on: boolean, who: string): string => switchDoesWords('commit_guard', on, who);

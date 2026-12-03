@@ -1,78 +1,93 @@
 {
- "switches": {
-  "no_coauthor": {
-   "on": true,
-   "from": "project"
-  },
-  "commit_guard": {
-   "on": true,
-   "from": "default"
+  "cut": false,
+  "frozen": false,
+  "not_in_force": [
+    "~/.claude/settings.json: Tako runs with project and local settings only."
+  ],
+  "problem": null,
+  "rules": [
+    {
+      "caveat": "It sees the command, not what a script runs",
+      "changed": null,
+      "force": "enforced",
+      "kind": "switch",
+      "name": "commit_guard",
+      "source": "Tako",
+      "text": "Commits ask first: yes",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": null,
+      "effect": "deny",
+      "force": "enforced",
+      "kind": "permission",
+      "source": ".claude/settings.json",
+      "text": "Bash(git push --force:*)",
+      "where": null
+    },
+    {
+      "caveat": "Tako's hook still asks before a commit",
+      "changed": null,
+      "effect": "allow",
+      "force": "enforced",
+      "kind": "permission",
+      "source": ".claude/settings.local.json",
+      "text": "Bash(git:*)",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": null,
+      "force": "enforced",
+      "kind": "hook",
+      "source": ".claude/settings.json",
+      "text": "PreToolUse Bash: ./scripts/guard.sh",
+      "where": null
+    },
+    {
+      "caveat": "Overridden by Tako: no co-author line",
+      "changed": null,
+      "force": "enforced",
+      "kind": "setting",
+      "source": ".claude/settings.json",
+      "text": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"",
+      "where": null
+    },
+    {
+      "caveat": "Removed from Claude's instructions; Claude could still write one",
+      "changed": null,
+      "force": "advice",
+      "kind": "switch",
+      "name": "no_coauthor",
+      "source": ".tako/rules.json",
+      "text": "Co-author line: removed",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "switch",
+      "name": "sandbox",
+      "source": "Tako",
+      "text": "Sandbox: off",
+      "where": null
+    }
+  ],
+  "switches": {
+    "commit_guard": {
+      "from": "default",
+      "on": true
+    },
+    "no_coauthor": {
+      "from": "project",
+      "on": true
+    },
+    "sandbox": {
+      "caveat_on": "Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. Installs from other registries need an entry in .tako/rules.json sandbox_allow",
+      "from": "default",
+      "on": false
+    }
   }
- },
- "frozen": false,
- "rules": [
-  {
-   "force": "enforced",
-   "kind": "switch",
-   "name": "commit_guard",
-   "text": "Commits ask first: yes",
-   "caveat": "It sees the command, not what a script runs",
-   "where": null,
-   "source": "Tako",
-   "changed": null
-  },
-  {
-   "force": "enforced",
-   "kind": "permission",
-   "effect": "deny",
-   "text": "Bash(git push --force:*)",
-   "caveat": null,
-   "where": null,
-   "source": ".claude/settings.json",
-   "changed": null
-  },
-  {
-   "force": "enforced",
-   "kind": "permission",
-   "effect": "allow",
-   "text": "Bash(git:*)",
-   "caveat": "Tako's hook still asks before a commit",
-   "where": null,
-   "source": ".claude/settings.local.json",
-   "changed": null
-  },
-  {
-   "force": "enforced",
-   "kind": "hook",
-   "text": "PreToolUse Bash: ./scripts/guard.sh",
-   "caveat": null,
-   "where": null,
-   "source": ".claude/settings.json",
-   "changed": null
-  },
-  {
-   "force": "enforced",
-   "kind": "setting",
-   "text": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"",
-   "caveat": "Overridden by Tako: no co-author line",
-   "where": null,
-   "source": ".claude/settings.json",
-   "changed": null
-  },
-  {
-   "force": "advice",
-   "kind": "switch",
-   "name": "no_coauthor",
-   "text": "Co-author line: removed",
-   "caveat": "Removed from Claude's instructions; Claude could still write one",
-   "where": null,
-   "source": ".tako/rules.json",
-   "changed": null
-  }
- ],
- "not_in_force": [
-  "~/.claude/settings.json: Tako runs with project and local settings only."
- ],
- "cut": false,
- "problem": null
 }

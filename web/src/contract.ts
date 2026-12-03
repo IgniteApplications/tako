@@ -687,10 +687,11 @@ export interface ClaudeCommand {
   name: string; kind: (typeof COMMAND_KINDS)[number]; scope: SnippetScope; description: string; hint: string | null;
 }
 
-// ---- Rules (api.md §40) ----
+// ---- Rules (api.md §40, §41) ----
 
-export const RULE_SWITCH_NAMES = ['no_coauthor', 'commit_guard'] as const;
-/** `no_coauthor`: no co-author instruction; `commit_guard`: Tako's hook asks before a commit (api.md §40.1). */
+export const RULE_SWITCH_NAMES = ['no_coauthor', 'commit_guard', 'sandbox'] as const;
+/** `no_coauthor`: no co-author instruction; `commit_guard`: Tako's hook asks before a commit (api.md §40.1);
+ *  `sandbox`: Claude Code's sandbox holds path and host musts against programs too (api.md §41.2). */
 export type RuleSwitchName = (typeof RULE_SWITCH_NAMES)[number];
 export const RULE_FROM = ['project', 'mine', 'default'] as const;
 /** The file a switch's value came from: `<main folder>/.tako/rules.json`, `~/.tako/rules.json`, or neither. */
@@ -702,9 +703,18 @@ export const RULE_FORCES = ['enforced', 'advice'] as const;
 export type RuleForce = (typeof RULE_FORCES)[number];
 export const PERMISSION_EFFECTS = ['deny', 'ask', 'allow'] as const;
 export type PermissionEffect = (typeof PERMISSION_EFFECTS)[number];
-/** One row of E66 (api.md §40.5). `kind` is read as the server's word (switch, mode, permission, hook, setting, tools,
- *  instructions, agent, framework); `name` only on a switch row, `effect` only on a permission row. `where`: block ids,
- *  null for all; `changed`: null without a hash or without `run`. */
+export const MUST_TEMPLATES = ['no-command', 'ask-command', 'no-write', 'no-read', 'no-host'] as const;
+/** The five shapes of line Tako can enforce (api.md §41.1). */
+export type MustTemplate = (typeof MUST_TEMPLATES)[number];
+export const RULE_SCOPES = ['project', 'mine'] as const;
+/** Which rules file: the project's `<main folder>/.tako/rules.json` or the personal `~/.tako/rules.json`. */
+export type RuleScope = (typeof RULE_SCOPES)[number];
+/** A must row's own fields (api.md §41.7): its id, template and file, and the line it was made from. */
+export interface MustOfRow { id: string; template: MustTemplate; scope: RuleScope; from: string | null }
+/** One row of E66 (api.md §40.5, §41.7). `kind` is read as the server's word (switch, must, mode, permission, hook,
+ *  setting, tools, instructions, agent, framework, boundary); `name` only on a switch row, `effect` only on a permission
+ *  row, `must` only on a must row. `where`: block ids, null for all; `changed`: null without a hash or without `run`.
+ *  `madeMust`: a boundary row made into that must; `canMust`: the row offers Make it a must. */
 export interface RuleRow {
   force: RuleForce;
   kind: string;
@@ -715,16 +725,40 @@ export interface RuleRow {
   where: string[] | null;
   source: string;
   changed: boolean | null;
+  must: MustOfRow | null;
+  madeMust: string | null;
+  canMust: boolean;
 }
 /** E66's 200. `frozen`: the run's own recorded rules (false without `run`, and for a run from before §40). */
 export interface RulesAnswer {
   switches: RuleSwitches;
+  /** `switches.sandbox.caveat_on` (api.md §41.7): the caveat the sandbox row has when on, shown before turning it on. */
+  sandboxCaveatOn: string;
   frozen: boolean;
   rules: RuleRow[];
   notInForce: string[];
   cut: boolean;
   problem: string | null;
 }
-/** E67's body: one or both switches, `null` removes the key from that file. */
+/** E67's body: one or more switches, `null` removes the key from that file. */
 export type RuleValues = Partial<Record<RuleSwitchName, boolean | null>>;
 export type RulesBody = ({ scope: 'mine' } | { scope: 'project'; project: string }) & RuleValues;
+
+/** E68's pick (api.md §41.4): a template with its value, or the commit guard, which already does it. */
+export type MustSuggestion = { template: MustTemplate; value: string } | { template: 'commit-guard' } | { template: 'co-author' } | { template: 'none' };
+/** E68's 200 (api.md §41.4): a pick; `none`, cannot be enforced; the commit guard; or `null`, the call failed or found
+ *  nothing usable. `why` says the last three in plain words; the menu works either way. */
+export interface MustSuggest { suggestion: MustSuggestion | null; why: string | null; cost: number }
+/** E69's body (api.md §41.5): `dryRun` previews, saving nothing. */
+export type MustBody = ({ scope: 'mine' } | { scope: 'project'; project: string }) & {
+  template: MustTemplate; value: string; from: string | null; dryRun: boolean;
+};
+/** E69's 200 or 201: every sentence is the server's. `must.id` is null on a preview; `duplicate`: nothing written. */
+export interface MustPreview {
+  must: { id: string | null; template: MustTemplate; value: string; from: string | null; scope: RuleScope };
+  words: string;
+  rules: string[];
+  stages: string | null;
+  limit: string | null;
+  duplicate: boolean;
+}

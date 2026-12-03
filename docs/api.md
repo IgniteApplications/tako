@@ -6826,7 +6826,7 @@ Placeholders; snippet subfolders; `#` in the builder; plugin commands and built-
 | `no_coauthor` | on | `"attribution": {"commit": "", "pr": ""}` | Every stage and chat, and E53's draft call |
 | `commit_guard` | on | Tako's PreToolUse hook on `Bash` (40.2) and `"disableAllHooks": false` | Every stage and chat |
 
-- **Where they are set:** `<main folder>/.tako/rules.json` (the project's, committed; never a worktree, as §39.1), then `~/.tako/rules.json` (personal), then the default. Both files hold `{"no_coauthor": bool, "commit_guard": bool}`; a key may be missing. A file that does not parse is ignored, and E66 names it in `problem`. Only E67 writes them (temporary file, then rename, under the server lock).
+- **Where they are set:** `<main folder>/.tako/rules.json` (the project's, committed; never a worktree, as §39.1), then `~/.tako/rules.json` (personal), then the default. Both files hold `{"no_coauthor": bool, "commit_guard": bool}`; a key may be missing. A file that does not parse is ignored, and E66 names it in `problem`. Only E67 writes them (temporary file, then rename, under the server lock). A write never replaces a file it cannot read: E67, E69's save and E70 answer `409` "<path> is not valid JSON; fix or delete it first." (§41).
 - **Why Tako passes them:** every process runs with `--setting-sources project,local` (ADR-006), so an `attribution` in `~/.claude/settings.json` never applies in Tako.
 - **`attribution` removes an instruction; it blocks nothing.** By default Claude Code puts the line in its Bash tool prompt and in a reminder (measured). Tako's `--settings` beats a project `.claude/settings.json` that sets its own line (measured). `includeCoAuthoredBy` is a deprecated fallback; Tako does not use it.
 - **`disableAllHooks: false`** is always set: the `InstructionsLoaded` hook needs it (40.3), and a local `true` silently turned the guard off (measured). It also turns back on project hooks a local setting switched off; E66 shows that row as overridden.
@@ -6932,6 +6932,7 @@ POST /api/rules  {"scope": "project", "project": "-Users-you-dev-shop", "no_coau
 POST /api/rules  {"scope": "mine", "commit_guard": false}
 200 {"switches": {"no_coauthor": {"on": true, "from": "default"}, "commit_guard": {"on": false, "from": "mine"}}}
 400 {"error": "Rules take no_coauthor and commit_guard: true, false, or null to remove."}
+409 {"error": "/Users/you/dev/shop/.tako/rules.json is not valid JSON; fix or delete it first."}
 ```
 
 `scope` is `mine` or `project` (then `project`, an E13 id, is required). `null` removes the key from that file; the next level then applies. The answer gives the switches as they now resolve for `project` (personal only without it). New runs and E53 use them; a started run keeps its frozen switches. A project write goes to the main folder only and makes `.tako/` through Runner.rakumod:167-185. JSON body and the §37.4 `Origin` check.
@@ -6980,28 +6981,45 @@ More switches (push, PRs); editing a project's allow rules from the panel (Tako 
 |---|---|---|---|---|
 | `no-command` | Command words, e.g. `git push` | `permissions.deny` `Bash(<value>:*)`, and the `must` hook answers `deny` (41.3) | Nothing more | Enforced, caveat "It sees the command, not what a script runs" |
 | `ask-command` | Command words | `permissions.ask` `Bash(<value>:*)`, and the `must` hook answers `ask` | Nothing more | Enforced, caveat "Stages: never, nobody can answer. It sees the command, not what a script runs" |
-| `no-write` | A glob in the tree, e.g. `prod/**` | `permissions.deny` `Edit(<value>)` | `sandbox.filesystem.denyWrite` `[<value>]` | "Enforced for file edits and shell writes; a program can still write" |
-| `no-read` | A glob in the tree | `permissions.deny` `Read(<value>)` | `sandbox.filesystem.denyRead` `[<value>]` | "Enforced for file reads and shell reads; a program can still read" |
+| `no-write` | A glob in the tree, e.g. `prod/**` | `permissions.deny` `Edit(<value>)` | Nothing more: the sandbox enforces the `Edit` deny itself (V30, V31) | "Enforced for file edits and shell writes; a program can still write" |
+| `no-read` | A glob in the tree | `permissions.deny` `Read(<value>)` | Nothing more: the sandbox enforces the `Read` deny itself (V31) | "Enforced for file reads and shell reads; a program can still read" |
 | `no-host` | A host, e.g. `api.stripe.com` | `permissions.deny` `WebFetch(domain:<value>)`, and the `must` hook answers `deny` on the host in a Bash command | `sandbox.network.deniedDomains` `[<value>]` | "Enforced for web fetches and commands that name the host; a program can still connect" |
 
-- **Values Tako accepts:** command words, at most 200 characters, no newline, no `:` or `*` (Tako adds `:*`). A glob relative to the tree, with no `..`, no leading `/` or `~`, and no `//`. A host name (letters, digits, `-`, `.`, an optional leading `*.`). Anything else is `400`.
+- **Values Tako accepts:** command words, at most 200 characters, no newline, no `:` or `*` (Tako adds `:*`), and none of `"` `'` `;` `|` `&` `(` `)` `$`, a backtick or a backslash: the hook compares plain words, so `git "push"` would read Enforced and match nothing ("Use plain command words: quotes and shell characters cannot be matched."). A must in a file that fails these checks is ignored and named in E66's `problem`. A glob relative to the tree, with no `..`, no leading `/` or `~`, and no `//`. A host name (letters, digits, `-`, `.`, an optional leading `*.`). Anything else is `400`.
 - **Rules are made by the server only.** Neither the Claude call nor the UI ever sends rule text.
 - **The relative globs** follow the measured form (`Edit(prod/**)` in `--settings`, relative to the process's cwd, the run's tree).
+- **No sandbox path lists.** A relative `denyWrite` in `--settings` blocks nothing (runner.md V31), and the `Edit`/`Read` deny already reaches the sandbox. With the sandbox on, a `no-write` or `no-read` must is Enforced with no limit (`caveat: null`).
 - **Stages and "ask before":** nobody answers a prompt in a stage, so an `ask-command` must is a refusal there (rules-constraints finding 3). The confirm step says so.
 
 ### 41.2 Where musts live, and the sandbox switch
 
-Both `.tako/rules.json` files of §40.1 gain two keys:
+Both `.tako/rules.json` files of §40.1 gain three keys:
 
 ```json
-{"no_coauthor": true, "commit_guard": true, "sandbox": false,
+{"no_coauthor": true, "commit_guard": true, "sandbox": true,
+ "sandbox_allow": {"write": ["~/.gradle"], "hosts": ["npm.pkg.github.com"]},
  "musts": [{"id": "m-7c2a", "template": "no-command", "value": "git push", "from": "Never push to main.",
             "made": "2026-12-02T16:40:11+01:00"}]}
 ```
 
-- **`sandbox`:** resolved like the other switches (project, then mine, then the default **off**). When on, Tako adds `"sandbox": {"enabled": true, "allowUnsandboxedCommands": false, "filesystem": {"denyWrite": […], "denyRead": […]}, "network": {"deniedDomains": […]}}` to its `--settings`, with the lists from the musts. `allowUnsandboxedCommands: false` closes `dangerouslyDisableSandbox` (measured). The keys are from 2.1.332's schema.
-- **`musts`:** the musts of the project file and the personal file both apply. The same `template` and `value` in both counts once. `id` is `m-` plus 4 hex characters, unique within its file. `from` is the line it was made from, cut to 200 characters, or `null`.
-- **Frozen:** `run-started.rules` gains `"sandbox": {"on": false, "from": "default"}` and `"musts": [{…, "scope": "project"}]`, the compiled rules included. Every process of the run uses them (§40.4). A must made during a run reaches the next run or chat only.
+- **`sandbox`:** resolved like the other switches (project, then mine, then the default **off**). When on, Tako adds this to its `--settings`, with `deniedDomains` from the host musts and the allow lists below:
+
+```json
+"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false, "autoAllowBashIfSandboxed": false,
+  "filesystem": {"allowWrite": ["~/.npm", "~/.raku", "~/.cache", "~/.gradle"]},
+  "network": {"deniedDomains": […], "allowedDomains": ["registry.npmjs.org", "npm.pkg.github.com"]}}
+```
+
+- **The sandbox only adds limits.** It never removes a prompt: `autoAllowBashIfSandboxed` is always `false`, set explicitly. A stage asks or is refused exactly as without the sandbox; shell commands still need a project allow rule (runner.md V30).
+- `allowUnsandboxedCommands: false` closes `dangerouslyDisableSandbox` (measured). The keys are from 2.1.332's schema.
+- **`failIfUnavailable: true`, always.** Where the sandbox cannot start, a stage fails instead of running unsandboxed (default `false` runs it with a warning, V31). So "Sandbox: on" is never a lie.
+- **Never `excludedCommands`.** An excluded command escapes the musts: an excluded `npm run` wrote into a `no-write` path (V30).
+- **Built-in allow list**, always added with the sandbox on: `allowWrite` `~/.npm`, `~/.raku`, `~/.cache`; `allowedDomains` `registry.npmjs.org`. Without them `npm install` and a first `use Test` fail (V30). `~` is expanded by Claude Code.
+- **`sandbox_allow`:** more entries, `{"write": […], "hosts": […]}`. The lists of the project file and the personal file both apply, as with `musts`; a duplicate counts once. Edited in the file only; no UI in this slice. E67, E69 and E70 keep the key as it is.
+- **Checks on `sandbox_allow`:** a `write` entry is an absolute path or starts with `~/`; never `/` or `~` alone. A `hosts` entry is a host name (41.1's check). At most 50 entries per file. A key that fails is ignored (the built-in list still applies), and E66 names it in `problem`, as §40.1 does for a file that does not parse.
+- **Still not allowed:** `git init` inside the tree always fails under the sandbox. Scratch repos go in `$TMPDIR` (V30).
+- **`musts`:** the musts of the project file and the personal file both apply. The same `template` and `value` in both counts once. `id` is `m-` plus 4 hex characters, unique within its file. `from` is the line it was made from, cut to 200 characters, or `null`. **At most 50 musts per file:** a 51st save is `400` "A rules file holds at most 50 musts; remove one first."; a file with more uses the first 50 and names the rest in E66's `problem` (`--settings` and the hook's base64 argument stay far below Windows' 32K command line).
+- **Frozen:** `run-started.rules` gains `"sandbox": {"on": true, "from": "project", "allow": {"write": ["~/.npm", "~/.raku", "~/.cache", "~/.gradle"], "hosts": ["registry.npmjs.org", "npm.pkg.github.com"]}}` (`allow` is the resolved lists, built-in first; absent when off) and `"musts": [{…, "scope": "project"}]`, the compiled rules included. Every process of the run uses them (§40.4). A must made during a run reaches the next run or chat only.
 - **Writes:** E67 for `sandbox`, E69 and E70 for `musts`, all under the server lock (temporary file, then rename). A project file is in the main folder only, never a worktree (§40.1).
 
 ### 41.3 The `must` hook
@@ -7016,19 +7034,29 @@ The same script as §40.2 gets a third mode. Tako adds a second PreToolUse entry
 - **Commands** match as in the commit guard (40.2): the words as a command, by path, after `env` or `X=y`, after `&&` `;` `|`, inside `bash -c` or `sh -c`. When the words start with `git`, global options (`-C dir`, `-c k=v`) may come between. Answer: `deny` with "Tako: a must forbids `<words>`.", or `ask`.
 - **Hosts:** the host anywhere in the command text. Answer: `deny`.
 - **Measured:** the hook stopped 12 of 13 push forms, also under `bypassPermissions`. `sh ./p.sh` got through: the hook sees text, not what a script does. It also over-blocks words in the text (`ls prod`, `echo api.stripe.com`).
-- **Combined with the guard:** both hooks run, and `deny` beats `ask`. Unreadable input answers `deny`, so the hook never fails open. Without perl, the must rows say so as in 40.2, `force: "advice"`.
+- **Combined with the guard:** both hooks run, and `deny` beats `ask`. Unreadable input answers `deny`, so the hook never fails open.
+- **Without perl:** a `no-command`, `ask-command` or `no-host` must row is `force: "advice"`, caveat "perl not found: the must hook cannot run". A `no-write` or `no-read` must uses no hook and stays Enforced.
 
 ### 41.4 E68 `POST /api/rules/suggest`: pre-pick a template
 
 ```
 POST /api/rules/suggest  {"project": "-Users-you-dev-shop", "text": "Never push to main."}
 200 {"suggestion": {"template": "no-command", "value": "git push"}, "cost": 0.0011}
-200 {"suggestion": null, "why": "Cannot be enforced: not a tool call.", "cost": 0.0009}
+200 {"suggestion": {"template": "none"}, "why": "Cannot be enforced: not a tool call.", "cost": 0.0009}
 200 {"suggestion": {"template": "commit-guard"}, "why": "The commit guard already does this.", "cost": 0.0010}
+200 {"suggestion": {"template": "co-author"}, "why": "Remove co-author line takes it out of Claude's instructions; Ask before commits lets you read the message and refuse.", "cost": 0.0012}
+200 {"suggestion": null, "why": "Claude gave no pick (exit 1). Pick a template yourself.", "cost": 0.0008}
 ```
 
-- **The call:** E53's isolation (`refresh-args`: haiku, `--tools ''`, `--no-session-persistence`, `project,local`), the `attribution` key, and cwd `~/.tako/tmp/suggest`. Tako adds `--json-schema` with `template` (the five names, `commit-guard` or `none`), `value` (a string) and `why`. The input is the line and the five templates with one example each, and no project files. The cost goes to `usage.jsonl`, as with E53.
-- **Server checks:** a `value` that fails 41.1's check gives `suggestion: null` and "Pick a template yourself.". `commit-guard` means the line is about commits or seeing the message first. The dialog then points at the guard, and offers to turn it on when it is off. No second rule.
+- **`suggestion` tells the outcomes apart:**
+  - `{"template": <one of the five>, "value": …}`: a pick. The dialog preselects it. No `why`.
+  - `{"template": "none"}`: cannot be enforced. The dialog preselects **Cannot be enforced** and shows `why`.
+  - `{"template": "commit-guard"}`: the guard already does it (see below).
+  - `{"template": "co-author"}`: the line is about the Co-Authored-By line or AI attribution in commits. The `no_coauthor` switch is the answer, not the guard: asking before a commit does not stop the line being written. `why` says what each switch does.
+  - `null`: the call failed or found nothing usable. The dialog preselects nothing; the user picks from the menu. `why` says so in plain words.
+
+- **The call:** E53's isolation (`refresh-args`: haiku, `--tools ''`, `--no-session-persistence`, `project,local`), the `attribution` key, and cwd `~/.tako/tmp/suggest`. Tako adds `--json-schema` with `template` (the five names, `co-author`, `commit-guard` or `none`), `value` (a string) and `why`. The input is the line and the five templates with one example each, and no project files. The cost goes to `usage.jsonl`, as with E53.
+- **Server checks:** a `value` that fails 41.1's check gives `suggestion: null` and "Pick a template yourself.". Claude's `none` gives `{"template": "none"}`, never `null`. `commit-guard` means the line is about commits or seeing the message first. The dialog then points at the guard, and offers to turn it on when it is off. No second rule.
 - `text` is 1 to 500 characters, else `400`. When Claude Code is missing or the call fails: `200`, `suggestion: null`, and `why` in plain words. The menu still works.
 
 ### 41.5 E69 `POST /api/rules/musts`: preview or save a must
@@ -7049,8 +7077,10 @@ POST …  (same, "dry_run": false)
 
 - **`dry_run: true`** saves nothing; the dialog calls it on every change of template, value or scope. **`false`** writes the must to the file of `scope`.
 - **`words`, `stages`, `limit`** are made by the server from the template, so the UI shows the same sentences E66 later shows. `limit` is `null` when the sandbox covers it, or when there is nothing to say. `rules` is the exact rule list, the hook and sandbox lines included.
+- **`limit` and scope:** with `scope: "project"` it ends "Turn on the sandbox for <project name> to close that.". With `scope: "mine"` it names no project: "Turn on the sandbox to close that.".
 - **`duplicate: true`**, with `200` and nothing written, when the same `template` and `value` already exist in that file.
 - `scope` and `project` work as in E67. JSON body and the §37.4 `Origin` check.
+- **A rules file that does not parse:** a save is `409` "<path> is not valid JSON; fix or delete it first." and the file is never overwritten (E67 and E70 answer the same). A `dry_run` still answers `200`: it writes nothing.
 
 ### 41.6 E70 `POST /api/rules/musts/{id}/delete`: remove a must
 
@@ -7063,10 +7093,12 @@ POST /api/rules/musts/m-91be/delete  {"scope": "project", "project": "-Users-you
 
 ### 41.7 E66 and E67 grow
 
-- **E66 `switches`** gains `"sandbox": {"on": false, "from": "default"}`. It is a row in the Enforced group: on gives "Sandbox: on", caveat "Network to unlisted hosts and writes outside the tree need approval; stages are refused"; off gives "Sandbox: off" as advice, with no caveat.
-- **E66 must rows:** `force: "enforced"` (`"advice"` without perl), `kind: "must"`, `id`, `template`, `scope`, `text` = the `words`' first sentence, `caveat` = 41.1's label limit or `null`, `source` = the file, `from` = the line. Order: right after the `commit_guard` switch.
+- **E66 `switches`** gains `"sandbox": {"on": false, "from": "default", "caveat_on": "<text>"}`. It is a row in the Enforced group: on gives "Sandbox: on", caveat "Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. Installs from other registries need an entry in .tako/rules.json sandbox_allow". With `sandbox_allow` entries, the last sentence names them instead: "Also allowed: ~/.gradle, npm.pkg.github.com". Off gives "Sandbox: off" as advice, with no caveat.
+- **`caveat_on`** is always present, on or off. It is the caveat the row has when on (the sentences above, with the same "Also allowed" form). The UI shows it before the user turns the sandbox on, and holds no copy of the text.
+- **E66 must rows:** `force: "enforced"` (`"advice"` for a hook-based must without perl, 41.3), `kind: "must"`, `id`, `template`, `scope`, `text` = the `words`' first sentence, `caveat` = 41.1's label limit or `null`, `source` = the file, `from` = the line. Order: right after the `commit_guard` switch.
 - **Boundary rows** whose text equals a must's `from` get `must: "<id>"` and the caveat "Made a must". They stay advice: the line itself is still text.
-- **Every advice row** gets `can_must: true`. The exceptions are `no_coauthor`, `framework` and rows with `must`.
+- **Frozen, not live:** for a run, boundary rows are matched against that run's frozen musts (`run-started.rules.musts`). A must made during the run marks nothing there; it shows on new runs only (§40.4). Without a run, the live musts.
+- **Every advice row** gets `can_must: true`. The exceptions: switch rows (never), `framework` rows, must rows, and rows with `must`.
 - **E67** takes `sandbox` (true, false or null) next to `no_coauthor` and `commit_guard`.
 
 ```
@@ -7086,13 +7118,20 @@ POST /api/rules/musts/m-91be/delete  {"scope": "project", "project": "-Users-you
   - "From the next run or chat. This run keeps its rules." Then **Make it a must** (E69) and Cancel.
 - **Cannot be enforced:** "Cannot be enforced: not a tool call. It stays advice." No save button. For `commit-guard`: "The commit guard already does this", with **Turn on** when the guard is off (E67).
 - **A must row** renders its caveat on the same line as the label ("Enforced · for file edits and shell writes; a program can still write"), never a bare "Enforced". It shows "from: <line>" muted, and **Remove** (E70, "Remove this must? New runs and chats will not get it.").
-- **Sandbox** toggles next to the other switches (For me / For <project>). Turning it on shows the caveat first.
+- **Sandbox** toggles next to the other switches (For me / For <project>). Turning it on shows `switches.sandbox.caveat_on` first.
 
 ### 41.9 Fixtures
 
 `web/fixtures/rules/`:
 - `musts.json`: E66 with a `no-command` must, a `no-write` must without the sandbox, the boundary row it came from, and the sandbox row off.
-- `suggest.json`: the three E68 answers of 41.4.
+- `suggest.json`: E68 answers keyed by the line's first word, `"*"` for any other word. Each value is an E68 200 body:
+
+```json
+{"Never": {"suggestion": {"template": "no-command", "value": "git push"}, "cost": 0.0011},
+ "Do":    {"suggestion": {"template": "commit-guard"}, "why": "The commit guard already does this.", "cost": 0.001},
+ "No":    {"suggestion": {"template": "co-author"}, "why": "Remove co-author line takes it out of Claude's instructions; Ask before commits lets you read the message and refuse.", "cost": 0.0012},
+ "*":     {"suggestion": {"template": "none"}, "why": "Cannot be enforced: not a tool call.", "cost": 0.0009}}
+```
 - `must-preview.json`: 41.5's `dry_run`.
 
 The fixture server answers E68 from `suggest.json` by the line's first word, and E69 and E70 in memory.
@@ -7100,21 +7139,28 @@ The fixture server answers E68 from `suggest.json` by the line's first word, and
 ### 41.10 Build checklist
 
 **raku-engineer**
-- **Probe first** (runner.md V30, the fake-API rig of must-rules-constraints, $0): `sandbox.filesystem` and `network` lists from `--settings` next to a project's own `sandbox` key; a real stage under the sandbox (`npm install`, `~/.npm`, raku precompilation, git in a worktree whose `.git` is outside it); `deniedDomains` with the sandbox on. A result that differs changes 41.1 or 41.2 first.
+- **Probe first** (the fake-API rig of must-rules-constraints, $0). Done: a real stage under the sandbox (runner.md V30); 41.2 follows it. Done too (runner.md V31): Tako's `sandbox` block wins over a project's own (a project can only add denies); `deniedDomains` beats `allowedDomains`. Found: a relative `sandbox.filesystem.denyWrite` from `--settings` does nothing; the `Edit(...)` deny of the same must is what the sandbox enforces. So 41.1 has no sandbox path lists.
 - `tako-hook must <base64>`. Table-test it on the 13 push forms of finding 1: 12 are `deny`, and `sh ./p.sh` goes through. Also test `ask` words, hosts, unreadable input (`deny`), and `git status` with a `git push` must (no answer).
 - `Tako::Rules`: the value checks, the compile (41.1), `words`, `stages` and `limit`, both lists, `sandbox`, and the freeze in `run-started.rules`. Merge into `--settings` list by list (§40.9's merge).
 - E68 (E53's call shape, `--json-schema`), E69 with `dry_run`, E70, and E66 and E67 as 41.7.
 - Tests:
   - a `..` or absolute glob is `400`;
-  - a must made during a run is not in that run's args;
-  - a `no-write` must gives `Edit(...)` deny, plus `sandbox.filesystem.denyWrite` only with the sandbox on;
-  - `allowUnsandboxedCommands` is `false` whenever the sandbox is on;
+  - a must made during a run is not in that run's args, and does not mark that run's boundary rows in E66;
+  - without perl, a `no-command` must is advice ("perl not found: the must hook cannot run") and a `no-write` must stays Enforced;
+  - E68: Claude's `none` gives `{"template": "none"}`, a failed call gives `null`;
+  - a `no-write` must gives `Edit(...)` deny and never a `denyWrite` or `denyRead`, sandbox on or off;
+  - a `no-host` must gives `deniedDomains` only with the sandbox on;
+  - `allowUnsandboxedCommands` is `false` and `failIfUnavailable` is `true` whenever the sandbox is on;
+  - `autoAllowBashIfSandboxed` is `false` whenever the sandbox is on;
+  - no `excludedCommands`, ever;
+  - the built-in allow list plus both files' `sandbox_allow` reach `--settings`, and `run-started.rules.sandbox.allow`;
+  - an invalid `sandbox_allow` (`/`, `~`, a relative path, a bad host, 51 entries) is ignored and named in E66's `problem`;
   - a duplicate is not written;
   - a project must and a personal must both reach the args;
   - no new event type.
 
 **react-engineer**
-- `contract.ts` types, `data.ts` calls, 41.9's fixtures, the dialog and must rows (41.8). Table-tested: a must row never renders a bare "Enforced"; "Cannot be enforced" has no save; scope preselects the project.
+- `contract.ts` types, `data.ts` calls, 41.9's fixtures, the dialog and must rows (41.8). Table-tested: a must row never renders a bare "Enforced"; "Cannot be enforced" has no save; scope preselects the project; E68 `null` preselects nothing; the sandbox caveat comes from `caveat_on`.
 
 ### 41.11 Decided
 
@@ -7132,12 +7178,27 @@ The fixture server answers E68 from `suggest.json` by the line's first word, and
   - E69 previews with `dry_run`, so the server makes every sentence;
   - E68 may answer `commit-guard` instead of making a second rule;
   - relative globs only.
+- **Conductor, after V30, 2026-12-03 (veto here):** the sandbox never removes a prompt (`autoAllowBashIfSandboxed: false`); never `excludedCommands`; a built-in allow list plus `sandbox_allow` in the files, frozen in `run-started`.
+- **Conductor, after the build and V31, 2026-12-03 (veto here):**
+  - no sandbox `denyWrite`/`denyRead`: path musts compile to the permission deny only;
+  - `failIfUnavailable: true` whenever the sandbox is on;
+  - E66 marks a run's boundary rows against its frozen musts;
+  - switch rows never get `can_must`;
+  - `switches.sandbox.caveat_on` carries the sandbox caveat to the UI;
+  - E68 `suggestion: {"template": "none"}` for cannot be enforced, `null` for a failed call;
+  - without perl, only hook-based musts become advice;
+  - a personal must's `limit` names no project.
+- **Conductor, after the product check, 2026-12-03 (veto here):** E68 answers `{"template": "co-author"}` for a line about the co-author line or AI attribution, never `commit-guard`.
+- **Conductor, after backend QA, 2026-12-03 (veto here):**
+  - command words with quotes or shell characters are `400`, and ignored in a file: the hook could not match them;
+  - at most 50 musts per rules file: a 51st save is `400`, a longer file uses the first 50 and names the rest;
+  - a rules file that does not parse is never overwritten: E67, E69's save and E70 answer `409`.
 
 ### 41.12 Out
 
 - A sixth template.
 - Musts from free rule text.
-- Host or path allowlists for the sandbox. They come with the first stage that needs them.
+- A UI for `sandbox_allow`.
 - A must for one task only.
 - Editing a must: remove it and make it again.
 - The sandbox on Linux.

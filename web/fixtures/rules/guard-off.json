@@ -1,104 +1,139 @@
 {
- "switches": {
-  "no_coauthor": {
-   "on": true,
-   "from": "default"
-  },
-  "commit_guard": {
-   "on": false,
-   "from": "mine"
+  "cut": false,
+  "frozen": true,
+  "not_in_force": [
+    "~/.claude/settings.json: Tako runs with project and local settings only."
+  ],
+  "problem": null,
+  "rules": [
+    {
+      "caveat": null,
+      "changed": null,
+      "force": "enforced",
+      "kind": "mode",
+      "source": "Tako",
+      "text": "Permission mode: acceptEdits, nobody answers prompts",
+      "where": [
+        "fix"
+      ]
+    },
+    {
+      "caveat": null,
+      "changed": true,
+      "effect": "deny",
+      "force": "enforced",
+      "kind": "permission",
+      "source": ".claude/settings.json",
+      "text": "Bash(git push --force:*)",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": false,
+      "effect": "allow",
+      "force": "enforced",
+      "kind": "permission",
+      "source": ".claude/settings.local.json",
+      "text": "Bash(git:*)",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": true,
+      "force": "enforced",
+      "kind": "hook",
+      "source": ".claude/settings.json",
+      "text": "PreToolUse Bash: ./scripts/guard.sh",
+      "where": null
+    },
+    {
+      "caveat": "Overridden by Tako: no co-author line",
+      "changed": true,
+      "force": "enforced",
+      "kind": "setting",
+      "source": ".claude/settings.json",
+      "text": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": true,
+      "force": "enforced",
+      "kind": "tools",
+      "source": ".claude/agents/backend-engineer.md",
+      "text": "Only Read, Grep, Edit, Bash",
+      "where": [
+        "fix"
+      ]
+    },
+    {
+      "caveat": ".claude/settings.local.json allows Bash(git:*): commits go through",
+      "changed": null,
+      "force": "advice",
+      "kind": "switch",
+      "name": "commit_guard",
+      "source": "~/.tako/rules.json",
+      "text": "Commits ask first: no",
+      "where": null
+    },
+    {
+      "caveat": "Removed from Claude's instructions; Claude could still write one",
+      "changed": null,
+      "force": "advice",
+      "kind": "switch",
+      "name": "no_coauthor",
+      "source": "Tako",
+      "text": "Co-author line: removed",
+      "where": null
+    },
+    {
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "switch",
+      "name": "sandbox",
+      "source": "Tako",
+      "text": "Sandbox: off",
+      "where": null
+    },
+    {
+      "can_must": true,
+      "caveat": null,
+      "changed": null,
+      "force": "advice",
+      "kind": "instructions",
+      "source": "/Users/you/dev/shop/CLAUDE.md",
+      "text": "CLAUDE.md",
+      "where": [
+        "fix"
+      ]
+    },
+    {
+      "can_must": true,
+      "caveat": null,
+      "changed": true,
+      "force": "advice",
+      "kind": "agent",
+      "source": ".claude/agents/backend-engineer.md",
+      "text": "Agent backend-engineer",
+      "where": [
+        "fix"
+      ]
+    }
+  ],
+  "switches": {
+    "commit_guard": {
+      "from": "mine",
+      "on": false
+    },
+    "no_coauthor": {
+      "from": "default",
+      "on": true
+    },
+    "sandbox": {
+      "caveat_on": "Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. Installs from other registries need an entry in .tako/rules.json sandbox_allow",
+      "from": "default",
+      "on": false
+    }
   }
- },
- "frozen": true,
- "rules": [
-  {
-   "force": "enforced",
-   "kind": "mode",
-   "text": "Permission mode: acceptEdits, nobody answers prompts",
-   "caveat": null,
-   "where": [
-    "fix"
-   ],
-   "source": "Tako",
-   "changed": null
-  },
-  {
-   "force": "enforced",
-   "kind": "permission",
-   "effect": "deny",
-   "text": "Bash(git push --force:*)",
-   "caveat": null,
-   "where": null,
-   "source": ".claude/settings.json",
-   "changed": false
-  },
-  {
-   "force": "enforced",
-   "kind": "permission",
-   "effect": "allow",
-   "text": "Bash(git:*)",
-   "caveat": null,
-   "where": null,
-   "source": ".claude/settings.local.json",
-   "changed": false
-  },
-  {
-   "force": "enforced",
-   "kind": "tools",
-   "text": "Only Read, Grep, Edit, Bash",
-   "caveat": null,
-   "where": [
-    "fix"
-   ],
-   "source": ".claude/agents/backend-engineer.md",
-   "changed": false
-  },
-  {
-   "force": "advice",
-   "kind": "switch",
-   "name": "commit_guard",
-   "text": "Commits ask first: no",
-   "caveat": ".claude/settings.local.json allows Bash(git:*): commits go through",
-   "where": null,
-   "source": "~/.tako/rules.json",
-   "changed": null
-  },
-  {
-   "force": "advice",
-   "kind": "switch",
-   "name": "no_coauthor",
-   "text": "Co-author line: removed",
-   "caveat": "Removed from Claude's instructions; Claude could still write one",
-   "where": null,
-   "source": "Tako",
-   "changed": null
-  },
-  {
-   "force": "advice",
-   "kind": "instructions",
-   "text": "CLAUDE.md",
-   "caveat": null,
-   "where": [
-    "fix"
-   ],
-   "source": "CLAUDE.md",
-   "changed": null
-  },
-  {
-   "force": "advice",
-   "kind": "agent",
-   "text": "Agent backend-engineer",
-   "caveat": null,
-   "where": [
-    "fix"
-   ],
-   "source": ".claude/agents/backend-engineer.md",
-   "changed": true
-  }
- ],
- "not_in_force": [
-  "~/.claude/settings.json: Tako runs with project and local settings only."
- ],
- "cut": false,
- "problem": null
 }

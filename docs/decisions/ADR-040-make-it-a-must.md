@@ -3,7 +3,7 @@
 Status: accepted 2026-12-02. The maintainer decided the sandbox switch, the
 scope and the five templates with a pre-picking Claude call; the file
 format, the hook mode and the endpoints are the architect's (veto in
-api.md §41.9). Measured on Claude Code 2.1.332 in
+api.md §41.11). Measured on Claude Code 2.1.332 in
 [must-rules-constraints.md](../notes/must-rules-constraints.md). Design in
 [api.md](../api.md) §41.
 
@@ -33,8 +33,10 @@ simply") are not tool calls at all.
   all my projects (`~/.tako/rules.json`) is the other choice. Both lists
   apply. A must reaches the next run or chat; a started run keeps its rules.
 - **`sandbox` switch, off by default,** in the same files. When on, Tako adds
-  `"sandbox": {"enabled": true, "allowUnsandboxedCommands": false}` plus the
-  path and host musts as sandbox lists. Without it, a path must is labelled
+  `"sandbox": {"enabled": true, "failIfUnavailable": true,
+  "allowUnsandboxedCommands": false}` plus host musts as `deniedDomains`.
+  Path musts need no sandbox list: their `Edit`/`Read` deny reaches the
+  sandbox by itself (runner.md V30, V31). Without it, a path must is labelled
   "Enforced for file edits and shell writes; a program can still write".
 - **Musts are frozen in `run-started.rules`** with the switches. No new
   event. They are listed as their own rows with the line they came from, and
@@ -46,12 +48,13 @@ simply") are not tool calls at all.
   (`sh ./p.sh`); the hook sees text, not programs.
 - A wrong must degrades work silently: a refused call does not hang a stage.
   The confirm step is the only guard against a bad guess.
-- With the sandbox on, network to unlisted hosts and writes outside the tree
-  need approval, which stages cannot give. Installs and caches may fail.
-  This is not yet measured on a real stage.
+- With the sandbox on, a real stage works given a built-in allow list
+  (`~/.npm`, `~/.raku`, `~/.cache`, `registry.npmjs.org`) plus a per-project
+  `sandbox_allow`; it never removes a prompt and never uses
+  `excludedCommands` (runner.md V30, api.md §41.2).
 - Three endpoints (E68 to E70), and E66 and E67 grow. No language item.
 
 ## Revisit when
 
-A stage needs the sandbox and a host or cache allowlist; Claude Code renames
+Claude Code renames
 the `sandbox` keys; or users want a sixth template.

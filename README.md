@@ -503,7 +503,8 @@ two kinds:
   first message.
 
 A run keeps the rules it started with; a change applies from the next run
-or chat. Two switches, both on unless you turn them off:
+or chat. Three switches; the first two are on and Sandbox is off unless you
+change them:
 
 - **Remove co-author line:** Claude Code no longer tells Claude to add
   "Co-Authored-By: Claude" to commits or "Generated with Claude Code" to
@@ -516,6 +517,24 @@ or chat. Two switches, both on unless you turn them off:
   `sh ./commit.sh` goes through. It can also ask once too often, when a
   quoted text holds a separator and a git word (`grep "a|git merge"`).
   Without perl the guard can't run, and the panel says so.
+- **Sandbox** (macOS only, measured on Claude Code 2.1.332): Claude Code's
+  sandbox runs shell commands. It closes the gap where a program writes,
+  reads or connects around a path or host must. It allows `~/.npm`,
+  `~/.raku`, `~/.cache` and `registry.npmjs.org`; add more under
+  `sandbox_allow` in `.tako/rules.json` (in the file only). A stage that
+  needs anything else is refused.
+
+**Make it a must** sits on an Advice only row. It turns the line into an
+enforced rule from one of five templates: no command, ask before a
+command, no writes in a path, no reads in a path, no network host. Claude
+pre-picks one, and "Cannot be enforced" is a normal answer: most lines are
+not tool calls. You check the words and the exact rules, then save. A must
+reaches only new runs and chats; **Remove** takes it out again.
+
+The limits: a command must sees the command, not what a script runs.
+MCP tools and connectors are outside file, web and sandbox rules: in a
+chat you are asked first and in a stage they are refused, unless a project
+allow rule names the tool.
 
 Change them for you (`~/.tako/rules.json`) or for one project
 (`<project>/.tako/rules.json`, commit it to share); the project's file

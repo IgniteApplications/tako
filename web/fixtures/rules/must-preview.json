@@ -1,0 +1,16 @@
+{
+  "duplicate": false,
+  "limit": "Without the sandbox, a program (python3, a script) can still write here. Turn on the sandbox for shop to close that.",
+  "must": {
+    "from": "Do not touch prod/.",
+    "id": null,
+    "scope": "project",
+    "template": "no-write",
+    "value": "prod/**"
+  },
+  "rules": [
+    "permissions.deny: Edit(prod/**)"
+  ],
+  "stages": "Stages cannot write in prod/**. A stage whose work is there will fail its task without saying so.",
+  "words": "Claude may not change files in prod/**, in chats and stages, from the next run or chat."
+}

@@ -34,7 +34,7 @@ import type { JiraKey, JiraKeyBody, JiraSite, LinearKey, Ticket, TicketInfo, Tic
 import { parseCommands, parseGitDraft, parseGitStatus, parseRecordedTickets, parseSnippetList } from './parse';
 import { fixtureSnippets } from './fixtureSnippets';
 import { fixtureRules } from './fixtureRules';
-import { parseRules } from './parse';
+import { parseMustSuggest, parseRules } from './parse';
 import { fixtureGit } from './fixtureGit';
 import { listFolders, parseFolderTree, pathRefusal, projectId, realPath } from './fixtureFolders';
 import { foldTicket, jiraSiteOf, readTicketRef, refreshed, ticketSite, trackerOf } from './linear';
@@ -1215,12 +1215,14 @@ export function fixtureServer(): Server {
       projects[0].id,
       (id) => project(id).path,
     ),
-    // E66 and E67 (api.md §40.8): a run's rules recorded in fixtures/rules/, a new run's from new.json, E67 in memory.
+    // E66 to E70 (api.md §40.8, §41.9): a run's rules recorded in fixtures/rules/, a new run's from new.json, E68 from
+    // suggest.json, E67, E69 and E70 in memory.
     rules: fixtureRules(
       {
         run: rulesFixture('rules/run.json'), guardOff: rulesFixture('rules/guard-off.json'),
         fresh: rulesFixture('rules/new.json'), none: rulesFixture('rules/none.json'),
-        perlMissing: rulesFixture('rules/perl-missing.json'),
+        perlMissing: rulesFixture('rules/perl-missing.json'), musts: rulesFixture('rules/musts.json'),
+        suggest: suggestFixture('rules/suggest.json'),
       },
       (id) => project(id).path,
       async (id, run) => {
@@ -1233,6 +1235,12 @@ export function fixtureServer(): Server {
 }
 
 const rulesFixture = (name: string) => parseRules(JSON.parse(fixtureFile(name)), name);
+/** suggest.json: E68's answers by the line's first word (`*`: any other). */
+function suggestFixture(name: string) {
+  const all: unknown = JSON.parse(fixtureFile(name));
+  if (typeof all !== 'object' || all === null || Array.isArray(all)) throw new Error(`${name}: expected an object`);
+  return Object.fromEntries(Object.entries(all).map(([word, v]) => [word, parseMustSuggest(v, `${name}.${word}`)]));
+}
 
 // ---- Tickets (api.md §26.9, §28.9): ticket.json's Linear key, Jira sites and known tickets; E40 and E45 save or remove
 // credentials, in memory only. ----

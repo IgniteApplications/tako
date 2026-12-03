@@ -98,3 +98,13 @@ worktree whose `.git` is outside it); the sandbox on Linux.
 
 Dropped: 3 findings (committed allow rules need workspace trust, in detail; over-blocking by the hook's text match;
 acceptEdits auto-allowing `cp`/`mv`/`rm` without any rule), folded into findings 1 to 3.
+
+## Measured since: a real stage under the sandbox (V30, 2026-12-03, macOS)
+
+A stage still works with the sandbox on, given two allow lists. Details: [runner.md](../runner.md) V30. *Verified* on macOS, 33 cases, $0.
+- Works as is: Edit/Write, shell edits, `git add`/`diff`/`status` in a worktree whose `.git` is outside it, `npm test`, `raku -Ilib` precompiling.
+- Fails: `npm install` (network "user denied", then `~/.npm` not writable); `use Test` when `~/.raku` is missing; `git init` in the tree.
+- Fix: `"filesystem": {"allowWrite": ["~/.npm", "~/.raku"]}`, `"network": {"allowedDomains": ["registry.npmjs.org"]}`. Scratch repos go in `$TMPDIR`.
+- With those lists, `python3`, `npm run` and a git alias still cannot write into `prod/`. `excludedCommands` is worse: an excluded `npm run` wrote there.
+- Shell commands still need an allow rule. `autoAllowBashIfSandboxed: true` (from `--settings`) removes that need; then only Tako's commit guard stops a commit.
+- Still not measured: Linux, Windows, a push to a network remote, caches other than npm and raku.

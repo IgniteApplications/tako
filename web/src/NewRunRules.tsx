@@ -3,7 +3,7 @@ import type { RulesAnswer } from './contract';
 import type { RulesApi } from './data';
 import { STOPPED, shownError } from './presence';
 import { useAgain } from './useBack';
-import { SWITCH_ORDER, switchRowLine } from './rules';
+import { NEW_RUN_SWITCHES, switchRowLine } from './rules';
 import styles from './Rules.module.css';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -30,7 +30,7 @@ export function NewRunRules({ api, project, projectName, onAll }: {
       <h3>Rules</h3>
       {shownError(shown.error) && <p role="alert" className={styles.problem}>{shown.error}</p>}
       {/* E66's own switch rows: the server says whether the guard can run (perl), the UI never decides it. */}
-      {answer && SWITCH_ORDER.map((name) => {
+      {answer && NEW_RUN_SWITCHES.map((name) => {
         const line = switchRowLine(answer.rules, name, projectName);
         if (line === null) return null;
         return (

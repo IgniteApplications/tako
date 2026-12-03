@@ -11,6 +11,7 @@ import {
   GIT_ACTIONS, GIT_INDEX, GIT_TREE, type GitCommit, type GitDraft, type GitFile, type GitRefusal, type GitStatus, type QuitWorking,
   SNIPPET_SCOPES, COMMAND_KINDS, type Snippet, type SkippedSnippet, type SnippetList, type ClaudeCommand,
   RULE_SWITCH_NAMES, RULE_FROM, RULE_FORCES, PERMISSION_EFFECTS, type RuleRow, type RuleSwitches, type RulesAnswer,
+  MUST_TEMPLATES, RULE_SCOPES, type MustOfRow, type MustPreview, type MustSuggest, type MustSuggestion,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -1261,16 +1262,25 @@ export function parseCommands(v: unknown, path = 'commands response'): ClaudeCom
   return list(obj(v, path), 'commands', path, claudeCommand);
 }
 
-// ---- Rules (api.md §40) ----
+// ---- Rules (api.md §40, §41) ----
 
-/** E66's and E67's `switches`: both switches, each on or off and the file it came from. */
+/** E66's and E67's `switches`: every switch, each on or off and the file it came from. */
 export function parseRuleSwitches(v: unknown, path = 'switches'): RuleSwitches {
   const o = obj(v, path);
   const one = (name: string) => {
     const s = obj(o[name], `${path}.${name}`);
     return { on: bool(s, 'on', `${path}.${name}`), from: oneOf(s, 'from', RULE_FROM, `${path}.${name}`) };
   };
-  return { no_coauthor: one('no_coauthor'), commit_guard: one('commit_guard') };
+  return { no_coauthor: one('no_coauthor'), commit_guard: one('commit_guard'), sandbox: one('sandbox') };
+}
+
+/** A must row's own fields (api.md §41.7); null on every other row. */
+function mustOfRow(o: Obj, path: string): MustOfRow | null {
+  if (o.kind !== 'must') return null;
+  return {
+    id: str(o, 'id', path), template: oneOf(o, 'template', MUST_TEMPLATES, path), scope: oneOf(o, 'scope', RULE_SCOPES, path),
+    from: nullable(o, 'from', path, str),
+  };
 }
 
 function ruleRow(v: unknown, path: string): RuleRow {
@@ -1286,6 +1296,9 @@ function ruleRow(v: unknown, path: string): RuleRow {
     where,
     source: str(o, 'source', path),
     changed: nullable(o, 'changed', path, bool),
+    must: mustOfRow(o, path),
+    madeMust: nullable(o, 'must', path, str),
+    canMust: o.can_must === undefined ? false : bool(o, 'can_must', path),
   };
 }
 
@@ -1294,6 +1307,7 @@ export function parseRules(v: unknown, path = 'rules response'): RulesAnswer {
   const o = obj(v, path);
   return {
     switches: parseRuleSwitches(o.switches, `${path}.switches`),
+    sandboxCaveatOn: str(obj(obj(o.switches, `${path}.switches`).sandbox, `${path}.switches.sandbox`), 'caveat_on', `${path}.switches.sandbox`),
     frozen: bool(o, 'frozen', path),
     rules: list(o, 'rules', path, ruleRow),
     notInForce: o.not_in_force === undefined ? [] : strings(o, 'not_in_force', path),
@@ -1305,4 +1319,46 @@ export function parseRules(v: unknown, path = 'rules response'): RulesAnswer {
 /** E67's 200: the switches as they now resolve. */
 export function parseRuleSet(v: unknown, path = 'rules set response'): RuleSwitches {
   return parseRuleSwitches(obj(v, path).switches, `${path}.switches`);
+}
+
+function mustSuggestion(v: unknown, path: string): MustSuggestion {
+  const o = obj(v, path);
+  if (o.template === 'commit-guard') return { template: 'commit-guard' };
+  if (o.template === 'co-author') return { template: 'co-author' };
+  if (o.template === 'none') return { template: 'none' };
+  return { template: oneOf(o, 'template', MUST_TEMPLATES, path), value: str(o, 'value', path) };
+}
+
+/** E68's 200 (api.md §41.4). */
+export function parseMustSuggest(v: unknown, path = 'suggest response'): MustSuggest {
+  const o = obj(v, path);
+  return {
+    // Always there: null is an answer (the call failed), a missing key is a broken body.
+    suggestion: o.suggestion === null ? null : mustSuggestion(o.suggestion, `${path}.suggestion`),
+    why: nullable(o, 'why', path, str),
+    cost: o.cost === undefined ? 0 : num(o, 'cost', path),
+  };
+}
+
+/** E69's 200 and 201 (api.md §41.5). */
+export function parseMustPreview(v: unknown, path = 'must response'): MustPreview {
+  const o = obj(v, path);
+  const m = object(o, 'must', path);
+  const mp = `${path}.must`;
+  return {
+    must: {
+      id: nullable(m, 'id', mp, str), template: oneOf(m, 'template', MUST_TEMPLATES, mp), value: str(m, 'value', mp),
+      from: nullable(m, 'from', mp, str), scope: oneOf(m, 'scope', RULE_SCOPES, mp),
+    },
+    words: str(o, 'words', path),
+    rules: strings(o, 'rules', path),
+    stages: nullable(o, 'stages', path, str),
+    limit: nullable(o, 'limit', path, str),
+    duplicate: o.duplicate === undefined ? false : bool(o, 'duplicate', path),
+  };
+}
+
+/** E70's 200: the id removed. */
+export function parseMustDeleted(v: unknown, path = 'must delete response'): string {
+  return str(obj(v, path), 'deleted', path);
 }

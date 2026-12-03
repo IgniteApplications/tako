@@ -651,10 +651,19 @@ method !route(%req --> Hash) {
     }
     return self!snippet-route(@p[1..*].List, %req, $query) if @p[0] eq 'snippets';
     if @p[0] eq 'rules' {
-        return error(404, 'No such endpoint.') unless @p.elems == 1;
-        return self!rules($query) if $method eq 'GET';
-        return self!set-rules(%req) if $method eq 'POST';
-        return error(405, 'Use GET or POST.');
+        if @p.elems == 1 {
+            return self!rules($query) if $method eq 'GET';
+            return self!set-rules(%req) if $method eq 'POST';
+            return error(405, 'Use GET or POST.');
+        }
+        # api.md §41.4 to §41.6: E68, E69, E70.
+        my $what = @p[1 .. *].join('/');
+        return error(404, 'No such endpoint.')
+            unless $what eq 'suggest' | 'musts' || (@p.elems == 4 && @p[1] eq 'musts' && @p[3] eq 'delete');
+        return error(405, 'Use POST.') unless $method eq 'POST';
+        return self!suggest-must(%req) if $what eq 'suggest';
+        return self!save-must(%req) if $what eq 'musts';
+        return self!delete-must(@p[2], %req);
     }
     if @p[0] eq 'commands' {
         return error(404, 'No such endpoint.') unless @p.elems == 1;
@@ -943,9 +952,11 @@ method !rules(Str $query --> Hash) {
     my %live = resolve-switches(:$main, :$home);
     unless $id.defined && $id.chars {
         my @read = %proj ?? configured-rows(:$main, :$home, switches => %live<switches>)<read>.list !! ();
+        # §40.5: neither project nor run gives only the switch rows.
+        my @musts = %proj ?? %live<musts>.list !! ();
         my ($rows, $cut) = cut-rows(rule-rows(switches => %live<switches>, :@read, files => Nil, :$home, :$main,
-                                              perl => perl-found()));
-        return json(200, { switches => %live<switches>, frozen => False, rules => $rows, :$cut,
+                                              perl => perl-found(), :@musts, allow => %live<allow>));
+        return json(200, { switches => with-caveat-on(%live<switches>, %live<allow>), frozen => False, rules => $rows, :$cut,
                            not_in_force => not-in-force(Nil).Array, problem => %live<problem> });
     }
     my %run = self!load(%proj, $id) // return no-run($id);
@@ -955,15 +966,28 @@ method !rules(Str $query --> Hash) {
     my @trees = $main, |@events.grep({ (.<type> // '') eq 'worktree-created' && .<path> ~~ Str }).map(*<path>.IO);
     my @record = record-rows(%run<graph> // {}, %run<state>, @events, read-loaded(%run<dir>.add('instructions.jsonl')),
                              :$home, :@trees);
+    # A switch the run did not record (it started before §41) was off.
     my %switches = $frozen
-        ?? @SWITCHES.map({ $_ => ($frozen{$_} ~~ Associative ?? $frozen{$_}.Hash !! { on => False, from => 'default' }) }).Hash
+        ?? @SWITCHES.map({ $_ => ($frozen{$_} ~~ Associative ?? %( on => so $frozen{$_}<on>, from => $frozen{$_}<from> // 'default' )
+                                                              !! { on => False, from => 'default' }) }).Hash
         !! @SWITCHES.map({ $_ => { on => False, from => 'default' } }).Hash;
+    my @musts = $frozen && $frozen<musts> ~~ Positional ?? $frozen<musts>.grep({ !must-problem($_) }) !! ();
+    my $allow = $frozen && $frozen<sandbox> ~~ Associative ?? $frozen<sandbox><allow> !! Nil;
     my ($rows, $cut) = cut-rows(rule-rows(switches => ($frozen ?? %switches !! Nil),
                                           read => ($frozen ?? ($frozen<read> // []).list !! ()),
                                           files => ($frozen ?? ($frozen<files> // {}) !! Nil), :@record, :$home, :$main,
-                                          perl => !($frozen && ($frozen<perl> // True) === False)));
-    json(200, { :%switches, frozen => so($frozen), rules => $rows, cut => so($cut || ($frozen && $frozen<cut>)),
+                                          perl => !($frozen && ($frozen<perl> // True) === False), :@musts, :$allow));
+    # caveat_on: the run's own lists when it ran with the sandbox, else what turning it on gives now.
+    json(200, { switches => with-caveat-on(%switches, $allow // %live<allow>), frozen => so($frozen), rules => $rows,
+                cut => so($cut || ($frozen && $frozen<cut>)),
                 not_in_force => not-in-force(%started<framework>).Array, problem => %live<problem> })
+}
+
+#| E66's `switches` with `sandbox.caveat_on` (api.md §41.7): the caveat
+#| the sandbox row has when on, on or off.
+sub with-caveat-on(%switches, $allow --> Hash) {
+    %( |%switches, sandbox => %( |(%switches<sandbox> // { on => False, from => 'default' }),
+                                 caveat_on => sandbox-caveat($allow) ) )
 }
 
 #| E67: sets or removes switches in `~/.tako/rules.json` (`mine`) or the
@@ -988,9 +1012,104 @@ method !set-rules(%req --> Hash) {
     my %changes = @SWITCHES.grep({ $body{$_}:exists }).map({ $_ => $body{$_} });
     $!lock.protect: {
         ignore-runs($main) if $scope eq 'project';     # .tako/ as a run makes it (Runner.rakumod ignore-runs)
-        write-rules(rules-path($scope, :$home, :$main), %changes);
+        my $file = rules-path($scope, :$home, :$main);
+        with rules-file-broken($file) { return error(409, $_) }
+        write-rules($file, %changes);
     }
     json(200, { switches => resolve-switches(:$main, :$home)<switches> })
+}
+
+#| The project of an E67, E69 or E70 body: `scope` `mine` or `project`
+#| (then `project`, an E13 id, is required). `{scope, proj, main}`, or an
+#| error answer in `error`.
+method !rules-scope($body --> Hash) {
+    my $scope = $body<scope>;
+    return %( error => error(400, 'scope must be mine or project.') )
+        unless $scope ~~ Str && $scope eq any <mine project>;
+    my $project = $body<project>;
+    return %( error => error(400, 'project is required for project rules: the id E13 gives.') )
+        if $scope eq 'project' && !($project ~~ Str && $project.chars);
+    return %( error => error(400, 'project must be the id E13 gives.') ) if $project.defined && $project !~~ Str;
+    my %proj;
+    if $project ~~ Str && $project.chars {
+        %proj = self!project($project) // return %( error => error(404, "There is no project $project.") );
+    }
+    %( :$scope, :%proj, main => (%proj ?? %proj<path>.IO !! IO::Path) )
+}
+
+#| E68 (api.md §41.4): pre-picks a template for a line with one cheap
+#| Claude call. Always 200 once the body is right: a missing Claude Code
+#| or a failed call is `suggestion: null` with `why`.
+method !suggest-must(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $text = $body<text>;
+    return error(400, 'text is the line to enforce: 1 to 500 characters.')
+        unless $text ~~ Str && $text.trim.chars && $text.chars <= 500;
+    my $project = $body<project>;
+    return error(400, 'project must be the id E13 gives.') if $project.defined && $project !~~ Str;
+    my %proj;
+    if $project ~~ Str && $project.chars {
+        %proj = self!project($project) // return error(404, "There is no project $project.");
+    }
+    my $home = self!home;
+    my %settings = attribution-settings(resolve-switches(main => (%proj ?? %proj<path>.IO !! IO::Path), :$home)<switches>);
+    json(200, suggest-must(@!claude, $text.trim, :$home, :%settings))
+}
+
+my constant MUST-KEYS = <scope project template value from dry_run>;
+
+#| E69 (api.md §41.5): previews a must (`dry_run: true`) or writes it to
+#| the file of `scope` (201). The sentences are the server's; the same
+#| template and value already in that file is `duplicate`, nothing written.
+method !save-must(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, "A must takes {MUST-KEYS.join(', ')}.") if $body.keys.grep({ $_ ∉ MUST-KEYS });
+    my %s = self!rules-scope($body);
+    return %s<error> if %s<error>;
+    with must-value-problem($body<template>, $body<value>) { return error(400, $_) }
+    return error(400, 'from is the line the must is made from, or null.') if $body<from>.defined && $body<from> !~~ Str;
+    return error(400, 'dry_run is true or false.') if ($body<dry_run>:exists) && $body<dry_run> !~~ Bool;
+    my $home = self!home;
+    my $main = %s<main>;
+    my %must = template => $body<template>, value => normal-value($body<template>, $body<value>),
+               from => must-from($body<from>);
+    my %live = resolve-switches(:$main, :$home);
+    # §41.5: the limit names the project only for scope project.
+    my %words = must-preview(%must, sandbox => so(%live<switches><sandbox><on>),
+                             project => (%s<scope> eq 'project' ?? %s<proj><name> !! Nil));
+    my $file = rules-path(%s<scope>, :$home, :$main);
+    my sub answer($id, Bool $duplicate) {
+        %( must => %( id => $id, |%must, scope => %s<scope> ), |%words, :$duplicate )
+    }
+    if $body<dry_run> {
+        my $id = find-must($file, %must<template>, %must<value>);
+        return json(200, answer(Nil, $id.defined));
+    }
+    $!lock.protect: {
+        with rules-file-broken($file) { return error(409, $_) }
+        with find-must($file, %must<template>, %must<value>) { return json(200, answer($_, True)) }
+        return error(400, TOO-MANY-MUSTS) if read-rules($file)<musts>.elems >= MAX-MUSTS;
+        ignore-runs($main) if %s<scope> eq 'project';     # .tako/ as a run makes it
+        json(201, answer(add-must($file, %must), False))
+    }
+}
+
+#| E70 (api.md §41.6): takes a must out of the file of `scope`. Started
+#| runs keep it; the next run or chat does not get it.
+method !delete-must(Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my %s = self!rules-scope($body);
+    return %s<error> if %s<error>;
+    my $file = rules-path(%s<scope>, home => self!home, main => %s<main>);
+    $!lock.protect: {
+        with rules-file-broken($file) { return error(409, $_) }
+        return error(404, "There is no must $id in {%s<scope> eq 'mine' ?? '~/.tako/rules.json' !! '.tako/rules.json'}.")
+            unless $id ~~ / ^ 'm-' <xdigit> ** 4 $ / && remove-must($file, $id);
+    }
+    json(200, { deleted => $id })
 }
 
 # --- Snippets and commands (api.md §39, ADR-038) ------------------------------------

@@ -118,3 +118,41 @@
   font-weight: 600;
   color: var(--text-muted);
 }
+
+/* Make it a must and Remove: small buttons at a row's foot. */
+.act { margin: 4px 6px 0 0; font: inherit; font-size: 12px; }
+
+/* The Make it a must dialog, under its row (api.md §41.8). */
+.dialog {
+  margin: 6px 0 2px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+}
+
+.field { display: flex; flex-direction: column; gap: 2px; margin: 0 0 6px; font-size: 12px; }
+.field input { font: inherit; font-size: 12px; }
+.field input.code { font-family: var(--mono); }
+
+.choices {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 0 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  font-size: 12px;
+}
+
+.choices legend { padding: 0 4px; font-weight: 600; }
+
+.preview { margin: 0 0 6px; }
+
+.ruleList { margin: 4px 0; padding-left: 16px; }
+
+.buttons { display: flex; gap: 6px; margin: 6px 0 0; }
+.buttons button { font: inherit; font-size: 12px; }
+
+/* The sandbox's meaning before it goes on: its own line under the toggles. */
+.ask { flex-basis: 100%; font-size: 12px; }

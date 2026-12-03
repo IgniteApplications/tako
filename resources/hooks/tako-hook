@@ -1,21 +1,28 @@
 #!/usr/bin/env perl
-# Tako's hook for Claude Code (docs/api.md §40.2, §40.3). Two modes:
+# Tako's hook for Claude Code (docs/api.md §40.2, §40.3, §41.3). Three modes:
 #   tako-hook commit-guard          PreToolUse on Bash: "ask" before a command
 #                                   that makes or rewrites a commit
+#   tako-hook must <base64>         PreToolUse on Bash: "deny" or "ask" on the
+#                                   commands and hosts of a run's musts, given
+#                                   as base64 of {"deny": [..], "ask": [..], "hosts": [..]}
 #   tako-hook instructions <file>   InstructionsLoaded: append one line per
 #                                   instruction file Claude Code loads
 # It never blocks on its own (exit 2 would block the tool): it ends with
-# exit 0, and the guard answers "ask" also to input it cannot read.
+# exit 0. Input it cannot read: the guard answers "ask", a must "deny".
 use strict;
 use warnings;
 use JSON::PP;
 use Fcntl qw(:flock);
 use POSIX qw(strftime);
+use MIME::Base64 qw(decode_base64);
 
 my %ASK = map { $_ => 1 } qw(commit merge pull cherry-pick revert rebase am);
 
 # Words that run the command after them.
-my %PREFIX = map { $_ => 1 } qw(env sudo command exec nohup time timeout nice xargs then do else if elif while until ! eval);
+my %PREFIX = map { $_ => 1 } qw(env sudo doas command exec nohup time timeout nice stdbuf xargs then do else if elif while until ! eval);
+
+# The one-letter options of a prefix that take the next word as their value.
+my %PREFIX_ARG = (sudo => 'ugCDhprtTU', doas => 'uC', env => 'uCS', nice => 'n', timeout => 'sk', exec => 'a', xargs => 'IdEeLnPs');
 
 # git's global options that take the next word as their value.
 my %GIT_ARG = map { $_ => 1 } qw(-C -c --git-dir --work-tree --namespace --super-prefix --config-env --exec-path);
@@ -28,29 +35,37 @@ sub unq { (my $x = $_[0]) =~ s/^['"\\]+|['"\\]+$//g; $x }
 # The words of TEXT; a quoted part stays in its word (`-C "/a b"`).
 sub words { grep { length unq($_) } $_[0] =~ /(?:"[^"]*"|'[^']*'|\S)+/g }
 
-# Whether TEXT runs git with one of %ASK. Over-inclusive on purpose: the
-# text is cut at every shell separator, quotes included, so `cd x && git
-# commit`, a heredoc's first line and a `bash -c '…'` string are all seen.
-sub asks {
+# The commands of TEXT, each as its words from the command word on (prefixes
+# such as `env`, `X=y`, `sudo -u x` and the `-c` of `bash -c` dropped).
+# Over-inclusive on purpose: the text is cut at every shell separator,
+# quotes included, so `cd x && git commit`, a heredoc's first line and a
+# `bash -c '…'` string are all seen.
+sub commands {
     my ($text) = @_;
+    my @out;
     $text =~ s/\\\r?\n/ /g;                  # a line continued with a backslash
-    for my $seg (split /&&|\|\||[;&|\n(){}`<>]|\$\(/, $text) {
+    my @segs = split /&&|\|\||[;&|\n(){}`<>]|\$\(/, $text;
+    # Each segment is read a second time as the shell reads it, quotes and
+    # backslashes removed: gi''t push, g\it push and git p"u"sh are git push.
+    push @segs, map { (my $s = $_) =~ s/\\(.)/$1/g; $s =~ tr/'"//d; $s } grep { /['"\\]/ } @segs;
+    for my $seg (@segs) {
         my @w = words($seg);
         while (@w) {
             my $w = unq($w[0]);
             last if $w =~ $GIT;
             if ($w[0] =~ /^[A-Za-z_][A-Za-z0-9_]*=/) { shift @w; next }
-            if ($PREFIX{$w}) {
+            (my $base = $w) =~ s{^.*/}{};                   # /usr/bin/env is env
+            if ($PREFIX{$base}) {
                 shift @w;
                 while (@w && unq($w[0]) =~ /^-/) {
-                    my $o = unq(shift @w);
-                    shift @w if $o =~ /^-[ugn]$/ && @w;    # sudo -u x, env -u x, nice -n 5
+                    my $o = unq(shift @w);              # sudo -u x, timeout -s KILL, nice -n 5
+                    shift @w if $o =~ /^-(\w)$/ && index($PREFIX_ARG{$base} // '', $1) >= 0 && @w;
                 }
-                shift @w if $w eq 'timeout' && @w && $w[0] =~ /^\d/;
+                shift @w if $base eq 'timeout' && @w && $w[0] =~ /^\d/;
                 next;
             }
             # bash -c '…', sh -c "…": go on with the string's words.
-            if ($w =~ m{(?:^|/)(?:ba|z|da|k)?sh$}) {
+            if ($w =~ m{(?:^|/)(?:ba|z|da|k|fi)?sh$}) {
                 my ($i) = grep { unq($w[$_]) =~ /^-[a-zA-Z]*c[a-zA-Z]*$/ } 1 .. $#w;
                 if (defined $i) { splice @w, 0, $i + 1; next }
             }
@@ -59,15 +74,78 @@ sub asks {
             if (@in > 1) { splice @w, 0, 1, @in; next }
             last;
         }
-        next unless @w && unq($w[0]) =~ $GIT;
-        shift @w;
-        while (@w && unq($w[0]) =~ /^-/) {
-            my $o = unq(shift @w);
-            shift @w if $GIT_ARG{$o} && @w;
-        }
-        return 1 if @w && $ASK{unq($w[0])};
+        push @out, [map { unq($_) } @w] if @w;
+    }
+    return @out;
+}
+
+# The words of a git command after its global options (`-C dir`, `-c k=v`).
+sub git_rest {
+    my @w = @_;
+    shift @w;
+    while (@w && $w[0] =~ /^-/) {
+        my $o = shift @w;
+        shift @w if $GIT_ARG{$o} && @w;
+    }
+    return @w;
+}
+
+# Whether TEXT runs git with one of %ASK.
+sub asks {
+    for my $c (commands($_[0])) {
+        next unless $c->[0] =~ $GIT;
+        my @rest = git_rest(@$c);
+        return 1 if @rest && $ASK{$rest[0]};
     }
     return 0;
+}
+
+# A command word as a name: no folder, no Windows extension, lower case
+# (macOS and Windows find NPM and npm.cmd for npm).
+sub name {
+    (my $n = lc $_[0]) =~ s{^.*[/\\]}{};
+    $n =~ s/\.(?:exe|cmd|bat|com)$//;
+    return $n;
+}
+
+# Whether TEXT runs the command WORDS ("git push", "npm publish"): its first
+# word by name or path, then the others in order; for git, its global
+# options may come between.
+sub runs {
+    my ($text, $words) = @_;
+    my @m = split ' ', $words;
+    return 0 unless @m;
+    my $want = name($m[0]);
+    for my $c (commands($text)) {
+        my @w = @$c;
+        my @rest;
+        if ($want eq 'git') {
+            next unless $w[0] =~ $GIT;
+            @rest = git_rest(@w);
+        }
+        else {
+            next unless name($w[0]) eq $want;
+            @rest = @w[1 .. $#w];
+        }
+        next if @rest < @m - 1;
+        return 1 unless grep { $rest[$_ - 1] ne $m[$_] } 1 .. $#m;
+    }
+    return 0;
+}
+
+# Whether HOST ("api.stripe.com", "*.stripe.com") is named anywhere in TEXT.
+sub names_host {
+    my ($text, $host) = @_;
+    my $re = $host =~ s/^\*\.// ? qr/(?<![A-Za-z0-9-])(?:[A-Za-z0-9-]+\.)+\Q$host\E(?![A-Za-z0-9-])/i
+                                : qr/(?<![A-Za-z0-9-])\Q$host\E(?![A-Za-z0-9-])/i;
+    return $text =~ $re;
+}
+
+sub answer {
+    my ($decision, $reason) = @_;
+    print JSON::PP->new->utf8->canonical->encode({ hookSpecificOutput => {
+        hookEventName => 'PreToolUse', permissionDecision => $decision,
+        permissionDecisionReason => $reason } }), "\n";
 }
 
 sub now_with_zone {
@@ -93,9 +171,23 @@ eval {
             die unless defined $cmd && !ref $cmd;
             asks($cmd);
         };
-        print JSON::PP->new->utf8->canonical->encode({ hookSpecificOutput => {
-            hookEventName => 'PreToolUse', permissionDecision => 'ask',
-            permissionDecisionReason => 'Tako asks before every commit.' } }), "\n" if $ask || !defined $ask;
+        answer('ask', 'Tako asks before every commit.') if $ask || !defined $ask;
+    }
+    elsif ($mode eq 'must') {
+        # Input or musts it cannot read deny: a must never fails open.
+        my ($decision, $reason) = eval {
+            my $m = JSON::PP->new->utf8->decode(decode_base64(shift(@ARGV) // ''));
+            die unless ref $m eq 'HASH';
+            my $raw = do { local $/; <STDIN> };
+            my $cmd = JSON::PP->new->utf8->decode($raw // '')->{tool_input}{command};
+            die unless defined $cmd && !ref $cmd;
+            for my $w (@{ $m->{deny} // [] }) { return ('deny', "Tako: a must forbids `$w`.") if runs($cmd, $w) }
+            for my $h (@{ $m->{hosts} // [] }) { return ('deny', "Tako: a must forbids `$h`.") if names_host($cmd, $h) }
+            for my $w (@{ $m->{ask} // [] }) { return ('ask', "Tako: a must asks before `$w`.") if runs($cmd, $w) }
+            ();
+        };
+        ($decision, $reason) = ('deny', 'Tako: a must could not read this call, so it is refused.') if $@;
+        answer($decision, $reason) if $decision;
     }
     elsif ($mode eq 'instructions') {
         my $file = shift @ARGV;
