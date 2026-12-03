@@ -6,6 +6,7 @@ import type {
   Templates, Estimate, EstimateBody, ResumeBody, LinearKey, TemplateRenamed, TicketInfo, TicketSetup, JiraKey, JiraKeyBody,
   GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
   ClaudeCommand, NewSnippet, Snippet, SnippetList, SnippetScope, SnippetText,
+  RuleSwitches, RulesAnswer, RulesBody,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -16,6 +17,7 @@ import {
   parseEstimate, parseTicketInfo, parseTicketSetup, parseJiraKey, parseLinearKey, parseRenamed, parseTemplateRenamed,
   parseGitDraft, parseGitRefusal, parseGitStatus, parseQuitStopping, parseQuitWorking,
   parseCommands, parseDeletedSnippet, parseSnippet, parseSnippetList, parseStaleSnippet,
+  parseRules, parseRuleSet,
 } from './parse';
 import { STOPPED, holdPresence, type ReachSignal } from './presence';
 
@@ -101,6 +103,16 @@ export interface SnippetApi {
   commands(project: string, run: string | null): Promise<ClaudeCommand[]>;
 }
 
+/** E66 and E67 (api.md §40): the rules a run, or a new run in a project, is under; and the two switches. Refused, each
+ *  throws a `Refused` with the server's words (400, 404). */
+export interface RulesApi {
+  /** E66: with `run`, that run's frozen rules; without, what a new run in `project` would get now; without `project`
+   *  too, the personal switches only. */
+  read(project: string | null, run: string | null): Promise<RulesAnswer>;
+  /** E67: sets (or with `null` removes) a switch for you or the project; answers the switches as they now resolve. */
+  set(body: RulesBody): Promise<RuleSwitches>;
+}
+
 /** The server: its projects (E13 to E15), a new run (E11), and each project's runs. */
 export interface Server {
   kind: 'live' | 'fixtures';
@@ -171,6 +183,8 @@ export interface Server {
   git: GitApi;
   /** E59 to E65 (api.md §39). */
   snippets: SnippetApi;
+  /** E66 and E67 (api.md §40). */
+  rules: RulesApi;
   /** E57 (api.md §37.4): `force` quits even while Claude works. 202 also tells `watch` (`quit`); a 409 answers the work.
    *  Any other refusal throws a `Refused`. The recorded runs never quit. */
   quit(force: boolean): Promise<QuitAnswer>;
@@ -477,6 +491,17 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
     saveJiraKey: async (body) => parseJiraKey(await postJson(fetchImpl, '/api/jira/key', body, 'Saving the token refused')),
     git: liveGit(fetchImpl),
     snippets: liveSnippets(fetchImpl),
+    rules: liveRules(fetchImpl),
+  };
+}
+
+export function liveRules(fetchImpl: Fetch = defaultFetch): RulesApi {
+  return {
+    read: async (project, run) =>
+      parseRules(await getJson(fetchImpl, `/api/rules${query([
+        ...(project === null ? [] : [['project', project] as [string, string]]), ...(run === null ? [] : [['run', run] as [string, string]]),
+      ])}`)),
+    set: async (body) => parseRuleSet(await postJson(fetchImpl, '/api/rules', body, 'Changing the rule refused')),
   };
 }
 

@@ -686,3 +686,45 @@ export const COMMAND_KINDS = ['command', 'skill'] as const;
 export interface ClaudeCommand {
   name: string; kind: (typeof COMMAND_KINDS)[number]; scope: SnippetScope; description: string; hint: string | null;
 }
+
+// ---- Rules (api.md §40) ----
+
+export const RULE_SWITCH_NAMES = ['no_coauthor', 'commit_guard'] as const;
+/** `no_coauthor`: no co-author instruction; `commit_guard`: Tako's hook asks before a commit (api.md §40.1). */
+export type RuleSwitchName = (typeof RULE_SWITCH_NAMES)[number];
+export const RULE_FROM = ['project', 'mine', 'default'] as const;
+/** The file a switch's value came from: `<main folder>/.tako/rules.json`, `~/.tako/rules.json`, or neither. */
+export type RuleFrom = (typeof RULE_FROM)[number];
+export interface RuleSwitch { on: boolean; from: RuleFrom }
+export type RuleSwitches = Record<RuleSwitchName, RuleSwitch>;
+export const RULE_FORCES = ['enforced', 'advice'] as const;
+/** `enforced`: Claude Code applies it whatever Claude does; `advice`: text Claude reads and may ignore. */
+export type RuleForce = (typeof RULE_FORCES)[number];
+export const PERMISSION_EFFECTS = ['deny', 'ask', 'allow'] as const;
+export type PermissionEffect = (typeof PERMISSION_EFFECTS)[number];
+/** One row of E66 (api.md §40.5). `kind` is read as the server's word (switch, mode, permission, hook, setting, tools,
+ *  instructions, agent, framework); `name` only on a switch row, `effect` only on a permission row. `where`: block ids,
+ *  null for all; `changed`: null without a hash or without `run`. */
+export interface RuleRow {
+  force: RuleForce;
+  kind: string;
+  name: RuleSwitchName | null;
+  effect: PermissionEffect | null;
+  text: string;
+  caveat: string | null;
+  where: string[] | null;
+  source: string;
+  changed: boolean | null;
+}
+/** E66's 200. `frozen`: the run's own recorded rules (false without `run`, and for a run from before §40). */
+export interface RulesAnswer {
+  switches: RuleSwitches;
+  frozen: boolean;
+  rules: RuleRow[];
+  notInForce: string[];
+  cut: boolean;
+  problem: string | null;
+}
+/** E67's body: one or both switches, `null` removes the key from that file. */
+export type RuleValues = Partial<Record<RuleSwitchName, boolean | null>>;
+export type RulesBody = ({ scope: 'mine' } | { scope: 'project'; project: string }) & RuleValues;

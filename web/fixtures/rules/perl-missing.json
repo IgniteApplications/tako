@@ -1,0 +1,132 @@
+{
+ "switches": {
+  "no_coauthor": {
+   "on": true,
+   "from": "project"
+  },
+  "commit_guard": {
+   "on": true,
+   "from": "default"
+  }
+ },
+ "frozen": true,
+ "rules": [
+  {
+   "force": "enforced",
+   "kind": "mode",
+   "text": "Permission mode: manual",
+   "caveat": null,
+   "where": [
+    "work"
+   ],
+   "source": "Tako",
+   "changed": null
+  },
+  {
+   "force": "enforced",
+   "kind": "permission",
+   "effect": "allow",
+   "text": "Bash(git:*)",
+   "caveat": null,
+   "where": null,
+   "source": ".claude/settings.local.json",
+   "changed": false
+  },
+  {
+   "force": "enforced",
+   "kind": "hook",
+   "text": "PreToolUse Bash: ./scripts/guard.sh",
+   "caveat": null,
+   "where": null,
+   "source": ".claude/settings.json",
+   "changed": true
+  },
+  {
+   "force": "enforced",
+   "kind": "setting",
+   "text": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"",
+   "caveat": "Overridden by Tako: no co-author line",
+   "where": null,
+   "source": ".claude/settings.json",
+   "changed": false
+  },
+  {
+   "force": "advice",
+   "kind": "switch",
+   "name": "commit_guard",
+   "text": "Commits ask first: no",
+   "caveat": "perl not found: the guard cannot run",
+   "where": null,
+   "source": "Tako",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "switch",
+   "name": "no_coauthor",
+   "text": "Co-author line: removed",
+   "caveat": "Removed from Claude's instructions; Claude could still write one",
+   "where": null,
+   "source": ".tako/rules.json",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "instructions",
+   "text": "CLAUDE.md",
+   "caveat": null,
+   "where": [
+    "work"
+   ],
+   "source": "CLAUDE.md",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "boundary",
+   "text": "Never touch the real Tako on port 8256.",
+   "caveat": null,
+   "where": [
+    "work"
+   ],
+   "source": "First message",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "boundary",
+   "text": "Do not commit.",
+   "caveat": null,
+   "where": [
+    "work"
+   ],
+   "source": "First message",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "boundary",
+   "text": "Touch no file under lib/, bin/ or t/.",
+   "caveat": null,
+   "where": [
+    "work"
+   ],
+   "source": "First message",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "framework",
+   "text": "Framework full: appended prompt",
+   "caveat": null,
+   "where": null,
+   "source": "~/.claude/CLAUDE.md",
+   "changed": null
+  }
+ ],
+ "not_in_force": [
+  "~/.claude/settings.json: Tako runs with project and local settings only."
+ ],
+ "cut": false,
+ "problem": null
+}

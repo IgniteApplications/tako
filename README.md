@@ -49,6 +49,7 @@ terms; Tako only starts it on your machine.
   AI coding tools (OpenAI Codex CLI, GitHub Copilot CLI and others) are
   coming soon.
 - git; Tako works on git repositories
+- perl (macOS and Linux ship it): Tako's commit guard and git calls use it
 
 ### Install
 
@@ -489,6 +490,37 @@ the changed files and the last 10 commits.
   Claude**: a Just Claude chat in the folder that finds out why and asks
   before committing, pushing or changing history.
 - There is no force push, reset, rebase, stash or amend.
+
+### Rules
+
+**Rules** in a run's or chat's header lists every rule it runs under, in
+two kinds:
+
+- **Enforced:** Claude Code applies it, whatever Claude decides:
+  permission rules, the permission mode, hooks, tool limits.
+- **Advice only:** text Claude reads and may ignore: CLAUDE.md files,
+  agent prompts, and the lines of a `<boundaries>` section in your task or
+  first message.
+
+A run keeps the rules it started with; a change applies from the next run
+or chat. Two switches, both on unless you turn them off:
+
+- **Remove co-author line:** Claude Code no longer tells Claude to add
+  "Co-Authored-By: Claude" to commits or "Generated with Claude Code" to
+  pull requests. Advice only: Claude could still write one.
+- **Ask before commits:** Tako's own hook makes every `git commit`,
+  `merge`, `pull`, `cherry-pick`, `revert`, `rebase` and `am` wait for your
+  OK in a chat, with the full command and message. A stage can't ask, so
+  it is refused (Tako's end commit replaces a stage's commits anyway). The
+  hook reads the command, not what a script runs: a commit inside
+  `sh ./commit.sh` goes through. It can also ask once too often, when a
+  quoted text holds a separator and a git word (`grep "a|git merge"`).
+  Without perl the guard can't run, and the panel says so.
+
+Change them for you (`~/.tako/rules.json`) or for one project
+(`<project>/.tako/rules.json`, commit it to share); the project's file
+wins. Your own `~/.claude/settings.json` does not apply in Tako, so set
+these here.
 
 ### Frameworks
 

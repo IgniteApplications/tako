@@ -1,0 +1,117 @@
+#!/usr/bin/env perl
+# Tako's hook for Claude Code (docs/api.md §40.2, §40.3). Two modes:
+#   tako-hook commit-guard          PreToolUse on Bash: "ask" before a command
+#                                   that makes or rewrites a commit
+#   tako-hook instructions <file>   InstructionsLoaded: append one line per
+#                                   instruction file Claude Code loads
+# It never blocks on its own (exit 2 would block the tool): it ends with
+# exit 0, and the guard answers "ask" also to input it cannot read.
+use strict;
+use warnings;
+use JSON::PP;
+use Fcntl qw(:flock);
+use POSIX qw(strftime);
+
+my %ASK = map { $_ => 1 } qw(commit merge pull cherry-pick revert rebase am);
+
+# Words that run the command after them.
+my %PREFIX = map { $_ => 1 } qw(env sudo command exec nohup time timeout nice xargs then do else if elif while until ! eval);
+
+# git's global options that take the next word as their value.
+my %GIT_ARG = map { $_ => 1 } qw(-C -c --git-dir --work-tree --namespace --super-prefix --config-env --exec-path);
+
+my $GIT = qr{(?:^|[/\\])git(?:\.exe)?$}i;
+
+# A word without the quotes and backslashes at its ends.
+sub unq { (my $x = $_[0]) =~ s/^['"\\]+|['"\\]+$//g; $x }
+
+# The words of TEXT; a quoted part stays in its word (`-C "/a b"`).
+sub words { grep { length unq($_) } $_[0] =~ /(?:"[^"]*"|'[^']*'|\S)+/g }
+
+# Whether TEXT runs git with one of %ASK. Over-inclusive on purpose: the
+# text is cut at every shell separator, quotes included, so `cd x && git
+# commit`, a heredoc's first line and a `bash -c '…'` string are all seen.
+sub asks {
+    my ($text) = @_;
+    $text =~ s/\\\r?\n/ /g;                  # a line continued with a backslash
+    for my $seg (split /&&|\|\||[;&|\n(){}`<>]|\$\(/, $text) {
+        my @w = words($seg);
+        while (@w) {
+            my $w = unq($w[0]);
+            last if $w =~ $GIT;
+            if ($w[0] =~ /^[A-Za-z_][A-Za-z0-9_]*=/) { shift @w; next }
+            if ($PREFIX{$w}) {
+                shift @w;
+                while (@w && unq($w[0]) =~ /^-/) {
+                    my $o = unq(shift @w);
+                    shift @w if $o =~ /^-[ugn]$/ && @w;    # sudo -u x, env -u x, nice -n 5
+                }
+                shift @w if $w eq 'timeout' && @w && $w[0] =~ /^\d/;
+                next;
+            }
+            # bash -c '…', sh -c "…": go on with the string's words.
+            if ($w =~ m{(?:^|/)(?:ba|z|da|k)?sh$}) {
+                my ($i) = grep { unq($w[$_]) =~ /^-[a-zA-Z]*c[a-zA-Z]*$/ } 1 .. $#w;
+                if (defined $i) { splice @w, 0, $i + 1; next }
+            }
+            # A quoted command (`eval "git commit"`, the string of `bash -c`): its words.
+            my @in = words($w);
+            if (@in > 1) { splice @w, 0, 1, @in; next }
+            last;
+        }
+        next unless @w && unq($w[0]) =~ $GIT;
+        shift @w;
+        while (@w && unq($w[0]) =~ /^-/) {
+            my $o = unq(shift @w);
+            shift @w if $GIT_ARG{$o} && @w;
+        }
+        return 1 if @w && $ASK{unq($w[0])};
+    }
+    return 0;
+}
+
+sub now_with_zone {
+    my $t = strftime('%Y-%m-%dT%H:%M:%S%z', localtime);
+    $t =~ s/([+-]\d\d)(\d\d)$/$1:$2/;
+    return $t;
+}
+
+sub input {
+    local $/;
+    my $raw = <STDIN>;
+    my $in = eval { JSON::PP->new->utf8->decode($raw // '') };
+    return ref $in eq 'HASH' ? $in : {};
+}
+
+eval {
+    my $mode = shift @ARGV // '';
+    if ($mode eq 'commit-guard') {
+        # Input it cannot read asks too: the guard never lets a commit through silently.
+        my $ask = eval {
+            my $raw = do { local $/; <STDIN> };
+            my $cmd = JSON::PP->new->utf8->decode($raw // '')->{tool_input}{command};
+            die unless defined $cmd && !ref $cmd;
+            asks($cmd);
+        };
+        print JSON::PP->new->utf8->canonical->encode({ hookSpecificOutput => {
+            hookEventName => 'PreToolUse', permissionDecision => 'ask',
+            permissionDecisionReason => 'Tako asks before every commit.' } }), "\n" if $ask || !defined $ask;
+    }
+    elsif ($mode eq 'instructions') {
+        my $file = shift @ARGV;
+        my $in = input();
+        if (defined $file && defined $in->{file_path}) {
+            my $line = JSON::PP->new->utf8->canonical->encode({
+                time => now_with_zone(), session => $in->{session_id},
+                file_path => $in->{file_path}, memory_type => $in->{memory_type},
+                load_reason => $in->{load_reason} });
+            open my $fh, '>>', $file or die;
+            flock $fh, LOCK_EX;
+            binmode $fh;
+            print {$fh} $line, "\n";
+            close $fh;
+        }
+    }
+    1;
+};
+exit 0;

@@ -11,6 +11,7 @@ use Tako::Git;
 use Tako::Worktree;
 use Tako::Claude;
 use Tako::Usage;
+use JSON::Fast;
 
 #| A refusal with its HTTP status and JSON body (§29.2: 409 with git's text).
 class X::Tako::Git is Exception {
@@ -373,15 +374,17 @@ sub draft-input(IO::Path $dir, %env, %status --> Hash) is export {
 #| E53's call: E35's isolation (refresh-args) with the draft prompt, the
 #| input on stdin, cwd ~/.tako/tmp/draft. `{message, cost, cut}`, or
 #| `{error}` in plain words. The cost goes to usage.jsonl; the stream file
-#| is deleted.
-sub draft-message(@claude, IO::Path $dir, %env, %status, IO::Path :$home! --> Hash) is export {
+#| is deleted. `settings`: Tako's `--settings` for the call (api.md §40.1:
+#| the `attribution` of the live `no_coauthor`); none when empty.
+sub draft-message(@claude, IO::Path $dir, %env, %status, IO::Path :$home!, :%settings --> Hash) is export {
     my %in = draft-input($dir, %env, %status);
     return %( error => "Claude Code not found (\"{@claude.join(' ')}\"). Install it, or start Tako with --claude." )
         unless @claude && command-found(@claude[0]);
     my $cwd = $home.add('.tako/tmp/draft');
     $cwd.mkdir;
     my $stream = $cwd.add("stream-{$*PID}-{(^1_000_000_000).pick}.jsonl");
-    my %call = invoke(@claude, refresh-args(DRAFT-PROMPT), :$cwd, :$stream, :no-progress(60), :$home,
+    my @args = |refresh-args(DRAFT-PROMPT), |(('--settings', to-json(%settings, :!pretty, :sorted-keys)) if %settings);
+    my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home,
                       input => %in<input>, :stoppable);
     try $stream.unlink;
     return %( error => %call<spawn-error> ) if %call<spawn-error>;

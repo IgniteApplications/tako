@@ -1,0 +1,40 @@
+{
+ "switches": {
+  "no_coauthor": {
+   "on": false,
+   "from": "default"
+  },
+  "commit_guard": {
+   "on": false,
+   "from": "default"
+  }
+ },
+ "frozen": false,
+ "rules": [
+  {
+   "force": "enforced",
+   "kind": "mode",
+   "text": "Permission mode: acceptEdits, nobody answers prompts",
+   "caveat": null,
+   "where": [
+    "work"
+   ],
+   "source": "Tako",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "framework",
+   "text": "Framework full: appended prompt",
+   "caveat": null,
+   "where": null,
+   "source": "~/.claude/CLAUDE.md",
+   "changed": null
+  }
+ ],
+ "not_in_force": [
+  "~/.claude/settings.json: Tako runs with project and local settings only."
+ ],
+ "cut": false,
+ "problem": null
+}

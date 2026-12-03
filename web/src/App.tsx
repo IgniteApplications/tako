@@ -33,6 +33,8 @@ import { ImportSessions } from './ImportSessions';
 import { Builder } from './Builder';
 import { NewPipeline } from './NewPipeline';
 import { ResultPanel, type ResultComments } from './ResultPanel';
+import { RulesPanel } from './RulesPanel';
+import { NewRunRules } from './NewRunRules';
 import { foldWorktrees, merging, quiet, type Worktree } from './worktree';
 import { offersRunAgain } from './rerun';
 import { Leftovers } from './AddProject';
@@ -243,6 +245,10 @@ export function App({
   /** The result panel of a run with a worktree (api.md §11.4), and its focus when it opened by itself. */
   const [resultOpen, setResultOpen] = useState(false);
   const [focusResult, setFocusResult] = useState(0);
+  /** The Rules panel (api.md §40.7): a run's (from its header) or a new run's in a project (New run's "All rules…",
+   *  `back`: New run shows again when it closes). Bumped after E67: New run's switch lines read again. */
+  const [rulesFor, setRulesFor] = useState<{ project: string; run: string | null; back: boolean } | null>(null);
+  const [rulesAgain, setRulesAgain] = useState(0);
   /** E26's answer for a pipeline just made, until its builder tab first shows it; by `tabKey`. */
   const initials = useRef(new Map<string, TemplateFile>());
   /** A box in the builder shows its 409 prompt: the builder is not left for another tab until it is answered, or what
@@ -683,6 +689,7 @@ export function App({
       setStartOpen(false);
       setNewRun(null);
       setResultOpen(false);
+      setRulesFor(null);
     }
   }, []);
 
@@ -716,6 +723,7 @@ export function App({
     select(null);
     setNewRun(null);
     setStartOpen(false);
+    setRulesFor(null);
     setFocusResult(0);
     setResultOpen(true);
   }, [select]);
@@ -723,6 +731,7 @@ export function App({
   const openStart = useCallback(() => {
     select(null);
     setNewRun(null);
+    setRulesFor(null);
     setFocusStart(0);
     setStartOpen(true);
   }, [select]);
@@ -892,6 +901,7 @@ export function App({
     // Closing never loses work: a draft waits for the next New run on its project, until Start or "Discard draft".
     setNewRun((n) => (n !== null && newRunDirty.current ? { ...n, hidden: true } : null));
     setResultOpen(false);
+    setRulesFor(null);
     const card = selected === null ? null : cardOf(selected);
     select(null);
     card?.focus();
@@ -903,9 +913,35 @@ export function App({
   const chatLike = block?.kind === 'stage' && (block.interactive || blockView?.chat === true);
   const focus = block !== null && !newRunOpen && (expanded ?? (chatLike || single?.id === block.id));
 
+  /** The Rules panel shows beside a focused chat, else in place of a block's panel; a run's only on its own tab. */
+  const showRules = rulesFor !== null && !newRunOpen && !showStart && !showResult && (selected === null || focus)
+    && (rulesFor.run === null || (rulesFor.run === runId && rulesFor.project === project));
+  /** From the run header: the chat stays focused beside it; a block's panel gives way. A dirty New run is put away. */
+  const openRules = useCallback((p: string, run: string | null) => {
+    if (!focus) select(null);
+    setStartOpen(false);
+    setResultOpen(false);
+    setNewRun((n) => (n !== null && newRunDirty.current ? { ...n, hidden: true } : null));
+    setRulesFor({ project: p, run, back: false });
+  }, [focus, select]);
+  /** From New run's "All rules…": New run is put away with what was typed, and shows again when Rules closes. */
+  const openNewRunRules = useCallback((p: string) => {
+    select(null);
+    setNewRun((n) => (n === null ? n : { ...n, hidden: true }));
+    setRulesFor({ project: p, run: null, back: true });
+  }, [select]);
+  const closeRules = useCallback(() => {
+    if (rulesFor?.back) setNewRun((n) => (n === null ? n : { ...n, hidden: false }));
+    setRulesFor(null);
+  }, [rulesFor]);
+  // Another New run opened over it: Rules is done.
+  useEffect(() => {
+    if (newRunOpen) setRulesFor((r) => (r?.back ? r : null));
+  }, [newRunOpen]);
+
   // Escape goes back from the focused stage to the pipeline, else closes the detail panel.
   useEffect(() => {
-    if (selected === null && !showStart && !newRunOpen && !showResult) return;
+    if (selected === null && !showStart && !newRunOpen && !showResult && !showRules) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape') return;
       // In the focused stage, Escape in a text box only leaves the box; the next one goes back to the pipeline.
@@ -914,12 +950,14 @@ export function App({
         t.blur();
         return;
       }
-      if (focus) setExpanded(false);
+      // Rules beside a focused chat closes first.
+      if (showRules) closeRules();
+      else if (focus) setExpanded(false);
       else close();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [selected, showStart, newRunOpen, showResult, close, focus]);
+  }, [selected, showStart, newRunOpen, showResult, showRules, closeRules, close, focus]);
 
   /** The active run tab is kept: any POST from it, and anything typed in it (api.md §18.6). */
   const keepRun = useCallback(() => {
@@ -1816,7 +1854,7 @@ export function App({
     () => (server ? { api: server.snippets, project, run: runId, projectName: projectLabel, last: lastSnippetBox, boxes: snippetBoxes, saved: savedSnippet } : null),
     [server, project, runId, projectLabel, savedSnippet],
   );
-  const withPanel = building ? newRunOpen : (block && !focus) || showStart || newRunOpen || showResult;
+  const withPanel = building ? newRunOpen : (block && !focus) || showStart || newRunOpen || showResult || showRules;
   const builderInitial = building ? initials.current.get(tabKey(building)) ?? null : null;
   // E26's answer is only where the builder starts: a later visit to the tab reads E27.
   const buildingKey = building ? tabKey(building) : null;
@@ -1970,6 +2008,17 @@ export function App({
               <span title={runFramework === null ? undefined : `Framework ${runFramework}`}>
                 {pipeline === 'solo' ? templateLabel({ name: pipeline }) : `pipeline ${pipeline}`}
               </span>
+            )}
+            {/* What the run is under, Enforced first (api.md §40.7); a chat is a run. */}
+            {server && (
+              <button
+                type="button"
+                className={styles.control}
+                aria-pressed={showRules && rulesFor?.run === loaded.id}
+                onClick={() => (showRules && rulesFor?.run === loaded.id ? closeRules() : openRules(project, loaded.id))}
+              >
+                Rules
+              </button>
             )}
             {/* Claude conducts (api.md §34.6): its chat one click away; the pipeline or what happened; calls outside it counted. */}
             {conducted && (
@@ -2232,6 +2281,15 @@ export function App({
           usage={usage}
           tickets={server ?? undefined}
         >
+          {server && (
+            <NewRunRules
+              key={`rules:${newRunProject.id}:${rulesAgain}`}
+              api={server.rules}
+              project={newRunProject.id}
+              projectName={newRunProject.label}
+              onAll={() => openNewRunRules(newRunProject.id)}
+            />
+          )}
           {newRunProject.readiness && (
             <ProjectReadiness
               key={`readiness:${newRunProject.id}`}
@@ -2280,6 +2338,20 @@ export function App({
           focusFirst={focusResult}
           onClose={close}
           comments={resultComments}
+        />
+      )}
+      {!building && showRules && rulesFor && server && (
+        <RulesPanel
+          key={`${rulesFor.project}:${rulesFor.run ?? ''}`}
+          api={server.rules}
+          project={rulesFor.project}
+          projectName={projectLabel(rulesFor.project)}
+          projectPath={projectOf(rulesFor.project)?.path ?? null}
+          chat={rulesFor.run !== null && pipeline === 'solo'}
+          run={rulesFor.run}
+          nameOf={rulesFor.run === null ? undefined : blockNamer(graph)}
+          onClose={closeRules}
+          onChanged={() => setRulesAgain((n) => n + 1)}
         />
       )}
       {!focus && panel}

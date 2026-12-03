@@ -1,0 +1,120 @@
+/* The Rules panel (api.md §40.7) and New run's two switch lines. Colours are the tokens of index.css, so dark mode
+   follows them; every state is also in words. */
+
+.top,
+.note {
+  margin: 2px 0 8px;
+  font-size: 12px;
+}
+
+.muted {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.problem {
+  margin: 4px 0 8px;
+  font-size: 12px;
+  color: var(--error);
+}
+
+.rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.text {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* Only a rule's own text and a path are monospace. */
+.code {
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* "This chat keeps the rules it started with", "New runs": the two halves of the panel. */
+.these > .heading,
+.change > .heading {
+  margin: 14px 0 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.these h4 {
+  margin: 10px 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+/* "changed since start": words in a box, so it reads in a black-and-white screenshot. */
+.changed {
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  font-size: 11px;
+}
+
+.caveat {
+  margin: 2px 0 0;
+  font-size: 12px;
+}
+
+.change { margin-top: 8px; }
+
+.switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+}
+
+.switch legend {
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.switch label { font-size: 12px; }
+
+/* One line per scope: For me; For <project> with its "Use mine", never wrapped apart. */
+.line {
+  display: flex;
+  flex-basis: 100%;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.line .muted { margin: 0; }
+
+.reset { font: inherit; font-size: 12px; }
+
+/* New run's Options: one line per switch, "All rules…" under them. */
+.newRun { margin-top: 8px; }
+.newRun p { margin: 0 0 2px; font-size: 12px; }
+.newRun button { margin-top: 4px; font: inherit; font-size: 12px; }
+
+/* Advice only's "Boundaries in your prompt": a small part under the advice rows. */
+.sub {
+  margin: 8px 0 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}

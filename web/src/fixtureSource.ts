@@ -33,6 +33,8 @@ import { stageBlocks } from './start';
 import type { JiraKey, JiraKeyBody, JiraSite, LinearKey, Ticket, TicketInfo, TicketSetup } from './contract';
 import { parseCommands, parseGitDraft, parseGitStatus, parseRecordedTickets, parseSnippetList } from './parse';
 import { fixtureSnippets } from './fixtureSnippets';
+import { fixtureRules } from './fixtureRules';
+import { parseRules } from './parse';
 import { fixtureGit } from './fixtureGit';
 import { listFolders, parseFolderTree, pathRefusal, projectId, realPath } from './fixtureFolders';
 import { foldTicket, jiraSiteOf, readTicketRef, refreshed, ticketSite, trackerOf } from './linear';
@@ -1213,8 +1215,24 @@ export function fixtureServer(): Server {
       projects[0].id,
       (id) => project(id).path,
     ),
+    // E66 and E67 (api.md §40.8): a run's rules recorded in fixtures/rules/, a new run's from new.json, E67 in memory.
+    rules: fixtureRules(
+      {
+        run: rulesFixture('rules/run.json'), guardOff: rulesFixture('rules/guard-off.json'),
+        fresh: rulesFixture('rules/new.json'), none: rulesFixture('rules/none.json'),
+        perlMissing: rulesFixture('rules/perl-missing.json'),
+      },
+      (id) => project(id).path,
+      async (id, run) => {
+        const s = sources.get(project(id).id);
+        if (!s) return false;
+        return [...(await s.listRuns()).runs, ...(await s.listArchived()).runs].some((r) => r.id === run);
+      },
+    ),
   };
 }
+
+const rulesFixture = (name: string) => parseRules(JSON.parse(fixtureFile(name)), name);
 
 // ---- Tickets (api.md §26.9, §28.9): ticket.json's Linear key, Jira sites and known tickets; E40 and E45 save or remove
 // credentials, in memory only. ----

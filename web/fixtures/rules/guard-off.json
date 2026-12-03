@@ -1,0 +1,104 @@
+{
+ "switches": {
+  "no_coauthor": {
+   "on": true,
+   "from": "default"
+  },
+  "commit_guard": {
+   "on": false,
+   "from": "mine"
+  }
+ },
+ "frozen": true,
+ "rules": [
+  {
+   "force": "enforced",
+   "kind": "mode",
+   "text": "Permission mode: acceptEdits, nobody answers prompts",
+   "caveat": null,
+   "where": [
+    "fix"
+   ],
+   "source": "Tako",
+   "changed": null
+  },
+  {
+   "force": "enforced",
+   "kind": "permission",
+   "effect": "deny",
+   "text": "Bash(git push --force:*)",
+   "caveat": null,
+   "where": null,
+   "source": ".claude/settings.json",
+   "changed": false
+  },
+  {
+   "force": "enforced",
+   "kind": "permission",
+   "effect": "allow",
+   "text": "Bash(git:*)",
+   "caveat": null,
+   "where": null,
+   "source": ".claude/settings.local.json",
+   "changed": false
+  },
+  {
+   "force": "enforced",
+   "kind": "tools",
+   "text": "Only Read, Grep, Edit, Bash",
+   "caveat": null,
+   "where": [
+    "fix"
+   ],
+   "source": ".claude/agents/backend-engineer.md",
+   "changed": false
+  },
+  {
+   "force": "advice",
+   "kind": "switch",
+   "name": "commit_guard",
+   "text": "Commits ask first: no",
+   "caveat": ".claude/settings.local.json allows Bash(git:*): commits go through",
+   "where": null,
+   "source": "~/.tako/rules.json",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "switch",
+   "name": "no_coauthor",
+   "text": "Co-author line: removed",
+   "caveat": "Removed from Claude's instructions; Claude could still write one",
+   "where": null,
+   "source": "Tako",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "instructions",
+   "text": "CLAUDE.md",
+   "caveat": null,
+   "where": [
+    "fix"
+   ],
+   "source": "CLAUDE.md",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "agent",
+   "text": "Agent backend-engineer",
+   "caveat": null,
+   "where": [
+    "fix"
+   ],
+   "source": ".claude/agents/backend-engineer.md",
+   "changed": true
+  }
+ ],
+ "not_in_force": [
+  "~/.claude/settings.json: Tako runs with project and local settings only."
+ ],
+ "cut": false,
+ "problem": null
+}

@@ -198,7 +198,8 @@ subtest 'a run without a framework is legacy: flags as before' => {
     my @a = fake-args($log)[0].list;
     ok arg(@a, '--plugin-dir'), 'the plugin';
     nok @a.first('--append-system-prompt-file'), 'no prompt';
-    nok @a.first('--settings'), 'no settings in the main tree';
+    nok from-json(arg(@a, '--settings')){any <claudeMdExcludes autoMemoryEnabled permissions>}:exists,
+        'no framework keys, no read rule in the main tree';
 }
 
 subtest 'the frozen framework is used on resume, even after the source files change' => {
@@ -224,7 +225,8 @@ subtest 'the frozen framework is used on resume, even after the source files cha
     for @calls.kv -> $i, @a {
         is arg(@a, '--append-system-prompt-file'), $r.dir.add('framework.md').absolute, "call {$i + 1}: the frozen copy";
         ok arg(@a, '--plugin-dir'), "call {$i + 1}: user_skills as frozen";
-        nok @a.first('--settings'), "call {$i + 1}: no exclude, no memory key";
+        nok from-json(arg(@a, '--settings')){any <claudeMdExcludes autoMemoryEnabled>}:exists,
+            "call {$i + 1}: no exclude, no memory key";
     }
     is $r.dir.add('framework.md').slurp, "Version 1\n", 'framework.md kept as frozen';
 }
@@ -237,7 +239,7 @@ subtest 'default: no plugin, CLAUDE.md excluded, auto memory off' => {
     is $r.run, 'finished', 'finished';
     my @a = fake-args($log)[0].list;
     nok @a.first('--plugin-dir' | '--append-system-prompt-file'), 'no plugin, no prompt';
-    is-deeply from-json(arg(@a, '--settings')),
+    is-deeply from-json(arg(@a, '--settings'))<claudeMdExcludes autoMemoryEnabled>:p.Hash,
         { claudeMdExcludes => [$home.add('.claude/CLAUDE.md').absolute], autoMemoryEnabled => False }, 'settings';
 }
 

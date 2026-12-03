@@ -239,13 +239,37 @@ sub cli-args(Str :$message!, Str :$session!, Str :$mode!, :@performer-args,
     @args.append: '--effort', $effort if $effort.defined;      # api.md §24.4: only when chosen
     @args.append: '--max-turns', ~$max-turns if $max-turns;
     @args.append: '--append-system-prompt-file', ~$_ with %fw<prompt-file>;
-    # One --settings JSON: the V14 read rule of a stage in a worktree, and
-    # the framework's keys (runner.md §7). Only when it is not empty.
-    my %all = |%settings, |%fw<settings>;
+    # One --settings JSON: the V14 read rule of a stage in a worktree, the
+    # rules' keys (api.md §40.1) and the framework's (runner.md §7), merged
+    # list by list. Only when it is not empty.
+    my %all = merge-settings(%settings, %fw<settings>);
     @args.append: '--settings', to-json(%all, :!pretty, :sorted-keys) if %all;
     @args.append: mcp-args($mcp-config);
     @args.append: @performer-args;
     @args.List
+}
+
+#| The parts of Tako's one `--settings` JSON merged into one (api.md
+#| §40.1): an object merges key by key at any depth and a list appends the
+#| next one's items it lacks, so `permissions.allow` (V14's read rule) and
+#| each `hooks` event keep every entry; any other value: the later wins.
+sub merge-settings(*@parts --> Hash) is export {
+    my sub merge($a, $b) {
+        return $b unless $a.defined;
+        if $a ~~ Associative && $b ~~ Associative {
+            my %out = $a.Hash;
+            %out{.key} = merge(%out{.key}, .value) for $b.pairs;
+            return %out;
+        }
+        if $a ~~ Positional && $b ~~ Positional {
+            my %seen = $a.map({ to-json($_, :!pretty, :sorted-keys) => True });
+            return [|$a, |$b.grep({ !%seen{to-json($_, :!pretty, :sorted-keys)}++ })];
+        }
+        $b
+    }
+    my %all;
+    %all = merge(%all, $_) for @parts.grep(Associative);
+    %all
 }
 
 #| The environment of every Claude Code process Tako starts, stage or
@@ -634,7 +658,7 @@ sub chat-args(Str :$session!, Str :$how!, Str :$permission-mode!, :@performer-ar
      '--include-partial-messages',
      ($how eq 'resume' ?? '--resume' !! '--session-id'), $session,
      '--permission-mode', $permission-mode, '--permission-prompt-tool', 'stdio',
-     '--settings', to-json({ plansDirectory => $plans-dir, |%settings, |%fw<settings> }, :!pretty, :sorted-keys),
+     '--settings', to-json(merge-settings({ plansDirectory => $plans-dir }, %settings, %fw<settings>), :!pretty, :sorted-keys),
      '--setting-sources', 'project,local',
      |(%fw<skills> ?? ('--plugin-dir', ~$plugin-dir) !! ()),
      |(('--append-system-prompt-file', ~$_) with %fw<prompt-file>),

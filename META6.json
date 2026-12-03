@@ -34,6 +34,7 @@
     "Tako::Plan": "lib/Tako/Plan.rakumod",
     "Tako::Projects": "lib/Tako/Projects.rakumod",
     "Tako::Readiness": "lib/Tako/Readiness.rakumod",
+    "Tako::Rules": "lib/Tako/Rules.rakumod",
     "Tako::Runner": "lib/Tako/Runner.rakumod",
     "Tako::Runs": "lib/Tako/Runs.rakumod",
     "Tako::Server": "lib/Tako/Server.rakumod",
@@ -55,7 +56,8 @@
     "templates/spec.tako",
     "frameworks/default/framework.json",
     "frameworks/pipelines/framework.json",
-    "frameworks/full/framework.json"
+    "frameworks/full/framework.json",
+    "hooks/tako-hook"
   ],
   "source-url": "https://github.com/IgniteApplications/tako.git",
   "tags": [],

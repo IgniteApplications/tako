@@ -24,6 +24,7 @@ use Tako::GitPanel;
 use Tako::Conductor;
 use Tako::Snippets;
 use Tako::Commands;
+use Tako::Rules;
 
 #| The local HTTP API (docs/api.md, ADR-004): plain Raku on
 #| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
@@ -649,6 +650,12 @@ method !route(%req --> Hash) {
         return $method eq 'GET' ?? self!frameworks !! error(405, 'Use GET.');
     }
     return self!snippet-route(@p[1..*].List, %req, $query) if @p[0] eq 'snippets';
+    if @p[0] eq 'rules' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return self!rules($query) if $method eq 'GET';
+        return self!set-rules(%req) if $method eq 'POST';
+        return error(405, 'Use GET or POST.');
+    }
     if @p[0] eq 'commands' {
         return error(404, 'No such endpoint.') unless @p.elems == 1;
         return $method eq 'GET' ?? self!commands($query) !! error(405, 'Use GET.');
@@ -915,6 +922,76 @@ method !frameworks(--> Hash) {
 }
 
 method !home(--> IO::Path) { ($!home // $*HOME).IO }
+
+# --- Rules (api.md §40, ADR-039) ------------------------------------------------------
+
+#| E66: what is in force. Without `run`: the switches a new run in
+#| `project` would get now and its main folder's configured rows; without
+#| `project` too: the personal switches. With `run`: its frozen `rules`,
+#| its record's rows and `instructions.jsonl`.
+method !rules(Str $query --> Hash) {
+    my $project = query-param($query, 'project');
+    my $id = query-param($query, 'run');
+    my $home = self!home;
+    my $has-project = $project.defined && $project.chars;
+    return error(400, 'run needs project: the id E13 gives.') if $id.defined && $id.chars && !$has-project;
+    my %proj;
+    if $has-project {
+        %proj = self!project($project) // return error(404, "There is no project $project.");
+    }
+    my $main = %proj ?? %proj<path>.IO !! IO::Path;
+    my %live = resolve-switches(:$main, :$home);
+    unless $id.defined && $id.chars {
+        my @read = %proj ?? configured-rows(:$main, :$home, switches => %live<switches>)<read>.list !! ();
+        my ($rows, $cut) = cut-rows(rule-rows(switches => %live<switches>, :@read, files => Nil, :$home, :$main,
+                                              perl => perl-found()));
+        return json(200, { switches => %live<switches>, frozen => False, rules => $rows, :$cut,
+                           not_in_force => not-in-force(Nil).Array, problem => %live<problem> });
+    }
+    my %run = self!load(%proj, $id) // return no-run($id);
+    my @events = %run<events>.list;
+    my %started = (@events.first({ (.<type> // '') eq 'run-started' }) // {}).Hash;
+    my $frozen = %started<rules> ~~ Associative ?? %started<rules> !! Nil;
+    my @trees = $main, |@events.grep({ (.<type> // '') eq 'worktree-created' && .<path> ~~ Str }).map(*<path>.IO);
+    my @record = record-rows(%run<graph> // {}, %run<state>, @events, read-loaded(%run<dir>.add('instructions.jsonl')),
+                             :$home, :@trees);
+    my %switches = $frozen
+        ?? @SWITCHES.map({ $_ => ($frozen{$_} ~~ Associative ?? $frozen{$_}.Hash !! { on => False, from => 'default' }) }).Hash
+        !! @SWITCHES.map({ $_ => { on => False, from => 'default' } }).Hash;
+    my ($rows, $cut) = cut-rows(rule-rows(switches => ($frozen ?? %switches !! Nil),
+                                          read => ($frozen ?? ($frozen<read> // []).list !! ()),
+                                          files => ($frozen ?? ($frozen<files> // {}) !! Nil), :@record, :$home, :$main,
+                                          perl => !($frozen && ($frozen<perl> // True) === False)));
+    json(200, { :%switches, frozen => so($frozen), rules => $rows, cut => so($cut || ($frozen && $frozen<cut>)),
+                not_in_force => not-in-force(%started<framework>).Array, problem => %live<problem> })
+}
+
+#| E67: sets or removes switches in `~/.tako/rules.json` (`mine`) or the
+#| project's main folder (`project`), under the server lock; answers the
+#| switches as they now resolve. A started run keeps its frozen ones.
+method !set-rules(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $scope = $body<scope>;
+    return error(400, 'scope must be mine or project.') unless $scope ~~ Str && $scope eq any <mine project>;
+    with rules-body-problem($body) { return error(400, $_) }
+    my $project = $body<project>;
+    return error(400, 'project is required for project rules: the id E13 gives.')
+        if $scope eq 'project' && !($project ~~ Str && $project.chars);
+    return error(400, 'project must be the id E13 gives.') if $project.defined && $project !~~ Str;
+    my %proj;
+    if $project ~~ Str && $project.chars {
+        %proj = self!project($project) // return error(404, "There is no project $project.");
+    }
+    my $home = self!home;
+    my $main = %proj ?? %proj<path>.IO !! IO::Path;
+    my %changes = @SWITCHES.grep({ $body{$_}:exists }).map({ $_ => $body{$_} });
+    $!lock.protect: {
+        ignore-runs($main) if $scope eq 'project';     # .tako/ as a run makes it (Runner.rakumod ignore-runs)
+        write-rules(rules-path($scope, :$home, :$main), %changes);
+    }
+    json(200, { switches => resolve-switches(:$main, :$home)<switches> })
+}
 
 # --- Snippets and commands (api.md §39, ADR-038) ------------------------------------
 
@@ -2572,7 +2649,9 @@ method !git-drafting(%proj --> Hash) {
     LEAVE { $!git-lock.protect({ %!drafts{%proj<id>}:delete }) }
     CATCH { when X::Tako::Git { return json(.status, .body) } }
     my %env = panel-env(%proj<path>);
-    my %r = draft-message(@!claude, %proj<path>, %env, git-status(%proj<path>, %env), home => self!home);
+    # api.md §40.1: the live `no_coauthor` of the project's main folder.
+    my %settings = attribution-settings(resolve-switches(main => %proj<path>.IO, home => self!home)<switches>);
+    my %r = draft-message(@!claude, %proj<path>, %env, git-status(%proj<path>, %env), home => self!home, :%settings);
     %r<error> ?? error(500, %r<error>) !! json(200, %r)
 }
 

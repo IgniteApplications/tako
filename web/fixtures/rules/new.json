@@ -1,0 +1,78 @@
+{
+ "switches": {
+  "no_coauthor": {
+   "on": true,
+   "from": "project"
+  },
+  "commit_guard": {
+   "on": true,
+   "from": "default"
+  }
+ },
+ "frozen": false,
+ "rules": [
+  {
+   "force": "enforced",
+   "kind": "switch",
+   "name": "commit_guard",
+   "text": "Commits ask first: yes",
+   "caveat": "It sees the command, not what a script runs",
+   "where": null,
+   "source": "Tako",
+   "changed": null
+  },
+  {
+   "force": "enforced",
+   "kind": "permission",
+   "effect": "deny",
+   "text": "Bash(git push --force:*)",
+   "caveat": null,
+   "where": null,
+   "source": ".claude/settings.json",
+   "changed": null
+  },
+  {
+   "force": "enforced",
+   "kind": "permission",
+   "effect": "allow",
+   "text": "Bash(git:*)",
+   "caveat": "Tako's hook still asks before a commit",
+   "where": null,
+   "source": ".claude/settings.local.json",
+   "changed": null
+  },
+  {
+   "force": "enforced",
+   "kind": "hook",
+   "text": "PreToolUse Bash: ./scripts/guard.sh",
+   "caveat": null,
+   "where": null,
+   "source": ".claude/settings.json",
+   "changed": null
+  },
+  {
+   "force": "enforced",
+   "kind": "setting",
+   "text": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"",
+   "caveat": "Overridden by Tako: no co-author line",
+   "where": null,
+   "source": ".claude/settings.json",
+   "changed": null
+  },
+  {
+   "force": "advice",
+   "kind": "switch",
+   "name": "no_coauthor",
+   "text": "Co-author line: removed",
+   "caveat": "Removed from Claude's instructions; Claude could still write one",
+   "where": null,
+   "source": ".tako/rules.json",
+   "changed": null
+  }
+ ],
+ "not_in_force": [
+  "~/.claude/settings.json: Tako runs with project and local settings only."
+ ],
+ "cut": false,
+ "problem": null
+}

@@ -8,6 +8,7 @@ use Tako::Worktree;
 use Tako::Framework;
 use Tako::Usage;
 use Tako::Conductor;
+use Tako::Rules;
 use JSON::Fast;
 
 #| Runs one run, block by block (docs/runner.md). Each step folds the event
@@ -385,17 +386,41 @@ method start(:%parameters, :@skip is copy, Str :$conductor = 'tako', :%framework
             :%!contracts, :%ticket));
         %prompt = prompt-record($file);
     }
+    # api.md §40.4: the switches and the configured rules, frozen for every process of the run.
+    my %rules = freeze-rules(main => $!project, :$!home, performers => self!rule-performers(%parameters, %all));
     my %e = self!emit(type => 'run-started', pipeline => %!graph<pipeline>,
                       :%parameters, skipped => @skip.Array, :$conductor,
                       |(conductor_prompt => %prompt if %prompt), |%session-choice,
                       |(framework => %frozen if %frozen), |(budget => %budget if %budget),
                       |(stages => %stages if %stages), |(ticket => %ticket if %ticket),
                       |(daily_budget => False unless $daily-budget),
-                      |(projects => %all if %all), |(append_file => 'append.md' if %projects));
+                      |(projects => %all if %all), |(append_file => 'append.md' if %projects), :%rules);
     self!emit(type => 'block-skipped', block => $_, reason => 'switched off') for @skip;
     if %base { self!create-worktree(%base); self!ensure-tree }
     self!index-conductor if %prompt;
     %e
+}
+
+#| The stages' agents for the rules record (api.md §40.4): per stage its
+#| id, agent, the main folder its file is looked up in, and whether R2
+#| makes it read-only (inside a `parallel`).
+method !rule-performers(%parameters, %projects --> List) {
+    %!index.keys.sort.map(-> $id {
+        my %node = %!index{$id}<node>;
+        next unless %node<kind> eq 'stage';
+        my $name = performer-name(%node, %parameters);
+        my $h = agent-project($name);
+        %( :$id, agent => $h.defined ?? $name.substr($h.chars + 1) !! $name,
+           repo => $h.defined && (%projects{$h}:exists) ?? %projects{$h}.IO !! $!project,
+           read-only => so ancestors(%!index, $id).grep({ %!index{$_}<node><kind> eq 'parallel' }) )
+    }).List
+}
+
+#| The keys the run's frozen `rules` add to every Claude process's
+#| `--settings` (api.md §40.1 to §40.3); none for a run without `rules`.
+#| The `InstructionsLoaded` hook writes to the run folder in the main tree.
+method !rule-settings(--> Hash) {
+    rule-settings(self!started<rules>, instructions => $!dir.add('instructions.jsonl'))
 }
 
 method !wants-worktree(--> Bool) { $!worktrees && wants-worktree(%!graph) }
@@ -1324,7 +1349,7 @@ method !call(Str $session, Str $mode, Str $message, Str $full-message, %p,
         my %c = invoke(@!claude,
                cli-args(:message($msg), :$session, :mode($m), :performer-args(%p<args>.list),
                         :$schema, :model(%p<model>), :effort(%p<effort>), :$plugin-dir, :$!max-turns, :$mcp-config,
-                        settings => self!read-rule($where), :%framework),
+                        settings => merge-settings(self!read-rule($where), self!rule-settings), :%framework),
                :cwd(self!tree($where)), :$stream, :$!no-progress, :$!home);
         # api.md §23.2: this call's own cost goes to usage.jsonl.
         record-cost(exec-totals(read-stream($stream))<cost> - $before, :$!home);
@@ -2099,7 +2124,8 @@ method !spawn-chat(Str $id, $exec, Str $how, Str $mode, Str :$line!) {
                               permission-mode => $mode,
                               performer-args => with-agents(%p<args>.list, %agents),
                               model => %l<model>, effort => %l<effort>, plugin-dir => %plugin<dir>, :$mcp-config,
-                              plans-dir => self!plans-dir($where).absolute, settings => self!read-rule($where),
+                              plans-dir => self!plans-dir($where).absolute,
+                              settings => merge-settings(self!read-rule($where), self!rule-settings),
                               :%framework, add-dirs => %projects.sort(*.key)».value));
         $why = $chat.start;
         try .unlink with $mcp-config if $why;

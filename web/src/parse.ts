@@ -10,6 +10,7 @@ import {
   type Ticket, type TicketInfo, type TicketSetup, type JiraSite, type JiraKey, type LinearKey, TRACKERS, type TemplateRenamed,
   GIT_ACTIONS, GIT_INDEX, GIT_TREE, type GitCommit, type GitDraft, type GitFile, type GitRefusal, type GitStatus, type QuitWorking,
   SNIPPET_SCOPES, COMMAND_KINDS, type Snippet, type SkippedSnippet, type SnippetList, type ClaudeCommand,
+  RULE_SWITCH_NAMES, RULE_FROM, RULE_FORCES, PERMISSION_EFFECTS, type RuleRow, type RuleSwitches, type RulesAnswer,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -1258,4 +1259,50 @@ function claudeCommand(v: unknown, path: string): ClaudeCommand {
 /** E65's 200. */
 export function parseCommands(v: unknown, path = 'commands response'): ClaudeCommand[] {
   return list(obj(v, path), 'commands', path, claudeCommand);
+}
+
+// ---- Rules (api.md §40) ----
+
+/** E66's and E67's `switches`: both switches, each on or off and the file it came from. */
+export function parseRuleSwitches(v: unknown, path = 'switches'): RuleSwitches {
+  const o = obj(v, path);
+  const one = (name: string) => {
+    const s = obj(o[name], `${path}.${name}`);
+    return { on: bool(s, 'on', `${path}.${name}`), from: oneOf(s, 'from', RULE_FROM, `${path}.${name}`) };
+  };
+  return { no_coauthor: one('no_coauthor'), commit_guard: one('commit_guard') };
+}
+
+function ruleRow(v: unknown, path: string): RuleRow {
+  const o = obj(v, path);
+  const where = o.where === null || o.where === undefined ? null : strings(o, 'where', path);
+  return {
+    force: oneOf(o, 'force', RULE_FORCES, path),
+    kind: str(o, 'kind', path),
+    name: nullable(o, 'name', path, (r, k, p) => oneOf(r, k, RULE_SWITCH_NAMES, p)),
+    effect: nullable(o, 'effect', path, (r, k, p) => oneOf(r, k, PERMISSION_EFFECTS, p)),
+    text: str(o, 'text', path),
+    caveat: nullable(o, 'caveat', path, str),
+    where,
+    source: str(o, 'source', path),
+    changed: nullable(o, 'changed', path, bool),
+  };
+}
+
+/** E66's 200 (api.md §40.5). `not_in_force`, `cut` and `problem` may be left out. */
+export function parseRules(v: unknown, path = 'rules response'): RulesAnswer {
+  const o = obj(v, path);
+  return {
+    switches: parseRuleSwitches(o.switches, `${path}.switches`),
+    frozen: bool(o, 'frozen', path),
+    rules: list(o, 'rules', path, ruleRow),
+    notInForce: o.not_in_force === undefined ? [] : strings(o, 'not_in_force', path),
+    cut: o.cut === undefined ? false : bool(o, 'cut', path),
+    problem: nullable(o, 'problem', path, str),
+  };
+}
+
+/** E67's 200: the switches as they now resolve. */
+export function parseRuleSet(v: unknown, path = 'rules set response'): RuleSwitches {
+  return parseRuleSwitches(obj(v, path).switches, `${path}.switches`);
 }

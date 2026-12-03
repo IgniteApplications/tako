@@ -119,6 +119,11 @@ arrives on the stream, never from the POST response.
 | E63 | `POST /api/snippets/{scope}/{name}/rename` | A new title and the name made from it (section 39) |
 | E64 | `POST /api/snippets/{scope}/{name}/delete` | Delete a snippet (section 39) |
 | E65 | `GET /api/commands?project=&run=` | The Claude Code commands and skills a chat there can run (section 39) |
+| E66 | `GET /api/rules?project=&run=` | The rules a run is under, or a new run would be, Enforced first, then Advice only (section 40) |
+| E67 | `POST /api/rules` | Set `no_coauthor`, `commit_guard` or `sandbox`, personal or for a project, for new runs (sections 40, 41) |
+| E68 | `POST /api/rules/suggest` | A cheap Claude call pre-picks one of five must templates for a line, or says it cannot be enforced (section 41) |
+| E69 | `POST /api/rules/musts` | Preview (`dry_run`) or save a must, personal or for a project (section 41) |
+| E70 | `POST /api/rules/musts/{id}/delete` | Remove a must (section 41) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -458,6 +463,7 @@ Recorded runs for building the frontend with no backend:
 | `web/fixtures/projects.json` | E13 response: the example in section 9.1 |
 | `web/fixtures/folders.json` | E56 responses for a `shop-*` family (section 35.6) |
 | `web/fixtures/snippets/` | E59 and E65 responses: `list.json`, `empty.json`, `commands.json` (section 39.6) |
+| `web/fixtures/rules/` | E66 responses: `run.json`, `guard-off.json`, `new.json`, `none.json` (section 40.8); `musts.json`, `suggest.json`, `must-preview.json` (section 41.9) |
 | `web/fixtures/templates.json` | E15 response for the first project: the five shipped templates and some agents |
 | `web/fixtures/bugfix-tkt-1234/blocks/fix.2.live.jsonl` | E12 for `fix` exec 2: one `{"id", "parts"}` per line, as in section 9.3. Next to it `fix.2.stream.jsonl`, the trimmed stream it comes from (backend test) |
 | `web/fixtures/solo-chat/` (to be recorded) | A `solo` chat: the events of section 10.5, `blocks/work.1.live.jsonl` with `delta`, `parts`, `turn`, `blocks/work.1.turn-2.diff`, `attachments/1-login-error.png` |
@@ -6808,3 +6814,330 @@ Both sides build against 39.2's examples and 39.6's fixtures, in parallel.
 ### 39.9 Out
 
 Placeholders; snippet subfolders; `#` in the builder; plugin commands and built-ins in the picker; sharing a snippet across projects (copy the file); undo for Delete.
+
+## 40. Rules: the co-author line and a commit guard, and a panel of what is in force
+
+**Accepted 2026-12-02** (the maintainer decided the switches, the hook, the defaults and the per-project file, after [rules-constraints.md](notes/rules-constraints.md), measured on 2.1.332) ([ADR-039](decisions/ADR-039-rules.md)). Claude adds "Co-Authored-By: Claude …" because Claude Code's own prompt says so, and commits without showing the message. Two switches go into Tako's `--settings` on every process. A Rules panel lists every rule a run or chat is under, **Enforced** first, then **Advice only**. Two endpoints, E66 and E67. `run-started` gains `rules`. No new event, no language item.
+
+### 40.1 The switches
+
+| Switch | Default | Added to Tako's one `--settings` JSON | Given to |
+|---|---|---|---|
+| `no_coauthor` | on | `"attribution": {"commit": "", "pr": ""}` | Every stage and chat, and E53's draft call |
+| `commit_guard` | on | Tako's PreToolUse hook on `Bash` (40.2) and `"disableAllHooks": false` | Every stage and chat |
+
+- **Where they are set:** `<main folder>/.tako/rules.json` (the project's, committed; never a worktree, as §39.1), then `~/.tako/rules.json` (personal), then the default. Both files hold `{"no_coauthor": bool, "commit_guard": bool}`; a key may be missing. A file that does not parse is ignored, and E66 names it in `problem`. Only E67 writes them (temporary file, then rename, under the server lock).
+- **Why Tako passes them:** every process runs with `--setting-sources project,local` (ADR-006), so an `attribution` in `~/.claude/settings.json` never applies in Tako.
+- **`attribution` removes an instruction; it blocks nothing.** By default Claude Code puts the line in its Bash tool prompt and in a reminder (measured). Tako's `--settings` beats a project `.claude/settings.json` that sets its own line (measured). `includeCoAuthoredBy` is a deprecated fallback; Tako does not use it.
+- **`disableAllHooks: false`** is always set: the `InstructionsLoaded` hook needs it (40.3), and a local `true` silently turned the guard off (measured). It also turns back on project hooks a local setting switched off; E66 shows that row as overridden.
+- **The merge:** `permissions` and `hooks` are merged list by list with V14's `allow` rule and the project's values; no key overwrites another. Today's merge is shallow (Claude.rakumod:244, :637): fix it first.
+- **Tako's own commits** carry no co-author line: the end and merge commits use `commit-tree` (Worktree.rakumod:329, :420), E49 commits the user's text.
+
+### 40.2 The commit guard hook
+
+One script shipped with Tako, `resources/hooks/tako-hook` (perl, which macOS has and the Git panel already uses). Tako runs it as `perl '<absolute path>' <mode>`, never the bare path: an installed copy can lose its exec bit or shebang, and the guard would then switch off without a word (raku-engineer, 2026-12-02):
+
+```json
+"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "perl '/…/resources/hooks/tako-hook' commit-guard"}]}]}
+```
+
+- **Reads** the hook input on stdin and looks at `tool_input.command`.
+- **Asks** when the text runs git with one of `commit`, `merge`, `pull`, `cherry-pick`, `revert`, `rebase`, `am`. These make or rewrite commits on a branch. Git may appear by path (`/usr/bin/git`), after `env` or `X=y`, with `-C dir` or `-c k=v` before the subcommand, after `&&`, `;` or `|`, or inside a `bash -c` or `sh -c` string. `commit-tree`, `stash` and `tag` are left alone: they move no branch.
+- **The answer:** `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": "Tako asks before every commit."}}`. Input it cannot read (not JSON, no `tool_input.command`) asks too: the guard never fails open. Anything else: exit 0, no output, so Claude Code's own rules decide.
+- **In a chat** the ask arrives as the existing `tool` wait (§10.1) with the whole command, a heredoc message included; `-F <file>` shows only the path. An `always` answer is the exact command (§10.1), so it never covers the next commit.
+- **In a stage** (`--permission-prompts none`) the ask is refused at once and the turn goes on (measured). The stage ends with a refused permission, as today without an allow rule (R3). Tako's end commit on `base` replaces a stage's commits anyway (runner.md §12).
+- **Not seen:** the guard reads the command text, not what a program does. A commit inside a script file (`sh ./c.sh`), `make` or `python x.py` goes through. The guard is not a sandbox.
+- **Over-cautious, known:** it asks on the words anywhere in the text, quotes included (`grep "git merge" notes.md`). In a chat that is one extra card; in a stage, a refusal.
+- **Off:** no hook. Commits still ask unless a project rule allows git (rules-constraints finding 2); E66 says which.
+- **perl missing:** the hook cannot run. At start Tako checks that perl is on PATH; if not, `rules` records `"perl": false` and E66's guard row reads "Commits ask first: no", caveat "perl not found: the guard cannot run", labelled advice, never enforced.
+
+### 40.3 What loaded: the `InstructionsLoaded` hook
+
+Every process of a run, whatever the switches, also gets:
+
+```json
+"InstructionsLoaded": [{"hooks": [{"type": "command", "command": "perl '/…/resources/hooks/tako-hook' instructions /Users/you/dev/shop/.tako/runs/<id>/instructions.jsonl"}]}]
+```
+
+The script appends one line per file Claude Code loads: `{"time", "session", "file_path", "memory_type", "load_reason"}`, taken from the hook input. The file sits in the run folder in the main tree, also for a worktree run. It is a process output, like a stream file: the API reads it, the run's state never depends on it. Sessions map to blocks through `block-started`. Nested files that load later arrive when they load. Why not scan: Claude Code skips some files a scan would list (measured), and `init` names none.
+
+### 40.4 Frozen in `run-started`
+
+At start (E11, E4, `tako run`), before `run-started`, Tako resolves the switches and reads the settings for the tree the run will work in. For a worktree run that is the main folder's files, which the worktree copies.
+
+```json
+"rules": {"no_coauthor": {"on": true, "from": "project"}, "commit_guard": {"on": true, "from": "default"},
+  "files": {".claude/settings.json": "sha256:41c0…", ".claude/settings.local.json": "sha256:9e7a…",
+            ".claude/agents/backend-engineer.md": "sha256:5f1e…"},
+  "read": [
+    {"force": "enforced", "kind": "permission", "effect": "deny", "text": "Bash(git push --force:*)", "where": null, "source": ".claude/settings.json"},
+    {"force": "enforced", "kind": "permission", "effect": "allow", "text": "Bash(git:*)", "where": null, "source": ".claude/settings.local.json"},
+    {"force": "enforced", "kind": "hook", "text": "PreToolUse Bash: ./scripts/guard.sh", "where": null, "source": ".claude/settings.json"},
+    {"force": "enforced", "kind": "setting", "text": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"", "where": null, "source": ".claude/settings.json", "overridden_by": "Tako"},
+    {"force": "enforced", "kind": "tools", "text": "Only Read, Grep, Edit, Bash", "where": ["fix"], "source": ".claude/agents/backend-engineer.md"},
+    {"force": "advice", "kind": "agent", "text": "Agent backend-engineer", "where": ["fix"], "source": ".claude/agents/backend-engineer.md"}],
+  "cut": false}
+```
+
+| Read from (Claude Code's `project,local` sources only) | Rows |
+|---|---|
+| `<tree>/.claude/settings.json`; `<main folder>/.claude/settings.local.json` (read from the main root, runner.md §12); the managed settings file if present (`/Library/Application Support/ClaudeCode/managed-settings.json`) | `permission` (`deny`, `ask`, `allow`) and `hook` (event, matcher, command cut to 300 characters): enforced. `setting` for each key Tako's `--settings` overrides (`attribution`, `disableAllHooks`), with `overridden_by: "Tako"` |
+| The run's agents (performers in the frozen graph) | `tools` (their `tools:`) and R2's `--disallowedTools` for a `parallel`: enforced. `agent` (the prompt): advice |
+| The log, at E66 time (not frozen): `run-started.parameters` and a chat's first `block-started.message` | `boundary`: each line of a closed `<boundaries>` section, advice (40.5) |
+
+- `from`: `project`, `mine` or `default`, the file the value came from.
+- `files`: the SHA-256 of each file read, by `source`; E66 marks a row `changed` from it. File bytes never go in the log.
+- At most 200 rows, then `"cut": true`.
+- `"perl": false` only when perl was not on PATH at start: the guard could not run (40.2). Absent: found.
+- **Every process of the run uses the frozen switches**, never the live files: each stage, retry, `afresh`, `--resume`, E16 and recovery, as with the framework (§12.3). The `read` rows are a record; Claude Code reads the files itself.
+- **Absent `rules`:** the run started before §40, or was imported. It runs without the switches or hooks, exactly as before.
+
+### 40.5 E66 `GET /api/rules?project=&run=`: what is in force
+
+Without `run`: the switches a new run in `project` would get now, and the configured rows of its main folder; no `instructions` rows (they exist only once Claude runs). Without `project` too: the personal switches only. With `run`: that run's frozen `rules`, rows from its own record, and the rows of `instructions.jsonl`. `404` unknown project or run.
+
+```
+GET /api/rules?project=-Users-you-dev-shop&run=2026-12-02-solo-fix-the-login
+200 {"switches": {"no_coauthor": {"on": true, "from": "project"}, "commit_guard": {"on": true, "from": "default"}},
+     "frozen": true,
+     "rules": [
+       {"force": "enforced", "kind": "switch", "name": "commit_guard", "text": "Commits ask first: yes", "caveat": "It sees the command, not what a script runs", "where": null, "source": "Tako", "changed": null},
+       {"force": "enforced", "kind": "mode", "text": "Permission mode: manual", "caveat": null, "where": ["work"], "source": "Tako", "changed": null},
+       {"force": "enforced", "kind": "permission", "effect": "allow", "text": "Bash(git:*)", "caveat": "Tako's hook still asks before a commit", "where": null, "source": ".claude/settings.local.json", "changed": false},
+       {"force": "enforced", "kind": "hook", "text": "PreToolUse Bash: ./scripts/guard.sh", "caveat": null, "where": null, "source": ".claude/settings.json", "changed": true},
+       {"force": "enforced", "kind": "setting", "text": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"", "caveat": "Overridden by Tako: no co-author line", "where": null, "source": ".claude/settings.json", "changed": false},
+       {"force": "advice", "kind": "switch", "name": "no_coauthor", "text": "Co-author line: removed", "caveat": "Removed from Claude's instructions; Claude could still write one", "where": null, "source": ".tako/rules.json", "changed": null},
+       {"force": "advice", "kind": "instructions", "text": "CLAUDE.md", "caveat": null, "where": ["work"], "source": "/Users/you/dev/shop/CLAUDE.md", "changed": null},
+       {"force": "advice", "kind": "boundary", "text": "Never push to main", "caveat": null, "where": ["work"], "source": "Task text", "changed": null},
+       {"force": "advice", "kind": "framework", "text": "Framework full: appended prompt", "caveat": null, "where": null, "source": "~/.claude/CLAUDE.md", "changed": null}],
+     "not_in_force": ["~/.claude/settings.json: Tako runs with project and local settings only."],
+     "cut": false, "problem": null}
+```
+
+- **A row:** `force` (`enforced` or `advice`), `kind`, `text` (one line, made by the server), `caveat` (one line or `null`), `where` (block ids, or `null` for all), `source` (a path in the tree, `~/…` under HOME, an absolute path elsewhere, or `Tako`; a switch's is `.tako/rules.json`, `~/.tako/rules.json` or `Tako`), `changed` (`true` when the file's hash differs now; `null` without a hash or without `run`). A switch row adds `name`.
+- **Order:** enforced first (switch `commit_guard`, mode, permission `deny` `ask` `allow`, hook, setting, tools), then advice (switch `no_coauthor`, instructions in load order, agent, boundary, framework). A switch row opens its group.
+- **The two switch lines:** `commit_guard` on: "Commits ask first: yes", caveat "It sees the command, not what a script runs"; off: "Commits ask first: no", `force: "advice"`, with the caveat "Commits still ask unless a rule allows git" or "`<source>` allows `<rule>`: commits go through"; on without perl: "Commits ask first: no", caveat "perl not found: the guard cannot run", `force: "advice"` (40.2). `no_coauthor` is always `advice`: on: "Co-author line: removed", caveat "Removed from Claude's instructions; Claude could still write one"; off: "Co-author line: Claude adds it".
+- **Overrides:** a project setting Tako's `--settings` replaces is a `setting` row with the caveat "Overridden by Tako: …"; `disableAllHooks: true` gives "Overridden by Tako: hooks stay on".
+- **Rows from the run's record:** `mode` per block (a stage: "acceptEdits, nobody answers prompts"; a chat: its current mode from the fold); `framework` from `run-started`'s `framework` (§12.3); `instructions` from `instructions.jsonl` (`where`: the blocks of the sessions that loaded it; one row per file); `boundary` (below).
+- **`boundary` rows** (decided by the maintainer 2026-12-02): a prompt made by /build-prompt carries a `<boundaries>…</boundaries>` section. When a run's task text (`run-started.parameters`: New run's Task and More information) or a chat's first message (its first `block-started.message`) holds one, E66 adds one row per line of it: `force: "advice"`, `kind: "boundary"`, `text` the line trimmed with a markdown bullet or number dropped, cut to 200 characters; `where` the blocks it was handed to (the stages whose `block-started.inputs` name that parameter, or the chat), `null` when none yet; `source` `"Task text"` or `"First message"`; `caveat` and `changed` `null`. A line in both is one row with both places. At most 40 rows. An unclosed tag gives none; angle brackets inside the text are kept. Read from `events.jsonl` only, never frozen: no new event.
+- **`not_in_force`:** `~/.claude/settings.json` always; `~/.claude/CLAUDE.md` when the framework excludes it.
+- **`frozen`:** `false` without `run`, and for a run without `rules` (then only the record rows show, and the panel says so).
+- **Neither `project` nor `run`:** `200`; `switches` resolve personal, then default (no project level); `rules` holds only the two switch rows. The switch toggles read only `switches` from it.
+
+### 40.6 E67 `POST /api/rules`: set a switch
+
+```
+POST /api/rules  {"scope": "project", "project": "-Users-you-dev-shop", "no_coauthor": true}
+200 {"switches": {"no_coauthor": {"on": true, "from": "project"}, "commit_guard": {"on": true, "from": "default"}}}
+POST /api/rules  {"scope": "mine", "commit_guard": false}
+200 {"switches": {"no_coauthor": {"on": true, "from": "default"}, "commit_guard": {"on": false, "from": "mine"}}}
+400 {"error": "Rules take no_coauthor and commit_guard: true, false, or null to remove."}
+```
+
+`scope` is `mine` or `project` (then `project`, an E13 id, is required). `null` removes the key from that file; the next level then applies. The answer gives the switches as they now resolve for `project` (personal only without it). New runs and E53 use them; a started run keeps its frozen switches. A project write goes to the main folder only and makes `.tako/` through Runner.rakumod:167-185. JSON body and the §37.4 `Origin` check.
+
+### 40.7 What the UI shows
+
+- **Rules** in each run's header, next to the framework name (a chat is a run). It opens a side panel from E66 with `run`.
+- **Top line:** "Enforced: Claude Code applies it, whatever Claude does. Advice only: text Claude reads and may ignore."
+- **Two groups, Enforced then Advice only.** Each row shows its plain label, `text`, the `caveat` under it, `where`, and `source` muted. It shows "changed since start" when `changed`. "Not in force" lines sit at the foot, muted.
+- **Under the switches:** "This run keeps the rules it started with." Then "Change for new runs" with two toggles per switch, For me and For <project>. Each has a Reset for the project (E67 `null`).
+- **New run's Options:** the two switches with where each comes from (E66 without `run`), and "All rules…" opening the same panel for the chosen project.
+- **No `rules`:** "Not recorded: this run started before rules were recorded."
+
+### 40.8 Fixtures
+
+`web/fixtures/rules/`: `run.json` (40.5's example), `guard-off.json` (`commit_guard` off by `mine`, a project `allow Bash(git:*)` and the "commits go through" caveat), `new.json` (E66 without `run`), `none.json` (a run without `rules`). The fixture server answers E66 from them and E67 in memory. The UI reads rules only from E66, never from `events.jsonl` or `instructions.jsonl`.
+
+### 40.9 Build checklist
+
+**raku-engineer**
+- **Fix the shallow `--settings` merge first** (Claude.rakumod:244, :637): `permissions` and `hooks` merge list by list.
+- `resources/hooks/tako-hook` with two modes, `commit-guard` and `instructions <file>`. Table-test the guard on 15 of the 16 forms of rules-constraints finding 2 (all but `sh ./c.sh`, which goes through, 40.2) plus `merge`, `pull`, `cherry-pick`, `revert`, `rebase`, `am` (ask), and `git status`, `git log`, `git diff`, `git commit-tree`, `git stash` (no ask).
+- **Probe** (runner.md V29, the fake-API rig of rules-constraints, $0): Tako's hooks next to a project's own PreToolUse hook (both run?); the guard against a project `allow Bash(git:*)` in a chat and a stage; `InstructionsLoaded` from a worktree writing to the main tree's run folder; a resumed session (does it fire again?).
+- `Tako::Rules`: resolve the switches (project, mine, default), read the settings files and agents, the rows, the freeze; `rules` in `run-started` at E11, E4 and `tako run`; `attribution` in E53's call (live switches); E66, E67.
+- Tests: no files give both on; a project key beats a personal one, and `null` removes it; E67 refuses other keys; a run keeps its switches after E67; every process's args carry both hooks and `disableAllHooks: false` when the switch is on, and the `InstructionsLoaded` hook always; V14's `allow` survives the merge; an edited settings file is `changed`; 201 rows give `cut`; no new event type.
+
+**react-engineer**
+- `contract.ts` types, `data.ts` calls, 40.8's fixtures; the Rules panel and New run's switches (40.7). Table-tested: Enforced before Advice only, every row labelled, caveats shown.
+
+### 40.10 Decided
+
+- **Maintainer, 2026-12-02:** the co-author switch (`attribution`, commit and PR) and the commit guard (Tako's hook, `disableAllHooks: false`), both on by default; per project in `<main folder>/.tako/rules.json` over personal `~/.tako/rules.json`; stages refuse the ask; `attribution` labelled as removed from Claude's instructions; Tako's overrides shown; instruction files from an `InstructionsLoaded` hook; every rule labelled Enforced or Advice only, Enforced first.
+- **Architect, 2026-12-02 (veto here):** the guard asks on `commit`, `merge`, `pull`, `cherry-pick`, `revert`, `rebase`, `am`, not `commit-tree`, `stash`, `tag`; one shipped perl script for both hooks; `instructions.jsonl` in the run folder as a process output; frozen in `run-started`; the project file symmetric for both switches.
+
+### 40.11 Out
+
+More switches (push, PRs); editing a project's allow rules from the panel (Tako writes only `.tako/` and `~/.tako/`); `@imports` listed apart; the text of an instruction file in the panel; the guard inside scripts and build tools.
+
+## 41. Make it a must: five templates, a confirm step, and a sandbox switch
+
+**Accepted 2026-12-02** (the maintainer decided the sandbox switch, the scope, and five templates pre-picked by a Claude call, after [must-rules-constraints.md](notes/must-rules-constraints.md), measured on 2.1.332) ([ADR-040](decisions/ADR-040-make-it-a-must.md)). On an Advice only row of the Rules panel (§40), **Make it a must** turns the line into an enforced rule, if it fits one of five templates. Three endpoints, E68 to E70; E66 and E67 grow. Musts are frozen in `run-started.rules` (§40.4). No new event, no language item.
+
+### 41.1 The templates
+
+| `template` | `value` | Compiles to (always) | With `sandbox` on, also | Label without the sandbox |
+|---|---|---|---|---|
+| `no-command` | Command words, e.g. `git push` | `permissions.deny` `Bash(<value>:*)`, and the `must` hook answers `deny` (41.3) | Nothing more | Enforced, caveat "It sees the command, not what a script runs" |
+| `ask-command` | Command words | `permissions.ask` `Bash(<value>:*)`, and the `must` hook answers `ask` | Nothing more | Enforced, caveat "Stages: never, nobody can answer. It sees the command, not what a script runs" |
+| `no-write` | A glob in the tree, e.g. `prod/**` | `permissions.deny` `Edit(<value>)` | `sandbox.filesystem.denyWrite` `[<value>]` | "Enforced for file edits and shell writes; a program can still write" |
+| `no-read` | A glob in the tree | `permissions.deny` `Read(<value>)` | `sandbox.filesystem.denyRead` `[<value>]` | "Enforced for file reads and shell reads; a program can still read" |
+| `no-host` | A host, e.g. `api.stripe.com` | `permissions.deny` `WebFetch(domain:<value>)`, and the `must` hook answers `deny` on the host in a Bash command | `sandbox.network.deniedDomains` `[<value>]` | "Enforced for web fetches and commands that name the host; a program can still connect" |
+
+- **Values Tako accepts:** command words, at most 200 characters, no newline, no `:` or `*` (Tako adds `:*`). A glob relative to the tree, with no `..`, no leading `/` or `~`, and no `//`. A host name (letters, digits, `-`, `.`, an optional leading `*.`). Anything else is `400`.
+- **Rules are made by the server only.** Neither the Claude call nor the UI ever sends rule text.
+- **The relative globs** follow the measured form (`Edit(prod/**)` in `--settings`, relative to the process's cwd, the run's tree).
+- **Stages and "ask before":** nobody answers a prompt in a stage, so an `ask-command` must is a refusal there (rules-constraints finding 3). The confirm step says so.
+
+### 41.2 Where musts live, and the sandbox switch
+
+Both `.tako/rules.json` files of §40.1 gain two keys:
+
+```json
+{"no_coauthor": true, "commit_guard": true, "sandbox": false,
+ "musts": [{"id": "m-7c2a", "template": "no-command", "value": "git push", "from": "Never push to main.",
+            "made": "2026-12-02T16:40:11+01:00"}]}
+```
+
+- **`sandbox`:** resolved like the other switches (project, then mine, then the default **off**). When on, Tako adds `"sandbox": {"enabled": true, "allowUnsandboxedCommands": false, "filesystem": {"denyWrite": […], "denyRead": […]}, "network": {"deniedDomains": […]}}` to its `--settings`, with the lists from the musts. `allowUnsandboxedCommands: false` closes `dangerouslyDisableSandbox` (measured). The keys are from 2.1.332's schema.
+- **`musts`:** the musts of the project file and the personal file both apply. The same `template` and `value` in both counts once. `id` is `m-` plus 4 hex characters, unique within its file. `from` is the line it was made from, cut to 200 characters, or `null`.
+- **Frozen:** `run-started.rules` gains `"sandbox": {"on": false, "from": "default"}` and `"musts": [{…, "scope": "project"}]`, the compiled rules included. Every process of the run uses them (§40.4). A must made during a run reaches the next run or chat only.
+- **Writes:** E67 for `sandbox`, E69 and E70 for `musts`, all under the server lock (temporary file, then rename). A project file is in the main folder only, never a worktree (§40.1).
+
+### 41.3 The `must` hook
+
+The same script as §40.2 gets a third mode. Tako adds a second PreToolUse entry on `Bash` only when the run has a command or host must:
+
+```json
+{"matcher": "Bash", "hooks": [{"type": "command", "command": "perl '/…/resources/hooks/tako-hook' must eyJkZW55Ijpb…"}]}
+```
+
+- **The argument** is base64 of `{"deny": ["git push"], "ask": ["npm publish"], "hosts": ["api.stripe.com"]}`. It is built from the frozen musts, so no file and no shell quoting are needed.
+- **Commands** match as in the commit guard (40.2): the words as a command, by path, after `env` or `X=y`, after `&&` `;` `|`, inside `bash -c` or `sh -c`. When the words start with `git`, global options (`-C dir`, `-c k=v`) may come between. Answer: `deny` with "Tako: a must forbids `<words>`.", or `ask`.
+- **Hosts:** the host anywhere in the command text. Answer: `deny`.
+- **Measured:** the hook stopped 12 of 13 push forms, also under `bypassPermissions`. `sh ./p.sh` got through: the hook sees text, not what a script does. It also over-blocks words in the text (`ls prod`, `echo api.stripe.com`).
+- **Combined with the guard:** both hooks run, and `deny` beats `ask`. Unreadable input answers `deny`, so the hook never fails open. Without perl, the must rows say so as in 40.2, `force: "advice"`.
+
+### 41.4 E68 `POST /api/rules/suggest`: pre-pick a template
+
+```
+POST /api/rules/suggest  {"project": "-Users-you-dev-shop", "text": "Never push to main."}
+200 {"suggestion": {"template": "no-command", "value": "git push"}, "cost": 0.0011}
+200 {"suggestion": null, "why": "Cannot be enforced: not a tool call.", "cost": 0.0009}
+200 {"suggestion": {"template": "commit-guard"}, "why": "The commit guard already does this.", "cost": 0.0010}
+```
+
+- **The call:** E53's isolation (`refresh-args`: haiku, `--tools ''`, `--no-session-persistence`, `project,local`), the `attribution` key, and cwd `~/.tako/tmp/suggest`. Tako adds `--json-schema` with `template` (the five names, `commit-guard` or `none`), `value` (a string) and `why`. The input is the line and the five templates with one example each, and no project files. The cost goes to `usage.jsonl`, as with E53.
+- **Server checks:** a `value` that fails 41.1's check gives `suggestion: null` and "Pick a template yourself.". `commit-guard` means the line is about commits or seeing the message first. The dialog then points at the guard, and offers to turn it on when it is off. No second rule.
+- `text` is 1 to 500 characters, else `400`. When Claude Code is missing or the call fails: `200`, `suggestion: null`, and `why` in plain words. The menu still works.
+
+### 41.5 E69 `POST /api/rules/musts`: preview or save a must
+
+```
+POST /api/rules/musts  {"scope": "project", "project": "-Users-you-dev-shop", "template": "no-write",
+                        "value": "prod/**", "from": "Do not touch prod/.", "dry_run": true}
+200 {"must": {"id": null, "template": "no-write", "value": "prod/**", "from": "Do not touch prod/.", "scope": "project"},
+     "words": "Claude may not change files in prod/**, in chats and stages, from the next run or chat.",
+     "rules": ["permissions.deny: Edit(prod/**)"],
+     "stages": "Stages cannot write in prod/**. A stage whose work is there will fail its task without saying so.",
+     "limit": "Without the sandbox, a program (python3, a script) can still write here. Turn on the sandbox for shop to close that.",
+     "duplicate": false}
+POST …  (same, "dry_run": false)
+201 {"must": {"id": "m-91be", …}, "words": "…", "rules": […], "stages": "…", "limit": "…", "duplicate": false}
+400 {"error": "A path is a glob in the project, like prod/** — not /etc or ../x."}
+```
+
+- **`dry_run: true`** saves nothing; the dialog calls it on every change of template, value or scope. **`false`** writes the must to the file of `scope`.
+- **`words`, `stages`, `limit`** are made by the server from the template, so the UI shows the same sentences E66 later shows. `limit` is `null` when the sandbox covers it, or when there is nothing to say. `rules` is the exact rule list, the hook and sandbox lines included.
+- **`duplicate: true`**, with `200` and nothing written, when the same `template` and `value` already exist in that file.
+- `scope` and `project` work as in E67. JSON body and the §37.4 `Origin` check.
+
+### 41.6 E70 `POST /api/rules/musts/{id}/delete`: remove a must
+
+```
+POST /api/rules/musts/m-91be/delete  {"scope": "project", "project": "-Users-you-dev-shop"}
+200 {"deleted": "m-91be"}
+```
+
+`404` when that file has no such id. Started runs keep it, the next run or chat no longer gets it. There is no undo; a committed project file keeps it in git history.
+
+### 41.7 E66 and E67 grow
+
+- **E66 `switches`** gains `"sandbox": {"on": false, "from": "default"}`. It is a row in the Enforced group: on gives "Sandbox: on", caveat "Network to unlisted hosts and writes outside the tree need approval; stages are refused"; off gives "Sandbox: off" as advice, with no caveat.
+- **E66 must rows:** `force: "enforced"` (`"advice"` without perl), `kind: "must"`, `id`, `template`, `scope`, `text` = the `words`' first sentence, `caveat` = 41.1's label limit or `null`, `source` = the file, `from` = the line. Order: right after the `commit_guard` switch.
+- **Boundary rows** whose text equals a must's `from` get `must: "<id>"` and the caveat "Made a must". They stay advice: the line itself is still text.
+- **Every advice row** gets `can_must: true`. The exceptions are `no_coauthor`, `framework` and rows with `must`.
+- **E67** takes `sandbox` (true, false or null) next to `no_coauthor` and `commit_guard`.
+
+```
+{"force": "enforced", "kind": "must", "id": "m-91be", "template": "no-write", "scope": "project",
+ "text": "Claude may not change files in prod/**", "caveat": "Enforced for file edits and shell writes; a program can still write",
+ "from": "Do not touch prod/.", "where": null, "source": ".tako/rules.json", "changed": null}
+```
+
+### 41.8 What the UI shows
+
+- **Make it a must** on every row with `can_must`. It opens a dialog:
+  - The line, editable. For a boundary row it is prefilled with the line; for an instructions row it starts empty ("Type the one line to enforce").
+  - E68 runs on open, and again after typing stops for 600 ms. Its pick preselects one of six choices: the five templates and **Cannot be enforced**. The cost shows muted.
+  - A value field for command words, a path or a host.
+  - The plain words, the exact rules, the `stages` line and the `limit` line, from E69 `dry_run`.
+  - Scope: **This project** (preselected) or **All my projects**.
+  - "From the next run or chat. This run keeps its rules." Then **Make it a must** (E69) and Cancel.
+- **Cannot be enforced:** "Cannot be enforced: not a tool call. It stays advice." No save button. For `commit-guard`: "The commit guard already does this", with **Turn on** when the guard is off (E67).
+- **A must row** renders its caveat on the same line as the label ("Enforced · for file edits and shell writes; a program can still write"), never a bare "Enforced". It shows "from: <line>" muted, and **Remove** (E70, "Remove this must? New runs and chats will not get it.").
+- **Sandbox** toggles next to the other switches (For me / For <project>). Turning it on shows the caveat first.
+
+### 41.9 Fixtures
+
+`web/fixtures/rules/`:
+- `musts.json`: E66 with a `no-command` must, a `no-write` must without the sandbox, the boundary row it came from, and the sandbox row off.
+- `suggest.json`: the three E68 answers of 41.4.
+- `must-preview.json`: 41.5's `dry_run`.
+
+The fixture server answers E68 from `suggest.json` by the line's first word, and E69 and E70 in memory.
+
+### 41.10 Build checklist
+
+**raku-engineer**
+- **Probe first** (runner.md V30, the fake-API rig of must-rules-constraints, $0): `sandbox.filesystem` and `network` lists from `--settings` next to a project's own `sandbox` key; a real stage under the sandbox (`npm install`, `~/.npm`, raku precompilation, git in a worktree whose `.git` is outside it); `deniedDomains` with the sandbox on. A result that differs changes 41.1 or 41.2 first.
+- `tako-hook must <base64>`. Table-test it on the 13 push forms of finding 1: 12 are `deny`, and `sh ./p.sh` goes through. Also test `ask` words, hosts, unreadable input (`deny`), and `git status` with a `git push` must (no answer).
+- `Tako::Rules`: the value checks, the compile (41.1), `words`, `stages` and `limit`, both lists, `sandbox`, and the freeze in `run-started.rules`. Merge into `--settings` list by list (§40.9's merge).
+- E68 (E53's call shape, `--json-schema`), E69 with `dry_run`, E70, and E66 and E67 as 41.7.
+- Tests:
+  - a `..` or absolute glob is `400`;
+  - a must made during a run is not in that run's args;
+  - a `no-write` must gives `Edit(...)` deny, plus `sandbox.filesystem.denyWrite` only with the sandbox on;
+  - `allowUnsandboxedCommands` is `false` whenever the sandbox is on;
+  - a duplicate is not written;
+  - a project must and a personal must both reach the args;
+  - no new event type.
+
+**react-engineer**
+- `contract.ts` types, `data.ts` calls, 41.9's fixtures, the dialog and must rows (41.8). Table-tested: a must row never renders a bare "Enforced"; "Cannot be enforced" has no save; scope preselects the project.
+
+### 41.11 Decided
+
+- **Maintainer, 2026-12-02:**
+  - a per-project `sandbox` switch, default off, symmetric with the personal file;
+  - path and host musts labelled honestly without it;
+  - the confirm dialog preselects this project, switchable to all my projects, from the next run or chat;
+  - five templates plus a cheap pre-picking call, where "cannot be enforced" is an answer;
+  - the user always confirms;
+  - musts listed with their line, and removable;
+  - "ask before" in a stage is "never", and the confirm says so.
+- **Architect, 2026-12-02 (veto here):**
+  - `musts` in the same `.tako/rules.json` files, and both lists apply;
+  - a second PreToolUse entry, `tako-hook must`, takes the frozen list as base64;
+  - E69 previews with `dry_run`, so the server makes every sentence;
+  - E68 may answer `commit-guard` instead of making a second rule;
+  - relative globs only.
+
+### 41.12 Out
+
+- A sixth template.
+- Musts from free rule text.
+- Host or path allowlists for the sandbox. They come with the first stage that needs them.
+- A must for one task only.
+- Editing a must: remove it and make it again.
+- The sandbox on Linux.

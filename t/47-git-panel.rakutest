@@ -463,6 +463,9 @@ subtest 'E53: a draft from the staged diff, cost recorded' => {
     my @args = fake-args($log)[0].list;
     ok @args[1].starts-with('Write a git commit message'), 'the prompt';
     ok (@args.join(' ') ~~ / '--model haiku' .* '--no-session-persistence' .* '--strict-mcp-config' /), "E35's isolation";
+    my $si = @args.first('--settings', :k);
+    is-deeply ($si.defined ?? from-json(@args[$si + 1]) !! Nil), { attribution => { commit => '', pr => '' } },
+        'api.md §40.1: no_coauthor (on by default) gives the call attribution';
     my $in = "$log.stdin".IO.slurp;
     ok $in.contains('The staged diff:') && $in.contains('+l') && $in.contains('Early'), 'stat, diff and subjects on stdin';
     ok read-history(:$home).first({ ($_<cost> // 0) == 0.0041 }), 'the cost in usage.jsonl';
