@@ -19,6 +19,7 @@ import { formatCost, formatDuration } from './labels';
 import { subagentNumbers, subagentSign, type SubagentCard } from './subagents';
 import { elapsedSeconds } from './card';
 import { EFFORT_ASKED, SWITCH_NOTE, modelForm, unknownModel } from './models';
+import { startsRound } from './ownStatus';
 import { EffortPicker, ModelPicker } from './ModelPickers';
 import { useSnippetHub, useSnippetPicker } from './useSnippetPicker';
 import { SaveAsSnippet } from './SnippetsView';
@@ -93,6 +94,10 @@ export interface ChatViewProps {
   comments?: DraftStore | null;
   /** The run's worktree was merged or discarded: E16 is refused (api.md §10.4). */
   gone?: 'merged' | 'discarded' | null;
+  /** Open the message box at once (Continue chatting after a merge, api.md §42.8). */
+  compose?: boolean;
+  /** The stage's tree was merged: continuing starts this round (api.md §42.7), and the buttons say so. */
+  startsRound?: number | null;
 }
 
 /** Every message of the execution's live text, in order; a reconnect never repeats one. */
@@ -468,7 +473,7 @@ export function ChatView(props: ChatViewProps) {
   const { comments, gone = null } = props;
   const thisExec = (list: readonly LineComment[]) => list.filter((c) => c.where.startsWith(`${block}/${exec}/`));
   const drafted = thisExec(comments?.drafts.comments ?? []).length;
-  const [continuingAsked, setContinuing] = useState(false);
+  const [continuingAsked, setContinuing] = useState(props.compose === true);
   /** A finished stage with comments: the message box is there to send them (E16), no extra click. */
   const continuing = continuingAsked || (drafted > 0 && !view.chat && view.status === 'done' && canContinue);
   /** Claude's questions are open: the card is the one way to answer, so the message box steps aside (api.md §10.7). */
@@ -679,7 +684,9 @@ export function ChatView(props: ChatViewProps) {
       {drafted > 0 && !composing && <p className={styles.hint}>{commentCount(drafted)} not sent. {commentsBlocked}</p>}
 
       {!composing && canContinue && view.status === 'done' && (
-        <button type="button" className={styles.continue} onClick={() => setContinuing(true)}>Continue as chat</button>
+        <button type="button" className={styles.continue} onClick={() => setContinuing(true)}>
+          {props.startsRound == null ? 'Continue as chat' : `Continue chatting${startsRound(props.startsRound)}`}
+        </button>
       )}
 
       {composing && (
@@ -750,7 +757,9 @@ export function ChatView(props: ChatViewProps) {
           </div>
           {switching && <p className={styles.hint}>{SWITCH_NOTE}</p>}
           <div className={styles.actions}>
-            <button type="submit" className={styles.send} disabled={!canSend}>Send</button>
+            <button type="submit" className={styles.send} disabled={!canSend}>
+              Send{props.startsRound != null && !view.chat ? startsRound(props.startsRound) : ''}
+            </button>
             <AttachButton onFiles={attach.add} quiet={false} />
             {drafted > 0 && <span className={styles.hint}>+ {commentCount(drafted)}</span>}
             {working && !asking && !(continuing && !view.chat) && (

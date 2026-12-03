@@ -2,7 +2,7 @@
 import {
   isContainer,
   type Block, type BlockStatus, type BlockWaitingEvent, type Graph, type HumanAnsweredEvent,
-  type LimitWaitEvent, type RunStatus, type TakoEvent,
+  type LimitWaitEvent, type OwnStatus, type RunStatus, type RunStatusEvent, type TakoEvent,
 } from './contract';
 
 export interface Totals { cost: number; duration: number; tokens: number }
@@ -130,6 +130,8 @@ export function fold(graph: Graph, events: readonly TakoEvent[]): RunView {
       case 'run-ticket': continue;
       // The name changes no block and no state (api.md §27.1); foldName below folds it.
       case 'run-renamed': continue;
+      // Your own status changes no block and no state (api.md §42.2); foldStatus below folds it.
+      case 'run-status': continue;
       // The worktree never changes a block or the run (api.md §6); src/worktree.ts folds it.
       case 'worktree-created': case 'worktree-committed': case 'worktree-merged':
       case 'worktree-discarded': case 'worktree-removed': case 'worktree-failed': continue;
@@ -266,7 +268,7 @@ function containerStatus(own: BlockStatus, children: BlockStatus[]): BlockStatus
 
 /** The events that never start a run: a `ready` run stays `ready` (api.md §17.1, §27.1). One list on this side; the
  *  server keeps its own (State.rakumod), both tested on the same cases. */
-export const NOT_A_START: readonly TakoEvent['type'][] = ['run-archived', 'run-restored', 'run-renamed'];
+export const NOT_A_START: readonly TakoEvent['type'][] = ['run-archived', 'run-restored', 'run-renamed', 'run-status'];
 
 /** Every other event moves a run out of `ready` (api.md §6). */
 export const movesRun = (e: TakoEvent): boolean => !NOT_A_START.includes(e.type);
@@ -277,10 +279,23 @@ export function foldName(events: readonly TakoEvent[]): string | null {
   return last?.type === 'run-renamed' ? last.name : null;
 }
 
-/** The run's last activity, E1's `updated` (api.md §27.1): the last event's time, a rename not counted (a rename is not
- *  activity, so the row's age and the list order stay); none, null. */
+/** The run's last activity, E1's `updated` (api.md §27.1, §42.2): the last event's time, a rename or a status not counted
+ *  (neither is activity, so the row's age and the list order stay); none, null. */
 export function foldUpdated(events: readonly TakoEvent[]): string | null {
-  return events.findLast((e) => e.type !== 'run-renamed')?.time ?? null;
+  return events.findLast((e) => e.type !== 'run-renamed' && e.type !== 'run-status')?.time ?? null;
+}
+
+/** Your own status (api.md §42.2): the last `run-status`, its label and `end` as frozen then; null when none, or when the
+ *  last one cleared it. Never reads a list. */
+export function foldStatus(events: readonly TakoEvent[]): OwnStatus | null {
+  const last = events.findLast((e) => e.type === 'run-status');
+  if (last?.type !== 'run-status' || last.status === null) return null;
+  return { id: last.status, label: last.label ?? last.status, end: last.end, note: last.note, at: last.time };
+}
+
+/** Every `run-status` of the run, newest first (api.md §42.8 "Status history"); a cleared one has `status` null. */
+export function statusHistory(events: readonly TakoEvent[]): RunStatusEvent[] {
+  return events.filter((e): e is RunStatusEvent => e.type === 'run-status').reverse();
 }
 
 function runStatus(started: boolean, ending: 'finished' | 'stopped' | null, paused: boolean, blocks: BlockView[]): RunStatus {

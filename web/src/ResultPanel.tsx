@@ -7,6 +7,7 @@ import { CommentBar, CommentsContext, useDrafts, type CommentsApi } from './Diff
 import { commentCount, commentPlace, formatComments, stillShown, type LineComment } from './comments';
 import { diffLines } from './diff';
 import { merging, shortCommit, type Worktree } from './worktree';
+import { nextRound, roundWords, startsRound, type EarlierRound } from './ownStatus';
 import styles from './DetailPanel.module.css';
 import { STOPPED, shownError } from './presence';
 import { useAgain } from './useBack';
@@ -39,6 +40,10 @@ export interface ResultPanelProps {
   onClose: () => void;
   /** Comments on the whole-run diff (research idea #1); absent: the diff takes none. */
   comments?: ResultComments;
+  /** The repository's rounds before this one (api.md §42.7): one muted line each above its files. */
+  rounds?: (project: string | null) => readonly EarlierRound[];
+  /** After a merge (api.md §42.7): opens the stage whose chat goes on in a new round (E16); null when none can. */
+  onContinue?: (project: string | null) => (() => void) | null;
 }
 
 /** Each file's comments go to one stage, as a chat (E16): by default the last stage that changed the file. */
@@ -91,7 +96,7 @@ type SectionProps = Omit<ResultPanelProps, 'worktrees' | 'repoName' | 'focusFirs
 /** One repository's result: the changed files, its diff, Merge when git says it can, else why not, and Discard. After
  *  either, what happened. */
 function ResultSection({
-  runId, worktree, name, loadDiff, check, onMerge, onDiscard, onOpenRun, onAskClaude, recheckWhen, runHref, comments,
+  runId, worktree, name, loadDiff, check, onMerge, onDiscard, onOpenRun, onAskClaude, recheckWhen, runHref, comments, rounds, onContinue,
 }: SectionProps) {
   const project = worktree.project;
   const prefix = name !== null && comments ? comments.handle(project) : undefined;
@@ -117,7 +122,10 @@ function ResultSection({
       live = false;
     };
   }, [loadDiff, project, worktree.end, readBack]);
-  const talk = useResultComments(comments, project, worktree.state, diff);
+  const earlier = rounds?.(project) ?? [];
+  /** Merged and cleaned up: a send or Continue chatting starts the next round (api.md §42.7), and says so. */
+  const starts = worktree.state === 'merged' && worktree.removed ? nextRound(earlier) : null;
+  const talk = useResultComments(comments, project, worktree.state, diff, starts);
   /** Merge asked with comments waiting: once, "Merge and drop N comments?". */
   const [dropAsk, setDropAsk] = useState(false);
 
@@ -215,8 +223,10 @@ function ResultSection({
   const folder = project === null ? 'your main folder' : `the main folder of ${project}`;
   const Sub = name === null ? 'h3' : 'h4';
 
+  const goOn = worktree.state === 'merged' && worktree.removed ? onContinue?.(project) ?? null : null;
   const body = (
     <>
+      {earlier.map((r) => <p key={r.round} className={styles.none}>{roundWords(r)}</p>)}
       {worktree.state === 'merged' && worktree.merged && merging(worktree) && (
         <p className={styles.status}>Merging into {worktree.merged.into}…</p>
       )}
@@ -225,6 +235,7 @@ function ResultSection({
           <span aria-hidden="true">✓</span> Merged into {worktree.merged.into} as {shortCommit(worktree.merged.commit)}
         </p>
       )}
+      {goOn && <div className={styles.choices}><button type="button" onClick={goOn}>Continue chatting{starts === null ? '' : startsRound(starts)}</button></div>}
       {worktree.state === 'discarded' && (
         <p className={styles.status}>
           <span aria-hidden="true">–</span> Discarded
@@ -350,13 +361,16 @@ function ResultSection({
  *  continues one stage at a time, so each goes on its own). A merged or discarded worktree takes none (api.md §10.4). */
 function useResultComments(
   comments: ResultComments | undefined, project: string | null, state: Worktree['state'], diff: { text: string | null } | null,
+  /** The round a send starts (a merged result), else null. */
+  starts: number | null = null,
 ) {
   const on = comments !== undefined && comments.stages.length > 0;
   const store = useDrafts(on ? `${comments.key ?? ''}/result/${project ?? ''}` : null);
   const [sending, setSending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const lines = useMemo(() => (diff?.text ? diffLines(diff.text) : []), [diff]);
-  const gone = state === 'merged' || state === 'discarded';
+  // Merged, the stage goes on in a new round (api.md §42.7); discarded, nothing can.
+  const gone = state === 'discarded';
   // Gone, the diff takes no new comments; drafts from before stay to be read or deleted, with why they can't go.
   // While the diff loads, nothing shows its drafts: nothing is offered to send.
   if (!on || diff === null || (gone && store.drafts.comments.length === 0)) return NO_TALK;
@@ -402,7 +416,7 @@ function useResultComments(
     targets: { choices: comments.stages, of: targetOf, set: store.setTarget },
     readOnly: gone,
   };
-  const buttons = [...groups].map(([stage, list]) => ({ label: `Send ${commentCount(list.length)} to ${stage}`, onSend: () => send(stage), busy: sending !== null }));
+  const buttons = [...groups].map(([stage, list]) => ({ label: `Send ${commentCount(list.length)} to ${stage}${starts === null ? '' : startsRound(starts)}`, onSend: () => send(stage), busy: sending !== null }));
   const said = shownError(error);
   const bar = groups.size === 0 ? null : <CommentBar buttons={buttons} blocked={blocked} error={said} />;
   const old = store.drafts.comments.filter((c) => !shown(c));

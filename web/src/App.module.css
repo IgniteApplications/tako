@@ -194,6 +194,13 @@
   line-height: 1;
 }
 
+/* Your own status on a run's tab (api.md §42.8): the label, cut to 14 characters, quiet. */
+.tabStatus {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .tab .tabNeeds {
   background: var(--need);
   color: var(--on-need);
@@ -1262,6 +1269,73 @@ button.runState.runReady {
 /* A run's Archive or Restore: over the row's right end (cost and age) while the row is hovered or focused. */
 .runs li.rowWithAction:has(> .rowAction) {
   position: relative;
+}
+
+/* Status and Archive together (api.md §42.8): over the row's right end while the row is hovered or focused. */
+.runs li.rowWithAction:has(> .rowActions) {
+  position: relative;
+}
+
+.runs .runList li > .rowActions {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+}
+
+.runs .runList li:hover > .rowActions,
+.runs .runList li:focus-within > .rowActions { opacity: 1; }
+
+.runs .runList li > .rowActions > .rowAction {
+  flex: none;
+  width: auto;
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface-sunk);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.runs .runList li > .rowActions > .rowAction:hover { color: var(--text); }
+
+/* The filter's empty result: "No run is In review". */
+.statusEmpty {
+  margin: 0;
+  padding: 2px 14px 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* The status filter at the head of Runs (api.md §42.8). */
+.statusFilter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 14px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.statusFilter select {
+  font: inherit;
+  color: var(--text);
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+}
+
+.statusFilter button {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: var(--text);
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .runs .runList li > .rowAction,

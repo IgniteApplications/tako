@@ -6,7 +6,7 @@ import type {
   Templates, Estimate, EstimateBody, ResumeBody, LinearKey, TemplateRenamed, TicketInfo, TicketSetup, JiraKey, JiraKeyBody,
   GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
   ClaudeCommand, NewSnippet, Snippet, SnippetList, SnippetScope, SnippetText,
-  RuleSwitches, RulesAnswer, RulesBody, MustBody, MustPreview, MustSuggest, RuleScope,
+  RuleSwitches, RulesAnswer, RulesBody, MustBody, MustPreview, MustSuggest, RuleScope, StatusListBody, StatusLists,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -17,7 +17,7 @@ import {
   parseEstimate, parseTicketInfo, parseTicketSetup, parseJiraKey, parseLinearKey, parseRenamed, parseTemplateRenamed,
   parseGitDraft, parseGitRefusal, parseGitStatus, parseQuitStopping, parseQuitWorking,
   parseCommands, parseDeletedSnippet, parseSnippet, parseSnippetList, parseStaleSnippet,
-  parseRules, parseRuleSet, parseMustSuggest, parseMustPreview, parseMustDeleted,
+  parseRules, parseRuleSet, parseMustSuggest, parseMustPreview, parseMustDeleted, parseStatusLists, parseStatusSet,
 } from './parse';
 import { STOPPED, holdPresence, type ReachSignal } from './presence';
 
@@ -119,6 +119,15 @@ export interface RulesApi {
   removeMust(id: string, scope: RuleScope, project: string): Promise<void>;
 }
 
+/** E72 and E73 (api.md §42.5): your own status lists, `~/.tako/statuses.json`. Refused, each throws a `Refused` with the
+ *  server's words (400, 404, 409). */
+export interface StatusesApi {
+  /** E72: the default list and every project's own list. */
+  read(): Promise<StatusLists>;
+  /** E73: one whole list replaced (or with `statuses: null` removed); answers as E72. */
+  save(body: StatusListBody): Promise<StatusLists>;
+}
+
 /** The server: its projects (E13 to E15), a new run (E11), and each project's runs. */
 export interface Server {
   kind: 'live' | 'fixtures';
@@ -191,6 +200,8 @@ export interface Server {
   snippets: SnippetApi;
   /** E66 and E67 (api.md §40). */
   rules: RulesApi;
+  /** E72 and E73 (api.md §42.5). */
+  statuses: StatusesApi;
   /** E57 (api.md §37.4): `force` quits even while Claude works. 202 also tells `watch` (`quit`); a 409 answers the work.
    *  Any other refusal throws a `Refused`. The recorded runs never quit. */
   quit(force: boolean): Promise<QuitAnswer>;
@@ -264,6 +275,9 @@ export interface Source {
   /** E42 (api.md §27.2): the run's own name; null or empty: back to the default. Resolves once the server wrote
    *  run-renamed (or nothing, when it was the name already); refused (400, 409), it throws a `Refused`. */
   rename(id: string, name: string | null): Promise<void>;
+  /** E71 (api.md §42.4): your own status (an id of the project's list, or null) with its note. Resolves once the server
+   *  wrote run-status (or nothing, when it was so already); refused (400, 409), it throws a `Refused`. */
+  setStatus(id: string, status: string | null, note: string | null): Promise<void>;
   /** E12: calls `onMessage` for every message of the execution's live text after `after`, now and as
    *  Claude writes them, until the execution stops running. Returns a stop function. */
   liveText(id: string, block: string, exec: number, after: number, onMessage: (m: LiveMessage) => void): () => void;
@@ -498,6 +512,10 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
     git: liveGit(fetchImpl),
     snippets: liveSnippets(fetchImpl),
     rules: liveRules(fetchImpl),
+    statuses: {
+      read: async () => parseStatusLists(await getJson(fetchImpl, '/api/statuses')),
+      save: async (body) => parseStatusLists(await postJson(fetchImpl, '/api/statuses', body, 'Saving the statuses refused')),
+    },
   };
 }
 
@@ -651,6 +669,9 @@ export function liveSource(project: string, fetchImpl: Fetch = defaultFetch, ope
     pinTicket: (id, ticket) => post(`${runs}/${encodeURIComponent(id)}/ticket`, { ticket }, 'Pin refused'),
     async rename(id, name) {
       parseRenamed(await postJson(fetchImpl, `${runs}/${encodeURIComponent(id)}/rename`, { name }, 'Rename refused'));
+    },
+    async setStatus(id, status, note) {
+      parseStatusSet(await postJson(fetchImpl, `${runs}/${encodeURIComponent(id)}/status`, { status, note }, 'Setting the status refused'));
     },
     async blockFile(id, block, exec, kind, turn, project) {
       // The block id is percent-encoded: fix/review is fix%2Freview (api.md E9). A diff's turn and tree (§19.6).

@@ -1,0 +1,7 @@
+start solo {
+  task "Fix the login"
+}
+
+pipeline solo(task: text, context: text = "") {
+  interactive stage work: claude <- task, context
+}

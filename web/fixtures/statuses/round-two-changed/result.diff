@@ -1,0 +1,14 @@
+diff --git a/signup.css b/signup.css
+new file mode 100644
+index 0000000..5954205
+--- /dev/null
++++ b/signup.css
+@@ -0,0 +1 @@
++.button { width: 100%; }
+diff --git a/signup.txt b/signup.txt
+index 95da766..4bf3a17 100644
+--- a/signup.txt
++++ b/signup.txt
+@@ -1 +1 @@
+-Sign up
++Create your account

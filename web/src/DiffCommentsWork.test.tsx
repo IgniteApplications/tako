@@ -463,7 +463,7 @@ describe('the whole-run diff: each file\'s comments go to a stage', () => {
     expect(chats).toEqual([]);
   });
 
-  it('merged elsewhere with drafts left: they can be read and deleted, not sent, edited or added to', async () => {
+  it('merged elsewhere with drafts left: they still go to the stage, which goes on in a new round (api.md §42.7)', async () => {
     const first = recording(parseMergeCheck(ok));
     const one = open(first.source);
     const p1 = await screen.findByRole('complementary', { name: 'Result of quick-worktree' });
@@ -495,18 +495,15 @@ describe('the whole-run diff: each file\'s comments go to a stage', () => {
     if (resultButton) fireEvent.click(resultButton);
     const panel = await screen.findByRole('complementary', { name: 'Result of quick-worktree' });
     const comments = await within(panel).findByRole('group', { name: 'Comments' });
-    expect(comments.textContent).toContain('This result was merged, so no stage can be continued: the comments reach no agent.');
-    expect((within(comments).getByRole('button', { name: 'Send 1 comment to build' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(comments.textContent).not.toContain('no stage can be continued');
     const diff = within(panel).getByRole('region', { name: 'Diff of quick-worktree' });
     expect(await within(diff).findByText('left over')).toBeTruthy();
-    expect(within(diff).queryByRole('button', { name: /^Edit comment/ })).toBeNull();
-    expect(within(diff).queryByRole('button', { name: /^Comment on/ })).toBeNull();
-    fireEvent.click(within(diff).getByRole('button', { name: 'Delete comment on README.md:14' }));
-    await waitFor(() => expect(drafts()).toBe(''));
-    expect(again.chats).toEqual([]);
+    expect(within(diff).getByRole('button', { name: /^Edit comment/ })).toBeTruthy();
+    fireEvent.click(within(comments).getByRole('button', { name: 'Send 1 comment to build · starts round 2' }));
+    await waitFor(() => expect(again.chats).toHaveLength(1));
   });
 
-  it('a stage of a merged run: its drafts stay, Send is off and says the worktree is gone', async () => {
+  it('a stage of a merged run: its drafts stay and can be sent, the chat going on in a new round (api.md §42.7)', async () => {
     const { source, chats } = recording(parseMergeCheck(ok));
     open(source);
     fireEvent.click(await screen.findByText('stage build'));
@@ -524,11 +521,10 @@ describe('the whole-run diff: each file\'s comments go to a stage', () => {
     await screen.findByText(/Merged into main as/);
     fireEvent.click(await screen.findByText('stage build'));
     const talk2 = await screen.findByRole('region', { name: 'Conversation' });
-    expect(await within(talk2).findByText("1 comment not sent. The worktree of this run is gone: it was merged. Claude can't get these comments.")).toBeTruthy();
-    expect(screen.queryByRole('form', { name: 'Message' })).toBeNull();
-    fireEvent.click(within(talk2).getByRole('button', { name: 'Changes' }));
-    expect(await within(talk2).findByText('one more thing')).toBeTruthy();
-    expect(within(talk2).queryByRole('button', { name: /^Edit comment/ })).toBeNull();
+    expect(within(talk2).queryByText(/The worktree of this run is gone/)).toBeNull();
+    expect(await screen.findByRole('form', { name: 'Message' })).toBeTruthy();
+    const send = within(await screen.findByRole('form', { name: 'Message' })).getByRole<HTMLButtonElement>('button', { name: 'Send · starts round 2' });
+    expect(send.disabled).toBe(false);
     expect(chats).toEqual([]);
   });
 });

@@ -60,10 +60,10 @@ export function chatOf(
   /** Turn -> where its lines begin in the stream file. */
   const starts: { turn: number; stream: number }[] = [];
   /** Per turn: what the user sent, and the events after Claude's text. */
-  const turns = new Map<number, { you: ChatItem | null; after: ChatItem[]; asks: Ask[] }>();
+  const turns = new Map<number, { before: ChatItem[]; you: ChatItem | null; after: ChatItem[]; asks: Ask[] }>();
   const turnOf = (n: number) => {
     let t = turns.get(n);
-    if (!t) turns.set(n, (t = { you: null, after: [], asks: [] }));
+    if (!t) turns.set(n, (t = { before: [], you: null, after: [], asks: [] }));
     return t;
   };
   /** Per turn: the detail of its failure, so the turn wait that follows does not say it twice. */
@@ -81,6 +81,7 @@ export function chatOf(
       since = e.time;
       if (e.stream !== undefined) starts.push({ turn, stream: e.stream });
       const text = e.message ?? (e.type === 'block-started' ? firstMessage : null);
+      turnOf(turn).before = roundStart(events, e);
       turnOf(turn).you = { kind: 'you', key: `you${e.seq}`, turn, text, attachments: e.attachments ?? [] };
       continue;
     }
@@ -171,6 +172,7 @@ export function chatOf(
   let answered = false;
   for (const n of [...turns.keys()].sort((a, b) => a - b)) {
     const t = turnOf(n);
+    items.push(...t.before);
     if (t.you) items.push(t.you);
     const lines = claude.get(n) ?? [];
     const draft = drafts.get(n);
@@ -213,4 +215,27 @@ export function stageMode(events: readonly TakoEvent[], block: string): ChatMode
     if (e.mode) mode = e.mode;
   }
   return mode;
+}
+
+/** The worktree event's project, null for home. */
+const treeOf = (e: TakoEvent): string | null => ('project' in e && typeof e.project === 'string' ? e.project : null);
+
+/** A chat turn that opened a new round after a merge (api.md §42.7: E16 writes worktree-created, then block-continued):
+ *  "Round 1 · merged into main", then "Round 2", above the message. Nothing for any other turn. */
+export function roundStart(events: readonly TakoEvent[], turn: TakoEvent): ChatItem[] {
+  if (turn.type !== 'block-continued' || turn.reason !== 'chat') return [];
+  const at = events.indexOf(turn);
+  const created = events.findLastIndex((e, i) => i < at && e.type === 'worktree-created');
+  if (created === -1) return [];
+  const tree = treeOf(events[created]);
+  // The round began here only if no turn of the block came between the new tree and this message.
+  if (events.slice(created + 1, at).some((e) => e.block === turn.block && isTurnStart(e))) return [];
+  const merges = events.slice(0, created).flatMap((e) => (e.type === 'worktree-merged' && treeOf(e) === tree ? [e] : []));
+  const last = merges.at(-1);
+  if (last === undefined) return [];
+  const round = merges.length + 1;
+  return [
+    { kind: 'note', key: `merged${last.seq}`, text: `Round ${round - 1} · merged into ${last.into}` },
+    { kind: 'note', key: `round${turn.seq}`, text: `Round ${round}` },
+  ];
 }

@@ -101,6 +101,7 @@ The types, with the extra fields each carries:
 | `worktree-created`, `worktree-committed`, `worktree-merged`, `worktree-discarded`, `worktree-removed`, `worktree-failed` | The run's worktree is made, its result committed, merged or discarded, removed; a merge or removal failed (§12) | [api.md](api.md) §11.3 |
 | `run-ticket` | The user pins, changes or unpins a started run's ticket, Linear or Jira ([api.md](api.md) §26.6, §28) | `ticket`, or `null` to unpin. Changes no block or run state |
 | `run-archived`, `run-restored` | The user puts a stopped, finished or ready run in History, or takes it back ([api.md](api.md) §17) | none. They change no block or run state: a `ready` run stays `ready` |
+| `run-status` | The user sets or clears the run's own status (E71, [api.md](api.md) §42.2); written like `run-renamed`, after `run-stopped` too | `status` (an id, or `null`), `label` and `end` as they were when set, `note`. Changes no block or run state, not activity (`updated`), not a start; a status other than the last keeps the run out of History ([api.md](api.md) §42.3) |
 | `recovered` | The runner restarts and takes a run up again | `found`: per running or waiting block its `block`, `state`, `exec`, and for a running stage `process` (`alive` or `gone`); `action`: what it does, as text for the human |
 
 Loops and parallels have no name; their events use the ids `loop:N` and
@@ -498,6 +499,11 @@ A chat reopened by E16 commits again at its Done, again on `base`.
 5. Clean-up: `git worktree remove --force <path>` (all that counts is in
    `end`), `git branch -D tako/<id>`, then `worktree-removed`. A failure:
    `worktree-failed` (`remove`); the next `tako serve` tries again.
+
+**After a merge** (since 2026-12-03, [api.md](api.md) §42.7): E16 starts a
+new round. It writes a second `worktree-created` with the same path and
+branch and a new `base`, makes the worktree again, then resumes the chat
+there. The round ends, commits and merges as above.
 
 **Hand edits.** The user may edit the worktree after the end commit
 (they can open it in their IDE). Step 1 of a merge is preceded by: if

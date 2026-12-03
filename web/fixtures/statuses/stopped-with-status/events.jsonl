@@ -1,0 +1,4 @@
+{"seq":1,"time":"2026-12-01T11:00:00+01:00","type":"run-started","conductor":"tako","parameters":{"task":"Fix the login","context":""},"pipeline":"solo","skipped":[]}
+{"seq":2,"time":"2026-12-01T11:00:00+01:00","type":"block-started","block":"work","exec":1,"mode":"manual","session":"S-stop","turn":1}
+{"seq":3,"time":"2026-12-01T11:00:00+01:00","type":"run-stopped"}
+{"seq":4,"time":"2026-12-03T16:49:06+01:00","type":"run-status","end":false,"label":"Merged to dev","note":null,"status":"merged-to-dev"}

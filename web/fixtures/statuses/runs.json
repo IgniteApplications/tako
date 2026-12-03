@@ -1,0 +1,302 @@
+{
+  "archived": 2,
+  "runs": [
+    {
+      "archived": null,
+      "cost": 0.0,
+      "id": "ready-with-status",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "solo",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "started": null,
+      "state": "ready",
+      "status": {
+        "at": "2026-12-03T16:49:06+01:00",
+        "end": false,
+        "id": "in-review",
+        "label": "In review",
+        "note": null
+      },
+      "ticket": null,
+      "updated": null,
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
+    },
+    {
+      "archived": null,
+      "cost": 0.11,
+      "id": "round-two",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "quick",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": {
+        "block": "build",
+        "days": 30,
+        "from": "default",
+        "gone": true,
+        "until": null
+      },
+      "started": "2026-12-03T16:49:17+01:00",
+      "state": "finished",
+      "status": {
+        "at": "2026-12-03T16:49:20+01:00",
+        "end": false,
+        "id": "in-review",
+        "label": "In review",
+        "note": "PR #42"
+      },
+      "ticket": null,
+      "updated": "2026-12-03T16:49:23+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": {
+        "branch": "tako/round-two",
+        "files": [
+          "login.txt"
+        ],
+        "state": "merged"
+      },
+      "worktrees": [
+        {
+          "branch": "tako/round-two",
+          "files": [
+            "login.txt"
+          ],
+          "project": null,
+          "state": "merged"
+        }
+      ]
+    },
+    {
+      "archived": null,
+      "cost": 0.1,
+      "id": "merged-integration",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "quick",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": {
+        "block": "build",
+        "days": 30,
+        "from": "default",
+        "gone": true,
+        "until": null
+      },
+      "started": "2026-12-03T16:49:08+01:00",
+      "state": "finished",
+      "status": {
+        "at": "2026-12-03T16:49:10+01:00",
+        "end": false,
+        "id": "integration",
+        "label": "Integration",
+        "note": null
+      },
+      "ticket": null,
+      "updated": "2026-12-03T16:49:10+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": {
+        "branch": "tako/merged-integration",
+        "files": [
+          "discount.txt"
+        ],
+        "state": "merged"
+      },
+      "worktrees": [
+        {
+          "branch": "tako/merged-integration",
+          "files": [
+            "discount.txt"
+          ],
+          "project": null,
+          "state": "merged"
+        }
+      ]
+    },
+    {
+      "archived": null,
+      "cost": 0.0,
+      "id": "chat-done-in-review",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "solo",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": {
+        "block": "work",
+        "days": 30,
+        "from": "default",
+        "gone": false,
+        "until": "2026-12-08"
+      },
+      "started": "2026-12-03T09:30:00+01:00",
+      "state": "finished",
+      "status": {
+        "at": "2026-12-03T16:49:06+01:00",
+        "end": false,
+        "id": "in-review",
+        "label": "In review",
+        "note": "PR #42"
+      },
+      "ticket": null,
+      "updated": "2026-12-03T09:30:00+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
+    },
+    {
+      "archived": null,
+      "cost": 0.0,
+      "id": "removed-status",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "solo",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": {
+        "block": "work",
+        "days": 30,
+        "from": "default",
+        "gone": true,
+        "until": null
+      },
+      "started": "2026-12-01T15:00:00+01:00",
+      "state": "finished",
+      "status": {
+        "at": "2026-12-03T16:49:23+01:00",
+        "end": false,
+        "id": "s-0ld1",
+        "label": "QA",
+        "note": null
+      },
+      "ticket": null,
+      "updated": "2026-12-01T15:00:00+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
+    },
+    {
+      "archived": null,
+      "cost": 0.0,
+      "id": "stopped-with-status",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "solo",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": {
+        "block": "work",
+        "days": 30,
+        "from": "default",
+        "gone": true,
+        "until": null
+      },
+      "started": "2026-12-01T11:00:00+01:00",
+      "state": "stopped",
+      "status": {
+        "at": "2026-12-03T16:49:06+01:00",
+        "end": false,
+        "id": "merged-to-dev",
+        "label": "Merged to dev",
+        "note": null
+      },
+      "ticket": null,
+      "updated": "2026-12-01T11:00:00+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
+    },
+    {
+      "archived": null,
+      "cost": 0.11,
+      "id": "round-two-changed",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "quick",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": {
+        "block": "build",
+        "days": 30,
+        "from": "default",
+        "gone": true,
+        "until": null
+      },
+      "started": "2026-12-03T17:32:58+01:00",
+      "state": "finished",
+      "status": {
+        "at": "2026-12-03T17:33:01+01:00",
+        "end": false,
+        "id": "in-review",
+        "label": "In review",
+        "note": "PR #51"
+      },
+      "ticket": null,
+      "updated": "2026-12-03T17:33:04+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": {
+        "branch": "tako/round-two-changed",
+        "files": [
+          "signup.css",
+          "signup.txt"
+        ],
+        "state": "merged"
+      },
+      "worktrees": [
+        {
+          "branch": "tako/round-two-changed",
+          "files": [
+            "signup.css",
+            "signup.txt"
+          ],
+          "project": null,
+          "state": "merged"
+        }
+      ]
+    }
+  ]
+}

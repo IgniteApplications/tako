@@ -1,0 +1,7 @@
+diff --git a/login.txt b/login.txt
+index 626799f..2fb6648 100644
+--- a/login.txt
++++ b/login.txt
+@@ -1 +1 @@
+-v1
++v2, shorter on mobile

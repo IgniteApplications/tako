@@ -12,6 +12,7 @@ import {
   SNIPPET_SCOPES, COMMAND_KINDS, type Snippet, type SkippedSnippet, type SnippetList, type ClaudeCommand,
   RULE_SWITCH_NAMES, RULE_FROM, RULE_FORCES, PERMISSION_EFFECTS, type RuleRow, type RuleSwitches, type RulesAnswer,
   MUST_TEMPLATES, RULE_SCOPES, type MustOfRow, type MustPreview, type MustSuggest, type MustSuggestion,
+  type OwnStatus, type Resume, type StatusChoice, type StatusLists,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -305,6 +306,14 @@ export function parseEvent(v: unknown, path = 'event'): TakoEvent {
     // api.md §27.1: null resets to the default.
     case 'run-renamed':
       return { ...base, type, name: nullable(o, 'name', path, str) };
+    // api.md §42.2: `status` null clears; `label` then null too.
+    case 'run-status': {
+      const status = nullable(o, 'status', path, str);
+      return {
+        ...base, type, status, label: status === null ? null : str(o, 'label', path), end: status === null ? false : bool(o, 'end', path),
+        note: nullable(o, 'note', path, str),
+      };
+    }
     // api.md §30.1: `text` absent when there is no note.
     case 'run-rewound':
       return {
@@ -477,7 +486,51 @@ function runSummary(v: unknown, path: string): RunSummary {
     ticket: nullable(o, 'ticket', path, ticket),
     // Absent from a server before api.md §27: none.
     name: nullable(o, 'name', path, str),
+    // Absent from a server before api.md §42: none.
+    status: nullable(o, 'status', path, ownStatus),
+    resume: nullable(o, 'resume', path, resume),
   };
+}
+
+/** An E1 or E33 row's `status` (api.md §42.6): the fold of the last `run-status`. */
+function ownStatus(o: Obj, k: string, path: string): OwnStatus {
+  const s = object(o, k, path);
+  const p = `${path}.${k}`;
+  return { id: str(s, 'id', p), label: str(s, 'label', p), end: bool(s, 'end', p), note: nullable(s, 'note', p, str), at: str(s, 'at', p) };
+}
+
+/** `resume` of E1, E33 and E2 (api.md §42.6). */
+function resume(o: Obj, k: string, path: string): Resume {
+  const r = object(o, k, path);
+  const p = `${path}.${k}`;
+  const days = num(r, 'days', p);
+  if (!Number.isInteger(days) || days < 1) fail(`${p}.days`, 'a whole number of days, 1 or more');
+  return {
+    block: str(r, 'block', p), until: nullable(r, 'until', p, str), days,
+    from: oneOf(r, 'from', ['settings', 'default'] as const, p), gone: bool(r, 'gone', p),
+  };
+}
+
+function statusChoice(v: unknown, path: string): StatusChoice {
+  const o = obj(v, path);
+  return { id: str(o, 'id', path), label: str(o, 'label', path) };
+}
+
+/** E72's answer, and E73's (api.md §42.5). */
+export function parseStatusLists(v: unknown, path = 'statuses response'): StatusLists {
+  const o = obj(v, path);
+  const projects = object(o, 'projects', path);
+  return {
+    default: list(o, 'default', path, statusChoice),
+    defaultFrom: oneOf(o, 'default_from', ['mine', 'built-in'] as const, path),
+    projects: Object.fromEntries(Object.keys(projects).map((id) => [id, list(projects, id, `${path}.projects`, statusChoice)])),
+    problem: nullable(o, 'problem', path, str),
+  };
+}
+
+/** E71's answer (api.md §42.4): the seq written, null when nothing changed. */
+export function parseStatusSet(v: unknown, path = 'status response'): number | null {
+  return nullable(obj(v, path), 'seq', path, num);
 }
 
 /** An E1 or E33 row's `pause` (api.md §23.4, §32.5): `{"reason": "you"}`, or a budget's or a daily budget's with what
@@ -689,6 +742,8 @@ export function parseRunDetail(v: unknown): RunDetail {
     problems: list(o, 'problems', path, problem),
     events: list(o, 'events', path, parseEvent),
     archived: archived(o, path),
+    // Absent from a server before api.md §42: none.
+    resume: nullable(o, 'resume', path, resume),
   };
 }
 

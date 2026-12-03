@@ -82,11 +82,19 @@ method repo(--> IO::Path) { self!tree(Str) }
 #| The run's home `worktree-created` event, or Nil for a run in the main tree.
 method worktree() { self!wt-event(Str) }
 
-#| The `worktree-created` of project `h` (a handle; undefined: home), or Nil
-#| (api.md §19.11: absent `project` means home).
+#| The last `worktree-created` of project `h` (a handle; undefined: home),
+#| or Nil (api.md §19.11: absent `project` means home). The last: after a
+#| merge, E16 starts a new round with a new base (api.md §42.7).
 method !wt-event($h) {
     my $k = $h // '';
-    $!log.events.first({ .<type> eq 'worktree-created' && (.<project> // '') eq $k }) // Nil
+    $!log.events.first({ .<type> eq 'worktree-created' && (.<project> // '') eq $k }, :end) // Nil
+}
+
+#| The round of project `h`'s worktree: how many `worktree-created` it has
+#| (api.md §42.7; 1 before any merge).
+method !round-of($h --> Int) {
+    my $k = $h // '';
+    $!log.events.grep({ .<type> eq 'worktree-created' && (.<project> // '') eq $k }).elems
 }
 
 #| The main tree of project `h`: the home's, or the path frozen in
@@ -450,6 +458,17 @@ method ticket($ticket --> Hash) {
 method rename($name --> Hash) {
     self!lock;
     $!log.append(%( type => 'run-renamed', name => $name ~~ Str ?? $name !! Any ))
+}
+
+#| E71 (api.md §42.4): `run-status`, the status id (or Nil to clear it)
+#| with its label and `end` as the server read them from the list in
+#| force, and the note. It changes no state, so it is written after
+#| `run-stopped` too, as E31's, E41's and E42's.
+method status($status, :$label, :$end, :$note --> Hash) {
+    self!lock;
+    $!log.append(%( type => 'run-status', status => $status ~~ Str ?? $status !! Any,
+                    label => $status ~~ Str ?? $label !! Any, end => $status ~~ Str ?? so($end) !! False,
+                    note => $status ~~ Str && $note ~~ Str ?? $note !! Any ))
 }
 
 #| Steps 3 to 5 of "Making it" (runner.md §12): plan the setup, write
@@ -1486,6 +1505,8 @@ method !answered(Str $id, %answer, %wait, %s) {
             }
             else { self!emit(type => 'block-finished', block => $id) }
         }
+        # api.md §42.7: a chat whose new round's tree could not be made.
+        when 'failure' & { %s<blocks>{$id}<chat> && $choice eq 'retry' } { self!retry-round($id, $exec, %s) }
         default {
             given $choice {
                 when 'skip'   { self!emit(type => 'block-skipped', block => $id, reason => 'human') }
@@ -1660,7 +1681,10 @@ method merge(:$busy, :$busy-project, :$busy-name, :$project, :$project-name = ($
     {
         move-branch($main, $w<branch>, %hand<commit>, $w<path>.IO) if %hand;
         my $from = $project.defined ?? " (from {$!project.basename})" !! '';
-        my $commit = merge-commit($main, %m<tree>, %m<head>, "{self!task-line}\n\nTako run $id$from");
+        # api.md §42.7: a round after the first says which.
+        my $round = self!round-of($project);
+        my $commit = merge-commit($main, %m<tree>, %m<head>,
+                                  "{self!task-line}{" (round $round)" if $round > 1}\n\nTako run $id$from");
         %e = self!emit(type => 'worktree-merged', |%at, into => %m<into>, onto => %m<head>, :$commit);
         with ff-merge($main, $commit) { die $_ }
         CATCH {
@@ -1862,7 +1886,8 @@ method !clean-up($h?, Bool :$force) {
 #| says. Returns the events written.
 method recover-worktree(--> List) {
     my @e = $!log.events;
-    my @created = @e.grep({ .<type> eq 'worktree-created' });
+    # The last `worktree-created` of each project: a new round (api.md §42.7) replaces the first.
+    my @created = @e.grep({ .<type> eq 'worktree-created' }).reverse.unique(as => { .<project> // '' }).reverse;
     return () unless @created;
     self!lock;
     my $before = @e.elems;
@@ -1944,9 +1969,13 @@ method continue-chat(Str $id, Str :$text = '', :@files, Str :$mode = 'manual', :
     no("Block $id is not done; it can be continued as a chat once it has finished.")
         unless $b<state> eq 'done' && $b<exec>;
     no("Block $id has no session to continue.") unless $b<session>;
-    my $k = self!where($id) // '';
+    my $h = self!where($id);
+    my $k = $h // '';
+    my $round = False;
     with %s<worktrees>.first({ (.<project> // '') eq $k }) {
-        no("The worktree of this run is gone: it was {.<state>}.") if .<state> eq any <merged discarded>;
+        no("The worktree of this run is gone: it was discarded.") if .<state> eq 'discarded';
+        # api.md §42.7: after a merge, a new round (checked below, made after the other checks).
+        $round = .<state> eq 'merged' || self!round-pending($h);
     }
     no("Run is %s<run>; a stage can be continued as a chat when the run waits or has finished.")
         unless %s<run> eq any <waiting finished>;
@@ -1956,6 +1985,7 @@ method continue-chat(Str $id, Str :$text = '', :@files, Str :$mode = 'manual', :
     die X::Tako::Invalid.new(message => 'A chat needs a text or an attachment.')
         unless $text.trim || @files;
     with choice-problem(%asked) { die X::Tako::Invalid.new(message => $_) }
+    my $tree-problem = $round ?? self!new-round($h, %s) !! Nil;
     my $exec = $b<exec>;
     # api.md §24.1: E16 starts from the stage's last block-started.
     my $started = $!log.events.grep({ .<type> eq 'block-started' && (.<block> // '') eq $id }).tail // {};
@@ -1965,8 +1995,91 @@ method continue-chat(Str $id, Str :$text = '', :@files, Str :$mode = 'manual', :
     my @attachments = @files ?? save-attachments($!dir, @files).list !! ();
     my %e = self!emit(|self!turn-event($id, $exec, 'chat', ($b<turn> // 1) + 1, $mode, $text, @attachments,
                                        |next-choice(%base, %asked)));
+    # api.md §42.7 step 4: the new round's tree could not be made. The
+    # block waits with reason `failure`; `retry` makes the tree again and
+    # sends this message. Never "your turn": Done there would commit an
+    # empty round.
+    with $tree-problem {
+        self!emit(type => 'block-failed', block => $id, :$exec, class => 'cannot-start', detail => $_);
+        self!round-wait($id, $exec, $_);
+        return %e;
+    }
     self!open-chat($id, $exec, $text, @attachments, $mode, how => 'resume');
     %e
+}
+
+#| The wait of a round whose tree could not be made (api.md §42.7 step 4):
+#| reason `failure`, only `retry` (afresh would drop the session, skip or
+#| Done would end an empty round; Stop stays).
+method !round-wait(Str $id, $exec, Str $why) {
+    self!emit(type => 'block-waiting', block => $id, :$exec, reason => 'failure',
+              text => "The run's worktree for this round could not be made: $why", choices => ['retry'])
+}
+
+#| `retry` on a round's failure wait: the tree again; then the turn E16
+#| began (its message, attachments, mode and model) as a `block-continued`
+#| with reason `retry`, and the chat goes on. A tree that still cannot be
+#| made waits again.
+method !retry-round(Str $id, $exec, %s) {
+    my $b = %s<blocks>{$id};
+    my $start = $b<turn-start> // {};
+    with self!ensure-tree(self!where($id)) {
+        self!emit(type => 'block-failed', block => $id, :$exec, class => 'cannot-start', detail => $_);
+        return self!round-wait($id, $exec, $_);
+    }
+    my $text = $start<message> // '';
+    my @attachments = ($start<attachments> // []).list;
+    my $mode = $start<mode> // $b<mode> // 'manual';
+    self!emit(|self!turn-event($id, $exec, 'retry', $start<turn> // ($b<turn> // 1), $mode, $text, @attachments,
+                               model => $start<model_requested> // Str, effort => $start<effort_requested> // Nil));
+    self!chat-turn($id, $exec, $text, @attachments, $mode, how => 'resume');
+}
+
+#| Whether project `h`'s worktree has a new round written but not yet
+#| taken up: its last event is a `worktree-created` after a merge, with no
+#| block event since (Tako stopped between steps 3 and 5 of api.md §42.7).
+method !round-pending($h --> Bool) {
+    my $k = $h // '';
+    my @e = $!log.events;
+    my $last = @e.first({ .<type>.starts-with('worktree-') && (.<project> // '') eq $k }, :k, :end) // return False;
+    return False unless @e[$last]<type> eq 'worktree-created' && self!round-of($h) > 1;
+    !@e[$last ^.. *].first({ .<block>.defined })
+}
+
+#| E16 after a merge (api.md §42.7), steps 1 to 4, under runner.lock: the
+#| first round must be cleaned up and nothing may stand at its path or
+#| branch (X::Tako::Conflict otherwise, nothing written); `result.diff`
+#| becomes `result.<n>.diff`; a second `worktree-created` with the same
+#| path and branch and a new base; then `git worktree add` and the setup.
+#| Returns Nil, or why the tree could not be made (the event stays:
+#| `retry` on the failure wait makes the tree).
+method !new-round($h, %s --> Str) {
+    my $w = self!wt-event($h);
+    my $main = self!main($h);
+    my $branch = $w<branch>;
+    unless self!round-pending($h) {
+        my $entry = self!entry(%s, $h);
+        my &no = { die X::Tako::Conflict.new(message => $_) };
+        no("Tako is still cleaning up the first round. Try again in a moment.")
+            unless $entry<state> eq 'merged' && $entry<removed>;
+        no("There is a folder at {$w<path>}, where the run's worktree goes. Move or delete it, then continue.")
+            if $w<path>.IO.e;
+        no("The branch $branch exists in {$h // $!project.basename}. Delete it, then continue.")
+            if branch-at($main, $branch);
+        my $n = self!round-of($h);
+        my $from = self!result-file($h);
+        my $to = $!dir.add($h.defined ?? "result.$h.$n.diff" !! "result.$n.diff");
+        $from.rename($to, :createonly) if $from.f && !$to.e;
+        ignore-runs($main);
+        my %base = (try make-base($main, $!dir.basename))
+            // return "Cannot make the run's worktree: {$!.message.trim}";
+        my @notes;
+        my @setup = plan-setup($main, wt-parent => $w<path>.IO.parent, :@notes);
+        self!emit(type => 'worktree-created', |(project => $_ with $h), path => $w<path>, branch => $branch,
+                  base => %base<base>, head => %base<head> // Any,
+                  setup => @setup.Array, |(setup_notes => @notes.Array if @notes));
+    }
+    self!ensure-tree($h)
 }
 
 #| Closes the chat processes this runner holds (`tako run` at a turn wait).

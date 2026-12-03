@@ -41,6 +41,7 @@
     "Tako::Session": "lib/Tako/Session.rakumod",
     "Tako::Snippets": "lib/Tako/Snippets.rakumod",
     "Tako::State": "lib/Tako/State.rakumod",
+    "Tako::Statuses": "lib/Tako/Statuses.rakumod",
     "Tako::Ticket": "lib/Tako/Ticket.rakumod",
     "Tako::Usage": "lib/Tako/Usage.rakumod",
     "Tako::Worktree": "lib/Tako/Worktree.rakumod"

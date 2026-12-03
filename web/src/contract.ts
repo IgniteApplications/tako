@@ -20,7 +20,7 @@ export const EVENT_TYPES = [
   'run-started', 'block-started', 'block-continued', 'block-finished', 'block-skipped',
   'block-failed', 'block-waiting', 'human-answered', 'loop-round', 'limit-wait',
   'run-paused', 'run-resumed', 'run-stopped', 'run-finished', 'recovered', 'block-interrupted',
-  'run-archived', 'run-restored', 'run-ticket', 'run-renamed', 'run-rewound',
+  'run-archived', 'run-restored', 'run-ticket', 'run-renamed', 'run-rewound', 'run-status',
   'worktree-created', 'worktree-committed', 'worktree-merged', 'worktree-discarded', 'worktree-removed', 'worktree-failed',
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -128,6 +128,11 @@ export interface Ticket { tracker?: Tracker; id: string; url: string | null; tit
 export type RunTicketEvent = EventBase & { type: 'run-ticket'; block?: undefined; ticket: Ticket | null };
 /** E42 (api.md §27.1): the run's shown name, or null (back to the default). Changes no block and no run state. */
 export type RunRenamedEvent = EventBase & { type: 'run-renamed'; block?: undefined; name: string | null };
+/** E71 (api.md §42.2): your own status for the run, or null (none). `label` and `end` are frozen as they were in the
+ *  list when set, so the log alone tells the state; `note`: one line or null. Changes no block and no run state. */
+export type RunStatusEvent = EventBase & {
+  type: 'run-status'; block?: undefined; status: string | null; label: string | null; end: boolean; note: string | null;
+};
 /** E54 (api.md §30.1): the run opens again from stage `from`. `blocks`: the ids set back to `pending`, computed by the
  *  server; `tree`: the snapshot the worktree is put back to; `text`: the note, absent when none. */
 export type RunRewoundEvent = EventBase & { type: 'run-rewound'; block?: undefined; from: string; blocks: string[]; tree: string; text?: string };
@@ -185,7 +190,7 @@ export type TakoEvent =
   | BlockWaitingEvent | HumanAnsweredEvent | BlockFinishedEvent | LoopRoundEvent
   | BlockStartedEvent | BlockContinuedEvent | BlockFailedEvent | BlockSkippedEvent | LimitWaitEvent | RunStartedEvent | RunEvent
   | RunPausedEvent | RunResumedEvent
-  | BlockInterruptedEvent | WorktreeEvent | RunTicketEvent | RunRenamedEvent | RunRewoundEvent;
+  | BlockInterruptedEvent | WorktreeEvent | RunTicketEvent | RunRenamedEvent | RunRewoundEvent | RunStatusEvent;
 
 // ---- Stage graph (api.md §4) ----
 
@@ -236,6 +241,27 @@ export interface Wait { block: string; reason: WaitReason; tool: string | null }
 export const ARCHIVED_BY = ['user', 'auto'] as const;
 export interface Archived { at: string; by: (typeof ARCHIVED_BY)[number] }
 
+/** A run's own status (api.md §42.2): the last `run-status`, its `label` and `end` frozen, `at` its time. */
+export interface OwnStatus { id: string; label: string; end: boolean; note: string | null; at: string }
+
+/** Where a next message would resume, and until when Claude Code keeps the conversation (api.md §42.6). Sent only for a
+ *  run whose status is set and not `end`. `until`: a day (YYYY-MM-DD), null when `gone`. `from`: `settings` or `default`. */
+export interface Resume { block: string; until: string | null; days: number; from: 'settings' | 'default'; gone: boolean }
+
+/** One status of a list (api.md §42.1). */
+export interface StatusChoice { id: string; label: string }
+
+/** E72 (api.md §42.5): the default list (`defaultFrom`: `mine`, the file has one, or `built-in`) and the projects with a
+ *  list of their own, by E13 id. `problem`: the file does not parse (the built-in list is served), else null. */
+export interface StatusLists {
+  default: StatusChoice[]; defaultFrom: 'mine' | 'built-in'; projects: Record<string, StatusChoice[]>; problem: string | null;
+}
+
+/** E73's body (api.md §42.5): one whole list replaced; an entry without `id` is new. `statuses: null` removes the list. */
+export type StatusListBody =
+  | { scope: 'default'; statuses: { id?: string; label: string }[] | null }
+  | { scope: 'project'; project: string; statuses: { id?: string; label: string }[] | null };
+
 /** E1, one row. */
 /** `pipeline`: null when run.tako does not say which (it does not parse); `problems` then counts why.
  *  `waits`: every open wait, in block id order (api.md §15.2).
@@ -258,6 +284,10 @@ export interface RunSummary {
   ticket: Ticket | null;
   /** api.md §27.3: the run's own name (the last `run-renamed`); null when none, and from a server before it. */
   name: string | null;
+  /** api.md §42.6: your own status (the last `run-status`); null when none, and from a server before it. */
+  status: OwnStatus | null;
+  /** api.md §42.6: null unless the status is set and not `end`; null too from a server before it. */
+  resume: Resume | null;
 }
 
 /** Why a run is paused (api.md §23.4): `you` pressed Pause (E6), or it reached its `budget`. `next`: the stage that did not
@@ -323,6 +353,8 @@ export interface RunDetail {
   id: string; state: RunStatus; source: string; graph: Graph | null; start: Start | null; problems: Problem[]; events: TakoEvent[];
   /** api.md §17.3; the page folds it again from `events` as they arrive (src/archive.ts). */
   archived: Archived | null;
+  /** api.md §42.6; null without an open status, and from a server before it. */
+  resume: Resume | null;
 }
 
 /** E9, E10. */

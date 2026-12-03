@@ -1,49 +1,63 @@
 {
   "runs": [
     {
-      "id": "2026-11-27-fullstack-discount",
-      "pipeline": "fullstack",
-      "state": "finished",
-      "waits": [],
-      "started": "2026-11-27T11:00:02+01:00",
-      "updated": "2026-11-27T11:09:11+01:00",
+      "archived": null,
       "cost": 0.82,
-      "problems": 0,
+      "id": "2026-11-27-fullstack-discount",
       "imported": null,
+      "pipeline": "fullstack",
+      "problems": 0,
+      "projects": [
+        "-Users-you-dev-shop-web"
+      ],
+      "resume": null,
+      "started": "2026-11-27T11:00:02+01:00",
+      "state": "finished",
+      "status": null,
+      "updated": "2026-11-27T11:09:11+01:00",
+      "waits": [
+      ],
       "worktree": {
         "branch": "tako/2026-11-27-fullstack-discount",
-        "state": "committed",
         "files": [
           "src/order.ts"
-        ]
+        ],
+        "state": "committed"
       },
       "worktrees": [
         {
-          "project": null,
           "branch": "tako/2026-11-27-fullstack-discount",
-          "state": "committed",
           "files": [
             "src/order.ts"
-          ]
+          ],
+          "project": null,
+          "state": "committed"
         },
         {
-          "project": "shop-web",
           "branch": "tako/2026-11-27-fullstack-discount",
-          "state": "committed",
           "files": [
             "src/Cart.tsx"
-          ]
+          ],
+          "project": "shop-web",
+          "state": "committed"
         }
-      ],
-      "archived": null,
-      "projects": [
-        "-Users-you-dev-shop-web"
       ]
     },
     {
+      "archived": null,
+      "cost": 0.92,
       "id": "2026-11-27-solo-add-the-discount-field",
+      "imported": null,
       "pipeline": "solo",
+      "problems": 0,
+      "projects": [
+        "-Users-you-dev-shop-web"
+      ],
+      "resume": null,
+      "started": "2026-11-27T10:00:02+01:00",
       "state": "waiting",
+      "status": null,
+      "updated": "2026-11-27T10:06:40+01:00",
       "waits": [
         {
           "block": "work",
@@ -51,57 +65,58 @@
           "tool": null
         }
       ],
-      "started": "2026-11-27T10:00:02+01:00",
-      "updated": "2026-11-27T10:06:40+01:00",
-      "cost": 0.92,
-      "problems": 0,
-      "imported": null,
-      "worktree": null,
+      "worktree": null
+    },
+    {
       "archived": null,
+      "cost": 0.12,
+      "id": "solo-linear-ticket",
+      "imported": null,
+      "pause": null,
+      "pipeline": "solo",
+      "problems": 0,
       "projects": [
-        "-Users-you-dev-shop-web"
+      ],
+      "resume": null,
+      "started": "2026-11-29T10:02:30+01:00",
+      "state": "stopped",
+      "status": null,
+      "ticket": {
+        "id": "SHOP-42",
+        "state": "In Progress",
+        "title": "Add a discount field to the cart",
+        "url": "https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart"
+      },
+      "updated": "2026-11-29T10:07:02+01:00",
+      "waits": [
+      ],
+      "worktrees": [
       ]
     },
     {
-      "id": "solo-linear-ticket",
-      "pipeline": "solo",
-      "state": "stopped",
-      "waits": [],
-      "started": "2026-11-29T10:02:30+01:00",
-      "updated": "2026-11-29T10:07:02+01:00",
-      "cost": 0.12,
-      "problems": 0,
-      "imported": null,
-      "worktrees": [],
-      "projects": [],
       "archived": null,
-      "pause": null,
-      "ticket": {
-        "id": "SHOP-42",
-        "url": "https://linear.app/acme/issue/SHOP-42/add-a-discount-field-to-the-cart",
-        "title": "Add a discount field to the cart",
-        "state": "In Progress"
-      }
-    },
-    {
-      "id": "solo-jira-ticket",
-      "pipeline": "solo",
-      "state": "stopped",
-      "waits": [],
-      "started": "2026-11-29T14:10:00+01:00",
-      "updated": "2026-11-29T14:14:00+01:00",
       "cost": 0.09,
-      "problems": 0,
+      "id": "solo-jira-ticket",
       "imported": null,
-      "worktrees": [],
-      "projects": [],
-      "archived": null,
       "pause": null,
+      "pipeline": "solo",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "started": "2026-11-29T14:10:00+01:00",
+      "state": "stopped",
+      "status": null,
       "ticket": {
-        "tracker": "jira",
         "id": "OPS-7",
+        "tracker": "jira",
         "url": "https://example-two.atlassian.net/browse/OPS-7"
-      }
+      },
+      "updated": "2026-11-29T14:14:00+01:00",
+      "waits": [
+      ],
+      "worktrees": [
+      ]
     }
   ]
 }

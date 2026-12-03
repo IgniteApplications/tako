@@ -20,6 +20,8 @@ use Tako::Projects;
 use Tako::Runs;
 use Tako::Parse;
 use Tako::Usage;
+use Tako::Statuses;
+use Tako::Claude;
 
 has $.serve;                        #= the `--repo` folder, or Nil
 has IO::Path $.home is required;    #= where ~/.tako and ~/.claude live
@@ -68,9 +70,20 @@ method projects(--> List) {
 #| row (Runs.rakumod `run-summary`) without `id` and `waiting`, with
 #| `problems` null (not checked, api.md §18.1).
 sub run-facts(@events --> Hash) is export {
-    my %row = run-summary(%( id => Any, state => fold({}, @events), named => Any, problems => [] ));
+    my %state = fold({}, @events);
+    my %row = run-summary(%( id => Any, :%state, named => Any, problems => [] ));
     %row<id waiting>:delete;
     %row<problems> = Any;
+    # api.md §42.6: what `resume` needs, kept for each call (never served).
+    %row<resume-of> = %( state => %state<status worktrees projects>:p.Hash, target => resume-target(%state, @events) );
+    %row
+}
+
+#| A memo row as served: `resume` from one stat of its transcript (api.md §42.6).
+sub served(%facts, Str $id, IO::Path $repo, IO::Path $home, %cleanup --> Hash) {
+    my %row = :$id, |%facts;
+    my %of = %row<resume-of>:delete;
+    %row<resume> = run-resume(%of<state>, %of<target>, :$repo, :$home, :%cleanup) // Any;
     %row
 }
 
@@ -168,6 +181,7 @@ method usage() {
 #| first. A project whose folder or `.tako/runs/` cannot be read is left out.
 method all-runs(--> Hash) {
     my @projects = self.projects;
+    my %cleanup = cleanup-days(home => $!home);
     $!lock.protect: {
         my (%seen, @out);
         for @projects -> %p {
@@ -186,7 +200,7 @@ method all-runs(--> Hash) {
                     if %f<archived> { $history++ if %r<dir>.add('run.tako').f; next }
                     unless %f<state> eq 'ready' {
                         next unless %r<dir>.add('run.tako').f;
-                        @rows.push: %( row => %( :$id, |%f ),
+                        @rows.push: %( row => served(%f, $id, $repo, $!home, %cleanup),
                                        group => needs-you(%f<state>, %f<waits>.list, %f<worktrees>, %f<pause>) ?? 0 !! 2,
                                        newest => -DateTime.new(%f<updated>).posix );
                         next;
@@ -196,7 +210,7 @@ method all-runs(--> Hash) {
                 $templates //= templates(:$repo, :$!home);
                 $known //= known-contracts(:$repo, :$!home, projects => handle-paths(@projects));
                 my %run = load-run(:$repo, :$id, :$!home, :$templates, :$known) // next;
-                my %row = run-summary(%run);
+                my %row = with-resume(run-summary(%run), %run<state>, %run<events>.list, :$repo, :$!home, :%cleanup);
                 %row<waiting>:delete;
                 my $updated = %run<state><updated>;
                 @rows.push: %( :%row, group => 1,

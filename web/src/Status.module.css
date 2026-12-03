@@ -1,0 +1,186 @@
+/* Your own statuses (api.md §42.8): the picker, the editor, and the words beside a run. */
+
+.picker {
+  position: absolute;
+  top: 100%;
+  right: 6px;
+  z-index: 5;
+  width: 260px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.12);
+  font-size: 13px;
+  font-weight: normal;
+  color: var(--text);
+  text-align: left;
+  white-space: normal;
+}
+
+.note {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.note input,
+.lines input {
+  font: inherit;
+  font-size: 13px;
+  padding: 3px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.choices button,
+.foot button,
+.editor > button {
+  display: block;
+  width: 100%;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.choices button:hover,
+.choices button:focus-visible,
+.foot button:hover,
+.foot button:focus-visible,
+.editor > button:hover { background: var(--hover); }
+
+.choices button[aria-pressed='true'] { font-weight: 600; }
+
+.check {
+  display: inline-block;
+  width: 1.2em;
+}
+
+.foot {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.history {
+  margin: 6px 0 0;
+  padding: 6px 0 0 8px;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  font-size: 12px;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.muted {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.error {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--error);
+}
+
+.scope {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.lines {
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.lines li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.lines li[data-drop='before'] { box-shadow: 0 -2px 0 var(--text); }
+.lines li[data-drop='after'] { box-shadow: 0 2px 0 var(--text); }
+.lines li[data-dragging] { opacity: 0.5; }
+
+.lines input { flex: 1; min-width: 0; }
+
+.lines button {
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.grip {
+  color: var(--text-muted);
+  cursor: grab;
+}
+
+.said {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The label on a row: the text colour, before the §15.1 words. A removed status in italics. */
+.label { color: var(--text); }
+.removed { font-style: italic; }
+
+/* Under a row: as wide as the row, so it never reaches under the rail or past the side column. */
+.underRow {
+  left: 0;
+  right: 0;
+  width: auto;
+}
+
+/* Under the header's status button. */
+.underHead {
+  right: auto;
+  left: 0;
+}
+
+/* The header's status button and its note. */
+.headStatus {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.headNote {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.headLine {
+  color: var(--text-muted);
+  font-size: 12px;
+}

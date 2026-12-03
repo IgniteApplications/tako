@@ -1,0 +1,27 @@
+{
+  "conductor": "tako",
+  "line": 1,
+  "pipeline": "quick",
+  "skip": [
+  ],
+  "values": [
+    {
+      "kind": "text",
+      "line": 2,
+      "name": "task",
+      "value": "Rename the button"
+    },
+    {
+      "kind": "name",
+      "line": 3,
+      "name": "builder",
+      "value": "builder"
+    },
+    {
+      "kind": "text",
+      "line": 4,
+      "name": "verify",
+      "value": "git --version"
+    }
+  ]
+}

@@ -15,6 +15,8 @@ use Tako::Parse;
 use Tako::EventLog;
 use Tako::State;
 use Tako::Projects;
+use Tako::Statuses;
+use Tako::Claude;
 
 class Template {
     has Str $.file;                     #= as shown in the graph: relative to the repository if inside it
@@ -263,6 +265,13 @@ sub load-run(IO::Path :$repo!, Str :$id!, :$home, Str :$source is copy, Bool :$n
        :%contracts, :@events, :%state )
 }
 
+#| ROW with its `resume` (api.md §42.6) from the run's fold `state` and
+#| `events`; `repo` is the run's main folder. `cleanup` (cleanup-days) is
+#| read once per listing.
+sub with-resume(%row, %state, @events, IO::Path :$repo!, IO::Path :$home!, :%cleanup = cleanup-days(:$home) --> Hash) is export {
+    %( |%row, resume => run-resume(%state, resume-target(%state, @events), :$repo, :$home, :%cleanup) // Any )
+}
+
 #| One line of E1.
 sub run-summary(%run --> Hash) is export {
     my %s = %run<state>;
@@ -292,6 +301,10 @@ sub run-summary(%run --> Hash) is export {
        archived => %s<archived> // Any,
        # api.md §26.7: the run's Linear ticket, null when none.
        ticket   => %s<ticket> // Any,
+       # api.md §42.6: the run's own status, null when none; `resume` is
+       # filled in by the caller that knows the folders (with-resume).
+       status   => %s<status> // Any,
+       resume   => Any,
        # api.md §19.7: the E13 ids of the other projects, by handle; [] without.
        projects => (%s<projects> // {}).sort(*.key).map({ project-id(.value) }).Array )
 }
@@ -312,9 +325,12 @@ sub run-listing(IO::Path :$repo!, :$home, Bool :$archived, :$handles --> Hash) i
         known-contracts(:$repo, :$home, projects => ($handles // known-handles(serve => $repo, :$home)));
     my @all = run-ids($repo).map({ load-run(:$repo, id => $_, :$home, :$templates, :$known) }).grep(*.defined);
     my @history = @all.grep({ .<state><archived> });
+    my $h = ($home // $*HOME).IO;
+    my %cleanup = cleanup-days(home => $h);
+    my &row = { with-resume(run-summary($_), .<state>, .<events>.list, :$repo, home => $h, :%cleanup) };
     if $archived {
         return %( runs => @history.sort({ -DateTime.new(.<state><archived><at>).posix })
-                                  .map(&run-summary).List,
+                                  .map(&row).List,
                   archived => @history.elems );
     }
     my @runs = @all.grep({ !.<state><archived> });
@@ -325,7 +341,7 @@ sub run-listing(IO::Path :$repo!, :$home, Bool :$archived, :$handles --> Hash) i
         needs-you(%s<run>, %s<waits>.list, %s<worktrees>, %s<pause>) ?? 0
             !! %s<run> eq 'ready' ?? 1 !! 2
     };
-    %( runs => @runs.sort({ group($_), newest($_) }).map(&run-summary).List, archived => @history.elems )
+    %( runs => @runs.sort({ group($_), newest($_) }).map(&row).List, archived => @history.elems )
 }
 
 #| E15 `archived` (api.md §17.6): every `*.tako` file in `.tako/archive/`,

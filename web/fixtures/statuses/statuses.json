@@ -1,0 +1,38 @@
+{
+  "default": [
+    {
+      "id": "in-review",
+      "label": "In review"
+    },
+    {
+      "id": "merged-to-dev",
+      "label": "Merged to dev"
+    },
+    {
+      "id": "integration",
+      "label": "Integration"
+    },
+    {
+      "id": "done",
+      "label": "Done"
+    }
+  ],
+  "default_from": "built-in",
+  "problem": null,
+  "projects": {
+    "-Users-you-dev-shop": [
+      {
+        "id": "in-review",
+        "label": "In review"
+      },
+      {
+        "id": "s-4c1d",
+        "label": "Staging"
+      },
+      {
+        "id": "done",
+        "label": "Done"
+      }
+    ]
+  }
+}

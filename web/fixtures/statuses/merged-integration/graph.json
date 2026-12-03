@@ -1,0 +1,72 @@
+{
+  "blocks": [
+    {
+      "id": "build",
+      "inputs": [
+        {
+          "maybe": false,
+          "ref": "task",
+          "result": null
+        },
+        {
+          "maybe": false,
+          "ref": "context",
+          "result": null
+        }
+      ],
+      "interactive": false,
+      "kind": "stage",
+      "line": 10,
+      "name": "build",
+      "optional": false,
+      "performer": {
+        "kind": "parameter",
+        "name": "builder",
+        "project": null
+      },
+      "task": null,
+      "when": null
+    },
+    {
+      "command": {
+        "kind": "parameter",
+        "name": "verify"
+      },
+      "id": "check",
+      "kind": "run",
+      "line": 11,
+      "name": "check",
+      "optional": false,
+      "when": null
+    }
+  ],
+  "file": ".tako/runs/merged-integration/run.tako",
+  "line": 8,
+  "parameters": [
+    {
+      "default": null,
+      "kind": "text",
+      "line": 8,
+      "name": "task"
+    },
+    {
+      "default": "",
+      "kind": "text",
+      "line": 8,
+      "name": "context"
+    },
+    {
+      "default": null,
+      "kind": "agent",
+      "line": 8,
+      "name": "builder"
+    },
+    {
+      "default": "make verify",
+      "kind": "text",
+      "line": 9,
+      "name": "verify"
+    }
+  ],
+  "pipeline": "quick"
+}

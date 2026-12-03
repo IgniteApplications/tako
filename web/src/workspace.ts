@@ -21,6 +21,8 @@ export interface Workspace {
   open: Record<string, boolean>;
   /** Your own order (api.md §33.1). */
   order: ListOrder;
+  /** The Runs filter by your own status (api.md §42.8): a label, or "none" for no status; absent: All. */
+  filter?: string;
 }
 
 /** Your own order of the left list (api.md §33.1): ids and names only, by E13 project id. A list without an entry keeps
@@ -202,7 +204,8 @@ export function parseWorkspace(v: unknown): Workspace {
   });
   const open: Record<string, boolean> = {};
   if (isObj(v.open)) for (const [k, b] of Object.entries(v.open)) if (typeof b === 'boolean') open[k] = b;
-  return { view, tabs, active: active ?? (tabs.length > 0 ? 0 : null), open, order: readOrder(v.order) };
+  const filter = typeof v.filter === 'string' && v.filter !== '' ? { filter: v.filter } : {};
+  return { view, tabs, active: active ?? (tabs.length > 0 ? 0 : null), open, order: readOrder(v.order), ...filter };
 }
 
 /** A list of ids, each once; anything else: none. */
@@ -235,7 +238,8 @@ function readOrder(v: unknown): ListOrder {
 
 export function serializeWorkspace(ws: Workspace): string {
   const order = Object.keys(ws.order).length > 0 ? { order: ws.order } : {};
-  return JSON.stringify({ v: 1, view: ws.view, active: ws.active, tabs: ws.tabs.map((t) => ({ ...address(t), kept: t.kept })), open: ws.open, ...order });
+  const filter = ws.filter === undefined ? {} : { filter: ws.filter };
+  return JSON.stringify({ v: 1, view: ws.view, active: ws.active, tabs: ws.tabs.map((t) => ({ ...address(t), kept: t.kept })), open: ws.open, ...order, ...filter });
 }
 
 /** The recorded runs keep their own key, so recorded tabs never mix with real ones. */

@@ -121,11 +121,18 @@ sub snapshot(IO::Path $repo, :@exclude --> Str) is export {
 
 #| Runs `&code` with `GIT_INDEX_FILE` set to a copy of the real index
 #| (removed after). The real index is never touched.
+#|
+#| The copy is a hard link where it can be: git reads it with the real
+#| index's mtime, so an entry written in the same second as that index is
+#| still "racily clean" and compared by content (a same-size edit in that
+#| second is seen). Git writes an index through `<index>.lock` and a
+#| rename, which replaces the link and leaves the real file as it was. A
+#| plain copy (another volume) has a new mtime and can miss such an edit.
 sub with-temp-index(IO::Path $repo, &code) {
     my $index = git($repo, 'rev-parse', '--git-path', 'index').trim;
     my $real  = $index.IO.is-absolute ?? $index.IO !! $repo.add($index);
     my $tmp   = $*TMPDIR.add("tako-index-{$*PID}-{(^1_000_000_000).pick}");
-    $real.copy($tmp) if $real.e;
+    ((try $real.link($tmp)) || $real.copy($tmp)) if $real.e;
     LEAVE { $tmp.unlink if $tmp.e }
     code(%( GIT_INDEX_FILE => $tmp.absolute ))
 }

@@ -7,7 +7,7 @@ import type {
 import { DAILY_BUDGET_MODES, WEEKDAYS } from './contract';
 import { COMMAND_EVENT, commandRefusal } from './controls';
 import { Refused, localIsoTime, type Server, type Source } from './data';
-import { fold, foldName, foldUpdated, movesRun } from './fold';
+import { fold, foldName, foldStatus, foldUpdated, movesRun } from './fold';
 import { archiveRefusal, foldArchived } from './archive';
 import { foldedWaits, needsYou } from './status';
 import { latestFinishedExec, loopsAround, rejectRetries } from './graph';
@@ -39,6 +39,9 @@ import { fixtureGit } from './fixtureGit';
 import { listFolders, parseFolderTree, pathRefusal, projectId, realPath } from './fixtureFolders';
 import { foldTicket, jiraSiteOf, readTicketRef, refreshed, ticketSite, trackerOf } from './linear';
 import { CONDUCTOR, conductRefusal, isConducted, withConductor } from './conduct';
+import { fileOf, fixtureStatuses, listInForce, type StatusFile } from './fixtureStatuses';
+import { parseStatusLists } from './parse';
+import type { Resume } from './contract';
 
 const files = import.meta.glob('../fixtures/**/*.{json,jsonl,tako,md,diff}', { query: '?raw', import: 'default', eager: true });
 /** Recorded attachments (E18), served by Vite from the fixtures folder. */
@@ -48,8 +51,18 @@ const attachmentFiles = import.meta.glob('../fixtures/*/attachments/*', { query:
  *  snapshots git removed. Tests may change it. */
 export const fixtureRerun = { handEdits: new Map<string, string[]>(), goneTrees: new Set<string>() };
 
+/** E16 after a merge (api.md §42.7 step 4), per run id: the reason the round-2 tree cannot be made. As the server does,
+ *  the block then waits with reason `failure` and only `retry`, which makes the tree again and resends E16's message.
+ *  Tests may change it. */
+export const fixtureRound = { treeFails: new Map<string, string>() };
+
 /** How long the recorded server's Claude takes to answer a chat message. Tests may change it. */
 export const fixtureReply = { ms: 1500 };
+
+/** A recorded run's folder: fixtures/<id>/, or fixtures/statuses/<id>/ (api.md §42.9). */
+function runDir(id: string): string {
+  return files[`../fixtures/statuses/${id}/events.jsonl`] !== undefined ? `statuses/${id}` : id;
+}
 
 function fixtureFile(path: string): string {
   const text = files[`../fixtures/${path}`];
@@ -75,6 +88,8 @@ function runChoiceRefusal(body: { conductor?: string; model?: unknown; effort?: 
 
 interface FixtureRun {
   graph: Graph; start: Start; source: string; events: TakoEvent[]; listeners: Set<(e: TakoEvent) => void>;
+  /** The last seq of the recorded log: an event after it was written here. */
+  recordedSeq?: number;
   /** Attachment name -> where it is served: recorded files, and files sent here (as data URLs, in memory only). */
   attachments?: Map<string, string>;
   /** E11 `projects` as run-started freezes them (api.md §19.2): handle -> path. */
@@ -82,7 +97,7 @@ interface FixtureRun {
 }
 
 function recordedAttachments(id: string): Map<string, string> {
-  const prefix = `../fixtures/${id}/attachments/`;
+  const prefix = `../fixtures/${runDir(id)}/attachments/`;
   return new Map(Object.entries(attachmentFiles).flatMap(([path, url]) =>
     path.startsWith(prefix) && typeof url === 'string' ? [[path.slice(prefix.length), url]] : []));
 }
@@ -96,7 +111,7 @@ interface BrokenRun { source: string; problems: Problem[]; events: TakoEvent[]; 
 function recordedLive(
   run: FixtureRun | undefined, id: string, block: string, exec: number, after: number, onMessage: (m: LiveMessage) => void, subagents: boolean,
 ): () => void {
-  const text = files[`../fixtures/${id}/blocks/${block}.${exec}.live.jsonl`];
+  const text = files[`../fixtures/${runDir(id)}/blocks/${block}.${exec}.live.jsonl`];
   if (typeof text !== 'string') return () => {};
   let live = true;
   void Promise.resolve().then(() => {
@@ -165,27 +180,32 @@ const byE1 = (a: RunSummary, b: RunSummary) => e1Rank(a) - e1Rank(b);
 /** The recorded runs listed in `list` (runs.json: the first project's) and in its History (runs.archived.json, E1
  *  `?archived=1`). Each call starts from the files again; answers live in memory only. `project`: its E13 id, for the
  *  `run_project` of a busy answer (api.md §11.2); null when not served as a project. */
-export function fixtureSource(list = 'runs.json', project: string | null = null): FixtureSource {
+export function fixtureSource(list = 'runs.json', project: string | null = null, also: readonly string[] = []): FixtureSource {
   const history = list.replace(/\.json$/, '.archived.json');
   const summaries = [
     ...parseRunList(JSON.parse(fixtureFile(list))).runs,
+    // `also`: runs of fixtures/statuses/ listed here too (the dev app's Tako lists round-two-changed, api.md §42.9).
+    ...(also.length === 0 ? [] : parseRunList(JSON.parse(fixtureFile('statuses/runs.json'))).runs.filter((r) => also.includes(r.id))),
     ...(files[`../fixtures/${history}`] === undefined ? [] : parseRunList(JSON.parse(fixtureFile(history))).runs),
   ];
   const runs = new Map<string, FixtureRun>();
   const broken = new Map<string, BrokenRun>();
   for (const { id } of summaries) {
-    if (files[`../fixtures/${id}/problems.json`] !== undefined) {
+    const dir = runDir(id);
+    if (files[`../fixtures/${dir}/problems.json`] !== undefined) {
       broken.set(id, {
-        source: fixtureFile(`${id}/run.tako`), problems: parseProblems(JSON.parse(fixtureFile(`${id}/problems.json`)), `${id}/problems.json`),
+        source: fixtureFile(`${dir}/run.tako`), problems: parseProblems(JSON.parse(fixtureFile(`${dir}/problems.json`)), `${dir}/problems.json`),
         events: [], listeners: new Set(),
       });
       continue;
     }
+    const events = parseEventLines(fixtureFile(`${dir}/events.jsonl`));
     runs.set(id, {
-      graph: parseGraph(JSON.parse(fixtureFile(`${id}/graph.json`)), `${id}/graph.json`),
-      start: parseStart(JSON.parse(fixtureFile(`${id}/start.json`)), `${id}/start.json`),
-      source: fixtureFile(`${id}/run.tako`),
-      events: parseEventLines(fixtureFile(`${id}/events.jsonl`)),
+      graph: parseGraph(JSON.parse(fixtureFile(`${dir}/graph.json`)), `${dir}/graph.json`),
+      start: parseStart(JSON.parse(fixtureFile(`${dir}/start.json`)), `${dir}/start.json`),
+      source: fixtureFile(`${dir}/run.tako`),
+      events,
+      recordedSeq: events.at(-1)?.seq ?? 0,
       listeners: new Set(),
       attachments: recordedAttachments(id),
     });
@@ -265,6 +285,34 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     };
   };
   const openChat = (r: FixtureRun) => [...foldRun(r).blocks.values()].some((b) => b.chat);
+  /** A new round for `block`'s tree when it was merged and removed (api.md §42.7): worktree-created at the same path and
+   *  branch, then `git worktree add`. The reason that cannot be made (fixtureRound), else null. */
+  const roundFails = (r: FixtureRun): string | null => {
+    const id = [...runs].find(([, x]) => x === r)?.[0];
+    return id === undefined ? null : fixtureRound.treeFails.get(id) ?? null;
+  };
+  /** E16's turn held back by a round's failure wait, to send again on `retry`. */
+  const heldTurn = new Map<FixtureRun, { block: string; message: string; mode: ChatMode }>();
+  const newRound = (r: FixtureRun, block: string): string | null => {
+    const at = foldRun(r).blocks.get(block)?.project ?? null;
+    const w = foldWorktrees(r.events).find((x) => x.project === at);
+    // Read from the log, not the fold's state: a reopened run shows every tree open.
+    const trail = r.events.filter((e) => e.type.startsWith('worktree-') && ('project' in e && typeof e.project === 'string' ? e.project : null) === at);
+    if (!w || trail.at(-1)?.type !== 'worktree-removed' || trail.at(-2)?.type !== 'worktree-merged') return null;
+    const merged = r.events.findLast((e) => e.type === 'worktree-merged' && (e.project ?? null) === at);
+    write(r, {
+      type: 'worktree-created', ...(at === null ? {} : { project: at }), path: w.path, branch: w.branch,
+      base: `9d8e7f6${String(r.events.length).padStart(33, '0')}`, head: merged?.type === 'worktree-merged' ? merged.commit : null, setup: [],
+    });
+    return roundFails(r);
+  };
+  /** The round's tree could not be made (api.md §42.7 step 4): cannot-start, then a failure wait offering only retry. */
+  const roundWait = (r: FixtureRun, block: string, exec: number, why: string) => {
+    write(r, { type: 'block-failed', block, exec, class: 'cannot-start', detail: why });
+    write(r, {
+      type: 'block-waiting', block, exec, reason: 'failure', text: `The run's worktree for this round could not be made: ${why}`, choices: ['retry'],
+    });
+  };
   /** api.md §11.3, §19.11: each worktree's end state is committed on its branch once nothing can change it any more; its
    *  files are those of the blocks that worked in its project. */
   const commit = (r: FixtureRun) => {
@@ -272,7 +320,9 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     for (const e of r.events) if (e.type === 'block-started') where.set(e.block, e.project ?? null);
     for (const w of foldWorktrees(r.events)) {
       if (w.state === 'merged' || w.state === 'discarded') continue;
-      const files = new Set(r.events.flatMap((e) => (e.type === 'block-finished' && (where.get(e.block) ?? null) === w.project && Array.isArray(e.raw.files) ? e.raw.files : []))
+      // The files since this round's base (api.md §42.7): after the project's last worktree-created.
+      const from = r.events.findLastIndex((e) => e.type === 'worktree-created' && (e.project ?? null) === w.project);
+      const files = new Set(r.events.slice(from + 1).flatMap((e) => (e.type === 'block-finished' && (where.get(e.block) ?? null) === w.project && Array.isArray(e.raw.files) ? e.raw.files : []))
         .filter((f): f is string => typeof f === 'string'));
       write(r, {
         type: 'worktree-committed', ...(w.project === null ? {} : { project: w.project }),
@@ -386,7 +436,9 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
   /** E1's `state` and `waiting` as the server folds them, so an answer given here shows in the list. */
   const now = (s: RunSummary): RunSummary => {
     const bad = broken.get(s.id);
-    if (bad) return { ...s, archived: foldArchived(bad.events), name: foldName(bad.events), problems: bad.problems.length };
+    if (bad) {
+      return { ...s, archived: foldArchived(bad.events), name: foldName(bad.events), problems: bad.problems.length, status: foldStatus(bad.events), resume: null };
+    }
     const r = get(s.id);
     const run = foldRun(r);
     const trees = foldWorktrees(r.events);
@@ -397,6 +449,8 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       updated: foldUpdated(r.events) ?? s.updated,
       ticket: rowTicket(r.events),
       name: foldName(r.events),
+      status: foldStatus(r.events),
+      resume: resumeOf(r, s),
     };
   };
   /** E31 on a run archived by hand: only Discard and Clean up still apply (api.md §17.2). */
@@ -483,12 +537,15 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         if (bad) {
           return {
             id, state: 'ready' as const, source: bad.source, graph: null, start: null, problems: bad.problems, events: [...bad.events],
-            archived: foldArchived(bad.events),
+            archived: foldArchived(bad.events), resume: null,
           };
         }
         const r = get(id);
         const state = foldRun(r).status;
-        return { id, state, source: r.source, graph: r.graph, start: r.start, problems: [], events: [...r.events], archived: foldArchived(r.events) };
+        return {
+          id, state, source: r.source, graph: r.graph, start: r.start, problems: [], events: [...r.events], archived: foldArchived(r.events),
+          resume: resumeOf(r, summaries.find((x) => x.id === id)),
+        };
       }),
     follow(id, afterSeq, onEvent) {
       const r = logOf(id); // a run that does not parse gets only E31's events
@@ -536,6 +593,21 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
           type: 'human-answered', block: wait.block, ...exec, waiting: body.waiting, choice: body.choice,
           ...(body.text ? { text: body.text } : {}),
         });
+        // A round's failure wait (api.md §42.7 step 4): retry makes the tree again, then resends E16's turn.
+        const held = heldTurn.get(r);
+        if (wait.reason === 'failure' && body.choice === 'retry' && held?.block === wait.block) {
+          const n = wait.exec ?? 1;
+          const why = roundFails(r);
+          if (why !== null) {
+            roundWait(r, wait.block, n, why);
+            return;
+          }
+          heldTurn.delete(r);
+          const turn = Math.max(lastTurn(r, wait.block), 1);
+          write(r, { type: 'block-continued', block: wait.block, exec: n, reason: 'retry', message: held.message, turn, mode: held.mode, stream: 0 });
+          reply(r, wait.block, n, turn);
+          return;
+        }
         // A gate: the runner then finishes it with its verdict (runner.md §7), and the run if nothing is left.
         // A reject stops the run, unless a loop around the gate tests it (runner.md R1).
         if (wait.reason === 'gate' && (body.choice === 'approve' || body.choice === 'reject')) {
@@ -564,7 +636,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         // Another tree of a multi-repo chat: .<handle>.diff, .turn-N.<handle>.diff (api.md §19.6).
         const tree = project === undefined ? '' : `${project}.`;
         const name = kind === 'output' ? 'output.md' : turn === undefined ? `${tree}diff` : `turn-${turn}.${tree}diff`;
-        const text = files[`../fixtures/${id}/blocks/${block}.${exec}.${name}`];
+        const text = files[`../fixtures/${runDir(id)}/blocks/${block}.${exec}.${name}`];
         return typeof text === 'string' ? text : null;
       }),
     chat: (id, block, body) =>
@@ -582,9 +654,12 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         // The worktree of the block's project (api.md §19.11).
         const at = run.blocks.get(block)?.project ?? null;
         const w = foldWorktrees(r.events).find((x) => x.project === at);
-        if (w?.state === 'merged' || w?.state === 'discarded') throw new Refused(409, `The worktree of this run is gone: it was ${w.state}.`);
+        if (w?.state === 'discarded') throw new Refused(409, `The worktree of this run is gone: it was ${w.state}.`);
+        // After a merge (api.md §42.7): a new round in a new worktree at the same path and branch.
+        if (w?.state === 'merged' && !w.removed) throw new Refused(409, 'Tako is still cleaning up the first round. Try again in a moment.');
         const badChoice = choiceRefusal(body);
         if (badChoice) throw new Refused(400, badChoice);
+        const noTree = newRound(r, block);
         const names = save(r, body.attachments);
         const turn = Math.max(lastTurn(r, block), 1) + 1;
         write(r, {
@@ -592,7 +667,12 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
           ...askedFor(r, block, body),
           ...(names.length ? { attachments: names } : {}),
         });
-        reply(r, block, exec, turn);
+        if (noTree !== null) {
+          heldTurn.set(r, { block, message: body.text, mode: body.mode ?? 'manual' });
+          roundWait(r, block, exec, noTree);
+        } else {
+          reply(r, block, exec, turn);
+        }
       }),
     interrupt: (id, block) =>
       Promise.resolve().then(() => {
@@ -609,9 +689,22 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     runDiff: (id, project) =>
       Promise.resolve().then(() => {
         // E19: written before each worktree-committed; recorded for quick-worktree and the multi-repo run (api.md §19.12).
-        const w = foldWorktrees(get(id).events).find((x) => x.project === (project ?? null));
+        // After a merge each round has its own (api.md §42.7): an earlier round's end is result.<n>.diff, the last
+        // recorded one result.diff. A round made here has no recorded diff: Claude's turns are not simulated, so its end
+        // changes nothing, and round 1's diff is never served for it.
+        const r = get(id);
+        const tree = project ?? null;
+        const w = foldWorktrees(r.events).find((x) => x.project === tree);
         if (w?.end == null) return null;
-        const text = files[`../fixtures/${id}/${project === undefined ? 'result.diff' : `result.${project}.diff`}`];
+        const mine = (e: TakoEvent) => (('project' in e && typeof e.project === 'string' ? e.project : null) === tree);
+        const recorded = parseEventLines(fixtureFile(`${runDir(id)}/events.jsonl`));
+        const ends = recorded.flatMap((e) => (e.type === 'worktree-committed' && mine(e) ? [e.commit] : []));
+        const roundsOf = (log: readonly TakoEvent[]) => log.filter((e) => e.type === 'worktree-created' && mine(e)).length;
+        const at = ends.indexOf(w.end);
+        if (at === -1 && roundsOf(r.events) > roundsOf(recorded)) return '';
+        const handle = project === undefined ? '' : `${project}.`;
+        const name = at === -1 || at === ends.length - 1 ? `result.${handle}diff` : `result.${handle}${at + 1}.diff`;
+        const text = files[`../fixtures/${runDir(id)}/${name}`];
         return typeof text === 'string' ? text : '';
       }),
     mergeCheck: (id, project) => Promise.resolve().then(() => check(id, project)),
@@ -708,6 +801,27 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         const next = trimmed === '' ? null : trimmed;
         if (next === foldName(log.events)) return;
         write(log, { type: 'run-renamed', name: next });
+      }),
+    setStatus: (id, status, note) =>
+      Promise.resolve().then(() => {
+        // E71 (api.md §42.4): any run, History's, ready and stopped ones too; label and end frozen from the list in force.
+        const log = logOf(id);
+        if (status !== null && typeof status !== 'string') throw new Refused(400, 'status: an id of the list, or null.');
+        const list = listInForce(statusFile, home ?? '');
+        const at = status === null ? -1 : list.findIndex((x) => x.id === status);
+        if (status !== null && at === -1) {
+          throw new Refused(400, `There is no status "${status}" in ${fixtureNames.get(home ?? '') ?? home}'s list. Open the list again.`);
+        }
+        const trimmed = status === null || note === null ? '' : note.trim();
+        if ([...new Intl.Segmenter().segment(trimmed)].length > 120 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+          throw new Refused(400, 'A note is one line of at most 120 characters.');
+        }
+        const next = trimmed === '' ? null : trimmed;
+        const now = foldStatus(log.events);
+        if (status === null ? now === null : now?.id === status && now.note === next) return;
+        write(log, status === null
+          ? { type: 'run-status', status: null, label: null, end: false, note: null }
+          : { type: 'run-status', status, label: list[at].label, end: at === list.length - 1, note: next });
       }),
     liveText: (id, block, exec, after, onMessage) => replay(id, block, exec, after, onMessage, false),
     liveSubagents: (id, block, exec, after, onMessage) => replay(id, block, exec, after, onMessage, true),
@@ -822,12 +936,14 @@ export const busyText = (project: string, run: string) =>
  *  the first project (and in notes). A new run (E11) is checked as the server checks it, then started as E4 starts one. */
 export function fixtureServer(): Server {
   tickets = recordedTickets(); // each server starts from ticket.json
+  statusFile = recordedStatuses(); // and from statuses/statuses.json
   const projects = parseProjects(JSON.parse(fixtureFile('projects.json')), 'projects.json');
+  for (const p of projects) fixtureNames.set(p.id, p.name);
   const templates = parseTemplates(JSON.parse(fixtureFile('templates.json')), 'templates.json');
   const frameworks = parseFrameworks(JSON.parse(fixtureFile('frameworks.json')), 'frameworks.json');
   // The first project has runs.json; another has <name>.runs.json if recorded (notes: a chat with Claude's questions).
   const sources = new Map<string, FixtureSource>(projects.map((p, i) => [
-    p.id, i === 0 ? fixtureSource('runs.json', p.id) : files[`../fixtures/${p.name}.runs.json`] !== undefined ? fixtureSource(`${p.name}.runs.json`, p.id) : emptySource(p.id),
+    p.id, i === 0 ? fixtureSource('runs.json', p.id, DEV_STATUS_RUNS) : files[`../fixtures/${p.name}.runs.json`] !== undefined ? fixtureSource(`${p.name}.runs.json`, p.id) : emptySource(p.id),
   ]));
   /** E33's `usage` (api.md §20), a sample timed from now: the 5-hour window resets later today, the week on another day,
    *  and the week at 80% or more. E35 reads it anew: as of now, and the call itself counts toward the 5-hour window. */
@@ -1055,7 +1171,7 @@ export function fixtureServer(): Server {
       await runs.add(
         {
           id: newId, pipeline: t.name, state: 'ready', waits: [], started: null, updated: null, cost: 0, problems: 0, imported: null, worktrees: [], archived: null,
-          projects: body.projects ?? [], pause: null, ticket: null, name: null,
+          projects: body.projects ?? [], pause: null, ticket: null, name: null, status: null, resume: null,
         },
         {
           graph: { ...graph, file }, start, source: lines.join('\n'), events: [], listeners: new Set(),
@@ -1217,6 +1333,8 @@ export function fixtureServer(): Server {
     ),
     // E66 to E70 (api.md §40.8, §41.9): a run's rules recorded in fixtures/rules/, a new run's from new.json, E68 from
     // suggest.json, E67, E69 and E70 in memory.
+    // E72 and E73 (api.md §42.9): statuses/statuses.json, changed in memory.
+    statuses: fixtureStatuses(statusFile, (id) => listed().some((p) => p.id === id)),
     rules: fixtureRules(
       {
         run: rulesFixture('rules/run.json'), guardOff: rulesFixture('rules/guard-off.json'),
@@ -1251,6 +1369,38 @@ function recordedTickets(): FixtureTickets {
   return { linear: setup.linear.key, sites: setup.jira, known, memo: new Map() };
 }
 let tickets: FixtureTickets = recordedTickets();
+
+/** `~/.tako/statuses.json` of the recorded server (api.md §42.9); each fixtureServer starts from the recorded answer. */
+function recordedStatuses(): StatusFile {
+  return fileOf(parseStatusLists(JSON.parse(fixtureFile('statuses/statuses.json')), 'statuses/statuses.json'));
+}
+let statusFile: StatusFile = recordedStatuses();
+/** E13 names by id, for E71's words; filled by fixtureServer. */
+const fixtureNames = new Map<string, string>();
+
+/** `resume` of E1, E33 and E2 (api.md §42.6) as the recorded server answers it: only with a status that is not the last;
+ *  the row's recorded one when it has one, else the block of the last turn with a session, kept 30 days (the default)
+ *  from that turn's day. An imported run has no session: null. */
+function resumeOf(r: { graph: Graph; events: TakoEvent[]; recordedSeq?: number }, recorded: RunSummary | undefined): Resume | null {
+  const status = foldStatus(r.events);
+  if (status === null || status.end) return null;
+  const started = r.events.find((e) => e.type === 'run-started');
+  if (started?.type === 'run-started' && started.imported) return null;
+  const stages = new Set(stageBlocks(r.graph).map((b) => b.id));
+  const turn = r.events.findLast((e) => (e.type === 'block-started' || e.type === 'block-continued') && (stages.has(e.block) || e.block === CONDUCTOR));
+  // The recorded answer until a turn is written here. A turn writes the transcript (a lost session starts fresh under
+  // the same id, Runner.rakumod session-fallback), and the server stats it on every read: the date moves on.
+  const turnHere = turn !== undefined && turn.seq > (r.recordedSeq ?? Infinity);
+  if (recorded?.resume && !turnHere) return recorded.resume;
+  if (turn === undefined || turn.block === undefined) return null;
+  const days = recorded?.resume?.days ?? 30;
+  const day = new Date(`${turn.time.slice(0, 10)}T00:00:00Z`);
+  day.setUTCDate(day.getUTCDate() + days);
+  return { block: turn.block, until: day.toISOString().slice(0, 10), days, from: recorded?.resume?.from ?? 'default', gone: false };
+}
+
+/** Runs of fixtures/statuses/ the dev app lists under Tako too: a second merge to open (api.md §42.9). */
+const DEV_STATUS_RUNS = ['round-two-changed'];
 
 /** The memo is keyed by tracker, site and id (api.md §28.1): ABC-123 can exist in both trackers. */
 const memoKey = (t: Ticket) => `${trackerOf(t)} ${trackerOf(t) === 'jira' ? ticketSite(t) ?? '' : ''} ${t.id}`;

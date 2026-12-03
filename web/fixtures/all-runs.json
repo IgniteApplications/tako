@@ -30,8 +30,10 @@
           "problems": 0,
           "projects": [
           ],
+          "resume": null,
           "started": null,
           "state": "ready",
+          "status": null,
           "ticket": null,
           "updated": null,
           "waits": [
@@ -51,8 +53,10 @@
           "problems": null,
           "projects": [
           ],
+          "resume": null,
           "started": "2026-11-27T10:02:11+01:00",
           "state": "running",
+          "status": null,
           "ticket": null,
           "updated": "2026-11-27T10:09:40+01:00",
           "waits": [
@@ -95,8 +99,10 @@
           "problems": null,
           "projects": [
           ],
+          "resume": null,
           "started": "2026-11-27T09:14:02+01:00",
           "state": "waiting",
+          "status": null,
           "ticket": null,
           "updated": "2026-11-27T09:44:30+01:00",
           "waits": [
@@ -134,8 +140,10 @@
           "problems": null,
           "projects": [
           ],
+          "resume": null,
           "started": "2026-11-27T11:50:00+01:00",
           "state": "waiting",
+          "status": null,
           "ticket": null,
           "updated": "2026-11-27T12:00:00+01:00",
           "waits": [

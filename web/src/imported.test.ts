@@ -5,7 +5,7 @@ import { importedOf, readyAgain } from './imported';
 
 const imported = { session: '5d0c2e91', file: '~/x.jsonl', at: '2026-11-25T15:40:00+01:00' };
 const row = (id: string, over: Partial<RunSummary> = {}): RunSummary => ({
-  id, pipeline: 'rate-limiter', state: 'ready', waits: [], started: null, updated: null, cost: 0, problems: 0, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, ...over,
+  id, pipeline: 'rate-limiter', state: 'ready', waits: [], started: null, updated: null, cost: 0, problems: 0, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null, ...over,
 });
 
 describe('readyAgain', () => {

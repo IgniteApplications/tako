@@ -25,6 +25,7 @@ use Tako::Conductor;
 use Tako::Snippets;
 use Tako::Commands;
 use Tako::Rules;
+use Tako::Statuses;
 
 #| The local HTTP API (docs/api.md, ADR-004): plain Raku on
 #| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
@@ -669,6 +670,13 @@ method !route(%req --> Hash) {
         return error(404, 'No such endpoint.') unless @p.elems == 1;
         return $method eq 'GET' ?? self!commands($query) !! error(405, 'Use GET.');
     }
+    # api.md §42.5: E72, E73.
+    if @p[0] eq 'statuses' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return self!statuses if $method eq 'GET';
+        return self!set-statuses(%req) if $method eq 'POST';
+        return error(405, 'Use GET or POST.');
+    }
     return error(404, 'No such endpoint.') unless @p[0] eq 'projects';
     if @p.elems == 1 {
         return self!list-projects if $method eq 'GET';
@@ -779,6 +787,9 @@ method !run-route(%proj, @p, %req, Str $query --> Hash) {
             }
             if @p[1] eq 'ticket' {
                 return $method eq 'POST' ?? self!run-ticket(%proj, @p[0], %req) !! error(405, 'Use POST.');
+            }
+            if @p[1] eq 'status' {
+                return $method eq 'POST' ?? self!run-status(%proj, @p[0], %req) !! error(405, 'Use POST.');
             }
             if @p[1] eq 'rename' {
                 return $method eq 'POST' ?? self!rename-run(%proj, @p[0], %req) !! error(405, 'Use POST.');
@@ -1817,6 +1828,72 @@ method !rename-run(%proj, Str $id, %req --> Hash) {
     }
 }
 
+# --- Own statuses (E71 to E73, api.md §42) ----------------------------------------------
+
+#| E71: `run-status` on any run, written through its runner as E42. The
+#| label and `end` come from the project's list in force now (§42.1); the
+#| same status and note as the fold write nothing (`seq` null).
+method !run-status(%proj, Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'status must be a status id, or null for no status, like {"status": "in-review", "note": "PR #42"}.')
+        unless ($body<status>:exists) && (!$body<status>.defined || $body<status> ~~ Str);
+    my $status = $body<status>;
+    my ($ok, $note) = status-note($body<note>);
+    return error(400, "A note is one line of at most {MAX-NOTE} characters.") unless $ok;
+    $note = Nil without $status;
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        my ($label, $end);
+        with $status {
+            my @list = list-in-force(read-statuses(home => self!home), %proj<id>);
+            my $k = @list.first(*<id> eq $status, :k)
+                // return error(400, "There is no status \"$status\" in {%proj<name>}'s list. Open the list again.");
+            ($label, $end) = @list[$k]<label>, $k == @list.end;
+        }
+        my $now = %run<state><status>;
+        return json(200, { seq => Any })
+            if ($now ?? $now<id> !! Str) eqv ($status // Str) && (!$status.defined || ($now<note> // Str) eqv ($note // Str));
+        my %e = self!with-runner(%proj, %run, *.status($status, :$label, :$end, :$note));
+        CATCH {
+            when X::Tako::Conflict {
+                return error(409, "Run $id is conducted by another Tako process. Set its status there, or when it has ended.")
+            }
+        }
+        json(200, { seq => %e<seq> })
+    }
+}
+
+#| E72: the default list and every project's own list (§42.5).
+method !statuses(--> Hash) { json(200, read-statuses(home => self!home)) }
+
+#| E73: replaces one whole list, or removes it (`statuses: null`), under
+#| the server lock; answers as E72. A file that does not parse is 409 and
+#| stays as it is.
+method !set-statuses(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $scope = $body<scope>;
+    return error(400, 'scope must be default or project.') unless $scope ~~ Str && $scope eq any <default project>;
+    my $project = $body<project>;
+    if $scope eq 'project' {
+        return error(400, 'project is required for a project list: the id E13 gives.')
+            unless $project ~~ Str && $project.chars;
+        self!project($project) // return error(404, "There is no project $project.");
+    }
+    return error(400, 'statuses is required: the whole list, or null to remove it.') unless $body<statuses>:exists;
+    my $list = $body<statuses>;
+    if $list.defined {
+        with list-problem($list, :new) { return error(400, $_) }
+    }
+    $!lock.protect: {
+        my $home = self!home;
+        with statuses-file-broken(:$home) { return error(409, $_) }
+        write-statuses(:$home, :$scope, project => ($scope eq 'project' ?? $project !! Str), :$list);
+        json(200, read-statuses(:$home))
+    }
+}
+
 #| The `.tako/` templates and `ready` runs of the project that name
 #| pipeline `name` (E43 `still_named`, api.md §27.4): a `use` in another
 #| template, a ready run's `start`.
@@ -1928,7 +2005,10 @@ method !show(%proj, Str $id --> Hash) {
                  graph => %run<graph> // Any, start => (%run<start> ?? %run<start>.data !! Any),
                  problems => %run<problems>.Array, events => %run<events>.Array,
                  worktree => %run<state><worktree> // Any, worktrees => (%run<state><worktrees> // []).Array,
-                 archived => %run<state><archived> // Any ))
+                 archived => %run<state><archived> // Any,
+                 # api.md §42.6: "Can resume until", null without an open status.
+                 resume => run-resume(%run<state>, resume-target(%run<state>, %run<events>.list),
+                                      repo => %proj<path>.IO, home => self!home) // Any ))
 }
 
 sub no-run(Str $id --> Hash) { error(404, "There is no run $id.") }
@@ -2612,8 +2692,9 @@ method !rerun(%proj, Str $id, %req --> Hash) {
             unless %run<graph>;
         return json(409, %( error => "Another Tako runner is already running {%run<dir>}. Only one runner may run a run at a time.",
                             code => 'busy' )) if $!drive.protect({ so %!drivers{$key}<active> });
-        my %e = self!with-runner(%proj, %run, *.rerun(block => $body<block>, |(text => $_ with $body<text>),
-                                                       force => so $body<force>));
+        # The run is driven after: its runner is kept (not !with-runner's one-call runner).
+        my %e = self!runner(%proj, %run).rerun(block => $body<block>, |(text => $_ with $body<text>),
+                                               force => so $body<force>);
         CATCH {
             when X::Tako::Conflict { return json(409, %( error => .message, |.extra )) }
             when X::Tako::Invalid  { return error(400, .message) }
@@ -2810,9 +2891,12 @@ method !archive-run(%proj, Str $id, Bool $restore, %req --> Hash) {
 #| Calls `&act` with the run's runner. A `ready` run (or one without a
 #| graph) gets a runner for this call only, released after: a ready run
 #| follows its template, so E4 must build its runner from the graph of then.
+#| So does a `finished` or `stopped` run with no runner held (api.md §42.4):
+#| a side event (E31, E41, E42, E71) leaves no runner open and
+#| `runner.lock` free.
 method !with-runner(%proj, %run, &act) {
     with $!lock.protect({ %!runners{"{%proj<id>}\0{%run<id>}"} }) { return act($_) }
-    if %run<graph> && %run<state><run> ne 'ready' { return act(self!runner(%proj, %run)) }
+    if %run<graph> && %run<state><run> ∉ <ready finished stopped> { return act(self!runner(%proj, %run)) }
     my $runner = Tako::Runner.new(dir => %run<dir>, project => %proj<path>, graph => %run<graph> // {},
                                   home => ($!home // $*HOME).IO);
     LEAVE { $runner.release if $runner }

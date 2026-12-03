@@ -58,8 +58,8 @@ sub conducted(@events --> Bool) is export {
 #| holding only these is a `ready` run, which recovery never takes up and
 #| E4 may still start. The one list on the Raku side; the web side's
 #| `movesRun` (web/src/fold.ts) tests against the same fixture,
-#| web/fixtures/not-a-start.json.
-constant @NOT-A-START is export = <run-archived run-restored run-renamed>;
+#| web/fixtures/not-a-start.json. `run-status` since api.md §42.2.
+constant @NOT-A-START is export = <run-archived run-restored run-renamed run-status>;
 
 #| Whether the event starts a run: any type but those of @NOT-A-START.
 sub moves-run(%e --> Bool) is export { (%e<type> // '') ∉ @NOT-A-START }
@@ -162,10 +162,16 @@ sub run-ending(@events --> Str) is export {
 #| the default), else Nil. It changes no state and does not set
 #| `updated` (a rename is not activity).
 #|
+#| `status` (api.md §42.2): the last `run-status` as `{id, label, end,
+#| note, at}` (`at` its time), or Nil when there is none or its `status`
+#| is null. Its `label` and `end` are as they were when it was set: the
+#| fold never reads the list. Not activity: it does not set `updated`.
+#|
 #| `archived` (api.md §17.1): Nil, or `{at, by}` for a run in History. The
 #| last `run-archived` or `run-restored` decides (`by` user); without
-#| either, a run with nothing left to do is in History (`by` auto, `at` =
-#| `updated`). Neither event changes the run's state.
+#| either, a run with nothing left to do and no status, or its last one
+#| (`end`, §42.3), is in History (`by` auto, `at` = the later of `updated`
+#| and the status's `at`). Neither event changes the run's state.
 sub fold(%graph, @events --> Hash) is export {
     my %index = graph-index(%graph);
     # api.md §34.4: a run Claude conducts has one more block, its chat
@@ -347,12 +353,20 @@ sub fold(%graph, @events --> Hash) is export {
             }
             when 'run-ticket'   { %out<ticket> = %e<ticket> ~~ Associative ?? %e<ticket> !! Nil }   # null unpins
             when 'run-renamed'  { %out<name> = %e<name> ~~ Str ?? %e<name> !! Nil }               # null: the default
+            # api.md §42.2: label and end frozen in the event; null clears.
+            when 'run-status' {
+                %out<status> = %e<status> ~~ Str
+                    ?? %( id => %e<status>, label => %e<label> // Any, end => so(%e<end>),
+                          note => %e<note> ~~ Str ?? %e<note> !! Any, at => %e<time> )
+                    !! Nil;
+            }
             when 'run-archived' { $marked = True; $mark = %( at => %e<time>, by => 'user' ) }
             when 'run-restored' { $marked = True; $mark = Nil }
             # limit-wait and recovered change no state.
         }
-        # A rename is not activity (api.md §27.1): age, order and auto-archive stay.
-        %out<updated> = %e<time> unless %e<type> eq 'run-renamed';
+        # A rename or a status is not activity (api.md §27.1, §42.2): age,
+        # order and auto-archive stay.
+        %out<updated> = %e<time> unless %e<type> eq 'run-renamed' | 'run-status';
     }
 
     # Containers take their state from their own events and their children.
@@ -435,7 +449,8 @@ sub fold(%graph, @events --> Hash) is export {
     %out<worktrees> = @wt-order.sort({ $_ ne '' }).map({ %wts{$_} }).Array;   # home first
     %out<worktree> = %wts{''} // Nil;
     %out<archived> = $marked ?? $mark
-        !! nothing-left(%out<run>, %out<worktrees>) ?? %( at => %out<updated>, by => 'auto' ) !! Nil;
+        !! nothing-left(%out<run>, %out<worktrees>, %out<status>)
+            ?? %( at => later-time(%out<updated>, (%out<status> // {})<at>), by => 'auto' ) !! Nil;
     # A chat holds the working tree only while a turn works or a tool
     # request waits; on "your turn" it holds nothing (api.md §10.3).
     %out<chat-working> = %index.keys.first({
@@ -446,12 +461,37 @@ sub fold(%graph, @events --> Hash) is export {
     %out
 }
 
-#| Rule 2 of History (api.md §17.1, §19.12): every worktree merged or
-#| discarded, or, the run finished, committed with no files; a run finished
-#| in the main tree.
-sub nothing-left(Str $run, @worktrees --> Bool) {
+#| Rule 2 of History (api.md §17.1, §19.12, §42.3): every worktree merged
+#| or discarded, or, the run finished, committed with no files; a run
+#| finished in the main tree. And the run has no status, or its last one.
+sub nothing-left(Str $run, @worktrees, $status? --> Bool) {
+    return False if $status ~~ Associative && !$status<end>;
     return $run eq 'finished' unless @worktrees;
     !@worktrees.first({ !settled($_, $run) })
+}
+
+#| The later of two event times (either may be undefined).
+sub later-time($a, $b) {
+    return $a without $b;
+    return $b without $a;
+    DateTime.new($b).Instant > DateTime.new($a).Instant ?? $b !! $a
+}
+
+#| The block a next message would resume (api.md §42.6): a chat on "your
+#| turn", else the block of the last `block-started` or `block-continued`
+#| whose block has a session. `{block, session, project}` (`project` the
+#| handle of the block's tree, Nil for home), or Nil: no such block, or an
+#| imported run.
+sub resume-target(%state, @events --> Hash) is export {
+    return Nil if %state<imported>;
+    my %blocks = %state<blocks> // {};
+    my $id = (%state<waits> // []).first({ (.<reason> // '') eq 'turn' && (%blocks{.<block>} // {})<session> })<block>;
+    $id //= @events.reverse.first({
+        (.<type> // '') eq 'block-started' | 'block-continued' && .<block>.defined && (%blocks{.<block>} // {})<session>
+    })<block>;
+    return Nil without $id;
+    my $b = %blocks{$id};
+    %( block => $id, session => $b<session>, project => $b<project> // Nil )
 }
 
 sub settled($w, Str $run --> Bool) {

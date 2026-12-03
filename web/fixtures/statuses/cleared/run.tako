@@ -1,0 +1,12 @@
+start quick {
+  task    "Rename the button"
+  builder builder
+  verify  "git --version"
+}
+
+# Frozen at start from <tako>/resources/templates/quick.tako.
+pipeline quick(task: text, context: text = "", builder: agent,
+               verify: text = "make verify") {
+  stage build: builder <- task, context
+  run   check: verify
+}

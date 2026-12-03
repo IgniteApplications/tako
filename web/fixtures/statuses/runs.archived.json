@@ -1,0 +1,95 @@
+{
+  "archived": 2,
+  "runs": [
+    {
+      "archived": {
+        "at": "2026-12-03T16:49:16+01:00",
+        "by": "auto"
+      },
+      "cost": 0.1,
+      "id": "cleared",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "quick",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "started": "2026-12-03T16:49:14+01:00",
+      "state": "finished",
+      "status": null,
+      "ticket": null,
+      "updated": "2026-12-03T16:49:16+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": {
+        "branch": "tako/cleared",
+        "files": [
+          "button.txt"
+        ],
+        "state": "merged"
+      },
+      "worktrees": [
+        {
+          "branch": "tako/cleared",
+          "files": [
+            "button.txt"
+          ],
+          "project": null,
+          "state": "merged"
+        }
+      ]
+    },
+    {
+      "archived": {
+        "at": "2026-12-03T16:49:13+01:00",
+        "by": "auto"
+      },
+      "cost": 0.1,
+      "id": "merged-then-done",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "quick",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "started": "2026-12-03T16:49:11+01:00",
+      "state": "finished",
+      "status": {
+        "at": "2026-12-03T16:49:13+01:00",
+        "end": true,
+        "id": "done",
+        "label": "Done",
+        "note": null
+      },
+      "ticket": null,
+      "updated": "2026-12-03T16:49:13+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": {
+        "branch": "tako/merged-then-done",
+        "files": [
+          "footer.txt"
+        ],
+        "state": "merged"
+      },
+      "worktrees": [
+        {
+          "branch": "tako/merged-then-done",
+          "files": [
+            "footer.txt"
+          ],
+          "project": null,
+          "state": "merged"
+        }
+      ]
+    }
+  ]
+}

@@ -441,7 +441,11 @@ and resume**, **Resume without budget** or **Stop**.
 - **`tako run`** leaves the result on `tako/<run>`: merge it in the UI or
   with `git cherry-pick tako/<run>`.
 - **Continue as chat** is on every finished stage, until the result is
-  merged or discarded.
+  discarded. After a merge it reads **Continue chatting · starts round 2**
+  (also in the run's header) and starts a new round: the same worktree path
+  and branch, made again from your folder as it is now. Done commits only
+  that round's changes; merge it again ("(round 2)" in the commit
+  message). The earlier round's diff stays as `result.1.diff`.
 
 Everything a run does is in `.tako/runs/<id>/`: `events.jsonl` (the log,
 the only record of truth), `run.tako` (frozen at start), attachments, and
@@ -603,12 +607,38 @@ Claude Code picks them up within seconds.
 
 Nothing is deleted. A run goes to **History** by itself once nothing is
 left to do: its result is merged or discarded, it ended with no changes,
-or it ended in your main folder. **Archive** on a run's row sends any
+or it ended in your main folder; and it has no status of yours, or the
+last one (see Your own statuses). **Archive** on a run's row sends any
 other ended run there; it refuses a run that still works, waits, or has
 a result to merge. **Archive** on a pipeline moves its file to
 `.tako/archive/` (git shows a rename); **Pipelines** then shows
 "N archived · in History" for that project. **History** in the rail lists
 them per project; every row has **Restore**.
+
+### Your own statuses
+
+Give a run or a chat a status of your own: **Set status** on its row or
+in its header, with a one-line note ("PR #42"). The built-in list is
+In review → Merged to dev → Integration → Done; **Edit statuses…** changes
+it for all projects or for one. Your lists live in
+`~/.tako/statuses.json`; the status itself is written to the run's log.
+
+**A status is only a label for you.** It never merges, pushes, stops or
+runs anything. Tako's own state (working, waiting, needs you) stays next
+to it, and a chat's **Done** button is not the Done status.
+
+- **A status keeps the run in the list**, even after a merge or a chat's
+  Done. The last status of the list (Done) lets it go to History by
+  itself once nothing is left to do.
+- **Status: All ▾** at the top of Runs shows only the runs with one status,
+  with a count per status. Runs that need you always stay in view.
+- **Coming back weeks later.** Claude Code deletes a conversation after
+  `cleanupPeriodDays` (30 by default) without activity. A run with a status
+  shows "Chat kept until <day>" in its header (on its row in the last
+  7 days). After that day the conversation may be gone; if so, your next
+  message starts a new session with a recap. To keep conversations longer, raise
+  `cleanupPeriodDays` in `~/.claude/settings.json` yourself (Claude Code
+  suggests 3650 for about ten years); Tako never writes that file.
 
 ### The builder
 

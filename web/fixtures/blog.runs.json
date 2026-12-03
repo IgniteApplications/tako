@@ -1,9 +1,16 @@
 {
   "runs": [
     {
+      "cost": 1.12,
       "id": "2026-11-27-bugfix-tkt-1301",
+      "imported": null,
       "pipeline": "bugfix",
+      "problems": 0,
+      "resume": null,
+      "started": "2026-11-25T09:00:00+01:00",
       "state": "waiting",
+      "status": null,
+      "updated": "2026-11-25T09:44:30+01:00",
       "waits": [
         {
           "block": "approve",
@@ -11,35 +18,121 @@
           "tool": null
         }
       ],
-      "started": "2026-11-25T09:00:00+01:00",
-      "updated": "2026-11-25T09:44:30+01:00",
-      "cost": 1.12,
-      "problems": 0,
-      "imported": null,
       "worktree": null
     },
     {
-      "id": "daily-budget-paused",
-      "pipeline": "bugfix",
-      "state": "paused",
-      "waits": [],
-      "started": "2026-11-30T15:20:04+01:00",
-      "updated": "2026-11-30T16:20:03+01:00",
-      "cost": 1.43,
-      "problems": 0,
-      "imported": null,
-      "worktree": null,
       "archived": null,
+      "cost": 1.43,
+      "id": "daily-budget-paused",
+      "imported": null,
       "pause": {
-        "reason": "daily-budget",
-        "reached": {
-          "used": 0.21,
-          "allowed": 0.2,
-          "seen_at": "2026-11-30T16:19:40+01:00"
-        },
         "next": "qa",
+        "reached": {
+          "allowed": 0.2,
+          "seen_at": "2026-11-30T16:19:40+01:00",
+          "used": 0.21
+        },
+        "reason": "daily-budget",
         "resumes_at": "2026-12-01T00:01:00+01:00"
-      }
+      },
+      "pipeline": "bugfix",
+      "problems": 0,
+      "resume": null,
+      "started": "2026-11-30T15:20:04+01:00",
+      "state": "paused",
+      "status": null,
+      "updated": "2026-11-30T16:20:03+01:00",
+      "waits": [
+      ],
+      "worktree": null
+    },
+    {
+      "archived": null,
+      "cost": 0.1,
+      "id": "merged-integration",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "quick",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": {
+        "block": "build",
+        "days": 30,
+        "from": "default",
+        "gone": true,
+        "until": null
+      },
+      "started": "2026-12-03T16:49:08+01:00",
+      "state": "finished",
+      "status": {
+        "at": "2026-12-03T16:49:10+01:00",
+        "end": false,
+        "id": "integration",
+        "label": "Integration",
+        "note": null
+      },
+      "ticket": null,
+      "updated": "2026-12-03T16:49:10+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": {
+        "branch": "tako/merged-integration",
+        "files": [
+          "discount.txt"
+        ],
+        "state": "merged"
+      },
+      "worktrees": [
+        {
+          "branch": "tako/merged-integration",
+          "files": [
+            "discount.txt"
+          ],
+          "project": null,
+          "state": "merged"
+        }
+      ]
+    },
+    {
+      "archived": null,
+      "cost": 0.0,
+      "id": "chat-done-in-review",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "solo",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": {
+        "block": "work",
+        "days": 30,
+        "from": "default",
+        "gone": false,
+        "until": "2026-12-08"
+      },
+      "started": "2026-12-03T09:30:00+01:00",
+      "state": "finished",
+      "status": {
+        "at": "2026-12-03T16:49:06+01:00",
+        "end": false,
+        "id": "in-review",
+        "label": "In review",
+        "note": "PR #42"
+      },
+      "ticket": null,
+      "updated": "2026-12-03T09:30:00+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
     }
   ]
 }

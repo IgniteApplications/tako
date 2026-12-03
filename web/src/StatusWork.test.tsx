@@ -54,7 +54,7 @@ describe('rows (api.md §15.1)', () => {
     open();
     await row('bugfix-tkt-1234');
     const ids = within((await nav()).getByRole('list', { name: 'Runs in Tako' })).getAllByRole('button')
-      .map((b) => b.querySelector('span')?.textContent);
+      .map((b) => b.querySelector('span')?.textContent).filter((id) => id !== undefined); // not Set status, not Archive
     expect(ids.slice(0, 4)).toEqual(['bugfix-tkt-1234', 'Reminder sent twice', 'budget-paused', 'quick-worktree']); // bugfix-rerun by its name
   });
 
@@ -136,7 +136,7 @@ describe('one list for every project (api.md §18.4, E33)', () => {
   const gate = { block: 'approve', reason: 'gate' as const, tool: null };
   const row = (id: string, waits: typeof gate[] = [], idle: 'running' | 'finished' = 'running') => ({
     id, pipeline: 'bugfix', state: waits.length ? 'waiting' as const : idle, waits, started: 't', updated: null, cost: 1,
-    problems: null, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null,
+    problems: null, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null,
   });
   const project = (id: string, name: string, runs: ReturnType<typeof row>[]): AllRunsProject => ({
     id, name, path: `/Users/you/dev/${name}`, history: { runs: 0, pipelines: 0 }, runs, unreadable: [],
@@ -249,7 +249,7 @@ describe('the project in every header (api.md §15.5 a)', () => {
     window.history.replaceState(null, '', `/?project=${TAKO}&run=bugfix-tkt-1234`);
     open();
     const header = await runHeader();
-    await waitFor(() => expect(header.textContent).toMatch(/^TA Tako ·bugfix-tkt-1234pipeline bugfix/));
+    await waitFor(() => expect(header.textContent).toMatch(/^TA Tako ·bugfix-tkt-1234Set status ▾pipeline bugfix/));
     expect(within(header).getByTitle('/Users/you/dev/Tako').textContent).toBe('TA Tako ·');
   });
 

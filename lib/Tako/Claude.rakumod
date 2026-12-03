@@ -119,6 +119,19 @@ sub user-model(IO::Path :$home = $*HOME --> Str) is export {
     $model ~~ Str && $model.trim ?? $model.trim !! Nil
 }
 
+#| How long Claude Code keeps an idle conversation (api.md §42.6): the
+#| `cleanupPeriodDays` key of ~/.claude/settings.json, read as `user-model`
+#| reads `model`, and nothing else of that file. `{days, from}`: an integer
+#| of at least 1 is `from` settings; else 30 days, `from` default. Tako
+#| never writes that file.
+sub cleanup-days(IO::Path :$home = $*HOME --> Hash) is export {
+    my $file = $home.add('.claude/settings.json');
+    my $settings = $file.f ?? (try from-json($file.slurp)) !! Nil;
+    my $days = $settings ~~ Associative ?? $settings<cleanupPeriodDays> !! Nil;
+    # Not a Bool (an Int in Raku: `true` would be 1 day).
+    $days ~~ Int && $days !~~ Bool && $days >= 1 ?? %( :$days, from => 'settings' ) !! %( days => 30, from => 'default' )
+}
+
 #| Tako's own plugin at ~/.tako/plugins/tako-user (ADR-006, route A).
 #| Stages run with `--setting-sources project,local`, which leaves out the
 #| user's CLAUDE.md and extra directories but also the user's skills; this

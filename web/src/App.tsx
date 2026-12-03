@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
   AllRunsProject, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
-  RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates,
+  RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates, Resume, StatusListBody, StatusLists,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
 import { STOPPED, STOPPED_GRACE_MS, shownError } from './presence';
 import { useStopped } from './useStopped';
 import { BackContext } from './useBack';
-import { appendEvents, fold, foldName, movesRun, waitingBlocks, type RunView } from './fold';
+import { appendEvents, fold, foldName, foldStatus, movesRun, statusHistory, waitingBlocks, type BlockView, type RunView } from './fold';
+import { StatusPicker } from './StatusPicker';
+import {
+  NO_STATUS, continueBlock, earlierRounds, endLine, filterChoices, nextRound, noMatchWords, startsRound, filterInForce, listFor, matchesFilter, resumeHint, resumeLine, shownStatus,
+  statusTitle, type ShownStatus,
+} from './ownStatus';
+import statusStyles from './Status.module.css';
 import { CONDUCTOR, CONDUCTS_WORDS, hasStageAgents, inPipeline, inferStates, isConducted, withConductor } from './conduct';
 import { flowOf, placeFlow } from './flow';
 import { FlowBand, FlowDrawing, FlowScroller } from './FlowDrawing';
@@ -104,14 +110,17 @@ function cardOf(id: string): HTMLElement | null {
 /** One run of a project, as a key: run ids are unique within their project only. */
 const runKey = (project: string, run: string) => `${project}\u0000${run}`;
 
-/** A row of the left list: E33's row, or the active run's own fold. */
-interface Row { summary: RunSummary; state: RunStatus; status: RunStatusView; cost: number | null; archive: boolean }
-interface Group { project: AllRunsProject; rows: Row[]; needs: number }
+/** A row of the left list: E33's row, or the active run's own fold. `own`: your own status as shown (api.md §42.6). */
+interface Row { summary: RunSummary; state: RunStatus; status: RunStatusView; cost: number | null; archive: boolean; own: ShownStatus | null }
+/** `all`: every run of the group while a filter shows only `rows` (api.md §42.8). */
+interface Group { project: AllRunsProject; rows: Row[]; needs: number; all?: string[] }
 
 /** A project's runs in your own order (api.md §33.2): those that need you on top, the rest below; with no own order,
  *  E33's. A drag or Alt+Shift+↑/↓ gives `onOrder` the whole own order. */
-function RunRows({ rows, order, onOrder, children }: {
+function RunRows({ rows, all = rows.map((r) => r.summary.id), order, onOrder, children }: {
   rows: readonly Row[]; order: readonly string[] | undefined; onOrder: (list: string[]) => void;
+  /** Every run of the group when a filter shows only some (api.md §42.8): a move keeps the hidden ones in the order. */
+  all?: readonly string[];
   children: (shown: Row[], drag: Reorder) => ReactNode;
 }) {
   const idOf = (r: Row) => r.summary.id;
@@ -122,7 +131,7 @@ function RunRows({ rows, order, onOrder, children }: {
   const parts = shown.map(needs);
   const part = (id: string) => parts[ids.indexOf(id)];
   const drag = useReorder({
-    ids, parts, axis: 'y', limitWords: 'Runs that need you stay on top', onMove: (id, to) => onOrder(placeIn(ownOrder(rows.map(idOf), order), ids, id, to, (o) => part(o) === part(id))),
+    ids, parts, axis: 'y', limitWords: 'Runs that need you stay on top', onMove: (id, to) => onOrder(placeIn(ownOrder([...all], order), ids, id, to, (o) => part(o) === part(id))),
   });
   return (
     <>
@@ -198,6 +207,12 @@ export function App({
   const [historyAgain, setHistoryAgain] = useState(0);
   /** The run whose Archive is on its way: its button stays disabled until E31 answers. */
   const [archiving, setArchiving] = useState<string | null>(null);
+  /** E72 as last read (api.md §42.5): on load, after each E73, and when a picker opens; null before. */
+  const [statusLists, setStatusLists] = useState<StatusLists | null>(null);
+  /** The stage Continue chatting opened (api.md §42.8): its message box opens at once. */
+  const [composeFor, setComposeFor] = useState<string | null>(null);
+  /** The open status picker (api.md §42.8): on a row (`runKey`) or in the header. */
+  const [picker, setPicker] = useState<{ key: string; where: 'row' | 'head' } | null>(null);
   /** Runs the user archived here: leaving the list, they get no "moved to History" note. */
   const handArchived = useRef(new Set<string>());
   /** A run that went to History by itself just now, for the note at the top of the list; `error`: Undo refused. */
@@ -211,6 +226,8 @@ export function App({
   const [loadedProject, setLoadedProject] = useState<string | null>(null);
   const [events, setEvents] = useState<TakoEvent[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
+  // Continue chatting opens its stage's message box once; another panel forgets it.
+  useEffect(() => setComposeFor((c) => (c === selected ? c : null)), [selected]);
   /** Bumped when a card is opened with Enter or Space, or a wait opens the panel while nothing has the focus:
    *  the panel then takes the focus. */
   const [focusPanel, setFocusPanel] = useState(0);
@@ -376,6 +393,27 @@ export function App({
   }, []);
   /** E33 again now: after a run moves, an Archive, a Restore or a new run. */
   const refreshRuns = useCallback(() => (server ? readAll(server, () => mounted.current) : Promise.resolve()), [server, readAll]);
+  /** E72 (api.md §42.5): read on load and when a picker opens; no poll. */
+  const readStatuses = useCallback(async () => {
+    if (!server) throw new Error(SERVER_DOWN);
+    const lists = await server.statuses.read();
+    if (mounted.current) setStatusLists(lists);
+    return lists;
+  }, [server]);
+  useEffect(() => {
+    // Not read: rows show the frozen labels, and the filter offers none until a picker reads the lists.
+    if (server) readStatuses().catch(() => {});
+  }, [server, readStatuses]);
+  /** E73, then the lists as the answer says. */
+  const saveStatuses = useCallback(async (body: StatusListBody) => {
+    if (!server) throw new Error(SERVER_DOWN);
+    const lists = await server.statuses.save(body);
+    if (mounted.current) setStatusLists(lists);
+    return lists;
+  }, [server]);
+  const closePicker = useCallback(() => setPicker(null), []);
+  /** The list in force for a project, once E72 is read. */
+  const listOf = useCallback((p: string) => (statusLists === null ? null : listFor(statusLists, p)), [statusLists]);
   /** "Tako is stopped" (api.md §37.5): E58 held, every request heard; a doubt is checked with an E33 read. */
   const probe = useCallback(() => void refreshRuns(), [refreshRuns]);
   const stopped = useStopped(server, probe, stoppedGraceMs);
@@ -610,6 +648,9 @@ export function App({
   const ticket = useMemo(() => foldTicket(events), [events]);
   /** The run's own name (api.md §27.1), folded from the log; null: its id without the date. */
   const name = useMemo(() => foldName(events), [events]);
+  /** Your own status (api.md §42.2), folded from the log, and its history newest first. */
+  const ownState = useMemo(() => foldStatus(events), [events]);
+  const ownHistory = useMemo(() => statusHistory(events), [events]);
   /** The header's model and effort (api.md §24.6); a click on a ready run's focuses Start's general picker. */
   const modelWords = useMemo(() => (graph && run ? runModelWords(graph, run, events, run.status === 'ready' ? draft : null) : null), [graph, run, events, draft]);
   const [focusModel, setFocusModel] = useState(0);
@@ -1188,16 +1229,53 @@ export function App({
       const cost = r.cost === null ? null : [...run.blocks.values()].reduce((sum, v) => sum + v.totals.cost, 0);
       const facts = { state: run.status, waits: foldedWaits(run), worktrees: results, problems: r.problems, home: homeHandle(p), pause, held: stopped };
       // Its name too, from the log: a rename shows on its row with its event, before E33 is read again (api.md §27.3).
-      return { summary: { ...r, name }, state: run.status, status: runStatus(facts, blockNamer(graph)), cost, archive: archivable({ ...facts, archived }) };
+      // Its status too, from the log: set here, it shows on its row with its event (api.md §42.4).
+      return {
+        summary: { ...r, name, status: ownState }, state: run.status, status: runStatus(facts, blockNamer(graph)), cost, archive: archivable({ ...facts, archived }),
+        own: shownStatus(ownState, listOf(p)),
+      };
     }
     const facts = { state: r.state, waits: r.waits, worktrees: r.worktrees, problems: r.problems, home: homeHandle(p), pause: r.pause, held: stopped };
     const archive = archivable({ ...facts, archived: r.archived });
-    return { summary: r, state: r.state, status: runStatus(facts, blockNamer(graphs.get(runKey(p, r.id)))), cost: r.cost, archive };
-  }, [project, runId, run, graph, results, archived, graphs, homeHandle, pause, name, stopped]);
+    return {
+      summary: r, state: r.state, status: runStatus(facts, blockNamer(graphs.get(runKey(p, r.id)))), cost: r.cost, archive, own: shownStatus(r.status, listOf(p)),
+    };
+  }, [project, runId, run, graph, results, archived, graphs, homeHandle, pause, name, stopped, ownState, listOf]);
   const groups: Group[] = useMemo(() => (allRuns ?? []).map((p) => {
     const rows = p.runs.map((r) => rowOf(p.id, r));
     return { project: p, rows, needs: rows.filter((r) => r.status.needsYou).length };
   }), [allRuns, rowOf]);
+  /** The status filter (api.md §42.8): its choices from the lists in force for the listed projects; a label no list has
+   *  any more is All. */
+  const statusChoices = useMemo(
+    () => (statusLists === null ? null : filterChoices(statusLists, (allRuns ?? []).map((p) => p.id))),
+    [statusLists, allRuns],
+  );
+  const statusFilter = filterInForce(ws.filter, statusChoices);
+  /** How many listed runs each choice would show: "In review (1)"; by label ignoring case, and "none". */
+  const filterCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const g of groups) {
+      for (const r of g.rows) {
+        const key = r.own === null ? NO_STATUS : r.own.label.toLocaleLowerCase();
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [groups]);
+  const countOf = (choice: string) => filterCounts.get(choice === NO_STATUS ? NO_STATUS : choice.toLocaleLowerCase()) ?? 0;
+  /** E71 on a run (api.md §42.4): the label shows when its event arrives; the open run's stream is opened again, as
+   *  after E42, and E33 is read again for every other row. */
+  const setRunStatus = useCallback(async (p: string, id: string, status: string | null, note: string | null) => {
+    if (!server) throw new Error(SERVER_DOWN);
+    await server.runs(p).setStatus(id, status, note);
+    if (p === project && id === runId) followAgain.current?.();
+    void refreshRuns();
+  }, [server, project, runId, refreshRuns]);
+  /** How many listed runs carry `id` under the list of `scope` for project `p` (the editor's "2 runs keep …"). */
+  const statusUsers = useCallback((p: string, id: string, scope: 'project' | 'default') => groups
+    .filter((g) => (scope === 'project' ? g.project.id === p : statusLists?.projects[g.project.id] === undefined))
+    .reduce((n, g) => n + g.rows.filter((r) => r.summary.status?.id === id).length, 0), [groups, statusLists]);
   const needsTotal = groups.reduce((n, g) => n + g.needs, 0);
   /** The active project's runs, as E33 lists them. */
   const runs = useMemo(() => allRuns?.find((p) => p.id === project)?.runs ?? [], [allRuns, project]);
@@ -1418,9 +1496,30 @@ export function App({
     ? taskOf(events)
     : null;
   /** E16's own conditions the page can see (api.md §10.4); the server checks the rest. */
-  const canContinue = blockView?.status === 'done' && (run?.status === 'waiting' || run?.status === 'finished')
-    && ![...(run?.blocks.values() ?? [])].some((v) => v.chat)
-    && !gone(worktrees.find((w) => w.project === (blockView?.project ?? null))) && !byHand;
+  const continues = (v: BlockView | undefined) => v?.status === 'done' && (run?.status === 'waiting' || run?.status === 'finished')
+    && ![...(run?.blocks.values() ?? [])].some((x) => x.chat)
+    && !gone(worktrees.find((w) => w.project === (v.project ?? null))) && !byHand;
+  const canContinue = continues(blockView);
+  /** After a merge the chat goes on in a new round (api.md §42.7): the round it starts in `p`'s tree (null: home), and
+   *  how to get there (its stage's panel, message box open); null where E16 would not take it (a stopped run). */
+  const afterMerge = (p: string | null): { round: number; go: () => void } | null => {
+    const w = worktrees.find((x) => x.project === p);
+    if (!graph || w?.state !== 'merged' || !w.removed) return null;
+    const stage = continueBlock(events, stageIds(graph.blocks), p, loaded?.resume ?? null);
+    if (stage === null || !continues(run?.blocks.get(stage))) return null;
+    return {
+      round: nextRound(earlierRounds(events, p)),
+      go: () => {
+        select(stage);
+        setComposeFor(stage);
+      },
+    };
+  };
+  /** The header's Continue chatting: the first merged tree that can go on, home first. */
+  const headContinue = worktrees.map((w) => afterMerge(w.project)).find((x) => x !== null) ?? null;
+  /** The open stage's tree was merged: its Continue and Send start the next round. */
+  const stageRound = blockView && worktrees.find((w) => w.project === (blockView.project ?? null))?.state === 'merged'
+    ? nextRound(earlierRounds(events, blockView.project ?? null)) : null;
 
   /** The run whose working turn holds project `p`'s main tree (api.md §10.1, §11.2, §19.5): the open run if it works there
    *  (its home, or a second repo of its chat) and a block of it works or a chat of it waits on a tool; another main-tree
@@ -1473,6 +1572,25 @@ export function App({
     if (t.project === project && t.run === runId && loaded?.id === runId) return name;
     return rowsOf(t.project).find((r) => r.summary.id === t.run)?.summary.name ?? null;
   }, [project, runId, loaded, name, rowsOf]);
+
+  /** The header's status (api.md §42.8) as shown, and its picker. */
+  const headOwn = project === null ? null : shownStatus(ownState, listOf(project));
+  const headKey = project !== null && loaded ? runKey(project, loaded.id) : null;
+  const headPicker = picker !== null && picker.where === 'head' && picker.key === headKey;
+  const toggleHeadPicker = () => setPicker((now) => (now?.where === 'head' && now.key === headKey || headKey === null ? null : { key: headKey, where: 'head' }));
+  /** "Can resume until …" (api.md §42.6): the server's `resume`, the row's (read every 5 s) before E2's; only while the
+   *  folded status is set and not the last, so a change shows with its event. */
+  const headResume: Resume | null = ownState === null || ownState.end || project === null || !loaded
+    ? null
+    : rowsOf(project).find((r) => r.summary.id === loaded.id)?.summary.resume ?? loaded.resume;
+  /** A tab's own status (api.md §42.8): the open run's from its log, any other's from E33's row; null: none. */
+  const statusOf = useCallback((t: Tab) => {
+    if (t.kind !== 'run') return null;
+    const own = t.project === project && t.run === runId && loaded?.id === runId
+      ? shownStatus(ownState, listOf(t.project))
+      : rowsOf(t.project).find((r) => r.summary.id === t.run)?.own ?? null;
+    return own === null ? null : { label: own.label, title: statusTitle(own) };
+  }, [project, runId, loaded, ownState, listOf, rowsOf]);
 
   /** E42 from the run header (api.md §27.2): the name changes when its run-renamed arrives, as after E41. */
   const renameRun = useCallback(async (typed: string) => {
@@ -1548,6 +1666,8 @@ export function App({
         showAsk: block.id === CONDUCTOR ? askAt : undefined,
         gates: conducted && block.id === CONDUCTOR && pipelineGraph ? leafBlocks(pipelineGraph.blocks).filter((b) => b.kind === 'gate').map((b) => b.id) : undefined,
         gone: goneState(worktrees.find((w) => w.project === (blockView.project ?? null))),
+        compose: composeFor === block.id,
+        startsRound: stageRound,
       }}
       commentsKey={unsentKey}
       rejectStops={block.kind === 'gate' && !rejectRetries(graph, block.id)}
@@ -1642,6 +1762,40 @@ export function App({
 
   const runsView = (
     <>
+      {/* Your own status (api.md §42.8): one choice at a time. Filtered, every group head stays with its `! N`, and a run
+          that needs you stays in view whatever its status: a wait never hides behind a filter. */}
+      <div className={styles.statusFilter}>
+        <select
+          aria-label="Status"
+          value={statusFilter ?? ''}
+          onChange={(ev) => {
+            const value = ev.target.value;
+            setWs((w) => {
+              const { filter: _, ...rest } = w;
+              return value === '' ? rest : { ...rest, filter: value };
+            });
+          }}
+        >
+          <option value="">Status: All</option>
+          {(statusChoices ?? (statusFilter !== null && statusFilter !== NO_STATUS ? [statusFilter] : [])).map((c) => (
+            <option key={c} value={c}>{c} ({countOf(c)})</option>
+          ))}
+          <option value={NO_STATUS}>No status ({countOf(NO_STATUS)})</option>
+        </select>
+        {statusFilter !== null && (
+          <>
+            <span aria-hidden="true">·</span>
+            <button type="button" onClick={() => setWs((w) => {
+              const { filter: _, ...rest } = w;
+              return rest;
+            })}
+            >
+              Clear
+            </button>
+          </>
+        )}
+      </div>
+      {statusFilter !== null && countOf(statusFilter) === 0 && <p className={styles.statusEmpty}>{noMatchWords(statusFilter)}</p>}
       {moved !== null && (
         <p role="status" className={styles.movedNote}>
           {runName(moved.id)} moved to History ·{' '}
@@ -1649,7 +1803,12 @@ export function App({
           {shownError(moved.error) && <span className={styles.movedError}> {moved.error}</span>}
         </p>
       )}
-      {groupList(groups.filter((g) => g.rows.length > 0 || g.project.unreadable.length > 0 || (projectOf(g.project.id)?.orphans.count ?? 0) > 0), (g) => g.project.id, (g) => g.needs > 0, ({ project: p, rows, needs }, drag) => (
+      {groupList(groups
+        .filter((g) => g.rows.length > 0 || g.project.unreadable.length > 0 || (projectOf(g.project.id)?.orphans.count ?? 0) > 0)
+        .map((g) => (statusFilter === null ? g : {
+          ...g, all: g.rows.map((r) => r.summary.id), rows: g.rows.filter((r) => r.status.needsYou || matchesFilter(statusFilter, r.own)),
+        })),
+      (g) => g.project.id, (g) => g.needs > 0, ({ project: p, rows, needs, all }, drag) => (
         <SideGroup
           key={p.id}
           drag={drag}
@@ -1660,22 +1819,24 @@ export function App({
           path={p.path}
           count={rows.length}
           needs={needs}
-          open={groupOpen(ws.open[p.id], needs, p.id === project, hasLive(rows.map((r) => r.state)))}
+          open={groupOpen(ws.open[p.id], needs, p.id === project, hasLive(rows.map((r) => r.state), rows.map((r) => r.own)))}
           onToggle={() => {
-            const now = groupOpen(ws.open[p.id], needs, p.id === project, hasLive(rows.map((r) => r.state)));
+            const now = groupOpen(ws.open[p.id], needs, p.id === project, hasLive(rows.map((r) => r.state), rows.map((r) => r.own)));
             setWs((w) => ({ ...w, open: { ...w.open, [p.id]: !now } }));
           }}
           onNew={() => openNewRun(p.id)}
           onRemove={() => removeProject(p.id)}
           onChanges={() => openChanges(p.id)}
         >
-          <RunRows rows={rows} order={ws.order.runs?.[p.id]} onOrder={(list) => setWs((w) => setRowOrder(w, 'runs', p.id, list))}>
+          <RunRows rows={rows} all={all} order={ws.order.runs?.[p.id]} onOrder={(list) => setWs((w) => setRowOrder(w, 'runs', p.id, list))}>
             {(shown, drag) => (
               <ul aria-label={`Runs in ${projectLabel(p.id)}`} className={styles.runList}>
-                {shown.map(({ summary: r, status, cost, archive }) => {
+                {shown.map(({ summary: r, status, cost, archive, own }) => {
                   const key = runKey(p.id, r.id);
+                  const hint = resumeHint(r.resume, new Date());
                   return (
-                    <li key={r.id} className={styles.rowWithAction} {...drag.item(r.id)} {...drag.handle(r.id)}>
+                    // The note is the row's tooltip (api.md §42.8): on the row, so the name keeps its own.
+                    <li key={r.id} className={styles.rowWithAction} title={own?.note ?? undefined} {...drag.item(r.id)} {...drag.handle(r.id)}>
                       <button
                         type="button"
                         className={status.needsYou ? styles.runWaiting : undefined}
@@ -1690,8 +1851,16 @@ export function App({
                         {/* Status words below the name; cost and age right of it. Their " · " stays in the text, hidden on screen. */}
                         <span className={styles.runMeta}>
                           {r.ticket && <><SmallTicket ticket={r.ticket} state />{' '}</>}
+                          {/* Your own status first, in the text colour; a removed one in italics (api.md §42.8). */}
+                          {own && (
+                            <>
+                              <span className={`${statusStyles.label} ${own.removed ? statusStyles.removed : ''}`} title={statusTitle(own)}>{own.label}</span>
+                              {' · '}
+                            </>
+                          )}
                           {r.imported !== null && 'imported · '}
                           <StatusText status={status} />
+                          {hint !== null && <span className={statusStyles.headLine}> · {hint}</span>}
                           <span className={styles.sep}> · </span>
                         </span>
                         <span className={styles.runCost}>{cost === null ? 'cost unknown' : formatCost(cost)}</span>
@@ -1701,17 +1870,44 @@ export function App({
                           </span>
                         )}
                       </button>
-                      {/* Only when E31 would take it (api.md §17.2): ready, or ended with no result to merge. */}
-                      {archive && (
+                      <span className={styles.rowActions}>
+                        {/* One click opens the picker (api.md §42.8); the rest of the row still opens the tab. */}
                         <button
                           type="button"
                           className={styles.rowAction}
-                          aria-label={`Archive ${r.id}`}
-                          disabled={archiving === key}
-                          onClick={() => archiveRun(p.id, r.id)}
+                          aria-label={`${r.status === null ? 'Set status' : 'Status'} of ${r.id}`}
+                          aria-expanded={picker?.key === key && picker.where === 'row'}
+                          data-status-opener
+                          onClick={() => setPicker((now) => (now?.key === key && now.where === 'row' ? null : { key, where: 'row' }))}
                         >
-                          Archive
+                          {r.status === null ? 'Set status' : 'Status'}
                         </button>
+                        {/* Only when E31 would take it (api.md §17.2): ready, or ended with no result to merge. */}
+                        {archive && (
+                          <button
+                            type="button"
+                            className={styles.rowAction}
+                            aria-label={`Archive ${r.id}`}
+                            disabled={archiving === key}
+                            onClick={() => archiveRun(p.id, r.id)}
+                          >
+                            Archive
+                          </button>
+                        )}
+                      </span>
+                      {picker?.key === key && picker.where === 'row' && (
+                        <StatusPicker
+                          runLabel={runLabel(r.id, r.name)}
+                          project={p.id}
+                          projectName={projectLabel(p.id)}
+                          status={r.status}
+                          lists={statusLists}
+                          onRead={readStatuses}
+                          onSet={(id, note) => setRunStatus(p.id, r.id, id, note)}
+                          onSaveList={saveStatuses}
+                          usedBy={(id, scope) => statusUsers(p.id, id, scope)}
+                          onClose={closePicker}
+                        />
                       )}
                       {archiveError?.key === key && shownError(archiveError.message) && <p role="alert" className={styles.rowError}>{archiveError.message}</p>}
                     </li>
@@ -1922,6 +2118,7 @@ export function App({
         others={otherOf}
         ticket={ticketOf}
         runName={nameOf}
+        status={statusOf}
         onActivate={activate}
         onKeep={(i) => setWs((w) => keepTab(w, i))}
         onClose={closeAt}
@@ -2003,6 +2200,49 @@ export function App({
             ))}
             {/* Click to rename (api.md §27.3): Enter saves (E42), Escape cancels, empty goes back to the id's name. */}
             <NameEdit text={runLabel(loaded.id, name)} title={loaded.id} label="Run name" onSave={renameRun} className={styles.runIdHead} />
+            {/* Your own status (api.md §42.8): the label ▾ and the note, either opens the picker with the history. */}
+            {server && source && (
+              <span className={statusStyles.headStatus}>
+                <button
+                  type="button"
+                  className={styles.control}
+                  aria-expanded={headPicker}
+                  title={headOwn ? statusTitle(headOwn) : undefined}
+                  data-status-opener
+                  onClick={toggleHeadPicker}
+                >
+                  {headOwn ? <span className={headOwn.removed ? statusStyles.removed : undefined}>{headOwn.label}</span> : 'Set status'} ▾
+                </button>
+                {headOwn?.note && (
+                  <button type="button" className={statusStyles.headNote} data-status-opener onClick={toggleHeadPicker}>{headOwn.note}</button>
+                )}
+                {headPicker && (
+                  <StatusPicker
+                    place="head"
+                    runLabel={runLabel(loaded.id, name)}
+                    project={project}
+                    projectName={projectLabel(project)}
+                    status={ownState}
+                    lists={statusLists}
+                    history={ownHistory}
+                    onRead={readStatuses}
+                    onSet={(id, note) => {
+                      keepRun();
+                      return setRunStatus(project, loaded.id, id, note);
+                    }}
+                    onSaveList={saveStatuses}
+                    usedBy={(id, scope) => statusUsers(project, id, scope)}
+                    onClose={closePicker}
+                  />
+                )}
+              </span>
+            )}
+            {headResume && (
+              <span className={statusStyles.headLine} title={resumeLine(headResume).title ?? undefined}>{resumeLine(headResume).text}</span>
+            )}
+            {ownState?.end && archived === null && (
+              <span className={statusStyles.headLine}>{endLine(results.some(toMerge), [...(run?.blocks.values() ?? [])].some((v) => v.chat))}</span>
+            )}
             {/* The template as New run names it: Just Claude is one stage, not a pipeline. Its framework is the tooltip. */}
             {pipeline !== null && (
               <span title={runFramework === null ? undefined : `Framework ${runFramework}`}>
@@ -2109,6 +2349,10 @@ export function App({
               </span>
             ) : archived && <span>in History</span>}
             {whereShown && <span className={styles.clip} title={whereShown.title}>{whereShown.text}</span>}
+            {/* A merged run goes on in one click from its header (api.md §42.7), saying it starts a new round. */}
+            {headContinue && (
+              <button type="button" className={styles.control} onClick={headContinue.go}>Continue chatting{startsRound(headContinue.round)}</button>
+            )}
             {resultsIn && (results.some(toMerge) ? (
               <button type="button" className={styles.runState} onClick={openResult}>
                 <StatusText status={runStatus({ state: 'finished', waits: [], worktrees: results, problems: 0, home: homeHandle(project) })} />
@@ -2338,6 +2582,8 @@ export function App({
           focusFirst={focusResult}
           onClose={close}
           comments={resultComments}
+          rounds={(p) => earlierRounds(events, p)}
+          onContinue={(p) => afterMerge(p)?.go ?? null}
         />
       )}
       {!building && showRules && rulesFor && server && (
@@ -2366,14 +2612,15 @@ function withReadiness(changed: Project, before: Project): Project {
   return changed.readiness === null ? { ...changed, readiness: before.readiness } : changed;
 }
 
-/** A worktree merged or discarded: its branch is gone, so a stage that worked there cannot go on as a chat (api.md §10.4). */
+/** A worktree discarded: a stage that worked there cannot go on as a chat (api.md §10.4). After a merge it can, in a new
+ *  round (§42.7). */
 function gone(w: Worktree | undefined): boolean {
-  return w?.state === 'merged' || w?.state === 'discarded';
+  return w?.state === 'discarded';
 }
 
-/** Merged or discarded, as E16's refusal names it; null while the worktree is there (or there is none). */
-function goneState(w: Worktree | undefined): 'merged' | 'discarded' | null {
-  return w?.state === 'merged' || w?.state === 'discarded' ? w.state : null;
+/** Discarded, as E16's refusal names it; null while the worktree is there, merged, or there is none (api.md §42.7). */
+function goneState(w: Worktree | undefined): 'discarded' | null {
+  return w?.state === 'discarded' ? w.state : null;
 }
 
 /** The run's `task` value, as run-started records it. */

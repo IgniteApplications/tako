@@ -158,7 +158,7 @@ describe('the gate rejected, then run again from review (web/fixtures/bugfix-rer
       ...real,
       loadRun: (id) => (id !== 'bugfix-rerun' ? real.loadRun(id) : Promise.resolve({
         id, state: 'stopped', source: typeof text === 'string' ? text : '', graph: rec.graph, start: parseStart(startJson), problems: [],
-        events: [...log], archived: null,
+        events: [...log], archived: null, resume: null,
       })),
       follow: (id, after, onEvent, onProblem, ends) => {
         if (id !== 'bugfix-rerun') return real.follow(id, after, onEvent, onProblem, ends);
@@ -212,7 +212,7 @@ describe('the gate rejected, then run again from review (web/fixtures/bugfix-rer
       ...real,
       loadRun: (id) => (id !== 'bugfix-rerun' ? real.loadRun(id) : Promise.resolve({
         id, state: 'stopped', source: typeof text === 'string' ? text : '', graph: rec.graph, start: parseStart(startJson), problems: [],
-        events: [...log], archived: null,
+        events: [...log], archived: null, resume: null,
       })),
       follow,
       rerun: (_id, body) => {

@@ -337,8 +337,7 @@ subtest 'a clean merge: one commit, the user\'s unrelated dirty files kept' => {
     nok $r.repo.e, 'the worktree is gone';
     nok git($repo, 'branch', '--list', "tako/{$r.dir.basename}").trim, 'the branch is gone';
     is-deeply $r.state<worktree><state removed>:v.List, ('merged', True), 'the fold: merged, removed';
-    throws-like { $r.continue-chat('build', text => 'more') }, X::Tako::Conflict,
-        message => /'not done' | 'gone'/, 'E16 is refused after the merge';
+    # E16 after a merge starts a new round (api.md §42.7): t/57-statuses.rakutest.
 }
 
 subtest 'a dirty overlapping file: 409 naming it; a conflict: the files and the cherry-pick line' => {
@@ -425,6 +424,8 @@ subtest 'discard removes the worktree and the branch, keeps the end in the log' 
     is ev($r, 'worktree-committed').head<commit>, $end, 'the end commit stays in the log';
     is $r.state<worktree><state>, 'discarded', 'the fold: discarded';
     throws-like { $r.merge-check }, X::Tako::Conflict, 'E20 after discard: 409';
+    throws-like { $r.continue-chat('build', text => 'more') }, X::Tako::Conflict,
+        message => /'gone: it was discarded'/, 'E16 is refused after a discard';
 }
 
 # --- Recovery ------------------------------------------------------------------------------

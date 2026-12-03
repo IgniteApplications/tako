@@ -138,7 +138,7 @@ describe('one result per repository (api.md §19.12)', () => {
     await within(await runHeader()).findByRole('button', { name: 'waiting for you · result to merge · shop' });
   });
 
-  it('opened with shop-web already merged: shop-web reads merged with no buttons, shop offers Merge and Discard', async () => {
+  it('opened with shop-web already merged: shop-web reads merged with no Merge or Discard, shop offers both', async () => {
     const s = spied();
     const shop = s.server.runs(SHOP);
     const loadRun: Source['loadRun'] = async (id) => {
@@ -158,7 +158,9 @@ describe('one result per repository (api.md §19.12)', () => {
     open(server);
     const web = await section('shop-web');
     expect(within(web).getByText('Merged into main as b40a1c2', { exact: false })).toBeTruthy();
-    expect(within(web).queryAllByRole('button')).toEqual([]);
+    // Merged, its stage can go on in a new round (api.md §42.7); nothing is left to merge or discard there.
+    expect(within(web).queryByRole('button', { name: /^Merge|^Discard/ })).toBeNull();
+    expect(within(web).getByRole('button', { name: 'Continue chatting · starts round 2' })).toBeTruthy();
     const home = await section('shop');
     expect(await within(home).findByRole('button', { name: 'Merge shop into main' })).toBeTruthy();
     expect(within(home).getByRole('button', { name: "Discard shop's result" })).toBeTruthy();

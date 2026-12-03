@@ -124,6 +124,9 @@ arrives on the stream, never from the POST response.
 | E68 | `POST /api/rules/suggest` | A cheap Claude call pre-picks one of five must templates for a line, or says it cannot be enforced (section 41) |
 | E69 | `POST /api/rules/musts` | Preview (`dry_run`) or save a must, personal or for a project (section 41) |
 | E70 | `POST /api/rules/musts/{id}/delete` | Remove a must (section 41) |
+| E71 | `POST /api/runs/{id}/status` | Set or clear a run's own status and note; writes `run-status` (section 42) |
+| E72 | `GET /api/statuses` | The default status list and every project's own list (section 42) |
+| E73 | `POST /api/statuses` | Replace or remove the default list or a project's list (section 42) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -892,8 +895,8 @@ POST /api/runs/bugfix-tkt-1234/blocks/fix/chat
 `409` unless all hold: the block is a stage and `done`; its execution has a
 session (not imported); the run is `waiting` or `finished`; no block in the
 run's tree is working (a chat on "your turn" does not count); a run with a
-worktree has not been merged or discarded ("The worktree of this run is
-gone: it was merged."). The chat resumes with cwd = the run's tree.
+worktree has not been discarded ("The worktree of this run is gone: it was
+discarded."). A merged run is continued in a new round (§42.7, since 2026-12-03). The chat resumes with cwd = the run's tree.
 
 E17 body `{}`. Writes `block-interrupted`, denies an open tool wait, then
 sends Claude's interrupt. The turn ends with its `block-waiting`.
@@ -1185,7 +1188,8 @@ files and E19's diff; "Merge into <into>" only when E20 says `can`;
 otherwise the reason (conflicting files with the `cherry-pick` line, dirty
 files, the busy run). "Discard" always, with a confirmation; "Clean up"
 instead when E20 says `applied`. After E21 or E22 the result panel shows
-"Merged into main" or "Discarded"; E16 is off.
+"Merged into main" or "Discarded"; after E22, E16 is off; after E21, E16
+starts a new round (§42.7).
 
 | E20 says | "Ask Claude to merge it" starts Just Claude (E11, `solo`) in the main folder with the task |
 |---|---|
@@ -2221,7 +2225,7 @@ The fold gives `archived`: `null`, or `{"at", "by"}`.
 | 2 | Else, nothing is left to do (below) | `{"at": updated, "by": "auto"}` |
 | 3 | Else | `null` |
 
-**Nothing left to do** (rule 2, derived, never written):
+**Nothing left to do** (rule 2, derived, never written; since 2026-12-03 also only when the run has no status or its last one, §42.3):
 
 - `worktree.state` is `merged` or `discarded` (a finished or stopped run);
 - the run is `finished` and its end commit changes no file
@@ -6061,7 +6065,7 @@ resume act on guesses.
 | E6 pause | `409` "Claude conducts this run: answer it, or press Stop." No block is left to hold back |
 | E8 stop, restart recovery | As a chat: the process ends; after a restart it resumes by session id (§10.1) |
 | E5 retry, afresh, skip | None: no stage waits |
-| E16 | On `conductor` after Done, as for any finished stage, until merge |
+| E16 | On `conductor` after Done, as for any finished stage; after a merge in a new round (§42.7) |
 | E54 run again from a stage | `409` "Claude conducted this run; start a new run." An inferred state is no place to restart from |
 | Usage | Exact per run (the turns' costs); per call only tokens (`ended`) |
 
@@ -7202,3 +7206,263 @@ The fixture server answers E68 from `suggest.json` by the line's first word, and
 - A must for one task only.
 - Editing a must: remove it and make it again.
 - The sandbox on Linux.
+
+## 42. Your own statuses for runs and chats, and chatting on after a merge
+
+**Accepted 2026-12-03** ([ADR-041](decisions/ADR-041-own-statuses.md); choices in 42.13). The maintainer's ask: he keeps tabs open so he knows a run is not done yet (in review, merged to dev, in integration), and after feedback he comes back to make more changes. He wants his own statuses per project, set in one click, shown in the left list and on the tab, with a note, kept as history; a closed tab still listed; "Done" lets it go. One new event (`run-status`), three endpoints (E71 to E73), one file (`~/.tako/statuses.json`); History's rule 2 gains one condition; E16 works after a merge, in a new round. No language item, no new process. Facts: [the constraint check](notes/custom-status-constraints.md).
+
+A chat ("Just Claude", template `solo`) is a run: same folder, same `events.jsonl`, same E1/E33 row, `worktree: null` (runner.md §2, §11.1). Everything below holds for both.
+
+### 42.1 The status list: `~/.tako/statuses.json` (42.13 #1)
+
+```json
+{"default": [{"id": "in-review", "label": "In review"}, {"id": "merged-to-dev", "label": "Merged to dev"},
+             {"id": "integration", "label": "Integration"}, {"id": "done", "label": "Done"}],
+ "projects": {"-Users-you-dev-shop": [{"id": "in-review", "label": "In review"}, {"id": "s-4c1d", "label": "Staging"},
+                                      {"id": "done", "label": "Done"}]}}
+```
+
+- **Personal, one file.** The runs that carry a status live in `.tako/runs/`, which git ignores (runner.md R6). A list in the repository would share labels for runs nobody else sees, and every edit would show in `git status`.
+- **The list in force for a project:** `projects[<E13 id>]`, else `default`, else the built-in list above (no file: built-in). A project list starts as a copy of the default, ids kept, so its runs still match.
+- **The last status ends the work.** No flag: the editor says so under the list.
+- **Limits:** at most 12 statuses per list; a label is one line of 1 to 30 characters (graphemes), no control characters, unique in its list ignoring case; an `id` is `[a-z0-9-]{1,40}`, unique in its list. An empty list is allowed (the picker then offers only "Edit statuses…").
+- **New ids** are `s-` plus 4 hex characters, made by the server (E73).
+- **Written only by E73**, under the server lock, temporary file then rename. A file that does not parse is never overwritten: E73 answers `409` "<path> is not valid JSON; fix or delete it first." (as §40.1); E72 then serves the built-in list and names the file in `problem`.
+- **A moved project folder** gets a new E13 id: its list falls back to the default. Its runs keep their labels (42.2).
+
+### 42.2 The event `run-status` (42.13 #3)
+
+| Type | Written | Fields |
+|---|---|---|
+| `run-status` | E71 | `status`: an id, or `null` (no status). `label`: the label at that moment, `null` with no status. `end`: `true` when it was the last status of the list at that moment. `note`: one line, or `null` |
+
+```json
+{"seq":14,"time":"2026-12-03T10:12:40+01:00","type":"run-status","status":"in-review","label":"In review","end":false,"note":"PR #42"}
+{"seq":15,"time":"2026-12-04T16:30:02+01:00","type":"run-status","status":"in-review","label":"In review","end":false,"note":"PR #42, feedback from QA"}
+{"seq":16,"time":"2026-12-05T09:01:55+01:00","type":"run-status","status":"done","label":"Done","end":true,"note":null}
+```
+
+- **`label` and `end` are frozen** so the log alone tells the state: the fold never reads the list. Renaming or reordering the list later changes no past event.
+- **The fold:** `status` = the last `run-status`: `{"id", "label", "end", "note", "at"}` (`at` its time), or `null` when there is none or its `status` is `null`.
+- **Not activity:** like `run-renamed`, it is skipped when `updated` is set (State.rakumod:355, fold.ts:280-283), so age and list order stay.
+- **Not a start:** it joins `@NOT-A-START` (State.rakumod:62, fold.ts:269). A `ready` run with a status stays `ready`; recovery never takes it up.
+- **No other state changes.** Running, waiting, needs-you and the §15.1 words stay as they are.
+
+### 42.3 History's rule 2 gains one condition (42.13 #2)
+
+§17.1 rule 2 becomes: nothing is left to do **and** the run's `status` is `null` or has `end: true`. Today a merged run and a Just Claude chat after Done go to History by themselves (§17.1, "Nothing left to do"); with a status that is not the last, they stay in the list.
+
+| Run | Before | After |
+|---|---|---|
+| Chat after Done, status "In review" | History (auto) | Listed |
+| Pipeline run merged, status "Integration" | History (auto) | Listed |
+| Merged run, then status "Done" (`end`) | History (auto) | History (auto), `at` = the later of `updated` and `status.at` |
+| Run with no status | as today | as today |
+| Status set to `null` on a merged run | — | History (auto) again |
+| Archived by hand (rule 1) | History | History: rule 1 still wins; a status changes nothing |
+
+- **Derived, never written.** "Done" lets the run go with no second event and no second click. A run that still works or has a result to merge stays listed with its "Done" until merge, discard or the chat's own Done.
+- **Live, as rule 2 is:** setting a status other than the last on a run in History by rule 2 (opened from History in a tab) brings it back to the list.
+- **Both sides:** `nothing-left` (State.rakumod:437-460) and `foldArchived` (web/src/archive.ts:14-24). E31 is unchanged: Archive by hand takes any status.
+
+### 42.4 E71 `POST /api/runs/{id}/status`
+
+Writes one `run-status` through the run's runner, as `rename` does (Runner.rakumod:450-454): `self!lock`, then `$!log.append`, **not** `!emit`, which drops every non-worktree event after `run-stopped` (Runner.rakumod:245-249). So it works on finished, stopped and archived runs. The server takes `label` and `end` from the project's list in force at that moment.
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs/2026-12-03-solo-fix-the-login/status
+{"status": "in-review", "note": "PR #42"}
+200 {"seq": 14}
+POST …/status  {"status": null}
+200 {"seq": 17}
+POST …/status  {"status": "in-review", "note": "PR #42"}   (already so)
+200 {"seq": null}
+400 {"error": "There is no status \"s-9f00\" in shop's list. Open the list again."}
+400 {"error": "A note is one line of at most 120 characters."}
+409 {"error": "Run 2026-12-03-bugfix-x is conducted by another Tako process. Set its status there, or when it has ended."}
+```
+
+| Rule | |
+|---|---|
+| `status` | An id in the project's list in force, or `null`. Required |
+| `note` | Text or `null`, trimmed; empty or absent is `null`; 1 to 120 characters, no control characters. With `status: null` it is ignored (`null`) |
+| Unchanged | Same `status` and `note` as the fold: nothing written, `{"seq": null}` |
+| Which runs | Every run: `ready`, running, waiting, paused, finished, stopped, imported, conducted, in History |
+| `409` | Only when another process holds `runner.lock` |
+
+**The runner is released after the write.** `!with-runner` caches a runner for any started run and keeps `runner.lock` held (Server.rakumod:2813-2820; ideas.md "E42/E31 keep a runner open"). A run that is `finished` or `stopped` and has no cached runner gets a runner for this call only, released after, as a `ready` run does today (Server.rakumod:2816-2819). This fixes E31, E41 and E42 too. Setting twenty statuses leaves no runner open.
+
+The UI changes on the event, never on the response (§1); a closed stream opens E3 again with `after`, as after E42.
+
+### 42.5 E72 `GET /api/statuses`, E73 `POST /api/statuses`
+
+```json
+GET /api/statuses
+200 {"default": [{"id": "in-review", "label": "In review"}, "…"], "default_from": "built-in",
+     "projects": {"-Users-you-dev-shop": [{"id": "in-review", "label": "In review"}, {"id": "s-4c1d", "label": "Staging"}, {"id": "done", "label": "Done"}]},
+     "problem": null}
+
+POST /api/statuses  {"scope": "project", "project": "-Users-you-dev-shop",
+                     "statuses": [{"id": "in-review", "label": "In review"}, {"label": "Staging"}, {"id": "done", "label": "Done"}]}
+200 (as E72)
+POST /api/statuses  {"scope": "project", "project": "-Users-you-dev-shop", "statuses": null}
+200 (as E72; shop uses the default again)
+400 {"error": "A list holds at most 12 statuses."}
+400 {"error": "Two statuses are called \"Done\"."}
+409 {"error": "/Users/you/.tako/statuses.json is not valid JSON; fix or delete it first."}
+```
+
+- **E72:** both lists in one call. `default_from`: `mine` (the file has `default`) or `built-in`. `projects` holds only projects with their own list. The UI reads it on load, after each E73, and when a picker opens. No poll.
+- **E73 replaces one whole list.** `scope` is `default` or `project` (then `project`, an E13 id, is required; unknown: `404`). An entry without `id` gets a new one; a given `id` keeps its runs matching. `statuses: null` removes that list (project: back to the default; default: back to built-in). The 42.1 limits, else `400`. JSON body and the §37.4 `Origin` check.
+- **Removing a status** touches no run: a run that carries it keeps its frozen label (42.6).
+
+### 42.6 E1, E33, E2: `status` and `resume`
+
+- **`status`** on E1 and E33 rows (History's `?archived=1` too): the fold of 42.2, `null` when none. E33 reads it from the run memo, which re-folds on any append (§15.4), so a change shows within one 5 s poll. E2 carries the events; the status history is folded from them.
+- **`resume`** on E1 and E33 rows and E2, only for a run whose `status` is not `null` and not `end`; else `null`:
+
+```json
+"resume": {"block": "work", "until": "2027-01-02", "days": 30, "from": "default", "gone": false}
+```
+
+| Field | Rule |
+|---|---|
+| `block` | The block a next message would resume: a chat on "your turn", else the block of the last `block-started` or `block-continued` that has a session. None (imported, no session): `resume` is `null` |
+| `until` | The day the transcript's modified time plus `days` falls on. The transcript is `<session>.jsonl` in the folder Claude Code uses for that block's working tree (Session.rakumod:18-22): the worktree path, or the main folder |
+| `days`, `from` | `cleanupPeriodDays` from `~/.claude/settings.json`, read as `user-model` reads `model` (Claude.rakumod:114-118): an integer ≥ 1, `from: "settings"`; else 30, `from: "default"` |
+| `gone` | No transcript there, or its `until` is before today (Claude Code may delete it any time): `until` is `null` |
+
+- **Why it matters:** Claude Code deletes a transcript after `cleanupPeriodDays` with no activity. Tako's own processes never run that cleanup (`--setting-sources project,local`); the user's other Claude Code sessions do ([constraint check](notes/custom-status-constraints.md) #1). Any turn moves the date.
+- **Cost:** one stat per run with an open status on each E33 call, and one stat of the settings file. No read, no log change.
+- **Tako never writes `~/.claude/settings.json`.** The README says the user can raise `cleanupPeriodDays` there (Claude Code's own help suggests 3650).
+- **A lost session** is handled as today: the next message starts fresh with the recap of runner.md §5 (Runner.rakumod:2207-2240).
+- **Words come from the UI** (as §15.1): the shown label is the list's current label for `status.id` in the run's project, else `status.label` (the status was removed), marked "not in the list any more".
+
+### 42.7 Chatting on after a merge: a new round (42.13 #4)
+
+E16 no longer refuses a merged worktree (Runner.rakumod:1947-1949 keeps only `discarded`). Stopped and discarded runs still get `409`, as do runs archived by hand (§17.2).
+
+**After the first merge** the worktree folder and the branch `tako/<id>` are gone (§11.4 E21, runner.md §12 step 5). The merged commit is on the user's branch; the end commit stays in the log.
+
+**E16 on a merged run, in order** (under `runner.lock`):
+
+1. Checks as today, plus: the worktree is `merged` and `removed` (else `409` "Tako is still cleaning up the first round. Try again in a moment."); no folder at its path and no branch `tako/<id>` (else `409` naming it).
+2. Move `<run>/result.diff` to `result.<n>.diff`, `n` = the round that ends (1, then 2, …). Nothing is deleted.
+3. Write `worktree-created`: the **same `path` and `branch`** as round 1, `base` = a new snapshot of the user's tree now (runner.md §12 "Making it"), `head`, `setup`. The fold already resets that worktree's record on a second `worktree-created` (State.rakumod:325-331, worktree.ts:52-57): state `open`, `files` empty.
+4. `git worktree add`, then the setup. A failure: the block waits with reason `failure` and offers **only `retry`**, which makes the tree again and resends the message (§11.3). Done is refused there, so an empty round is never committed.
+5. `block-continued` and `--resume` with cwd = that path, as today. The same path means the conversation's file paths are valid again, and Claude Code finds the session in the same folder (`--resume` works from any cwd anyway, measured).
+
+```json
+{"seq":21,"time":"2026-12-03T09:40:00+01:00","type":"worktree-merged","into":"main","onto":"5e0c41d…","commit":"c1a2b3d…"}
+{"seq":22,"time":"2026-12-03T09:40:01+01:00","type":"worktree-removed"}
+{"seq":23,"time":"2026-12-03T09:41:10+01:00","type":"run-status","status":"in-review","label":"In review","end":false,"note":"PR #42"}
+{"seq":24,"time":"2026-12-05T11:02:44+01:00","type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-12-02-bugfix-login","branch":"tako/2026-12-02-bugfix-login","base":"9d8e7f6…","head":"c1a2b3d…","setup":[]}
+{"seq":25,"time":"2026-12-05T11:02:47+01:00","type":"block-continued","block":"fix","exec":1,"reason":"chat","message":"QA says the error text is wrong on mobile."}
+```
+
+**The second round:**
+
+- **Done** in the chat ends the round: `worktree-committed` with the files changed **since round 2's base**, then `result.diff` for base → end. "Waiting for you · result to merge" comes back by the needs-you rule.
+- **The result panel** shows round 2 only: its files, E19's diff (the current `result.diff`), and above them one muted line per earlier round: "Round 1 · merged into main · 3 Dec" (from `worktree-merged`). E20, E21, E22 work on round 2 as on round 1: the same checks, `base` → `end`.
+- **The merge commit** of round `n` > 1 says `<task's first line> (round n)\n\nTako run <id>`.
+- **Discard** in round 2 throws away round 2 only; round 1 is already in the user's branch.
+- **History:** while round 2 is open, rule 2 does not hold; after its merge or discard, rule 2 with 42.3's condition decides again.
+- **Multi-repo (§19.10):** only the continued stage's tree gets a new round; other repositories stay merged.
+- **Conducted runs (§34.8):** E16 on `conductor` works after a merge too, in the same way.
+- **Just Claude** has no worktree: E16 after Done works today and is unchanged.
+
+### 42.8 What the UI shows
+
+| Where | Shows |
+|---|---|
+| A row in the left list | The status label first on the second line, in the text colour, then ` · ` and the §15.1 words: "In review · your turn · work". No pill, no colour of its own (style.md:61: only needs-you gets a pill). A removed status: the frozen label in italics. The note as the row's tooltip. When `resume.gone`, or `until` is 7 days away or less: " · resume until 2 Jan" or " · conversation gone", muted |
+| Row action | On hover or focus, where Archive appears: **Status** (no status: **Set status**). One click opens the picker. The rest of the row still opens the tab |
+| Filter (42.13 #3) | At the head of Runs: **Status: All ▾**. Choices: All, each label in force in any listed project (by label, ignoring case, so "Done" in two lists is one choice), and No status. One choice at a time. Filtered, the head reads "In review · Clear". Groups with no matching row hide; group heads keep their `! N`, and the rail's `! N` counts every run, so a wait is never hidden from view. Kept per browser in `tako.workspace` `filter` (a label or `"none"`); a label no list has any more falls back to All |
+| Group head | A group with a run whose status is not `end` counts as `live` (sideList.ts:9-14, `hasLive`): it starts open |
+| Tab | badge · name · sign · the label cut to 14 characters · ×. Tooltip: label and note |
+| Run header | After the name: a button with the label ▾ (none: "Set status ▾"), then the note, muted. A click on either opens the picker. With `resume`: "Can resume until 2 Jan" (tooltip: "Claude Code deletes a conversation after 30 days without activity; raise cleanupPeriodDays in ~/.claude/settings.json to keep it longer"), or "Conversation gone: your next message starts a new session with a recap". With an `end` status on a run not yet in History: "Goes to History when nothing is left to do" plus "merge or discard its result" or "press Done in the chat" |
+| The picker | A popover. Top: **Note** (one line, prefilled with the current note; Enter saves it with the current status). Then one button per status in list order, the current one checked; a click sends E71 with the note field and closes. **No status** at the end. Foot: **Edit statuses…**. Keyboard: opens on the current status, arrows move, Enter sets, Esc closes |
+| Status history | In the header's picker, under the buttons: every `run-status` of the run, newest first: label (frozen) · note · day and time. From E2's events, no call. Not in the row's picker |
+| Edit statuses… | The list in force, one row per status (label field, ×), drag or Alt+Shift+arrows to reorder (ADR-032's hook), **Add status**. Under it: "The last status ends the work: a run with it goes to History once nothing is left to do." Scope: **For <project>** (preselected when the project has its own list) or **Default for all projects**; **Use the default** removes the project list. Removing a status used by runs says "2 runs keep In review until you change them" (counted from E33's rows). Save sends E73 |
+| Result panel after a merge | "Merged into main" and **Continue chatting** on the stage (E16); the chat box stays open. Round 2 as 42.7 |
+
+- **Reopen and go on:** a click on the row opens the tab. A chat on "your turn" takes a message; a finished chat or a merged run offers Continue (E16).
+
+### 42.9 Fixtures
+
+To be recorded from the real server, as `web/fixtures/rules/`:
+
+| Path | Content |
+|---|---|
+| `web/fixtures/statuses/statuses.json` | E72: built-in default, `shop` with its own list (`s-4c1d` Staging) |
+| `web/fixtures/statuses/chat-done-in-review/` | A `solo` chat finished by Done, then `in-review` with a note: listed, `archived: null` |
+| `web/fixtures/statuses/merged-integration/` | A `quick` run merged, then `integration`: listed |
+| `web/fixtures/statuses/merged-then-done/` | Merged, then `done` (`end: true`): History auto, `at` = the status time |
+| `web/fixtures/statuses/removed-status/` | A finished chat with `s-0ld1` "QA", in no list: listed, label in italics |
+| `web/fixtures/statuses/cleared/` | A merged run, a status, then `status: null`: History auto again |
+| `web/fixtures/statuses/ready-with-status/` | A `ready` run with `run-status` only: still `ready`, never recovered |
+| `web/fixtures/statuses/round-two/` | 42.7's example to the end: round 2 open, then Done (`worktree-committed`, files of round 2 only), then merged again; `result.1.diff` and `result.diff` |
+| `web/fixtures/statuses/round-two-changed/` | A `quick` run merged, then `in-review` ("PR #51"); in round 2 the chat changes `signup.txt` and adds `signup.css`; Done, then merged again ("(round 2)"); `result.1.diff` and `result.diff`. Listed |
+| `web/fixtures/statuses/stopped-with-status/` | A stopped run with `run-status` after `run-stopped`: the status folds |
+| `web/fixtures/all-runs.json`, `shop.runs.json`, `blog.runs.json` | Rows gain `status` and `resume`; in `blog`, one row "In review" with a note and `resume.until` 5 days away, one with `resume.gone` |
+
+The fixture server answers E71 by appending to its in-memory log (as E42, fixtureSource.ts:710), E72 and E73 in memory (`fixtureStatuses.ts`, as fixtureRules.ts), and E16 on `round-two` by appending 42.7's events.
+
+### 42.10 Build checklist and tests
+
+**raku-engineer**
+- `run-status` in State's fold (`status`), `@NOT-A-START`, skipped for `updated`; rule 2's condition in `nothing-left`; `Runner.status` as `rename`; E71; `!with-runner` releases a one-call runner for an ended run (E31, E41, E42, E71); `Tako::Statuses` for the file, E72, E73; `resume` on E1, E33, E2 (`cleanupPeriodDays` next to `user-model`); E16 after a merge (42.7) with `result.<n>.diff` and the round in the merge message.
+- README: one paragraph, "Coming back weeks later": Claude Code keeps a conversation 30 days without activity; raise `cleanupPeriodDays` in `~/.claude/settings.json`; Tako never writes that file.
+- Tests:
+  - the last `run-status` wins, `null` clears; written after `run-stopped` and on a run archived by hand;
+  - a `ready` run with a status stays `ready` and recovery skips it; `updated` unchanged by it;
+  - rule 2 held back by a status that is not `end`, let through by `end`, `at` the later time; rule 1 beats a status;
+  - E71 freezes `label` and `end` from the list at write time; refuses an unknown id and a long note (`400`); writes nothing when unchanged; `409` on a foreign `runner.lock`;
+  - after E71, E31, E41 or E42 on a finished or stopped run, no runner stays cached and `runner.lock` is free;
+  - E73 limits (13 statuses, a 31-character label, duplicate labels, duplicate ids), new ids, `null` resets, a broken file is `409` and untouched; no file gives the built-in list;
+  - `resume`: `until` from the transcript's time plus 30, plus a set `cleanupPeriodDays`; `gone` without the file; `null` for no status, an `end` status, an imported run;
+  - E16 after a merge: `worktree-created` with the same path and branch and a new base, then the folder, then `block-continued`; `result.1.diff` kept; round 2's `files` only its own; a second E21 merges and cleans up; the merge message says "(round 2)"; `409` when discarded, stopped, archived by hand, not yet removed, or `tako/<id>` exists;
+  - E1 and E33 rows carry `status` and `resume`; the 42.9 fixtures folded; no `.tako` text changes.
+
+**react-engineer**
+- `contract.ts` (`RunStatusEvent`, row `status`, `resume`), `data.ts` (E71 to E73), `fold.ts` and `archive.ts` on the same fixtures; row, filter, tab, header, picker, editor, result panel rounds (42.8).
+- Tests: the label joins the current list by id, else the frozen label in italics; one click sets with the note field; Enter on the note keeps the status; Esc closes; the history lists every `run-status` newest first; a status that is not `end` opens its group; the filter shows only matching rows, keeps `! N` on group heads and the rail, merges equal labels across lists, falls back to All for a gone label, and survives a reload; the editor refuses a 13th status; the header's resume line and its gone form; the row shows the resume hint only within 7 days or when gone; the header line for an `end` status not yet in History; the result panel lists earlier rounds and offers Continue after a merge; the row is never a pill.
+
+### 42.11 Out
+
+Statuses on pipeline templates; a board or sub-groups by status; several filter choices at once; a colour per status; statuses that move by themselves (on merge, on a PR's checks, `pr-link` in the transcript); a list in the repository or shared with a team; writing `cleanupPeriodDays` for the user; continuing a discarded or stopped run; reminders; setting several runs at once; a status on E11 or E4 at creation; a status in commit messages or branch names; serving earlier rounds' diffs (`result.<n>.diff` stays on disk only).
+
+### 42.12 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `events.jsonl` is append-only and the only truth; the fold reads no config | law | overview.md:84-96, runner.md §1 |
+| A POST writes one event, then acts; the UI changes on the event | law | api.md:49-51 |
+| One writer per run log, under `runner.lock` | law | runner.md §6, Runner.rakumod `self!lock` |
+| Side events skip `!emit`, which drops events after `run-stopped` | our code today | Runner.rakumod:245-249, 432-454 |
+| `!with-runner` keeps a runner open for any started run | our code today, changed | Server.rakumod:2813-2820, ideas.md |
+| Tako writes only `.tako/` and `~/.tako/`; never `~/.claude/settings.json` | law | overview.md |
+| The language is fixed at 12 items | law | building-blocks.md §3 |
+| `.tako/runs/` is ignored by git | our code today | runner.md:358 (R6) |
+| `@NOT-A-START` is one list per side | our code today | State.rakumod:62, fold.ts:269 |
+| A rename is not activity | our code today | State.rakumod:355, fold.ts:280-283 |
+| History rule 2, derived on both sides | our code today, changed | State.rakumod:437-460, archive.ts:14-24 |
+| E16 refuses a merged worktree | our code today, changed | Runner.rakumod:1947-1949, api.md §10.4 |
+| A second `worktree-created` resets that worktree's record in the fold | our code today | State.rakumod:325-331, worktree.ts:52-57 |
+| Merge removes the worktree and deletes `tako/<id>` | our code today | runner.md §12 step 5 |
+| `--resume <id>` finds a session from any cwd; a turn appends to the same file | platform, measured | custom-status-constraints.md #2, #1 |
+| Claude Code deletes transcripts idle for `cleanupPeriodDays` (30); Tako's processes never run that cleanup | platform, measured | custom-status-constraints.md #1 |
+| A lost session starts fresh with a recap | our code today | Runner.rakumod:2207-2240 |
+| Only needs-you gets a pill | design | style.md:61 |
+| A group starts open when it needs you, holds the active tab or is live | our code today, changed | sideList.ts:9-14 |
+| The run memo re-folds on a change of the log's size | our code today | api.md §15.4 |
+
+### 42.13 Decided (2026-12-03)
+
+1. **The list lives in `~/.tako/statuses.json`**, a default plus per-project lists (maintainer).
+2. **A status keeps a run or chat in the list, even after a merge; the last status ("Done") lets it go to History by itself**, derived (maintainer).
+3. **The left list:** a label per row **plus a filter by status** at the top (maintainer).
+4. **After a merge, the chat goes on in the same run**, in a new round in a new worktree at the same path, merged again (maintainer; the round's shape is the architect's, veto in 42.7).
+5. **The event stores the status id plus the label and `end` as they were when set** (conductor).
+6. **An `until` in the past is `gone: true`**, even while the transcript is still there: the UI shows the recap wording, never a date gone by (conductor, after frontend QA).
+7. **A round-2 tree that cannot be made waits with `failure` and offers only `retry`**: starting afresh would throw away the session, skip or Done would end an empty round (conductor, after backend QA).

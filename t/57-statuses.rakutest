@@ -1,0 +1,859 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use TakoFixtures;
+use JSON::Fast;
+use Tako::State;
+use Tako::EventLog;
+use Tako::Runner;
+use Tako::Runs;
+use Tako::Server;
+use Tako::Statuses;
+use Tako::Claude;
+use Tako::Projects;
+use Tako::Worktree;
+
+# Own statuses for runs and chats, and chatting on after a merge
+# (docs/api.md §42, ADR-041): the `run-status` event and its fold, History's
+# rule 2 with a status, E71 to E73, `~/.tako/statuses.json`, `resume`, the
+# runner released after a side write, and E16 after a merge (a new round).
+# Scratch HOME and repositories, the fake claude, free ports; never port
+# 8256 or the real ~/.tako or ~/.claude. TAKO_RECORD_FIXTURES=1 records
+# web/fixtures/statuses/ (api.md §42.9) and the status rows of blog.runs.json.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $web = fixtures-dir();
+my $record = so %*ENV<TAKO_RECORD_FIXTURES>;
+
+sub log(**@e) { @e.kv.map(-> $i, %e { %( seq => $i + 1, time => "2026-12-03T10:00:{($i + 10).fmt('%02d')}+01:00", |%e ) }).List }
+sub git(IO::Path $dir, *@args --> Str) {
+    my $p = run 'git', |@args, :cwd($dir), :out, :err;
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    die "git {@args}: $err" unless $p.exitcode == 0;
+    $out
+}
+sub ev(Tako::Runner $r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+
+my %started = type => 'run-started', pipeline => 'quick', parameters => {};
+sub st(Str $id, Str $label, Bool $end = False, $note = Any) {
+    %( type => 'run-status', status => $id, :$label, :$end, :$note )
+}
+my %clear = type => 'run-status', status => Any, label => Any, end => False, note => Any;
+
+# --- The fold (api.md §42.2) ------------------------------------------------------------------
+
+subtest 'fold: the last run-status wins, null clears, no other state changes' => {
+    is fold({}, ())<status>, Any, 'no event: no status';
+    my @e = log(%started, %( type => 'block-started', block => 'b', exec => 1 ),
+                st('in-review', 'In review', False, 'PR #42'), st('integration', 'Integration'));
+    my %s = fold({ blocks => [{ id => 'b', kind => 'stage' },] }, @e);
+    is-deeply %s<status>, %( id => 'integration', label => 'Integration', end => False, note => Any, at => @e[3]<time> ),
+        'the last one, with its frozen label and time';
+    is-deeply (%s<run>, %s<blocks><b><state>), ('running', 'running'), 'the run and its block stay running';
+    is %s<updated>, @e[1]<time>, 'not activity: updated stays';
+    is fold({}, (|@e, %( |%clear, seq => 5, time => 'T' )))<status>, Any, 'null clears it';
+    my @stopped = log(%started, %( type => 'run-stopped' ), st('done', 'Done', True));
+    is-deeply fold({}, @stopped)<run status>:v.map({ $_ ~~ Associative ?? .<id> !! $_ }).List, <stopped done>,
+        'after run-stopped: stopped, the status folds';
+}
+
+subtest '"not a start": a ready run with a status stays ready, recovery skips it' => {
+    my %f = from-json($web.add('not-a-start.json').slurp);
+    is-deeply @NOT-A-START.List, %f<types>.List, '@NOT-A-START is web/fixtures/not-a-start.json';
+    ok 'run-status' ∈ @NOT-A-START, 'run-status is in it';
+    my @e = log(st('in-review', 'In review'));
+    is fold({}, @e)<run>, 'ready', 'a log of only run-status: ready';
+    is fold({}, @e)<updated>, Any, '...with no updated';
+    my $repo = make-repo();
+    my $r = fake-runner($repo, graph(stage('build', 'builder')));
+    $r.status('in-review', label => 'In review', :!end, note => Nil);
+    is $r.state<run>, 'ready', 'Runner.status on a ready run: still ready';
+    nok $r.recover.defined, 'recover leaves it alone';
+    is types($r), <run-status>, 'nothing else written';
+    $r.release;
+}
+
+# --- History's rule 2 (api.md §42.3) ----------------------------------------------------------
+
+subtest 'rule 2: held back by a status that is not the last, let through by the last' => {
+    my %wt = type => 'worktree-created', path => '/nowhere', branch => 'tako/x', base => 'a';
+    my @merged = log(%started, %wt, %( type => 'block-started', block => 'b', exec => 1 ),
+                     %( type => 'block-finished', block => 'b', exec => 1 ),
+                     %( type => 'worktree-committed', commit => 'c', files => ['f'] ), %( type => 'run-finished' ),
+                     %( type => 'worktree-merged', into => 'main', onto => 'o', commit => 'm' ),
+                     %( type => 'worktree-removed' ));
+    is fold({}, @merged)<archived><by>, 'auto', 'merged, no status: History (auto)';
+    my @held = (|@merged, %( |st('integration', 'Integration'), seq => 9, time => '2026-12-04T09:00:00+01:00' ));
+    is fold({}, @held)<archived>, Any, 'a status that is not the last: listed';
+    my @done = (|@held, %( |st('done', 'Done', True), seq => 10, time => '2026-12-05T09:00:00+01:00' ));
+    is-deeply fold({}, @done)<archived>, %( at => '2026-12-05T09:00:00+01:00', by => 'auto' ),
+        'the last status: History (auto), at the status time (later than updated)';
+    my @cleared = (|@held, %( |%clear, seq => 10, time => '2026-12-05T09:00:00+01:00' ));
+    is-deeply fold({}, @cleared)<archived>, %( at => @merged.tail<time>, by => 'auto' ), 'cleared: History (auto) again';
+    my @chat = log(%( type => 'run-started', pipeline => 'solo', parameters => {} ),
+                   %( type => 'block-started', block => 'work', exec => 1, session => 'S1', turn => 1, mode => 'manual' ),
+                   %( type => 'block-finished', block => 'work', exec => 1 ), %( type => 'run-finished' ),
+                   st('in-review', 'In review', False, 'PR #42'));
+    is fold({}, @chat)<archived>, Any, 'a chat after Done with "In review": listed';
+    my @open = log(%started, %( type => 'block-started', block => 'b', exec => 1 ), st('done', 'Done', True));
+    is fold({}, @open)<archived>, Any, 'the last status on a run that still works: listed';
+    my @hand = (|@held, %( type => 'run-archived', seq => 10, time => '2026-12-04T10:00:00+01:00' ));
+    is-deeply fold({}, @hand)<archived>, %( at => '2026-12-04T10:00:00+01:00', by => 'user' ), 'rule 1 beats a status';
+}
+
+# --- The list file (api.md §42.1, E73's rules) ------------------------------------------------
+
+subtest 'statuses.json: built-in without a file, limits, new ids, null resets, a broken file' => {
+    my $home = temp-home();
+    my %s = read-statuses(:$home);
+    is-deeply (%s<default>.map(*<label>).List, %s<default_from>, %s<projects>, %s<problem>),
+        (('In review', 'Merged to dev', 'Integration', 'Done'), 'built-in', {}, Any), 'no file: the built-in list';
+    is list-problem([{ label => 'x' } xx 13], :new), 'A list holds at most 12 statuses.', '13 statuses';
+    like list-problem([{ label => 'x' x 31 },], :new), /'1 to 30'/, 'a 31-character label';
+    is list-problem([{ label => 'x' x 30 },], :new), Nil, 'a 30-character label is fine';
+    is list-problem([{ label => 'Done' }, { label => 'done ' }], :new), 'Two statuses are called "done".',
+        'duplicate labels, ignoring case';
+    like list-problem([{ id => 'a', label => 'A' }, { id => 'a', label => 'B' }], :new), /'Two statuses have the id "a"'/,
+        'duplicate ids';
+    like list-problem([{ id => 'A!', label => 'A' },], :new), /'a-z, 0-9'/, 'a bad id';
+    like list-problem([{ label => "two\nlines" },], :new), /'one line'/, 'a label of two lines';
+    is list-problem([], :new), Nil, 'an empty list is allowed';
+    write-statuses(:$home, scope => 'project', project => '-p', list => [{ id => 'in-review', label => 'In review' }, { label => ' Staging ' }]);
+    %s = read-statuses(:$home);
+    my @l = %s<projects><-p>.list;
+    is @l[0]<id>, 'in-review', 'a given id is kept';
+    like @l[1]<id>, /^ 's-' <[0..9a..f]> ** 4 $/, 'a new id is s- and 4 hex';
+    is @l[1]<label>, 'Staging', '...the label trimmed';
+    is %s<default_from>, 'built-in', 'the default is still built-in';
+    is-deeply list-in-force(%s, '-p').map(*<id>).List, ('in-review', @l[1]<id>), 'the project list is in force';
+    is-deeply list-in-force(%s, '-q').map(*<id>).List, <in-review merged-to-dev integration done>, 'another project: the default';
+    write-statuses(:$home, scope => 'default', list => [{ id => 'x', label => 'X' },]);
+    is read-statuses(:$home)<default_from>, 'mine', 'a default of my own';
+    write-statuses(:$home, scope => 'project', project => '-p', list => Nil);
+    write-statuses(:$home, scope => 'default', list => Nil);
+    is-deeply read-statuses(:$home)<projects default_from>:v.List, ({}, 'built-in'), 'null removes both lists again';
+    statuses-file(:$home).spurt('{oops');
+    like statuses-file-broken(:$home), /'is not valid JSON; fix or delete it first.'/, 'a broken file is named';
+    dies-ok { write-statuses(:$home, scope => 'default', list => []) }, 'and never written';
+    is statuses-file(:$home).slurp, '{oops', '...it is untouched';
+    %s = read-statuses(:$home);
+    is (%s<default_from>, %s<default>.elems), ('built-in', 4), 'E72 then serves the built-in list';
+    like %s<problem>, /'statuses.json is not valid JSON'/, '...and names the file';
+}
+
+subtest 'status-note: one line of at most 120 characters' => {
+    is-deeply status-note(Any), (True, Nil), 'absent: null';
+    is-deeply status-note('  '), (True, Nil), 'empty: null';
+    is-deeply status-note(' PR #42 '), (True, 'PR #42'), 'trimmed';
+    is-deeply status-note('x' x 121), (False, Nil), '121 characters: refused';
+    is-deeply status-note("a\nb"), (False, Nil), 'two lines: refused';
+    is-deeply status-note(42), (False, Nil), 'not a text: refused';
+}
+
+# --- resume (api.md §42.6) ----------------------------------------------------------------------
+
+subtest 'resume: the transcript time plus cleanupPeriodDays; gone; null when it does not apply' => {
+    my $home = temp-home();
+    my $repo = temp-dir('tako-resume-repo');
+    my @e = log(%( type => 'run-started', pipeline => 'solo', parameters => {} ),
+                %( type => 'block-started', block => 'work', exec => 1, session => 'S1', turn => 1, mode => 'manual' ),
+                %( type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1 ),
+                st('in-review', 'In review'));
+    my %s = fold({}, @e);
+    my $t = resume-target(%s, @e);
+    is-deeply $t, %( block => 'work', session => 'S1', project => Nil ), 'the chat on "your turn"';
+    my $dir = transcript-dir($repo, :$home);
+    is $dir.basename, $repo.resolve.absolute.subst(/<-[a..zA..Z0..9]>/, '-', :g), "Claude Code's folder name for the tree";
+    my %r = run-resume(%s, $t, :$repo, :$home);
+    is-deeply %r, %( block => 'work', until => Any, days => 30, from => 'default', gone => True ), 'no transcript: gone';
+    $dir.mkdir(:p);
+    $dir.add('S1.jsonl').spurt("\{}\n");
+    my $m = $dir.add('S1.jsonl').modified;
+    %r = run-resume(%s, $t, :$repo, :$home);
+    is %r<until>, DateTime.new($m + 30 * 86400, timezone => $*TZ).Date.Str, 'until: its time plus 30 days';
+    nok %r<gone>, '...not gone';
+    $home.add('.claude/settings.json').spurt(to-json({ cleanupPeriodDays => 90, model => 'opus' }));
+    is-deeply cleanup-days(:$home), %( days => 90, from => 'settings' ), 'cleanupPeriodDays from the settings';
+    %r = run-resume(%s, $t, :$repo, :$home);
+    is (%r<until>, %r<days>, %r<from>), (DateTime.new($m + 90 * 86400, timezone => $*TZ).Date.Str, 90, 'settings'),
+        '...and until moves with it';
+    my $until = Date.new(%r<until>);
+    nok run-resume(%s, $t, :$repo, :$home, today => $until)<gone>, 'until is today: not gone yet';
+    is-deeply run-resume(%s, $t, :$repo, :$home, today => $until + 1)<until gone>:v.List, (Any, True),
+        'until in the past: gone, until null, though the transcript is still there';
+    $home.add('.claude/settings.json').spurt(to-json({ cleanupPeriodDays => 0 }));
+    is cleanup-days(:$home)<from>, 'default', 'a value below 1: the default';
+    for '-5', 'true', '"90"', '2.5', '[1]', '{oops' -> $v {
+        $home.add('.claude/settings.json').spurt("\{\"cleanupPeriodDays\": $v}");
+        is-deeply cleanup-days(:$home), %( days => 30, from => 'default' ), "cleanupPeriodDays $v: the default";
+    }
+    $home.add('.claude/settings.json').spurt('{"cleanupPeriodDays": 99999999999999999999999999}');
+    %r = run-resume(%s, $t, :$repo, :$home);
+    is %r<days>, 99999999999999999999999999, 'a huge value: no crash, served as is';
+    ok %r<until>, '...until a far date';
+    is run-resume(fold({}, @e[^3]), $t, :$repo, :$home), Nil, 'no status: null';
+    my @end = (|@e[^3], %( |st('done', 'Done', True), seq => 4, time => 'T' ));
+    is run-resume(fold({}, @end), resume-target(fold({}, @end), @end), :$repo, :$home), Nil, 'an end status: null';
+    my @imported = log(%( type => 'run-started', pipeline => 'p', parameters => {}, imported => { session => 'S9' } ),
+                       %( type => 'block-started', block => 'a', exec => 1, session => 'S9' ),
+                       %( type => 'block-finished', block => 'a', exec => 1 ), %( type => 'run-finished' ),
+                       st('in-review', 'In review'));
+    is resume-target(fold({}, @imported), @imported), Nil, 'an imported run: no block to resume';
+    my @pipe = log(%started, %( type => 'worktree-created', path => '/wt/x', branch => 'tako/x', base => 'a' ),
+                   %( type => 'block-started', block => 'plan', exec => 1, session => 'P1' ),
+                   %( type => 'block-finished', block => 'plan', exec => 1 ),
+                   %( type => 'block-started', block => 'check', exec => 1 ),
+                   %( type => 'block-finished', block => 'check', exec => 1 ), st('in-review', 'In review'));
+    my %p = fold({}, @pipe);
+    is resume-target(%p, @pipe)<block>, 'plan', 'else the last block with a session';
+    is run-resume(%p, resume-target(%p, @pipe), :$repo, :$home)<gone>, True, '...looked up in its worktree\'s folder';
+}
+
+# --- The runner (api.md §42.4, §42.7) -------------------------------------------------------------
+
+my %graph = graph(stage('build', 'builder', task => 'Write out.txt.'), run-block('check', 'git --version'));
+%graph<parameters> = [{ name => 'task', kind => 'text', default => Nil, line => 1 },];
+
+sub writes(%files, Str $text = 'Built.') { ok-call($text, so => {}, write => %files) }
+sub chat-call(%files) { { chat => [[{ say => 'More.', write => %files },],] } }
+
+subtest 'Runner.status: written after run-stopped and on a run archived by hand' => {
+    my $repo = make-repo();
+    fake-calls([{ lines => [init-line()], sleep => 30 },]);
+    my $r = fake-runner($repo, graph(stage('build', 'builder')));
+    $r.start(parameters => {});
+    $r.log.append({ type => 'run-stopped' });
+    $r.status('in-review', label => 'In review', :!end, note => 'PR #42');
+    is $r.state<status><id>, 'in-review', 'after run-stopped: written and folded';
+    $r.archive;
+    $r.status('done', label => 'Done', :end, note => Nil);
+    is-deeply ($r.state<status><id>, $r.state<archived><by>), ('done', 'user'), 'archived by hand: written, still by hand';
+    $r.status(Nil);
+    is-deeply ev($r, 'run-status').tail.Hash<status label end note>:v.List, (Any, Any, False, Any), 'null: no label, no note';
+    $r.release;
+}
+
+subtest 'E16 after a merge: a new round in the same worktree path and branch, merged again' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }), chat-call({ 'more.txt' => "more\n" })]);
+    my $r = fake-runner($repo, %graph, :worktrees);
+    $r.start(parameters => { task => "Fix the login\nwith more lines" });
+    is $r.run, 'finished', 'round 1 finished';
+    my $id = $r.dir.basename;
+    my %one = ev($r, 'worktree-created').head.Hash;
+    $r.merge;
+    is-deeply $r.state<worktree><state removed>:v.List, ('merged', True), 'merged and removed';
+    my $diff1 = $r.dir.add('result.diff').slurp;
+    $repo.add('mine.txt').spurt("the user's own\n");       # the base of round 2 holds it
+    $r.continue-chat('build', text => 'QA says the text is wrong.');
+    my @tail = $r.log.events.tail(2).map(*<type>).List;
+    is-deeply @tail.List, <worktree-created block-continued>, 'worktree-created, then block-continued';
+    my %two = ev($r, 'worktree-created').tail.Hash;
+    is-deeply (%two<path>, %two<branch>), (%one<path>, %one<branch>), 'the same path and branch';
+    isnt %two<base>, %one<base>, 'a new base';
+    ok %two<path>.IO.d, 'the folder is there again';
+    is $r.dir.add('result.1.diff').slurp, $diff1, 'result.diff kept as result.1.diff';
+    nok $r.dir.add('result.diff').e, 'no result.diff while round 2 is open';
+    is $r.state<worktree><state>, 'open', 'the fold: open';
+    is $r.run, 'waiting', 'the chat turn ends on "your turn"';
+    $r.answer(waiting => $r.state<blocks><build><wait><seq>, choice => 'accept');
+    is $r.run, 'finished', 'Done finishes round 2';
+    my @k = ev($r, 'worktree-committed');
+    is-deeply @k.tail<files>.List, ('more.txt',), "round 2's files only (not out.txt, not the user's mine.txt)";
+    ok $r.dir.add('result.diff').slurp.contains('more.txt'), 'result.diff: base → end of round 2';
+    nok $r.dir.add('result.diff').slurp.contains('out.txt'), '...without round 1';
+    ok has-result($r.state<worktree>), 'a result to merge again';
+    $repo.add('mine.txt').unlink;
+    $r.merge;
+    is git($repo, 'log', '-1', '--format=%B', 'HEAD').trim, "Fix the login (round 2)\n\nTako run $id", 'the merge says (round 2)';
+    is $repo.add('more.txt').slurp, "more\n", 'round 2 is in the main tree';
+    is-deeply $r.state<worktree><state removed>:v.List, ('merged', True), 'merged and cleaned up again';
+    nok git($repo, 'branch', '--list', "tako/$id").trim, 'the branch is gone';
+    ok $r.dir.add('result.1.diff').e && $r.dir.add('result.diff').e, 'result.1.diff and result.diff';
+    $r.release;
+}
+
+subtest 'snapshot: a same-size edit in the second the index was written is seen (round 2 base, a stage diff)' => {
+    use Tako::Git;
+    my $repo = make-repo();
+    my $f = $repo.add('racy.txt');
+    my $same-second = False;
+    for ^5 {
+        $f.spurt("aaaa\n");
+        git($repo, 'add', 'racy.txt');
+        $f.spurt("bbbb\n");                                   # same size, same second as the index
+        last if $same-second = $f.modified.Int == $repo.add('.git/index').modified.Int;
+    }
+    skip 'could not edit within the second the index was written', 2 unless $same-second;
+    if $same-second {
+        my $index = $repo.add('.git/index').slurp(:bin);
+        sleep 1.1;                                            # a copy of the index made now is a second newer
+        my $tree = snapshot($repo);
+        is git($repo, 'show', "{$tree}:racy.txt"), "bbbb\n", 'the snapshot holds the edit';
+        ok $repo.add('.git/index').slurp(:bin) eqv $index, 'the real index is untouched';
+    }
+}
+
+subtest 'E16 after a merge: 409 while not cleaned up, a folder or branch in the way, discarded, stopped' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }), chat-call({ 'x.txt' => "x\n" })]);
+    my $r = fake-runner($repo, %graph, :worktrees);
+    $r.start(parameters => { task => 'Add out.txt' });
+    $r.run;
+    my $id = $r.dir.basename;
+    my %w = ev($r, 'worktree-created').head.Hash;
+    $r.merge;
+    my $n = $r.log.events.elems;
+    git($repo, 'branch', "tako/$id");
+    throws-like { $r.continue-chat('build', text => 'more') }, X::Tako::Conflict,
+        message => /'The branch tako/' $id ' exists'/, 'the branch tako/<id> exists: 409 naming it';
+    git($repo, 'branch', '-D', "tako/$id");
+    %w<path>.IO.mkdir;
+    throws-like { $r.continue-chat('build', text => 'more') }, X::Tako::Conflict,
+        message => /'There is a folder at'/, 'a folder at its path: 409';
+    %w<path>.IO.rmdir;
+    is $r.log.events.elems, $n, 'nothing written';
+    nok $r.dir.add('result.1.diff').e, '...result.diff not moved';
+    $r.release;
+
+    # Not yet removed: the log ends at worktree-merged (Tako stopped before the clean-up).
+    my $r2 = fake-runner($repo, %graph, :worktrees);
+    $r2.log.append($_) for $r.log.events.grep({ .<type> ne 'worktree-removed' }).map({ my %e = $_.Hash; %e<seq time>:delete; %e });
+    throws-like { $r2.continue-chat('build', text => 'more') }, X::Tako::Conflict,
+        message => /'still cleaning up the first round'/, 'not removed yet: 409';
+    $r2.release;
+
+    my $r3 = fake-runner($repo, %graph, :worktrees);
+    $r3.log.append($_) for $r.log.events.grep({ .<type> ∉ <worktree-merged worktree-removed> })
+                                         .map({ my %e = $_.Hash; %e<seq time>:delete; %e });
+    $r3.log.append({ type => 'worktree-discarded' });
+    $r3.log.append({ type => 'worktree-removed' });
+    throws-like { $r3.continue-chat('build', text => 'more') }, X::Tako::Conflict,
+        message => /'gone: it was discarded'/, 'discarded: 409';
+    $r3.release;
+
+    my $r4 = fake-runner($repo, %graph, :worktrees);
+    $r4.log.append($_) for $r.log.events.grep({ .<type> ne 'run-finished' }).map({ my %e = $_.Hash; %e<seq time>:delete; %e });
+    $r4.log.append({ type => 'run-stopped' });
+    throws-like { $r4.continue-chat('build', text => 'more') }, X::Tako::Conflict,
+        message => /'Run is stopped'/, 'stopped: 409';
+    $r4.release;
+}
+
+subtest 'E16 after a merge: Tako stopped after worktree-created; the next E16 makes the tree' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }), chat-call({ 'y.txt' => "y\n" })]);
+    my $r = fake-runner($repo, %graph, :worktrees);
+    $r.start(parameters => { task => 'Add out.txt' });
+    $r.run;
+    $r.merge;
+    my %w = ev($r, 'worktree-created').head.Hash;
+    $r.log.append({ type => 'worktree-created', path => %w<path>, branch => %w<branch>,
+                    base => make-base($repo, $r.dir.basename)<base>, setup => [] });
+    nok %w<path>.IO.e, 'the folder was never made';
+    $r.continue-chat('build', text => 'go on');
+    is ev($r, 'worktree-created').elems, 2, 'no third worktree-created';
+    ok %w<path>.IO.d, 'the folder is made';
+    is $r.run, 'waiting', 'the turn ran';
+    $r.release;
+}
+
+subtest 'E16 after a merge: the tree cannot be made; the block waits with failure, retry makes it (§42.7 step 4)' => {
+    my $repo = make-repo();
+    fake-calls([writes({ 'out.txt' => "run\n" }), chat-call({ 'z.txt' => "z\n" })]);
+    my $r = fake-runner($repo, %graph, :worktrees);
+    $r.start(parameters => { task => 'Add out.txt' });
+    $r.run;
+    $r.merge;
+    my $parent = ev($r, 'worktree-created').head<path>.IO.parent;
+    $parent.rmdir;
+    $parent.spurt("in the way\n");                      # git worktree add cannot make its folder
+    $r.continue-chat('build', text => 'QA wants z.txt.', mode => 'acceptEdits');
+    is-deeply $r.log.events.tail(4).map(*<type>).List,
+        <worktree-created block-continued block-failed block-waiting>, 'worktree-created, block-continued, then the failure';
+    my %w = $r.log.events.tail.Hash;
+    is-deeply (%w<reason>, %w<choices>.List), ('failure', ('retry',)), 'the block waits with reason failure, only retry';
+    is ev($r, 'block-failed').tail<class>, 'cannot-start', 'block-failed cannot-start';
+    is $r.state<run>, 'waiting', 'the run waits (needs you)';
+    ok needs-you('waiting', $r.state<waits>.list, Nil), '...it needs you (not "your turn")';
+    throws-like { $r.answer(waiting => %w<seq>, choice => 'accept') }, X::Tako::Conflict,
+        message => /'not offered'/, 'Done is not offered: no empty round 2';
+    $r.answer(waiting => %w<seq>, choice => 'retry');
+    is $r.run, 'waiting', 'retry with the tree still blocked: waits again';
+    is-deeply $r.log.events.tail(2).map(*<type>).List, <block-failed block-waiting>, '...a new failure wait';
+    is ev($r, 'worktree-created').elems, 2, '...no new worktree-created';
+    $parent.unlink;
+    $r.answer(waiting => $r.log.events.tail<seq>, choice => 'retry');
+    is $r.run, 'waiting', 'retry: the turn runs';
+    my %c = ev($r, 'block-continued').tail.Hash;
+    is-deeply %c<reason message mode>:v.List, ('retry', 'QA wants z.txt.', 'acceptEdits'), "block-continued retry with E16's message";
+    is $r.log.events.tail<reason>, 'turn', 'the turn ends on "your turn"';
+    ok ev($r, 'worktree-created').tail<path>.IO.d, 'the folder is made';
+    $r.answer(waiting => $r.log.events.tail<seq>, choice => 'accept');
+    is $r.run, 'finished', 'Done finishes round 2';
+    is-deeply ev($r, 'worktree-committed').tail<files>.List, ('z.txt',), "round 2's files";
+    $r.release;
+}
+
+# --- The server: E71 to E73, the runner released, E1/E33/E2 rows, fixtures ---------------------
+
+my $parent = temp-dir('tako-statuses');
+my $home = temp-home();
+$home.add('.claude/projects').mkdir;
+sub init-repo(Str $name --> IO::Path) {
+    my $r = make-repo();
+    my $to = $parent.add($name);
+    $r.rename($to);
+    $to
+}
+my $shop = init-repo('shop');
+sub real(IO::Path $p --> Str) { $p.resolve.Str }
+
+fake-calls([]);
+my $server = Tako::Server.new(repo => $shop, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+LEAVE { $server.stop if $server }
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+sub get(Str $path) { http('GET', $path) }
+sub post(Str $path, $body = {}) { http('POST', $path, :$body) }
+my $shop-id = project-id(real($shop));
+
+my $chat-text = "start solo \{\n  task \"Fix the login\"\n}\n\npipeline solo(task: text, context: text = \"\") \{\n"
+              ~ "  interactive stage work: claude <- task, context\n}\n";
+
+#| A run folder with run.tako and, with events, events.jsonl (seq, time added).
+sub make-run(IO::Path $repo, Str $id, Str $text, Str :$at = '2026-12-01T09:00:00+01:00', **@events) {
+    my $dir = $repo.add(".tako/runs/$id");
+    $dir.mkdir(:p);
+    $dir.add('run.tako').spurt($text);
+    my $seq = 0;
+    $dir.add('events.jsonl').spurt(@events.map({ event-line(%( seq => ++$seq, time => $at, |$_ )) ~ "\n" }).join) if @events;
+    $dir
+}
+sub chat-done(Str $session) {
+    %( type => 'run-started', pipeline => 'solo', parameters => { task => 'Fix the login', context => '' },
+       skipped => [], conductor => 'tako' ),
+    %( type => 'block-started', block => 'work', exec => 1, session => $session, turn => 1, mode => 'manual' ),
+    %( type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1, choices => [<answer accept>] ),
+    %( type => 'human-answered', block => 'work', exec => 1, choice => 'accept', waiting => 3 ),   # the block-waiting's seq
+    %( type => 'block-finished', block => 'work', exec => 1, files => [] ),
+    %( type => 'run-finished' )
+}
+
+#| Whether another process can take the run's runner.lock now.
+sub lock-free(IO::Path $dir --> Bool) {
+    my $p = run $*EXECUTABLE, '-e',
+        'my $fh = @*ARGS[0].IO.open(:a); exit(1) unless try { $fh.lock(:non-blocking); True }; $fh.unlock; exit 0',
+        $dir.add('runner.lock').absolute, :out, :err;
+    $p.out.slurp(:close); $p.err.slurp(:close);
+    $p.exitcode == 0
+}
+
+my %ids;           # fixture name -> run id
+sub run-of(Str $name) { $shop.add(".tako/runs/%ids{$name}") }
+
+subtest 'E72: no file gives the built-in list' => {
+    my $r = get('/api/statuses');
+    is $r<status>, 200, '200';
+    is-deeply ($r<json><default>.map(*<id>).List, $r<json><default_from>, $r<json><projects>, $r<json><problem>),
+        (<in-review merged-to-dev integration done>, 'built-in', {}, Any), 'the built-in default, no projects, no problem';
+}
+
+subtest 'E71 on hand-made runs: chat after Done, stopped, ready; label frozen; refusals; nothing when unchanged' => {
+    %ids<chat-done-in-review> = '2026-12-03-solo-fix-the-login';
+    %ids<stopped-with-status> = '2026-12-01-solo-stopped';
+    %ids<ready-with-status> = '2026-12-03-solo-later';
+    make-run($shop, %ids<chat-done-in-review>, $chat-text, at => '2026-12-03T09:30:00+01:00', |chat-done('S-login'));
+    make-run($shop, %ids<stopped-with-status>, $chat-text, at => '2026-12-01T11:00:00+01:00',
+             |chat-done('S-stop')[^2], %( type => 'run-stopped' ));
+    make-run($shop, %ids<ready-with-status>, $chat-text);
+    my $p = "/api/projects/$shop-id/runs";
+    my $id = %ids<chat-done-in-review>;
+    my $tako = run-of('ready-with-status').add('run.tako').slurp;
+
+    my $r = post("$p/$id/status", { status => 'in-review', note => ' PR #42 ' });
+    is $r<status>, 200, 'E71: 200';
+    ok $r<json><seq>, '...names the seq';
+    my %e = get("$p/$id")<json><events>.tail.Hash;
+    is-deeply %e<type status label end note>:v.List, ('run-status', 'in-review', 'In review', False, 'PR #42'),
+        'run-status with the label and end of the list, the note trimmed';
+    is post("$p/$id/status", { status => 'in-review', note => 'PR #42' })<json><seq>, Any, 'unchanged: seq null';
+    my $bad = post("$p/$id/status", { status => 's-9f00' });
+    is $bad<status>, 400, 'an unknown id: 400';
+    is $bad<json><error>, "There is no status \"s-9f00\" in shop's list. Open the list again.", '...the words of §42.4';
+    is post("$p/$id/status", { status => 'in-review', note => 'x' x 121 })<json><error>,
+        'A note is one line of at most 120 characters.', 'a long note: 400';
+    is post("$p/$id/status", { note => 'x' })<status>, 400, 'no status: 400';
+    is post("$p/nope/status", { status => Any })<status>, 404, 'no run: 404';
+
+    is post("$p/%ids<stopped-with-status>/status", { status => 'merged-to-dev' })<status>, 200, 'a stopped run: 200';
+    is get("$p/%ids<stopped-with-status>")<json><events>.tail<type>, 'run-status', '...written after run-stopped';
+    is post("$p/%ids<ready-with-status>/status", { status => 'in-review' })<status>, 200, 'a ready run: 200';
+    my $row = get($p)<json><runs>.first(*<id> eq %ids<ready-with-status>);
+    is ($row<state>, $row<status><id>), ('ready', 'in-review'), 'E1: still ready, with its status';
+    is run-of('ready-with-status').add('run.tako').slurp, $tako, 'run.tako is not changed';
+    for <chat-done-in-review stopped-with-status ready-with-status> -> $n {
+        ok lock-free(run-of($n)), "$n: runner.lock is free after E71";
+    }
+}
+
+subtest 'E31, E41, E42 on a finished or stopped run leave no runner open' => {
+    my $id = '2026-12-02-solo-side';
+    my $dir = make-run($shop, $id, $chat-text, at => '2026-12-02T09:00:00+01:00', |chat-done('S-side')[^2],
+                       %( type => 'run-stopped' ));
+    my $p = "/api/projects/$shop-id/runs/$id";
+    is post("$p/rename", { name => 'Side' })<status>, 200, 'E42: 200';
+    ok lock-free($dir), '...lock free';
+    is post("$p/ticket", { ticket => Any })<status>, 200, 'E41: 200';
+    ok lock-free($dir), '...lock free';
+    is post("$p/archive")<status>, 200, 'E31 archive: 200';
+    ok lock-free($dir), '...lock free';
+    is post("$p/status", { status => 'integration' })<status>, 200, 'E71 on a run archived by hand: 200';
+    is get($p)<json><archived><by>, 'user', '...still in History by hand (rule 1)';
+    is post("$p/restore")<status>, 200, 'E31 restore: 200';
+    ok lock-free($dir), '...lock free';
+    my $done = '2026-12-02-solo-archived';
+    make-run($shop, $done, $chat-text, at => '2026-12-02T10:00:00+01:00', |chat-done('S-arch'));
+    is post("/api/projects/$shop-id/runs/$done/status", { status => 'in-review' })<status>, 200, 'a finished chat: in review';
+    is post("/api/projects/$shop-id/runs/$done/archive")<status>, 200, '...archived by hand';
+    my $c = post("/api/projects/$shop-id/runs/$done/blocks/work/chat", { text => 'more' });
+    is-deeply ($c<status>, $c<json><error>), (409, "Run $done is in History. Restore it first."), 'E16 on a run archived by hand: 409';
+}
+
+subtest 'E71: 409 while another process holds runner.lock' => {
+    my $id = '2026-12-02-solo-held';
+    my $dir = make-run($shop, $id, $chat-text, at => '2026-12-02T09:00:00+01:00', |chat-done('S-held'));
+    my $holder = Proc::Async.new($*EXECUTABLE, '-e',
+        'my $fh = @*ARGS[0].IO.open(:a); $fh.lock(:non-blocking); say "locked"; sleep 60', $dir.add('runner.lock').absolute);
+    my $ready = Promise.new;
+    $holder.stdout.tap({ $ready.keep if !$ready && .contains('locked') });
+    $holder.stderr.tap(-> $ { });
+    my $done = $holder.start;
+    kill-at-exit($holder);
+    await Promise.anyof($ready, Promise.in(30));
+    my $r = post("/api/projects/$shop-id/runs/$id/status", { status => 'in-review' });
+    is $r<status>, 409, '409';
+    is $r<json><error>, "Run $id is conducted by another Tako process. Set its status there, or when it has ended.",
+        '...the words of §42.4';
+    $holder.kill(SIGKILL);
+    my $gone = try await $done;      # a Proc sunk after SIGKILL would throw
+    is post("/api/projects/$shop-id/runs/$id/status", { status => 'in-review' })<status>, 200, 'free again: 200';
+}
+
+#| A quick run made by E11 and finished; returns its id.
+sub quick-run(Str $task, %files) {
+    fake-calls([writes(%files),]);
+    my $r = post("/api/projects/$shop-id/runs",
+                 { template => 'quick', parameters => { :$task, builder => 'builder', verify => 'git --version' } });
+    die "E11: $r<body>" unless $r<status> == 200;
+    my $id = $r<json><id>;
+    wait-for($id, { (.<worktree> // {})<state> eq 'committed' });
+    $id
+}
+sub run-json(Str $id) { get("/api/projects/$shop-id/runs/$id")<json> }
+sub wait-for(Str $id, &cond, Real :$seconds = 90) {
+    my $end = now + $seconds;
+    while now < $end {
+        my $j = run-json($id);
+        return $j if $j && cond($j);
+        sleep 0.1;
+    }
+    diag "wait-for $id: {run-json($id)<events>.tail.raku}";
+    Nil
+}
+sub merge(Str $id) {
+    my $r = post("/api/projects/$shop-id/runs/$id/merge");
+    die "E21 $id: $r<body>" unless $r<status> == 200;
+    wait-for($id, { (.<worktree> // {})<state> eq 'merged' && .<worktree><removed> });
+}
+sub status(Str $id, $status, $note?) {
+    my $r = post("/api/projects/$shop-id/runs/$id/status", %( :$status, |(note => $_ with $note) ));
+    is $r<status>, 200, "E71 $id {$status // 'null'}: 200" or diag $r<body>;
+}
+sub e1-row(Str $id) {
+    get("/api/projects/$shop-id/runs")<json><runs>.first(*<id> eq $id)
+        // get("/api/projects/$shop-id/runs?archived=1")<json><runs>.first(*<id> eq $id)
+}
+
+subtest 'merged runs with a status: listed; the last status or null lets them go' => {
+    %ids<merged-integration> = quick-run('Add the discount field', { 'discount.txt' => "10%\n" });
+    merge(%ids<merged-integration>);
+    is e1-row(%ids<merged-integration>)<archived><by>, 'auto', 'merged: History (auto)';
+    status(%ids<merged-integration>, 'integration');
+    my $row = e1-row(%ids<merged-integration>);
+    is-deeply ($row<archived>, $row<status><label>), (Any, 'Integration'), 'with "Integration": listed again';
+
+    %ids<merged-then-done> = quick-run('Fix the footer', { 'footer.txt' => "f\n" });
+    merge(%ids<merged-then-done>);
+    status(%ids<merged-then-done>, 'in-review');
+    status(%ids<merged-then-done>, 'done');
+    $row = e1-row(%ids<merged-then-done>);
+    is-deeply ($row<archived><by>, $row<status><end>), ('auto', True), '"Done": History (auto)';
+    is $row<archived><at>, $row<status><at>, '...at the status time';
+    is $row<resume>, Any, '...no resume for an end status';
+
+    %ids<cleared> = quick-run('Rename the button', { 'button.txt' => "b\n" });
+    merge(%ids<cleared>);
+    status(%ids<cleared>, 'in-review');
+    is e1-row(%ids<cleared>)<archived>, Any, 'a status: listed';
+    status(%ids<cleared>, Nil);
+    is e1-row(%ids<cleared>)<archived><by>, 'auto', 'cleared: History (auto) again';
+}
+
+subtest 'round two over HTTP: E16 after a merge, Done, merged again (the fixture of §42.7)' => {
+    %ids<round-two> = my $id = quick-run('Fix the login', { 'login.txt' => "v1\n" });
+    merge($id);
+    status($id, 'in-review', 'PR #42');
+    # Not the size of v1: an edit of the same size in the same second as `git worktree add`
+    # is not seen by Git.rakumod `snapshot` (a copied index loses git's racy-file check).
+    fake-calls([{ chat => [[{ say => 'Fixed the text.', write => { 'login.txt' => "v2, shorter on mobile\n" } },],] },]);
+    my $r = post("/api/projects/$shop-id/runs/$id/blocks/build/chat", { text => 'QA says the error text is wrong on mobile.' });
+    is $r<status>, 200, 'E16 after the merge: 200' or diag $r<body>;
+    my $j = wait-for($id, { .<events>.tail<type> eq 'block-waiting' && .<events>.tail<reason> eq 'turn' });
+    ok $j, 'the turn ends on "your turn"';
+    is $j<worktree><state>, 'open', 'round 2 is open';
+    $r = post("/api/projects/$shop-id/runs/$id/answer", { waiting => $j<events>.tail<seq>, choice => 'accept' });
+    is $r<status>, 200, 'Done: 200';
+    $j = wait-for($id, { (.<worktree> // {})<state> eq 'committed' && .<state> eq 'finished' });
+    is-deeply $j<worktree><files>.List, ('login.txt',), "round 2's files";
+    ok run-of('round-two').add('result.1.diff').f, 'result.1.diff kept';
+    merge($id);
+    is git($shop, 'log', '-1', '--format=%s', 'HEAD').trim, 'Fix the login (round 2)', 'merged again, "(round 2)"';
+    is $shop.add('login.txt').slurp, "v2, shorter on mobile\n", 'the main tree has round 2';
+    is e1-row($id)<archived>, Any, '"In review": still listed after the second merge';
+}
+
+subtest 'round two that changes two files, merged again (the fixture round-two-changed)' => {
+    %ids<round-two-changed> = my $id = quick-run('Fix the signup form', { 'signup.txt' => "Sign up\n" });
+    merge($id);
+    status($id, 'in-review', 'PR #51');
+    fake-calls([{ chat => [[{ say => 'Changed the button text and added its style.',
+                              write => { 'signup.txt' => "Create your account\n", 'signup.css' => ".button \{ width: 100%; }\n" } },],] },]);
+    my $r = post("/api/projects/$shop-id/runs/$id/blocks/build/chat", { text => 'QA: the button should say "Create your account".' });
+    is $r<status>, 200, 'E16 after the merge: 200' or diag $r<body>;
+    my $j = wait-for($id, { .<events>.tail<type> eq 'block-waiting' && .<events>.tail<reason> eq 'turn' });
+    $r = post("/api/projects/$shop-id/runs/$id/answer", { waiting => $j<events>.tail<seq>, choice => 'accept' });
+    is $r<status>, 200, 'Done: 200';
+    $j = wait-for($id, { (.<worktree> // {})<state> eq 'committed' && .<state> eq 'finished' });
+    is-deeply $j<worktree><files>.sort.List, <signup.css signup.txt>, "round 2's two files";
+    merge($id);
+    is git($shop, 'log', '-1', '--format=%s', 'HEAD').trim, 'Fix the signup form (round 2)', 'merged again, "(round 2)"';
+    is $shop.add('signup.txt').slurp, "Create your account\n", 'the main tree has round 2';
+}
+
+subtest 'E73: replace and remove lists, limits, the run whose status was removed' => {
+    %ids<removed-status> = '2026-12-01-solo-qa-check';
+    make-run($shop, %ids<removed-status>, $chat-text, at => '2026-12-01T15:00:00+01:00', |chat-done('S-qa'));
+    my $r = post('/api/statuses', { scope => 'project', project => $shop-id,
+                                    statuses => [{ id => 'in-review', label => 'In review' }, { id => 's-0ld1', label => 'QA' },
+                                                 { id => 'done', label => 'Done' }] });
+    is $r<status>, 200, 'E73 project list: 200';
+    is-deeply $r<json><projects>{$shop-id}.map(*<id>).List, <in-review s-0ld1 done>, '...answered as E72';
+    status(%ids<removed-status>, 's-0ld1');
+    is post("/api/projects/$shop-id/runs/{%ids<removed-status>}/status", { status => 'integration' })<status>, 400,
+        'a status of the default, not in shop\'s list: 400';
+    $r = post('/api/statuses', { scope => 'project', project => $shop-id,
+                                 statuses => [{ id => 'in-review', label => 'In review' }, { id => 's-4c1d', label => 'Staging' },
+                                              { id => 'done', label => 'Done' }] });
+    is $r<status>, 200, 'QA removed: 200';
+    my $row = e1-row(%ids<removed-status>);
+    is-deeply $row<status><id label>:v.List, <s-0ld1 QA>, 'its run keeps the frozen label';
+    is post('/api/statuses', { scope => 'default', statuses => [{ label => 'x' } xx 13] })<json><error>,
+        'A list holds at most 12 statuses.', '13: 400';
+    is post('/api/statuses', { scope => 'default', statuses => [{ label => 'Done' }, { label => 'Done' }] })<json><error>,
+        'Two statuses are called "Done".', 'duplicates: 400';
+    is post('/api/statuses', { scope => 'project', project => '-nope', statuses => [] })<status>, 404, 'unknown project: 404';
+    is post('/api/statuses', { scope => 'project', statuses => [] })<status>, 400, 'project missing: 400';
+    is post('/api/statuses', { scope => 'everyone', statuses => [] })<status>, 400, 'bad scope: 400';
+    $r = post('/api/statuses', { scope => 'default', statuses => [{ label => 'Waiting' },] });
+    like $r<json><default>[0]<id>, /^ 's-' <[0..9a..f]> ** 4 $/, 'a new id from the server';
+    is $r<json><default_from>, 'mine', 'default_from: mine';
+    $r = post('/api/statuses', { scope => 'default', statuses => Any });
+    is $r<json><default_from>, 'built-in', 'null: built-in again';
+    is $r<json><projects>{$shop-id}[1]<label>, 'Staging', 'shop keeps its own list';
+    my $file = statuses-file(:$home);
+    my $kept = $file.slurp;
+    $file.spurt('{nope');
+    $r = post('/api/statuses', { scope => 'default', statuses => Any });
+    is $r<status>, 409, 'a broken file: 409';
+    like $r<json><error>, /'statuses.json is not valid JSON; fix or delete it first.'/, '...naming it';
+    is $file.slurp, '{nope', '...untouched';
+    like get('/api/statuses')<json><problem>, /'statuses.json'/, 'E72 names it in problem';
+    $file.spurt($kept);
+}
+
+subtest 'E1, E33 and E2 carry status and resume' => {
+    my $id = %ids<chat-done-in-review>;
+    my $dir = transcript-dir($shop, :$home);
+    $dir.mkdir(:p);
+    $dir.add('S-login.jsonl').spurt("\{}\n");
+    my $until = DateTime.new($dir.add('S-login.jsonl').modified + 30 * 86400, timezone => $*TZ).Date.Str;
+    my $row = e1-row($id);
+    is-deeply $row<status><id label end note>:v.List, ('in-review', 'In review', False, 'PR #42'), 'E1: status';
+    is-deeply $row<resume>, %( block => 'work', until => $until, days => 30, from => 'default', gone => False ), 'E1: resume';
+    my $e33 = get('/api/all-runs')<json><projects>.first(*<id> eq $shop-id)<runs>.first(*<id> eq $id);
+    is-deeply ($e33<status>, $e33<resume>), ($row<status>, $row<resume>), 'E33: the same';
+    nok $e33<resume-of>:exists, 'E33: nothing of the memo leaks';
+    is-deeply run-json($id)<resume>, $row<resume>, 'E2: resume';
+    $home.add('.claude/settings.json').spurt(to-json({ cleanupPeriodDays => 3650 }));
+    is get('/api/all-runs')<json><projects>.first(*<id> eq $shop-id)<runs>.first(*<id> eq $id)<resume><from>, 'settings',
+        'E33 reads cleanupPeriodDays on each call';
+    $home.add('.claude/settings.json').unlink;
+    is e1-row(%ids<stopped-with-status>)<resume><gone>, True, 'no transcript: gone';
+    my @all = get("/api/projects/$shop-id/runs")<json><runs>.list;
+    ok @all.all ~~ { (.<status>:exists) && (.<resume>:exists) }, 'every E1 row has both keys';
+}
+
+# --- Recording (api.md §42.9) and the fixtures folded ----------------------------------------------
+
+#| TEXT with the scratch paths as in the fixtures (the repository is
+#| /Users/you/dev/shop) and the run id ID as NAME, its fixture folder.
+sub clean(Str $text, Str $id, Str $name --> Str) {
+    shift-days(scrub($text, repo => $shop, :$home, :$id, :$name)
+        .subst('/Users/you/dev/notes', '/Users/you/dev/shop', :g).subst('-Users-you-dev-notes', '-Users-you-dev-shop', :g))
+}
+
+#| The day the fixtures are dated (api.md §42.9): every event time moves by
+#| whole days from the recording day to it, so a re-recording gives the
+#| same dates. The web side pins its clock to this day for "Can resume until".
+my constant FIXTURE-DAY = Date.new('2026-12-03');
+my $shift = FIXTURE-DAY - Date.today;
+sub shift-days(Str $text --> Str) {
+    return $text unless $shift;
+    $text.subst(/ \d ** 4 '-' \d\d '-' \d\d 'T' \d\d ':' \d\d ':' \d\d [ '.' \d+ ]? [ 'Z' | <[+-]> \d\d ':' \d\d ] /,
+                { DateTime.new(~$/).later(days => $shift).Str }, :g)
+}
+
+my @names = <chat-done-in-review cleared merged-integration merged-then-done ready-with-status removed-status
+             round-two round-two-changed stopped-with-status>;
+
+#| A run as fixtures/statuses/NAME/ (run id NAME, as fixtureSource.ts
+#| `runDir` reads it): run.tako, events.jsonl, graph.json, start.json
+#| (E2's) and its result diffs.
+sub record-run(Str $name, IO::Path $to) {
+    my $id = %ids{$name};
+    $to.mkdir(:p);
+    my &c = -> Str $t { clean($t, $id, $name) };
+    my %run = run-json($id);
+    my $dir = $shop.add(".tako/runs/$id");
+    $to.add('run.tako').spurt(c($dir.add('run.tako').slurp));
+    $to.add('events.jsonl').spurt(c($dir.add('events.jsonl').slurp));
+    $to.add('graph.json').spurt(c(to-json(%run<graph>, :sorted-keys)) ~ "\n");
+    $to.add('start.json').spurt(c(to-json(%run<start>, :sorted-keys)) ~ "\n");
+    for $dir.dir(test => / ^ 'result.' .* 'diff' $ /) -> $f { $to.add($f.basename).spurt(c($f.slurp)) }
+    my @bad = $to.dir.map({ |leaks(.slurp) }).unique;
+    ok !@bad, "$name: no machine path" or diag @bad;
+}
+
+#| The E1 rows of the fixture runs (`archived`: History's), each scrubbed.
+sub fixture-rows(Bool :$archived --> Array) {
+    get("/api/projects/$shop-id/runs{'?archived=1' if $archived}")<json><runs>.map(-> %row {
+        my $name = %ids.first(*.value eq %row<id>).?key // next;
+        from-json(clean(to-json(%row), %row<id>, $name))
+    }).Array
+}
+
+if $record {
+    subtest 'record web/fixtures/statuses/ and the status rows of blog.runs.json' => {
+        # "Can resume until" 5 days after FIXTURE-DAY (2026-12-08): the chat's
+        # transcript last written on 2026-11-08, a fixed day, so the date never ages.
+        my $t = transcript-dir($shop, :$home).add('S-login.jsonl');
+        run 'touch', '-t', '202611081200', $t.absolute;
+        my $out = $web.add('statuses');
+        $out.mkdir;
+        # TAKO_RECORD_ONLY=a,b: only those fixtures (their folders and rows); the rest stay as recorded.
+        my @only = (%*ENV<TAKO_RECORD_ONLY> // '').split(',', :skip-empty);
+        record-run($_, $out.add($_)) for @only || @names;
+        my @rows = fixture-rows;
+        my @history = fixture-rows(:archived);
+        if @only {
+            my sub keep(Str $file, @new) {
+                (|from-json($out.add($file).slurp)<runs>.grep({ .<id> ∉ @only }), |@new.grep({ .<id> ∈ @only })).Array
+            }
+            @rows = keep('runs.json', @rows);
+            @history = keep('runs.archived.json', @history);
+        }
+        $out.add('runs.json').spurt(to-json({ runs => @rows, archived => +@history }, :sorted-keys) ~ "\n");
+        $out.add('runs.archived.json').spurt(to-json({ runs => @history, archived => +@history }, :sorted-keys) ~ "\n");
+        if @only { diag "recorded {@only.join(', ')} in {$out.relative}" }
+        else {
+            $out.add('statuses.json').spurt(clean(to-json(get('/api/statuses')<json>, :sorted-keys), 'none', 'none') ~ "\n");
+            # blog: one row "In review" with a note and resume 5 days away, one whose conversation is gone.
+            my %blog = from-json($web.add('blog.runs.json').slurp);
+            my @mine = @rows.grep({ .<id> eq 'chat-done-in-review' | 'merged-integration' });
+            %blog<runs> = (|%blog<runs>.grep({ .<id> ne 'chat-done-in-review' | 'merged-integration' }), |@mine).Array;
+            for %blog<runs>.list { .<status> //= Any; .<resume> //= Any }
+            $web.add('blog.runs.json').spurt(to-json(%blog, :sorted-keys) ~ "\n");
+            my %shop = from-json($web.add('shop.runs.json').slurp);
+            for %shop<runs>.list { .<status> //= Any; .<resume> //= Any }
+            $web.add('shop.runs.json').spurt(to-json(%shop, :sorted-keys) ~ "\n");
+            diag "recorded {$out.relative}, blog.runs.json, shop.runs.json";
+        }
+    }
+}
+
+subtest 'the fixtures of §42.9 folded: state, status and History as recorded' => {
+    my $dir = $web.add('statuses');
+    is-deeply $dir.dir.grep(*.d)».basename.sort.List, @names.List, 'the nine run fixtures';
+    my %rows = (|from-json($dir.add('runs.json').slurp)<runs>, |from-json($dir.add('runs.archived.json').slurp)<runs>)
+               .map({ .<id> => $_ });
+    is-deeply %rows.keys.sort.List, @names.List, 'each listed in runs.json or runs.archived.json';
+    for @names -> $name {
+        my $d = $dir.add($name);
+        my %row = %rows{$name};
+        my @events = read-events($d.add('events.jsonl'));
+        for from-json($d.add('graph.json').slurp) // {}, {} -> %g {
+            my %s = fold(%g, @events);
+            is-deeply (%s<run>, %s<status> // Any, %s<archived> // Any), (%row<state>, %row<status>, %row<archived>),
+                "$name, {%g ?? 'with' !! 'without'} the graph";
+        }
+    }
+    my %s = from-json($dir.add('statuses.json').slurp);
+    is %s<default_from>, 'built-in', 'statuses.json: the built-in default';
+    is-deeply %s<projects><-Users-you-dev-shop>.map(*<label>).List, ('In review', 'Staging', 'Done'), '...shop with Staging';
+    is %s<projects><-Users-you-dev-shop>[1]<id>, 's-4c1d', '...as s-4c1d';
+    is %rows<chat-done-in-review><archived>, Any, 'chat-done-in-review: listed';
+    is %rows<merged-integration><archived>, Any, 'merged-integration: listed';
+    is-deeply %rows<merged-then-done><archived>, %( at => %rows<merged-then-done><status><at>, by => 'auto' ),
+        'merged-then-done: History (auto) at the status time';
+    is %rows<cleared><archived><by>, 'auto', 'cleared: History (auto)';
+    is-deeply %rows<removed-status><status><id label>:v.List, <s-0ld1 QA>, 'removed-status: s-0ld1 "QA"';
+    nok %s<projects><-Users-you-dev-shop>.first(*<id> eq 's-0ld1'), '...in no list';
+    is %rows<ready-with-status><state>, 'ready', 'ready-with-status: ready';
+    is read-events($dir.add('ready-with-status/events.jsonl')).map(*<type>).List, ('run-status',), '...its log is run-status only';
+    my @stop = read-events($dir.add('stopped-with-status/events.jsonl')).map(*<type>).tail(2).List;
+    is-deeply @stop.List, <run-stopped run-status>, 'stopped-with-status: run-status after run-stopped';
+    is read-events($dir.add('stopped-with-status/events.jsonl')).head<type>, 'run-started', '...after a run-started';
+    for <chat-done-in-review removed-status> -> $n {
+        ok read-events($dir.add("$n/events.jsonl")).grep(*<type> eq 'human-answered').all ~~ { .<waiting> },
+            "$n: human-answered names its waiting (runner.md §3)";
+    }
+    is %rows<chat-done-in-review><resume><until>, '2026-12-08', 'chat-done-in-review: until a fixed day, 5 after 2026-12-03';
+    ok so(all(%rows.values.map(*<updated>).grep(*.defined)).starts-with('2026-12-0')), 'every time dated around 2026-12-03';
+    my @rt = read-events($dir.add('round-two/events.jsonl'));
+    my @c = @rt.grep(*<type> eq 'worktree-created');
+    is @c.elems, 2, 'round-two: two worktree-created';
+    is-deeply (@c[1]<path>, @c[1]<branch>), (@c[0]<path>, @c[0]<branch>), '...same path and branch';
+    isnt @c[1]<base>, @c[0]<base>, '...a new base';
+    is @rt.grep(*<type> eq 'worktree-merged').elems, 2, '...merged twice';
+    is-deeply @rt.grep(*<type> eq 'worktree-committed').tail<files>.List, ('login.txt',), "...round 2's files";
+    ok $dir.add('round-two/result.1.diff').f && $dir.add('round-two/result.diff').f, '...result.1.diff and result.diff';
+    my @rc = read-events($dir.add('round-two-changed/events.jsonl'));
+    is @rc.grep(*<type> eq 'worktree-merged').elems, 2, 'round-two-changed: merged twice';
+    is-deeply @rc.grep(*<type> eq 'worktree-committed').tail<files>.sort.List, <signup.css signup.txt>,
+        "...round 2 changed two files";
+    ok $dir.add('round-two-changed/result.diff').slurp.contains('Create your account'), "...result.diff is round 2's";
+    is %rows<round-two-changed><archived>, Any, '...listed ("In review")';
+    my %blog = from-json($web.add('blog.runs.json').slurp);
+    ok %blog<runs>.first({ ((.<status> // {})<label> // '') eq 'In review' && .<status><note> && .<resume> && .<resume><until> }),
+        'blog.runs.json: a row "In review" with a note and a resume date';
+    ok %blog<runs>.first({ .<resume> && .<resume><gone> }), 'blog.runs.json: a row whose conversation is gone';
+    ok %blog<runs>.all ~~ { (.<status>:exists) && (.<resume>:exists) }, 'every blog row has status and resume';
+    ok from-json($web.add('shop.runs.json').slurp)<runs>.all ~~ { (.<status>:exists) && (.<resume>:exists) },
+        'every shop row has status and resume';
+}
+
+done-testing;

@@ -43,6 +43,10 @@ export interface Conversation {
   showAsk?: number;
   /** The run's worktree for this stage was merged or discarded: E16 is refused (api.md §10.4). */
   gone?: 'merged' | 'discarded' | null;
+  /** Opened by Continue chatting after a merge (api.md §42.8): the message box is open at once. */
+  compose?: boolean;
+  /** The stage's tree was merged: continuing starts this round (api.md §42.7); null otherwise. */
+  startsRound?: number | null;
 }
 
 export interface DetailPanelProps {
@@ -396,6 +400,8 @@ export function DetailPanel(props: DetailPanelProps) {
               showAsk={conversation.showAsk}
               comments={imported ? null : comments}
               gone={conversation.gone ?? null}
+              compose={conversation.compose}
+              startsRound={conversation.startsRound ?? null}
               onAnswer={onAnswer}
               onContinue={onContinue}
               onInterrupt={onInterrupt}

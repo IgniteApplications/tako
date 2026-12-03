@@ -11,8 +11,10 @@ export function groupOpen(chosen: boolean | undefined, needs: number, holdsActiv
   return chosen ?? (needs > 0 || holdsActive || live);
 }
 
-/** A group's `live` for `groupOpen`: one of its runs is running or ready. */
-export const hasLive = (states: readonly string[]): boolean => states.some((s) => s === 'running' || s === 'ready');
+/** A group's `live` for `groupOpen`: one of its runs is running or ready, or carries your own status that is not the last
+ *  of its list (api.md §42.8). */
+export const hasLive = (states: readonly string[], statuses: readonly ({ end: boolean } | null)[] = []): boolean =>
+  states.some((s) => s === 'running' || s === 'ready') || statuses.some((s) => s !== null && !s.end);
 
 /** The groups that started to need you since `before` (project id -> needs count): their stored choice is dropped, so
  *  they open again. */

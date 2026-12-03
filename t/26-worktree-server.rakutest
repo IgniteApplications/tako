@@ -109,7 +109,7 @@ subtest 'E21 refused: dirty file, busy main tree; E22 refused while running' => 
     is $r<status>, 409, 'E22 while the run is not finished: 409' if get("/api/runs/$two")<json><state> ne 'finished';
 }
 
-subtest 'E21 merges; E16 is refused after; E22 discards' => {
+subtest 'E21 merges; E22 discards; E16 is refused after the discard' => {
     my $head = git('rev-parse', 'HEAD').trim;
     my $r = post("/api/runs/$one/merge");
     is $r<status>, 200, 'E21: 200' or diag $r<body>;
@@ -121,9 +121,6 @@ subtest 'E21 merges; E16 is refused after; E22 discards' => {
     ok $w<path>.starts-with($home.add('.tako/worktrees').absolute), 'it was in ~/.tako/worktrees/';
     is get("/api/runs/$one/diff")<status>, 200, 'E19 is kept after the merge';
     is get("/api/runs/$one/merge")<status>, 409, 'E20 after the merge: 409';
-    my $c = post("/api/runs/$one/blocks/build/chat", { text => 'More.' });
-    is $c<status>, 409, 'E16 after the merge: 409';
-    like $c<json><error>, /'gone: it was merged'/, '...the worktree is gone';
     my $s = get("/api/runs/$one/events?after={get("/api/runs/$one")<json><events>.tail<seq>}");
     is $s<status>, 204, 'E3 with nothing new after worktree-removed: 204';
 
@@ -134,6 +131,9 @@ subtest 'E21 merges; E16 is refused after; E22 discards' => {
     ok $w<removed>, 'discarded and removed';
     nok git('branch', '--list', "tako/$two").trim, 'the branch is gone';
     is post("/api/runs/$two/discard")<status>, 409, 'E22 twice: 409';
+    my $c = post("/api/runs/$two/blocks/build/chat", { text => 'More.' });
+    is $c<status>, 409, 'E16 after the discard: 409 (after a merge it starts a new round, api.md §42.7)';
+    like $c<json><error>, /'gone: it was discarded'/, '...the worktree is gone';
     is get('/api/projects')<json><projects>[0]<worktrees>, 0, 'E13: worktrees 0';
 }
 
