@@ -582,7 +582,9 @@ describe('Escape in the focused stage', () => {
   it('in the message box only leaves the box; the next Escape goes back to the pipeline', async () => {
     open(recording().source);
     const box = await messageBox();
-    box.focus();
+    // The panel puts the focus in the box once it opens (DetailPanel `focusFirst`), a render after the box shows. Escape
+    // before that lands would be undone by it: wait for the app's own focus, as a user who sees the box can.
+    await waitFor(() => expect(document.activeElement).toBe(box));
     fireEvent.keyDown(box, { key: 'Escape' });
     expect(document.activeElement).not.toBe(box);
     expect(screen.getByRole('button', { name: 'Back to pipeline' })).toBeTruthy();
