@@ -125,31 +125,66 @@ sub median(@n) is export {
 }
 
 #| `per_dollar` (api.md §23.1): how much of the 5-hour window one dollar of
-#| Tako's calls uses, a fold over the history lines. Readings are grouped
-#| by `five_hour.resets_at` (one group per window); per window, `delta` is
-#| the last reading's `used` minus the first's and `cost` the cost lines
-#| after the first reading up to the last. Windows with $1.00 or more and a
-#| delta of 0.03 or more count; the median of delta / cost over the newest
-#| 10 of them. Nil when none counts.
+#| Tako's calls uses, a fold over the history lines: the median of
+#| `per-dollar-windows`. Nil when no window counts.
 sub per-dollar(@lines --> Real) is export {
+    median(per-dollar-windows(@lines)) // Real
+}
+
+#| The history lines grouped by `five_hour.resets_at`: the first and the
+#| last reading of each window (`{i, used, seven}`, `seven` its
+#| `seven_day` or Nil) and the keys, ordered by their last reading.
+sub five-hour-windows(@lines --> List) {
     my (%first, %last, @order);
     for @lines.kv -> $i, $l {
         my $w = $l<five_hour>;
         next unless $w ~~ Associative && $w<used> ~~ Real && $w<resets_at> ~~ Str;
         my $k = $w<resets_at>;
-        unless %first{$k}:exists { %first{$k} = %( :$i, used => $w<used> ); @order.push: $k }
-        %last{$k} = %( :$i, used => $w<used> );
+        my %r = :$i, used => $w<used>, seven => ($l<seven_day> ~~ Associative ?? $l<seven_day> !! Nil);
+        unless %first{$k}:exists { %first{$k} = %r; @order.push: $k }
+        %last{$k} = %r;
     }
+    (%first, %last, @order.sort({ %last{$_}<i> }).List)
+}
+
+#| The per-window values behind `per_dollar` (api.md §23.1, §43.3), oldest
+#| first. Readings are grouped by `five_hour.resets_at` (one group per
+#| window); per window, `delta` is the last reading's `used` minus the
+#| first's and `cost` the cost lines after the first reading up to the
+#| last. Windows with $1.00 or more and a delta of 0.03 or more count;
+#| delta / cost of the newest 10 of them.
+sub per-dollar-windows(@lines --> List) is export {
+    my (%first, %last, @order) := five-hour-windows(@lines);
     my @cost = @lines.map({ $_<cost> ~~ Real ?? $_<cost> !! 0 });
     my @kept;
-    for @order.sort({ %last{$_}<i> }) -> $k {
+    for @order -> $k {
         my ($a, $b) = %first{$k}, %last{$k};
         my $delta = $b<used> - $a<used>;
         my $cost = [+] @cost[$a<i> ^.. $b<i>];
         # `used` has two decimals: 0.43 - 0.40 is 0.0299… in binary.
         @kept.push: $delta / $cost if $cost >= 1 && $delta >= 0.03 - 1e-9;
     }
-    median(@kept.tail(10).list) // Real
+    @kept.tail(10).List
+}
+
+#| `k` (api.md §43.3): weekly points per 5-hour point. Per 5-hour window
+#| whose first and last readings share one `seven_day.resets_at`, Δ5 and
+#| Δ7 are the last `used` minus the first; windows with Δ5 ≥ 0.10 count;
+#| Σ Δ7 ÷ Σ Δ5 over the newest 20 of them. Nil when none counts.
+sub week-factor(@lines --> Real) is export {
+    my (%first, %last, @order) := five-hour-windows(@lines);
+    my @kept;
+    for @order -> $k {
+        my ($a, $b) = %first{$k}, %last{$k};
+        my ($sa, $sb) = $a<seven>, $b<seven>;
+        next unless $sa && $sb && $sa<used> ~~ Real && $sb<used> ~~ Real
+                 && ($sa<resets_at> // '') ~~ Str && ($sa<resets_at> // '') eq ($sb<resets_at> // " ");
+        my $d5 = $b<used> - $a<used>;
+        @kept.push: ($d5, $sb<used> - $sa<used>) if $d5 >= 0.10 - 1e-9;
+    }
+    my @newest = @kept.tail(20);
+    my $d5 = [+] @newest.map(*[0]);
+    $d5 > 0 ?? ([+] @newest.map(*[1])) / $d5 !! Real
 }
 
 #| The reading in `~/.tako/usage.json`, or Nil when there is none or it

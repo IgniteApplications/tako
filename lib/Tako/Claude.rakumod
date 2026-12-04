@@ -446,6 +446,203 @@ sub read-stream(IO::Path $file --> List) is export {
     $file.lines.map({ try from-json($_) }).grep(Associative).List
 }
 
+# --- Spend per agent (api.md §43.2) -----------------------------------------------
+
+#| A call's tokens as `[input, cache write, cache read, output]` from a
+#| `message.usage` or `result.usage` (snake case) or a `modelUsage` entry
+#| (camel case); Nil when it holds none.
+sub usage-tokens($u --> List) is export {
+    return List unless $u ~~ Associative;
+    my @k = <input_tokens inputTokens>, <cache_creation_input_tokens cacheCreationInputTokens>,
+            <cache_read_input_tokens cacheReadInputTokens>, <output_tokens outputTokens>;
+    my @t = @k.map(-> @names { @names.map({ $u{$_} }).first({ $_ ~~ Real && $_ !~~ Bool }) });
+    @t.first(*.defined).defined ?? @t.map({ $_ // 0 }).List !! List
+}
+
+#| The weight of one call's tokens (api.md §43.2): input + 1.25 × cache
+#| write + 0.1 × cache read + 5 × output. `u`: a usage (as usage-tokens
+#| reads it) or the four numbers.
+sub usage-weight($u --> Real) is export {
+    my @t = $u ~~ Positional ?? $u.list !! (usage-tokens($u) // return 0);
+    @t[0] + 1.25 * @t[1] + 0.1 * @t[2] + 5 * @t[3]
+}
+
+#| A fresh state for `spend-feed`: the message ids seen, each agent's call
+#| (`task_started`: agent id -> {tool_use, type}), the owner of each
+#| `tool_use` (id -> agent id, '' for the main thread), the running cost
+#| (as `exec-totals`) and the open segment.
+sub spend-state(--> Hash) is export {
+    %( seen => {}, calls => {}, owner => {}, prev => 0, running => 0, open => spend-segment() )
+}
+
+#| The open segment: its messages (`{who, agent, model, t}`, `t` the four
+#| numbers of the message's first line), the index of each agent's last
+#| message, each agent's final output from its `tool_use_result`, and the
+#| subagent calls made from the main thread.
+sub spend-segment(--> Hash) { %( msgs => [], last => {}, final => {}, uses => {} ) }
+
+#| The row a line's tokens count for (api.md §43.2 steps 2, 3): '' for the
+#| main thread, else the `subagent_type` of the top subagent, walked up
+#| through `task_started.tool_use_id` and the line holding that call. A
+#| broken chain: the line's own `subagent_type`.
+sub spend-who($line, %state --> Str) {
+    return '' unless $line<parent_tool_use_id>;
+    my $own = $line<subagent_type> ~~ Str && $line<subagent_type>.chars ?? $line<subagent_type> !! 'subagent';
+    my $agent = $line<agent_id> // return $own;
+    my %walked;
+    loop {
+        return $own if %walked{$agent}++;
+        my $call = %state<calls>{$agent} // return $own;
+        my $owner = %state<owner>{$call<tool_use> // ''} // return $own;
+        return $call<type> // $own if $owner eq '';
+        $agent = $owner;
+    }
+}
+
+#| A segment closed by RESULT (api.md §43.2, "Output tokens"): every
+#| message's tokens as its row's, with the output corrected. An `assistant`
+#| line carries the usage of the message's start, whose output is far too
+#| low (v27: 143 of 4713). Known exactly: the main thread's tokens
+#| (`result.usage`) and each subagent's last message's output (its
+#| `tool_use_result.usage`). The rest of each model's output
+#| (`model_usage_since_last_result`, else `modelUsage`) is shared evenly by
+#| the messages of that model whose output is not known.
+sub close-segment(%open, $result --> Hash) {
+    my $mu = ($result<model_usage_since_last_result> ~~ Associative && $result<model_usage_since_last_result>.elems)
+        ?? $result<model_usage_since_last_result> !! $result<modelUsage>;
+    my %models;
+    for ($mu ~~ Associative ?? $mu.kv !! ()) -> $model, $u {
+        next unless $u ~~ Associative && $u<costUSD> ~~ Real;
+        my @t = usage-tokens($u) // next;
+        %models{$model} = %( cost => $u<costUSD>, weight => usage-weight(@t), output => @t[3] );
+    }
+    my @msgs = %open<msgs>.map({ %( |$_, t => [|.<t>], known => False ) });
+    # The main thread: result.usage holds its exact tokens, when it used one model.
+    my @main = @msgs.grep(*<agent> eq '');
+    with usage-tokens($result<usage>) -> @t {
+        if @main && @main.map(*<model>).unique == 1 {
+            .<t> = [0, 0, 0, 0] for @main;
+            @main[0]<t> = [|@t];
+            .<known> = True for @main;
+        }
+    }
+    # Each subagent's last message: its final output.
+    for %open<final>.kv -> $agent, $out {
+        with %open<last>{$agent} -> $i { @msgs[$i]<t>[3] = $out; @msgs[$i]<known> = True }
+    }
+    for %models.kv -> $model, %m {
+        my @of = @msgs.grep(*<model> eq $model);
+        my @unknown = @of.grep(!*<known>);
+        next unless @unknown;
+        my $left = %m<output> - [+] @of.grep(*<known>).map(*<t>[3]);
+        next unless $left > [+] @unknown.map(*<t>[3]);
+        .<t>[3] = $left / @unknown for @unknown;
+    }
+    my %tokens;
+    for @msgs -> %m {
+        my $sum := %tokens{%m<who>}{%m<model>} //= [0, 0, 0, 0];
+        $sum[$_] += %m<t>[$_] for ^4;
+    }
+    %( :%tokens, uses => %open<uses>, :%models )
+}
+
+#| Feeds one stream line to `state`. Returns the segment a `result` line
+#| closes: `tokens` (row -> model -> [input, cache write, cache read,
+#| output], each `message.id` once, output corrected by close-segment),
+#| `uses` (subagent type -> calls from the main thread), `models` (model ->
+#| {cost, weight, output} of the call) and `running`, the execution's
+#| running cost after it; else Nil.
+sub spend-feed(%state, $line --> Hash) is export {
+    return Hash unless $line ~~ Associative;
+    my %open := %state<open>;
+    given $line<type> // '' {
+        when 'assistant' {
+            my $m = $line<message>;
+            return Hash unless $m ~~ Associative;
+            my $from = $line<parent_tool_use_id> ?? ($line<agent_id> // "\0") !! '';
+            for ($m<content> ~~ Positional ?? $m<content>.list !! ()).grep(Associative) -> $c {
+                %state<owner>{$c<id>} = $from if ($c<type> // '') eq 'tool_use' && $c<id> ~~ Str;
+            }
+            with $m<id> { return Hash if %state<seen>{$_}++ }
+            my @t = usage-tokens($m<usage>) // return Hash;
+            return Hash unless usage-weight(@t) > 0;
+            %open<last>{$from} = %open<msgs>.elems if $from ne '';
+            %open<msgs>.push: %( who => spend-who($line, %state), agent => $from, model => $m<model> // '', t => @t );
+        }
+        when 'user' {
+            my $r = $line<tool_use_result>;
+            return Hash unless $r ~~ Associative && $r<agentId> ~~ Str;
+            my @t = usage-tokens($r<usage>) // return Hash;
+            %open<final>{$r<agentId>} = @t[3];
+        }
+        when 'system' {
+            return Hash unless ($line<subtype> // '') eq 'task_started';
+            my $type = $line<subagent_type> ~~ Str ?? $line<subagent_type> !! 'subagent';
+            %state<calls>{$_} = %( tool_use => $line<tool_use_id>, :$type ) with $line<task_id>;
+            %open<uses>{$type}++ if (%state<owner>{$line<tool_use_id> // ''} // "\0") eq '';
+        }
+        when 'result' {
+            my $total = $line<total_cost_usd> ~~ Real ?? $line<total_cost_usd> !! 0;
+            %state<running> += $total >= %state<prev> ?? $total - %state<prev> !! $total;
+            %state<prev> = $total;
+            my %closed = |close-segment(%open, $line), running => %state<running>;
+            %state<open> = spend-segment();
+            return %closed;
+        }
+    }
+    Hash
+}
+
+#| Dollars per row over a stretch made of SEGMENTS (api.md §43.2 steps 4
+#| to 6): each row's weight × its model's price, the price being the
+#| stretch's `modelUsage` cost ÷ the same weight of its tokens. `main`:
+#| the main thread's dollars; `subagents`: type -> dollars; `uses`; `unsplit`
+#| when no `result` has `modelUsage`, a message's model is not in it, or no
+#| message has usage.
+sub stretch-spend(@segments --> Hash) is export {
+    my (%cost, %weight, %w, %uses);
+    for @segments -> %s {
+        for %s<models>.kv -> $m, %u { %cost{$m} += %u<cost>; %weight{$m} += %u<weight> }
+        for %s<tokens>.kv -> $who, %by { %w{$who}{$_} += usage-weight(%by{$_}) for %by.keys }
+        %uses{$_} += %s<uses>{$_} for %s<uses>.keys;
+    }
+    my %out = main => 0, subagents => {}, :%uses, unsplit => False;
+    my $sum = 0;
+    for %w.kv -> $who, %by {
+        for %by.kv -> $m, $weight {
+            unless %weight{$m} && %weight{$m} > 0 { %out<unsplit> = True; next }
+            my $d = $weight * %cost{$m} / %weight{$m};
+            $sum += $d;
+            if $who eq '' { %out<main> += $d } else { %out<subagents>{$who} += $d }
+        }
+    }
+    %out<unsplit> = True unless $sum > 0;
+    %out
+}
+
+#| api.md §43.2: dollars per agent in LINES, a stretch of stream lines;
+#| as `stretch-spend` gives them. The main thread counts for the
+#| execution's performer, which the caller knows.
+sub spend-by-agent(@lines --> Hash) is export {
+    my %state = spend-state();
+    stretch-spend(@lines.map({ spend-feed(%state, $_) }).grep(*.defined).List)
+}
+
+#| The tokens per row in LINES after the correction of close-segment
+#| (api.md §43.2): row ('' the main thread) -> [input, cache write, cache
+#| read, output], over every model.
+sub spend-tokens(@lines --> Hash) is export {
+    my %state = spend-state();
+    my %out;
+    for @lines.map({ spend-feed(%state, $_) }).grep(*.defined) -> %s {
+        for %s<tokens>.kv -> $who, %by {
+            my $sum := %out{$who} //= [0, 0, 0, 0];
+            for %by.values -> @t { $sum[$_] += @t[$_] for ^4 }
+        }
+    }
+    %out
+}
+
 # --- Running one call ---------------------------------------------------------
 
 #| Starts Claude Code, writes every stdout line to the stream file as it

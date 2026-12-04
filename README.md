@@ -78,7 +78,7 @@ tako serve
 Open <http://127.0.0.1:8256>.
 
 - **The rail** on the far left switches between **Runs**, **Pipelines**,
-  **History**, **Sessions** and **Snippets**.
+  **History**, **Sessions**, **Snippets** and **Spend**.
 - **Snippets** are text you'd otherwise type again and again ("use our
   agents", "check these repos"). Open **Snippets** in the rail next to a chat
   and drag one into the message box, or click it to insert it at the cursor.
@@ -383,6 +383,19 @@ size. In the list, runs that wait for you come first, marked `!` and
 bold, and so do their projects.
 
 ### Usage and budget
+
+**Spend.** **Spend** in the rail, or the usage line's `week … · Spend ›`
+row, shows which projects and which agents used most of your weekly
+window, with a chat split by the subagents it called. The main number is an
+estimate: Tako's dollars at API list price times one factor learned from
+your `/usage` readings. While most of your Claude use is outside Tako that
+factor runs high, so Tako's share reads high; the view says so. **Outside
+Tako** is the week's reading minus Tako's share (it includes Tako's own
+small calls outside runs). Projects' dollars are exact; how a stage's cost
+splits between its agent and its subagents is partly estimated. This week
+by default; Today, 30 days and All time on a switch (longer ranges read
+`≈ 1.6 weekly windows`). Nothing new is recorded: Spend reads the run logs
+and the stream files Tako already keeps.
 
 **Daily budget.** Under the usage rows, e.g. `daily budget: week 22% · 40%
 by tonight`: how much of the weekly window you have used, and how much an

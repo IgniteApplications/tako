@@ -1,0 +1,3 @@
+{"seq":1,"time":"2026-12-02T09:00:00+01:00","type":"run-started","pipeline":"bugfix","conductor":"tako","parameters":{}}
+{"seq":2,"time":"2026-12-02T09:00:01+01:00","type":"block-started","block":"work","exec":1,"performer":"claude","session":"00000000-0000-4000-8000-000000000001"}
+{"seq":3,"time":"2026-12-02T09:20:00+01:00","type":"block-finished","block":"work","exec":1,"duration":60,"files":[],"cost":0.007957}

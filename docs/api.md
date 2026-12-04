@@ -7616,13 +7616,37 @@ counts for the execution's performer.
    line's own `subagent_type`. The agent you or the conductor called is the
    one you tune.
 4. **Weight** of a message: `input + 1.25 × cache_creation + 0.1 × cache_read + 5 × output`,
-   from its `message.usage`.
+   from its `message.usage`, with the output corrected (below).
 5. **Price** per model: the stretch's `result.modelUsage[model].costUSD` ÷
    the same weight of its `inputTokens`, `cacheCreationInputTokens`,
    `cacheReadInputTokens`, `outputTokens`. A message costs its weight × the
    price of its model.
 6. **Shares.** Each agent's dollars ÷ the stretch's sum. The event's cost
    is split by these shares.
+
+**Output tokens.** An `assistant` line carries the usage of the message's
+start: input and cache are exact, output is far too low (v27: the lines
+give 143 output tokens, `modelUsage` 4713). Per call (one `result`), in
+this order:
+
+1. **The main thread:** `result.usage`, its exact tokens (v27: 2789
+   output, matching the main lines' input and cache exactly). Used when
+   the main thread ran one model in the call; else its lines.
+2. **Each subagent's last message:** the output in its `tool_use_result.usage`
+   (the `user` line answering its call, nested calls too). Only that last
+   message: `totalTokens` and `usage` describe the final call, not the
+   subagent's sum, so they are no total (measured on v26, v27).
+3. **The rest:** each model's `outputTokens`
+   (`model_usage_since_last_result`, else `modelUsage`) minus the output
+   known by 1 and 2, shared evenly by that model's other messages. When
+   the rest is not more than their lines say, the lines stay.
+
+Checked and dropped: the last line of a message id (it repeats the first
+line's `usage`). The output per row then adds up exactly to
+`modelUsage` (v26, v27). Per agent it stays an estimate: the stream holds
+no final output for a subagent's earlier messages. Input that no line
+carries (v27: 2605 of 2635, Claude Code's own side calls) belongs to no
+row; the shares leave it out.
 
 **Unsplit.** No `result` with `modelUsage`, a message whose model is not in
 it, or no message with `usage`: the whole cost goes to the performer, and
@@ -7666,8 +7690,9 @@ measurement: readings are account-wide whole points (§20).
 | Both spread the per-window values apart | the factor is shaky | `factor.spread`: the 80th ÷ the 20th percentile (nearest rank) of the windows behind `per_dollar`. Above 2, or fewer than 3 windows: the view says "rough" |
 
 **The ranking does not depend on the factor.** Every row uses the same
-one, so sorting by share is sorting by dollars, and dollars are exact
-relative to each other.
+one, so sorting by share is sorting by dollars. Projects' dollars are exact
+relative to each other; how a stage's cost splits between its agent and its
+subagents is partly estimated (43.2), so agent rows are close, not exact.
 
 ### 43.4 Ranges
 
@@ -7719,7 +7744,7 @@ GET /api/spend?range=week
 
 | Field | Rule |
 |---|---|
-| `range` | The name and the instants used, ISO 8601 with the local offset |
+| `range` | The name and the instants used, ISO 8601 with the local offset; `all`'s `from` with its first event's own offset (Rakudo knows only now's, wrong across a daylight-saving change) |
 | `factor` | `per_dollar_week` (43.3), `null` when unknown. `windows`: how many windows `per_dollar` rests on (0 to 10). `spread`: `null` under 2 windows |
 | `cost` | Dollars at API list price, two decimals, everywhere |
 | `share` | A share of one weekly window, three decimals; above 1 is possible over 30 days or all time. `null` when `per_dollar_week` is `null` |
@@ -7773,7 +7798,8 @@ terminal, VS Code, claude.ai. Tako sees only its own calls."
 - **Sort:** [Spend] (default) or [Name], one switch for both levels. A
   project folds by clicking its name.
 - **The gaps line** at the foot, when not 0: "Not counted: 2 imported runs
-  (no cost recorded). 1 execution not split by agent (an older stream)."
+  (no cost recorded). 1 execution counted wholly for its agent, not split by
+  subagent (an older stream)."
 - Asked again on open, on a range switch, and every 60 s while the page is
   visible.
 
@@ -7862,3 +7888,7 @@ no costed event; storing the split in events; export.
 5. **Architect's, veto here:** a nested subagent counts for its top agent; a
    multi-repo run for its home project; "outside Tako" for the week only;
    `k`, from the readings, turns the 5-hour factor into a weekly one.
+6. **Output tokens** come from `result.usage` for the main thread and
+   `tool_use_result.usage` for each subagent's last message, the rest of
+   `modelUsage` shared evenly (43.2): the first lines undercount output 33×
+   on v27 (conductor, after backend build).

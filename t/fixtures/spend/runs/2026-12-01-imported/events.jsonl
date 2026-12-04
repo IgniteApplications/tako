@@ -1,0 +1,3 @@
+{"seq":1,"time":"2026-12-01T08:00:00+01:00","type":"run-started","pipeline":"build","conductor":"session","parameters":{},"imported":{"session":"x","file":"~/.claude/projects/-Users-you-dev-shop/x.jsonl","at":"2026-12-01T08:30:00+01:00"}}
+{"seq":2,"time":"2026-12-01T08:00:01+01:00","type":"block-started","block":"build","exec":1,"performer":"builder","session":"00000000-0000-4000-8000-000000000001"}
+{"seq":3,"time":"2026-12-01T08:10:00+01:00","type":"block-finished","block":"build","exec":1,"duration":60,"files":[]}

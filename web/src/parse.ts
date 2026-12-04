@@ -13,6 +13,7 @@ import {
   RULE_SWITCH_NAMES, RULE_FROM, RULE_FORCES, PERMISSION_EFFECTS, type RuleRow, type RuleSwitches, type RulesAnswer,
   MUST_TEMPLATES, RULE_SCOPES, type MustOfRow, type MustPreview, type MustSuggest, type MustSuggestion,
   type OwnStatus, type Resume, type StatusChoice, type StatusLists,
+  SPEND_RANGES, type Spend, type SpendAgent, type SpendProject,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -1418,4 +1419,53 @@ export function parseMustPreview(v: unknown, path = 'must response'): MustPrevie
 /** E70's 200: the id removed. */
 export function parseMustDeleted(v: unknown, path = 'must delete response'): string {
   return str(obj(v, path), 'deleted', path);
+}
+
+// ---- E74 (api.md §43.6) ----
+
+function spendAgent(v: unknown, path: string): SpendAgent {
+  const o = obj(v, path);
+  return {
+    agent: str(o, 'agent', path), cost: num(o, 'cost', path), share: nullable(o, 'share', path, num), uses: num(o, 'uses', path),
+    stage: num(o, 'stage', path), subagent: num(o, 'subagent', path),
+  };
+}
+
+function spendProject(v: unknown, path: string): SpendProject {
+  const o = obj(v, path);
+  return {
+    project: str(o, 'project', path), name: str(o, 'name', path), cost: num(o, 'cost', path), share: nullable(o, 'share', path, num),
+    runs: num(o, 'runs', path), agents: list(o, 'agents', path, spendAgent),
+  };
+}
+
+/** `outside` (api.md §43.6): a share, or `{"share": null, "why": "above"}`, or null. */
+function spendOutside(o: Obj, k: string, path: string): Spend['outside'] {
+  if (o[k] === null || o[k] === undefined) return null;
+  const v = object(o, k, path);
+  const p = `${path}.${k}`;
+  if (v.share === null) return { share: null, why: oneOf(v, 'why', ['above'] as const, p) };
+  return { share: num(v, 'share', p), why: null };
+}
+
+/** E74's 200 (api.md §43.6). */
+export function parseSpend(v: unknown, path = 'spend response'): Spend {
+  const o = obj(v, path);
+  const r = object(o, 'range', path);
+  const f = object(o, 'factor', path);
+  const t = object(o, 'tako', path);
+  const g = object(o, 'gaps', path);
+  const w = o.window === null || o.window === undefined ? null : object(o, 'window', path);
+  return {
+    range: { name: oneOf(r, 'name', SPEND_RANGES, `${path}.range`), from: str(r, 'from', `${path}.range`), to: str(r, 'to', `${path}.range`) },
+    factor: {
+      perDollarWeek: nullable(f, 'per_dollar_week', `${path}.factor`, num), windows: num(f, 'windows', `${path}.factor`),
+      spread: nullable(f, 'spread', `${path}.factor`, num),
+    },
+    tako: { cost: num(t, 'cost', `${path}.tako`), share: nullable(t, 'share', `${path}.tako`, num) },
+    window: w === null ? null : { used: num(w, 'used', `${path}.window`), seenAt: nullable(w, 'seen_at', `${path}.window`, str) },
+    outside: spendOutside(o, 'outside', path),
+    projects: list(o, 'projects', path, spendProject),
+    gaps: { imported: num(g, 'imported', `${path}.gaps`), unsplit: num(g, 'unsplit', `${path}.gaps`) },
+  };
 }

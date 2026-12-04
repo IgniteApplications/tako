@@ -1,0 +1,58 @@
+{
+ "range": {
+  "from": "2026-12-04T00:00:00+01:00",
+  "name": "today",
+  "to": "2026-12-04T15:02:00+01:00"
+ },
+ "factor": {
+  "per_dollar_week": 0.00402,
+  "spread": 2.6,
+  "windows": 9
+ },
+ "tako": {
+  "cost": 2.0,
+  "share": 0.008
+ },
+ "window": null,
+ "outside": null,
+ "projects": [
+  {
+   "project": "-Users-you-dev-shop",
+   "name": "shop",
+   "cost": 1.2,
+   "share": 0.005,
+   "runs": 1,
+   "agents": [
+    {
+     "agent": "backend-engineer",
+     "cost": 1.2,
+     "share": 0.005,
+     "uses": 1,
+     "stage": 1.2,
+     "subagent": 0.0
+    }
+   ]
+  },
+  {
+   "project": "-Users-you-dev-blog",
+   "name": "blog",
+   "cost": 0.8,
+   "share": 0.003,
+   "runs": 1,
+   "agents": [
+    {
+     "agent": "writer",
+     "cost": 0.8,
+     "share": 0.003,
+     "uses": 1,
+     "stage": 0.8,
+     "subagent": 0.0
+    }
+   ]
+  }
+ ],
+ "gaps": {
+  "imported": 0,
+  "unsplit": 1
+ }
+}

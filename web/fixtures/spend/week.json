@@ -1,0 +1,144 @@
+{
+ "range": {
+  "from": "2026-11-28T22:00:00+01:00",
+  "name": "week",
+  "to": "2026-12-04T15:02:00+01:00"
+ },
+ "factor": {
+  "per_dollar_week": 0.00402,
+  "spread": 2.6,
+  "windows": 9
+ },
+ "tako": {
+  "cost": 33.2,
+  "share": 0.133
+ },
+ "window": {
+  "seen_at": "2026-12-04T14:58:00+01:00",
+  "used": 0.46
+ },
+ "outside": {
+  "share": 0.327
+ },
+ "projects": [
+  {
+   "project": "-Users-you-dev-shop",
+   "name": "shop",
+   "cost": 19.6,
+   "share": 0.079,
+   "runs": 4,
+   "agents": [
+    {
+     "agent": "backend-engineer",
+     "cost": 8.3,
+     "share": 0.033,
+     "uses": 5,
+     "stage": 7.1,
+     "subagent": 1.2
+    },
+    {
+     "agent": "claude",
+     "cost": 6.3,
+     "share": 0.025,
+     "uses": 1,
+     "stage": 6.3,
+     "subagent": 0.0
+    },
+    {
+     "agent": "frontend-engineer",
+     "cost": 3.2,
+     "share": 0.013,
+     "uses": 2,
+     "stage": 3.2,
+     "subagent": 0.0
+    },
+    {
+     "agent": "qa-engineer",
+     "cost": 1.4,
+     "share": 0.006,
+     "uses": 2,
+     "stage": 1.4,
+     "subagent": 0.0
+    },
+    {
+     "agent": "echoer",
+     "cost": 0.4,
+     "share": 0.002,
+     "uses": 4,
+     "stage": 0.0,
+     "subagent": 0.4
+    }
+   ]
+  },
+  {
+   "project": "-Users-you-dev-notes",
+   "name": "notes",
+   "cost": 8.3,
+   "share": 0.033,
+   "runs": 1,
+   "agents": [
+    {
+     "agent": "claude",
+     "cost": 5.1,
+     "share": 0.021,
+     "uses": 1,
+     "stage": 5.1,
+     "subagent": 0.0
+    },
+    {
+     "agent": "Explore",
+     "cost": 2.05,
+     "share": 0.008,
+     "uses": 2,
+     "stage": 0.0,
+     "subagent": 2.05
+    },
+    {
+     "agent": "echoer",
+     "cost": 1.15,
+     "share": 0.005,
+     "uses": 2,
+     "stage": 0.0,
+     "subagent": 1.15
+    }
+   ]
+  },
+  {
+   "project": "-Users-you-dev-blog",
+   "name": "blog",
+   "cost": 5.3,
+   "share": 0.021,
+   "runs": 2,
+   "agents": [
+    {
+     "agent": "claude",
+     "cost": 3.95,
+     "share": 0.016,
+     "uses": 1,
+     "stage": 3.95,
+     "subagent": 0.0
+    },
+    {
+     "agent": "writer",
+     "cost": 1.33,
+     "share": 0.005,
+     "uses": 3,
+     "stage": 0.8,
+     "subagent": 0.53
+    },
+    {
+     "agent": "reviewer",
+     "cost": 0.02,
+     "share": 0.0,
+     "uses": 1,
+     "stage": 0.0,
+     "subagent": 0.02
+    }
+   ]
+  }
+ ],
+ "gaps": {
+  "imported": 2,
+  "unsplit": 1
+ }
+}

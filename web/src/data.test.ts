@@ -8,6 +8,7 @@ import { needsYou } from './status';
 import allRunsJson from '../fixtures/all-runs.json';
 import workingText from '../fixtures/quit/working.json?raw';
 import stoppingText from '../fixtures/quit/stopping.json?raw';
+import spendWeek from '../fixtures/spend/week.json';
 
 const P = '-Users-me-shop';
 const RUNS = `/api/projects/${P}/runs`;
@@ -376,6 +377,25 @@ describe('liveServer', () => {
       ['/api/projects', 'GET'], [`/api/projects/${P}/templates`, 'GET'], [`/api/projects/${P}/runs`, 'POST'],
     ]);
     expect(s.runs(P)).toBe(s.runs(P));
+  });
+
+  it('a GET refused with a body that is not JSON (a proxy\'s 502) says "Error <status>: <statusText>"', async () => {
+    const s = liveServer(() => Promise.resolve(new Response('<html>Bad Gateway</html>', { status: 502, statusText: 'Bad Gateway', headers: { 'Content-Type': 'text/html' } })));
+    const refused = await s.spend('week').catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(Refused);
+    expect(refused).toMatchObject({ status: 502, message: 'Error 502: Bad Gateway' });
+  });
+
+  it('E74: GET /api/spend with the range, read at the edge; a 400 in the server\'s words (api.md §43.6)', async () => {
+    const urls: string[] = [];
+    const s = liveServer((url) => {
+      urls.push(url);
+      return Promise.resolve(url.endsWith('=year') ? json({ error: 'range: one of week, today, 30d, all.' }, 400) : json(spendWeek));
+    });
+    expect((await s.spend('week')).tako.cost).toBe(33.2);
+    const refused = await s.spend('year' as 'week').catch((e: unknown) => e);
+    expect(refused).toMatchObject({ status: 400, message: 'range: one of week, today, 30d, all.' });
+    expect(urls).toEqual(['/api/spend?range=week', '/api/spend?range=year']);
   });
 
   it('E56: a space goes as %20 and a + as %2B, unicode as UTF-8 (api.md §35.2)', async () => {

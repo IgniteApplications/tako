@@ -29,6 +29,8 @@ Parked ideas. Built ones are at the bottom, one line each.
 - **Quit dialog: run names and chats** (react-engineer, 2026-12-02): E57's 409 rows carry the project name, not its id, and nothing marks a chat, so "Quit anyway?" shows the run id, not a renamed run's name, and general wording about chats. Add the project id and a chat flag (§37.4).
 - **Answer waits from the phone** (Paperclip, 2026-12-04): approve a gate, answer a question or set a status from a phone on the same network; Tako listens on 127.0.0.1 only, so this needs a pairing token and a security review first.
 - **Spend per agent and per project** (Paperclip, 2026-12-04; **queued 1st**, maintainer 2026-12-04): Tako's usage line and budgets count per run and per day; add a view of which agents and projects use the most of the window.
+- **Spend ranges on a summer-time change day** (backend QA, 2026-12-04): `today`, `week` and `30d` use now's UTC offset (Rakudo's `$*TZ` is fixed), so today's midnight can be an hour off on a change day; `all` is fixed. Needs the offset at any instant (native `localtime`, Windows too), which touches all of Tako.
+- **Spend of a cut-off turn** (backend QA, 2026-12-04): a killed turn's open messages are counted in the next turn's share. Drop them at `system/init` once a probe shows whether the resumed session's `total_cost_usd` includes the killed turn.
 
 ## From the tool research (2026-11-29)
 

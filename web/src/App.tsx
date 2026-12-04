@@ -79,6 +79,7 @@ import { UsageLine } from './UsageLine';
 import { USAGE_MAX_AGE, USAGE_POLL_MS, newerUsage } from './usage';
 import { SnippetsContext, type BoxPlace, type SnippetBox, type SnippetHub } from './useSnippetPicker';
 import { SnippetsView } from './SnippetsView';
+import { SpendView } from './SpendView';
 import styles from './App.module.css';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -284,6 +285,8 @@ export function App({
   /** The Snippets view (api.md §39.4): New snippet asked in its head; a snippet saved from a chat, so it reads E59 again. */
   const [newSnippetAsked, setNewSnippetAsked] = useState(0);
   const [snippetsAgain, setSnippetsAgain] = useState(0);
+  /** The Spend view (api.md §43.7): opened anew from the usage line's week row, so it shows This week again. */
+  const [spendOpened, setSpendOpened] = useState(0);
   /** The last message box used: a click on a snippet inserts there. */
   const lastSnippetBox = useRef<SnippetBox | null>(null);
   /** The chat's and New run's Task box while they are drawn: a click before any box was used goes to the one in view. */
@@ -1735,7 +1738,7 @@ export function App({
       {ws.view === 'snippets' && server && (
         <button type="button" className={styles.refresh} onClick={() => setNewSnippetAsked((n) => n + 1)}>New snippet</button>
       )}
-      {server && ws.view !== 'sessions' && ws.view !== 'snippets' && (
+      {server && ws.view !== 'sessions' && ws.view !== 'snippets' && ws.view !== 'spend' && (
         <button ref={addOpener} type="button" className={styles.addProjectButton} aria-expanded={addOpen} onClick={() => setAddOpen((o) => !o)}>+ Add project</button>
       )}
       {server && projects.length > 0 && (
@@ -1745,7 +1748,7 @@ export function App({
   );
 
   /** "Add projects" under the side head (api.md §35.4): siblings of the active tab's project. Open while none is listed. */
-  const sideAdd = server && ws.view !== 'sessions' && ws.view !== 'snippets' && (addOpen || projects.length === 0) && (
+  const sideAdd = server && ws.view !== 'sessions' && ws.view !== 'snippets' && ws.view !== 'spend' && (addOpen || projects.length === 0) && (
     <AddProjects
       className={styles.sideAdd}
       projects={projects}
@@ -2092,6 +2095,7 @@ export function App({
               again={snippetsAgain}
             />
           )}
+          {ws.view === 'spend' && server && <SpendView key={spendOpened} load={server.spend} />}
         </nav>
         {server?.kind === 'fixtures' && <p className={styles.recorded}>recorded runs</p>}
         {server && (
@@ -2104,6 +2108,10 @@ export function App({
               setDailyBudget(await server.saveDailyBudget(b));
               // The pace follows the days: E33 answers it anew.
               void refreshRuns();
+            }}
+            onSpend={() => {
+              setSpendOpened((n) => n + 1);
+              setView('spend');
             }}
           />
         )}

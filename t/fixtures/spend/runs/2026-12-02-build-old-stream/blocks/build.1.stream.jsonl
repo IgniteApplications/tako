@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"s2","model":"claude-sonnet-4-5"}
+{"type":"assistant","message":{"id":"msg_o1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":800,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":50}},"parent_tool_use_id":null,"session_id":"s2"}
+{"type":"result","subtype":"success","total_cost_usd":0.05,"result":"ok"}

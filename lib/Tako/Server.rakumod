@@ -26,6 +26,7 @@ use Tako::Snippets;
 use Tako::Commands;
 use Tako::Rules;
 use Tako::Statuses;
+use Tako::Spend;
 
 #| The local HTTP API (docs/api.md, ADR-004): plain Raku on
 #| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
@@ -70,6 +71,7 @@ has Tako::Attention $!attention;    # E33's memos
 has atomicint $!refreshing = 0;     # 1 while E35's call runs
 has $!backoff;                      # api.md §31.2: no poll calls before this Instant (memory only)
 has Tako::Estimate $!estimate;      # E38's memos
+has Tako::Spend $!spend;            # E74's memos (api.md §43.5)
 has %!resets;                       # "project id\0run id" -> seq of the run-paused a reset timer is armed for
 has Tako::Linear::Memo $!linear;    # E39's memo of Linear's answers (api.md §26.3)
 has Tako::Jira::Memo $!jira;        # E44's memo of Jira's answers (api.md §28.5)
@@ -80,6 +82,7 @@ has Lock $!git-lock = Lock.new;     # guards the two hashes above; taken inside 
 submethod TWEAK() {
     $!attention = Tako::Attention.new(serve => $!repo, home => ($!home // $*HOME).IO);
     $!estimate = Tako::Estimate.new(home => ($!home // $*HOME).IO);
+    $!spend = Tako::Spend.new(home => ($!home // $*HOME).IO);
     $!linear = Tako::Linear::Memo.new(home => ($!home // $*HOME).IO);
     $!jira = Tako::Jira::Memo.new(home => ($!home // $*HOME).IO);
 }
@@ -89,6 +92,9 @@ method linear-memo(--> Tako::Linear::Memo) { $!linear }
 
 #| E44's Jira memo, for tests: how many calls went to Jira.
 method jira-memo(--> Tako::Jira::Memo) { $!jira }
+
+#| E74's memos, for tests: how many files they read.
+method spend-memo(--> Tako::Spend) { $!spend }
 
 #| E33's memos, for tests: how many logs it folded, how many lists it read.
 method attention-memo(--> Tako::Attention) { $!attention }
@@ -676,6 +682,11 @@ method !route(%req --> Hash) {
         return self!statuses if $method eq 'GET';
         return self!set-statuses(%req) if $method eq 'POST';
         return error(405, 'Use GET or POST.');
+    }
+    # api.md §43.6: E74.
+    if @p[0] eq 'spend' {
+        return error(404, 'No such endpoint.') unless @p.elems == 1;
+        return $method eq 'GET' ?? self!spend($query) !! error(405, 'Use GET.');
     }
     return error(404, 'No such endpoint.') unless @p[0] eq 'projects';
     if @p.elems == 1 {
@@ -1453,6 +1464,17 @@ method !estimate(%proj, %req --> Hash) {
                        here => $repo.Str, handles => self!handles,
                        per-dollar => $!estimate.per-dollar, template => $name,
                        defaults => self!stage-defaults($repo)))
+}
+
+#| E74 (api.md §43.6): Tako's spend per project and per agent in `range`
+#| (`week` when not given), from every project's logs (hidden ones too, as
+#| E38) and their stream files. Writes nothing.
+method !spend(Str $query --> Hash) {
+    my $range = query-param($query, 'range') // 'week';
+    return error(400, 'range: one of week, today, 30d, all.') unless $range ∈ @Tako::Spend::RANGES;
+    my $stamp = $!attention.stamp<text>;
+    my @paths = $!estimate.projects($stamp, { list-projects(serve => $!repo, :$!home, :brief, :hidden) });
+    json(200, $!spend.spend($range, @paths, now => &!clock()))
 }
 
 #| api.md §24.2: what rows 4 and 5 of §24.1 give a performer, for E38's

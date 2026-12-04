@@ -1,0 +1,170 @@
+/* The Spend view (api.md §43.7) in the side column. Colours are the tokens of index.css, so dark mode follows them.
+   The bar reads without colour: Tako solid, outside Tako hatched, free empty, and the words say each number. */
+
+.view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 8px 8px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+
+.switch button {
+  padding: 1px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.switch button[aria-pressed='true'] {
+  border-color: var(--text-muted);
+  background: var(--sel);
+  font-weight: 600;
+}
+
+.switch > .muted { margin-right: 4px; }
+
+.head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.head p { margin: 0; }
+
+.headline { color: var(--text); }
+
+/* Words with a note: a dotted underline says there is more; the note shows on hover and on focus, and is the words'
+   description for a screen reader. */
+.noted { position: relative; }
+
+.tip {
+  text-decoration: underline dotted;
+  cursor: help;
+}
+
+.note {
+  display: none;
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 2px);
+  left: 0;
+  width: max-content;
+  max-width: 220px;
+  padding: 4px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-weight: normal;
+  white-space: normal;
+}
+
+.tip:hover + .note,
+.tip:focus-visible + .note { display: block; }
+
+.bar {
+  display: flex;
+  height: 8px;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+}
+
+.bar > span { display: block; height: 100%; }
+
+.barTako { background: var(--text-muted); }
+.barOutside { background: repeating-linear-gradient(135deg, var(--text-muted) 0 1px, transparent 1px 4px); }
+.barFree { background: none; }
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--line-strong);
+  vertical-align: -1px;
+}
+
+.muted { color: var(--text-muted); }
+
+.problem {
+  margin: 0;
+  color: var(--error);
+}
+
+/* `.view` first: the side column's own list rules (App.module.css `.runs ul`) do not apply. */
+.view .projects,
+.view .agents {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.view .agents { padding-left: 14px; }
+
+/* Two lines that never wrap: the name and the share in a right-aligned column, then the details cut to the pane. */
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
+  align-items: baseline;
+}
+
+.name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.details {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Focused, the details show whole. */
+.details:focus-visible { white-space: normal; }
+
+.project {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.project:hover { text-decoration: underline; }

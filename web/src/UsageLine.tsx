@@ -9,15 +9,18 @@ type DaysChoice = 'mon-fri' | 'all' | 'custom';
 const sameDays = (a: readonly Weekday[], b: readonly Weekday[]) => a.length === b.length && a.every((d) => b.includes(d));
 const choiceOf = (days: readonly Weekday[]): DaysChoice => (sameDays(days, MON_FRI) ? 'mon-fri' : sameDays(days, WEEKDAYS) ? 'all' : 'custom');
 
-/** Claude usage at the foot of the side column (api.md §20, §31.4), in every view. ↻ asks E35 for fresh numbers. With a
+/** Claude usage at the foot of the side column (api.md §20, §31.4), in every view. ↻ asks E35 for fresh numbers; the
+ *  week row opens Spend (§43.7). With a
  *  daily share (§32.7), a pace row; clicking it folds out the setting, saved with E55. Off: "daily budget off" folds it out. */
-export function UsageLine({ usage, refresh, onUsage, dailyBudget = null, onSaveDailyBudget }: {
+export function UsageLine({ usage, refresh, onUsage, dailyBudget = null, onSaveDailyBudget, onSpend }: {
   usage: ClaudeUsage | null;
   refresh: () => Promise<ClaudeUsage | null>;
   onUsage: (u: ClaudeUsage | null) => void;
   dailyBudget?: DailyBudget | null;
   /** E55; rejects with the server's words. */
   onSaveDailyBudget?: (b: DailyBudget) => Promise<void>;
+  /** The week row opens Spend on This week (api.md §43.7). */
+  onSpend?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -43,7 +46,13 @@ export function UsageLine({ usage, refresh, onUsage, dailyBudget = null, onSaveD
         ) : (
           usageRows(usage, now).map((r) => (
             <div key={r.label} className={styles.usageRow} data-high={r.high || undefined}>
-              <span>{r.text}</span>
+              {r.label === 'week' && onSpend ? (
+                <button type="button" className={styles.usagePace} aria-label={`${r.text} · open Spend`} onClick={onSpend}>
+                  <span>{r.text}</span> · Spend ›
+                </button>
+              ) : (
+                <span>{r.text}</span>
+              )}
               <span className={styles.usageBar} aria-hidden="true">
                 <span style={{ width: `${r.percent}%` }} />
               </span>

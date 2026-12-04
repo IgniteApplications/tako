@@ -1,0 +1,289 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use JSON::Fast;
+use Tako::Claude;
+use Tako::Usage;
+use Tako::Spend;
+use Tako::Server;
+
+# E74, spend per project and per agent (api.md §43, ADR-042): a fold over
+# the run logs, each costed event split by agent from its stream file.
+# HOME is always a scratch folder; t/fixtures/spend holds one project's
+# runs and a usage.jsonl (§43.8).
+
+my $FIX = $?FILE.IO.parent.add('fixtures/spend');
+my $NOW = DateTime.new('2026-12-04T15:02:00+01:00');
+my $WEEK-END = '2026-12-05T22:00:00+01:00';
+
+sub near($a, $b, $eps = 1e-9) { abs($a - $b) <= $eps }
+sub stream(Str $run, Str $file = 'work.1.stream.jsonl') { read-stream($FIX.add("runs/$run/blocks/$file")) }
+
+sub copy-tree(IO::Path $from, IO::Path $to) {
+    $to.mkdir;
+    for $from.dir -> $f { $f.d ?? copy-tree($f, $to.add($f.basename)) !! $f.copy($to.add($f.basename)) }
+}
+
+#| A scratch HOME and project (`dev/shop`) holding the fixture's runs, the
+#| usage history, and the reading `used` of a week ending at $WEEK-END.
+sub setup(Real :$used = 0.46, Bool :$history = True, Bool :$reading = True --> List) {
+    my $home = temp-home();
+    my $project = temp-dir('tako-spend').add('shop');
+    $project.add('.git').mkdir;
+    copy-tree($FIX.add('runs'), $project.add('.tako/runs').mkdir);
+    $home.add('.tako').mkdir;
+    $FIX.add('usage.jsonl').copy($home.add('.tako/usage.jsonl')) if $history;
+    $home.add('.tako/usage.json').spurt(to-json(%(
+        five_hour => %( used => 0.3, resets_at => '2026-12-04T18:00:00+01:00' ),
+        seven_day => %( :$used, resets_at => $WEEK-END ),
+        seen_at => '2026-12-04T14:58:00+01:00'))) if $reading;
+    ($home, $project)
+}
+
+sub answer(Str $range = 'week', *%o --> Hash) {
+    my ($home, $project) = setup(|%o);
+    Tako::Spend.new(:$home).spend($range, [$project.Str], now => $NOW)
+}
+
+sub agent(%a, Str $name) { %a<projects>[0]<agents>.first(*<agent> eq $name) }
+
+# --- spend-by-agent (api.md §43.2) --------------------------------------------------
+
+subtest "probe 2's stream: priced per model, adds up to total_cost_usd" => {
+    my @lines = stream('2026-12-03-solo-echo');
+    my %s = spend-by-agent(@lines);
+    nok %s<unsplit>, 'split (the zero-usage <synthetic> line needs no price)';
+    my $total = @lines.first(*<type> eq 'result')<total_cost_usd>;
+    ok near(%s<main> + [+](%s<subagents>.values), $total, 1e-6), 'the agents add up to total_cost_usd';
+    ok near(%s<main>, 0.00195), 'the main thread (sonnet) at sonnet price: $0.00195';
+    ok near(%s<subagents><echoer>, 0.00065), 'echoer (haiku, msg_1 once) at haiku price: $0.00065';
+    is-deeply %s<uses>, { echoer => 1 }, 'one call of echoer';
+}
+
+subtest 'a repeated message.id counts once; output tokens corrected (v27)' => {
+    my @lines = stream('2026-12-02-conducted-bugfix');
+    my @sub-ids = @lines.grep({ .<type> eq 'assistant' && .<parent_tool_use_id> }).map(*<message><id>);
+    is @sub-ids.elems - @sub-ids.unique.elems, 3, 'the stream repeats 3 subagent message ids';
+    my %t = spend-tokens(@lines);
+    # Cache reads are exact on the first line of each message: summed once per id.
+    is-deeply %t.map({ .key => .value[2] }).sort.List,
+        ('' => 188529, 'stage-fix' => 17862, 'stage-qa' => 14300, 'stage-review' => 4412),
+        'cache reads per row: each message once';
+    my %mu = @lines.first(*<type> eq 'result')<modelUsage><claude-haiku-5-5>;
+    my $out = [+] %t.values.map(*[3]);
+    ok abs($out - %mu<outputTokens>) <= 0.01 * %mu<outputTokens>,
+        "output tokens per row add up to modelUsage within 1% ($out of {%mu<outputTokens>})";
+    is %t{''}[3], 2789, "the main thread's output from result.usage, not the first lines' 28";
+    ok %t<stage-review>[3] >= 58 && %t<stage-fix>[3] >= 295 && %t<stage-qa>[3] >= 71 + 143,
+        "each subagent's last message keeps its final output from tool_use_result";
+    my %s = spend-by-agent(@lines);
+    is-deeply %s<uses>, { 'stage-fix' => 1, 'stage-review' => 1, 'stage-qa' => 2 }, 'uses: the task_started lines';
+    ok %s<subagents><stage-fix> > %s<subagents><stage-review>, 'stage-fix, which wrote most, costs most of the three';
+}
+
+subtest 'a nested subagent counts for its top agent (v26)' => {
+    my @lines = stream('2026-12-01-conducted-nested');
+    my %s = spend-by-agent(@lines);
+    is-deeply %s<subagents>.keys.List, ('outer',), 'inner counts for outer: no row of its own';
+    is spend-tokens(@lines)<outer>[1], 25138 + 2129 + 2547, "outer's cache writes include inner's message";
+    is ([+] spend-tokens(@lines).values.map(*[3])), 297, 'output tokens add up to modelUsage';
+    is-deeply %s<uses>, { outer => 1 }, 'one call from the main thread; the nested one is not another use';
+}
+
+subtest 'a two-turn chat: each turn wait gets its own stretch' => {
+    my %state = spend-state();
+    my @segments = stream('2026-12-03-solo-two-turns').map({ spend-feed(%state, $_) }).grep(*.defined);
+    is @segments.elems, 2, 'two results, two segments';
+    my @events = { at => 1, cost => 0.01, performer => 'claude' }, { at => 2, cost => 0.02, performer => 'claude' };
+    my @st = stretches(@events, @segments);
+    is-deeply @st.map(*.elems).List, (1, 1), 'each event takes the segment up to its result';
+    my %one = stretch-spend(@st[0].list);
+    my %two = stretch-spend(@st[1].list);
+    ok near(%one<main>, 0.01) && !%one<subagents>, 'turn 1: all the main thread';
+    ok near(%two<main> + %two<subagents><helper>, 0.02, 1e-6), 'turn 2: the parts add up to its cost';
+    ok near(%two<subagents><helper>, 0.0035), 'turn 2: helper $0.0035, its repeated line once';
+    my @all = stretches([{ at => 1, cost => 0.5, performer => 'x' },], @segments);
+    is @all[0].elems, 2, 'no result matches: the whole execution';
+}
+
+subtest 'no modelUsage, or no stream file: all to the performer, unsplit' => {
+    my %old = spend-by-agent(stream('2026-12-02-build-old-stream', 'build.1.stream.jsonl'));
+    ok %old<unsplit>, 'spend-by-agent: no modelUsage is unsplit';
+    my %a = answer('week');
+    is %a<gaps><unsplit>, 1, 'the old stream: unsplit 1';
+    is agent(%a, 'builder')<stage>, 0.09, 'builder keeps its whole cost (0.05 + 0.04)';
+    my ($home, $project) = setup();
+    $project.add('.tako/runs/2026-11-29-build-archived/blocks/build.1.stream.jsonl').unlink;
+    my %b = Tako::Spend.new(:$home).spend('week', [$project.Str], now => $NOW);
+    is %b<gaps><unsplit>, 2, 'no stream file: unsplit 2';
+    is agent(%b, 'builder')<stage>, 0.09, 'and the cost stays with the performer';
+}
+
+# --- Ranges (api.md §43.4) -----------------------------------------------------------
+
+subtest 'ranges' => {
+    my %stale = seven_day => { used => 0.5, resets_at => '2026-11-14T22:00:00+01:00' };
+    my %r = spend-range('week', $NOW, reading => %stale);
+    is DateTime.new(%r<from>, timezone => 3600).Str, '2026-11-28T22:00:00+01:00',
+        'a stale resets_at rolls forward by whole weeks';
+    is %r<end>, DateTime.new($WEEK-END).posix, 'to the week that holds now';
+    my %none = spend-range('week', $NOW);
+    is %none<from>, $NOW.posix - 7 * 86400, 'no reading: now − 7 days';
+    is DateTime.new(spend-range('today', $NOW)<from>, timezone => 3600).Str, '2026-12-04T00:00:00+01:00', 'today: local midnight';
+    is spend-range('30d', $NOW)<from>, $NOW.posix - 30 * 86400, '30d: now − 30 days';
+    is spend-range('all', $NOW, first => 1000)<from>, 1000, 'all: the first event';
+
+    # Rakudo knows one offset, now's (+01:00 in December, Europe/Berlin).
+    my ($home, $project) = setup();
+    my $early = $project.add('.tako/runs/2026-09-07-early').mkdir;
+    $early.add('events.jsonl').spurt(
+        qq[\{"seq":1,"time":"2026-09-07T10:01:00+02:00","type":"run-started","pipeline":"x","parameters":\{\}\}\n]);
+    my %all = Tako::Spend.new(:$home).spend('all', [$project.Str], now => $NOW)<range>;
+    is-deeply (%all<from>, %all<to>), ('2026-09-07T10:01:00+02:00', '2026-12-04T15:02:00+01:00'),
+        'all across a daylight-saving change: from in its own summer offset, to in now\'s';
+
+    my $from = DateTime.new('2026-11-28T22:00:00+01:00').posix;
+    my @runs = (%( project => '-p', name => 'p', dir => '/nowhere'.IO, facts => spend-facts([
+        { seq => 1, time => '2026-11-28T21:00:00+01:00', type => 'run-started', pipeline => 'x' },
+        { seq => 2, time => '2026-11-28T21:00:00+01:00', type => 'block-started', block => 'a', exec => 1, performer => 'early' },
+        { seq => 3, time => '2026-11-28T21:59:59+01:00', type => 'block-finished', block => 'a', exec => 1, cost => 1 },
+        { seq => 4, time => '2026-11-28T21:59:59+01:00', type => 'block-started', block => 'b', exec => 1, performer => 'edge' },
+        { seq => 5, time => '2026-11-28T22:00:00+01:00', type => 'block-finished', block => 'b', exec => 1, cost => 2 },
+        { seq => 6, time => '2026-12-04T15:00:00+01:00', type => 'block-started', block => 'c', exec => 1, performer => 'late' },
+        { seq => 7, time => '2026-12-04T15:02:00+01:00', type => 'block-finished', block => 'c', exec => 1, cost => 4 },
+    ]) ),);
+    my %a = spend-answer(%( name => 'week', :$from, to => $NOW.posix, end => Int ), :@runs,
+                         segments => -> $ { Nil }, factor => %( windows => 0 ));
+    is-deeply %a<projects>[0]<agents>.map(*<agent>).List, ('edge',),
+        'an event at the start counts; one a second before does not; one at now does not';
+}
+
+# --- The factor (api.md §43.3) -------------------------------------------------------
+
+subtest 'k and per_dollar_week from a hand-made usage.jsonl' => {
+    my @lines = read-history(home => setup()[0]);
+    is-deeply per-dollar-windows(@lines).map(* × 1000).map(*.round).List, (100, 200, 100),
+        'the windows behind per_dollar';
+    ok near(per-dollar(@lines), 0.1), 'per_dollar keeps its answer: the median';
+    ok near(week-factor(@lines), 0.2), 'k = Σ Δ7 ÷ Σ Δ5, without the window across the weekly reset or under Δ5 0.10';
+    my %a = answer('week');
+    is-deeply %a<factor>, { per_dollar_week => 0.02, windows => 3, spread => 2.0 }, 'factor';
+    is %a<tako><share>, 0.003, 'tako.share = cost × per_dollar_week';
+    is %a<outside><share>, 0.457, 'outside = window.used − tako.share';
+
+    my %none = answer('week', :!history);
+    is-deeply %none<factor>, { per_dollar_week => Any, windows => 0, spread => Any }, 'no window: null';
+    ok %none<tako><share> === Any && %none<projects>[0]<agents>.all<share> === Any, 'every share null';
+    ok %none<outside> === Any, 'outside null without tako.share';
+
+    my @one = @lines.head(7);       # the reset-crossing window and W1 only
+    my %f = spend-factor(@one);
+    is %f<windows>, 1, 'one window';
+    ok %f<spread> === Any, 'spread null under 2 windows';
+}
+
+subtest 'outside below 0 says why; other ranges have none' => {
+    my %a = answer('week', used => 0.001);
+    is-deeply %a<outside>, { share => Any, why => 'above' }, 'Tako above the reading: why above';
+    for <today 30d all> -> $r {
+        my %b = answer($r);
+        ok %b<window> === Any && %b<outside> === Any, "$r: window and outside null";
+    }
+    my %c = answer('week', :!reading);
+    is %c<window><used>, 0.36, "no usage.json: the history's newest reading";
+    my %d = answer('week', :!reading, :!history);
+    ok %d<window> === Any, 'no reading ever: window null';
+    is %d<range><from>, DateTime.new($NOW.posix - 7 * 86400, timezone => 3600).Str, 'and the week is now − 7 days';
+}
+
+subtest 'runs in History count; imported runs only in gaps' => {
+    my %a = answer('all');
+    is %a<projects>[0]<runs>, 6, 'six runs with a cost, the archived one included';
+    is %a<gaps><imported>, 1, 'the imported run in gaps';
+    is agent(%a, 'builder')<uses>, 2, 'builder: the archived execution and the old one';
+    my %t = answer('today');
+    is-deeply (%t<projects>.elems, %t<gaps><imported>), (0, 0), 'today: nothing in range';
+}
+
+subtest 'the answer: rows per project and agent' => {
+    my %a = answer('week');
+    is-deeply %a<range>, { name => 'week', from => '2026-11-28T22:00:00+01:00', to => '2026-12-04T15:02:00+01:00' }, 'range';
+    is-deeply %a<window>, { used => 0.46, seen_at => '2026-12-04T14:58:00+01:00' }, 'window';
+    is %a<tako><cost>, 0.14, 'tako.cost';
+    my %p = %a<projects>[0];
+    is-deeply (%p<name>, %p<runs>), ('shop', 6), 'one project, six runs';
+    is-deeply %p<agents>.map(*<agent>).head(2).List, <builder claude>, 'largest cost first';
+    is-deeply %p<agents>.map(*<agent>).sort.List,
+        <builder claude echoer helper outer stage-fix stage-qa stage-review>, 'one row per name; no inner';
+    is agent(%a, 'claude')<uses>, 4, 'claude: four executions';
+    is-deeply agent(%a, 'echoer').keys.sort.List, <agent cost share stage subagent uses>, 'a row has the fields of §43.6';
+}
+
+# --- Memos (api.md §43.5) ------------------------------------------------------------
+
+subtest 'memo: no second read; a grown stream from its last result; out of range not read' => {
+    my ($home, $project) = setup();
+    my $s = Tako::Spend.new(:$home);
+    $s.spend('today', [$project.Str], now => $NOW);
+    is $s.stream-bytes, 0, 'today: no stream is read (no event in range)';
+    $s.spend('week', [$project.Str], now => $NOW);
+    my $reads = $s.reads;
+    $s.spend('week', [$project.Str], now => $NOW);
+    is $s.reads, $reads, 'a second E74 reads no file';
+
+    my $file = $project.add('.tako/runs/2026-12-03-solo-two-turns/blocks/work.1.stream.jsonl');
+    my $bytes = $s.stream-bytes;
+    my $part = to-json({ type => 'assistant', message => { id => 'msg_t3', model => 'claude-sonnet-4-5',
+                         usage => { input_tokens => 100, output_tokens => 10 } } }, :!pretty) ~ "\n";
+    $file.spurt($part, :append);
+    $s.spend('week', [$project.Str], now => $NOW);
+    is $s.stream-bytes - $bytes, $part.encode.bytes, 'a grown stream: only the new bytes';
+    $bytes = $s.stream-bytes;
+    my $res = to-json({ type => 'result', total_cost_usd => 0.04, modelUsage => { 'claude-sonnet-4-5' =>
+                        { inputTokens => 100, outputTokens => 10, costUSD => 0.01 } } }, :!pretty) ~ "\n";
+    $file.spurt($res, :append);
+    $s.spend('week', [$project.Str], now => $NOW);
+    is $s.stream-bytes - $bytes, ($part ~ $res).encode.bytes, 'read again from after its last result';
+}
+
+subtest 'a CRLF stream (a Windows checkout) splits as an LF one' => {
+    my %lf = answer('week');
+    my ($home, $project) = setup();
+    for $project.add('.tako/runs').dir.map(*.add('blocks')).map(*.dir).flat -> $f {
+        $f.spurt($f.slurp.subst("\n", "\r\n", :g));
+    }
+    my $s = Tako::Spend.new(:$home);
+    my %crlf = $s.spend('week', [$project.Str], now => $NOW);
+    is %crlf<gaps><unsplit>, %lf<gaps><unsplit>, 'unsplit as with LF: only the old stream';
+    is-deeply agent(%crlf, 'echoer'), agent(%lf, 'echoer'), 'the same split';
+    my $file = $project.add('.tako/runs/2026-12-03-solo-two-turns/blocks/work.1.stream.jsonl');
+    my $res = to-json({ type => 'result', total_cost_usd => 0.04 }, :!pretty) ~ "\r\n";
+    my $bytes = $s.stream-bytes;
+    $file.spurt($res, :append);
+    $s.spend('week', [$project.Str], now => $NOW);
+    $bytes = $s.stream-bytes;
+    $file.spurt($res, :append);
+    $s.spend('week', [$project.Str], now => $NOW);
+    is $s.stream-bytes - $bytes, $res.encode.bytes, 'a grown CRLF stream: only the new bytes';
+}
+
+# --- E74 on the server ----------------------------------------------------------------
+
+subtest 'E74: GET /api/spend; 400 on a bad range; 405' => {
+    my ($home, $project) = setup();
+    $home.add('.tako/projects.json').spurt(to-json({ projects => [$project.Str] }));
+    my $s = Tako::Server.new(repo => temp-dir('tako-spend-serve'), port => 0, :$home, claude => fake-command(),
+                             dist => temp-dir('tako-dist'), poll => 0.2, clock => { $NOW }).start;
+    LEAVE $s.stop;
+    my %r = http-request($s.port, 'GET', '/api/spend');
+    is %r<status>, 200, '200';
+    is %r<json><range><name>, 'week', 'week by default';
+    is %r<json><projects>[0]<name>, 'shop', 'the added project';
+    is %r<json><tako><cost>, 0.14, 'its cost';
+    is http-request($s.port, 'GET', '/api/spend?range=30d')<json><range><name>, '30d', '?range=30d';
+    my %bad = http-request($s.port, 'GET', '/api/spend?range=year');
+    is-deeply (%bad<status>, %bad<json>), (400, { error => 'range: one of week, today, 30d, all.' }), '400 on a bad range';
+    is http-request($s.port, 'POST', '/api/spend', body => {})<status>, 405, '405 on POST';
+}
+
+done-testing;

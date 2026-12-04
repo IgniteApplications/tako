@@ -9,7 +9,7 @@ export type TabAddress =
 /** `kept`: pinned, never replaced; otherwise it is the one preview tab. */
 export type Tab = TabAddress & { kept: boolean };
 
-export const VIEWS = ['runs', 'pipelines', 'history', 'sessions', 'snippets'] as const;
+export const VIEWS = ['runs', 'pipelines', 'history', 'sessions', 'snippets', 'spend'] as const;
 export type View = (typeof VIEWS)[number];
 
 export interface Workspace {

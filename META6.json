@@ -40,6 +40,7 @@
     "Tako::Server": "lib/Tako/Server.rakumod",
     "Tako::Session": "lib/Tako/Session.rakumod",
     "Tako::Snippets": "lib/Tako/Snippets.rakumod",
+    "Tako::Spend": "lib/Tako/Spend.rakumod",
     "Tako::State": "lib/Tako/State.rakumod",
     "Tako::Statuses": "lib/Tako/Statuses.rakumod",
     "Tako::Ticket": "lib/Tako/Ticket.rakumod",

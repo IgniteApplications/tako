@@ -799,3 +799,25 @@ export interface MustPreview {
   limit: string | null;
   duplicate: boolean;
 }
+
+// ---- Spend per project and per agent (api.md §43, ADR-042) ----
+
+/** E74's `range` (api.md §43.4): `week` is the default. */
+export const SPEND_RANGES = ['week', 'today', '30d', 'all'] as const;
+export type SpendRange = (typeof SPEND_RANGES)[number];
+/** One agent of a project (api.md §43.6): `stage`, dollars as the main thread of executions it performed; `subagent`,
+ *  as a subagent, nested ones included. `claude` is the main thread of Just Claude and of a conductor. */
+export interface SpendAgent { agent: string; cost: number; share: number | null; uses: number; stage: number; subagent: number }
+/** One project with a cost in range, by E13 id; `agents` largest cost first. */
+export interface SpendProject { project: string; name: string; cost: number; share: number | null; runs: number; agents: SpendAgent[] }
+/** E74's 200 (api.md §43.6). Every `share` is a share of one weekly window, null when `factor.perDollarWeek` is null.
+ *  `window` and `outside` only for `week`; `outside.why` `above`: Tako's estimate is above the week's reading. */
+export interface Spend {
+  range: { name: SpendRange; from: string; to: string };
+  factor: { perDollarWeek: number | null; windows: number; spread: number | null };
+  tako: { cost: number; share: number | null };
+  window: { used: number; seenAt: string | null } | null;
+  outside: { share: number; why: null } | { share: null; why: 'above' } | null;
+  projects: SpendProject[];
+  gaps: { imported: number; unsplit: number };
+}

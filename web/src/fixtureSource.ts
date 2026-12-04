@@ -40,7 +40,8 @@ import { listFolders, parseFolderTree, pathRefusal, projectId, realPath } from '
 import { foldTicket, jiraSiteOf, readTicketRef, refreshed, ticketSite, trackerOf } from './linear';
 import { CONDUCTOR, conductRefusal, isConducted, withConductor } from './conduct';
 import { fileOf, fixtureStatuses, listInForce, type StatusFile } from './fixtureStatuses';
-import { parseStatusLists } from './parse';
+import { parseSpend, parseStatusLists } from './parse';
+import { fixtureSpend } from './fixtureSpend';
 import type { Resume } from './contract';
 
 const files = import.meta.glob('../fixtures/**/*.{json,jsonl,tako,md,diff}', { query: '?raw', import: 'default', eager: true });
@@ -1335,6 +1336,8 @@ export function fixtureServer(): Server {
     // suggest.json, E67, E69 and E70 in memory.
     // E72 and E73 (api.md §42.9): statuses/statuses.json, changed in memory.
     statuses: fixtureStatuses(statusFile, (id) => listed().some((p) => p.id === id)),
+    // E74 (api.md §43.8): spend/<range>.json by `range`.
+    spend: fixtureSpend((range) => parseSpend(JSON.parse(fixtureFile(`spend/${range}.json`)), `spend/${range}.json`)),
     rules: fixtureRules(
       {
         run: rulesFixture('rules/run.json'), guardOff: rulesFixture('rules/guard-off.json'),

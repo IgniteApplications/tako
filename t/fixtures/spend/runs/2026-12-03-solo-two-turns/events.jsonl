@@ -1,0 +1,5 @@
+{"seq":1,"time":"2026-12-03T14:00:00+01:00","type":"run-started","pipeline":"solo","conductor":"tako","parameters":{}}
+{"seq":2,"time":"2026-12-03T14:00:01+01:00","type":"block-started","block":"work","exec":1,"performer":"claude","session":"00000000-0000-4000-8000-000000000001"}
+{"seq":3,"time":"2026-12-03T14:01:00+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":1,"cost":0.01,"choices":["answer","accept"]}
+{"seq":4,"time":"2026-12-03T14:05:00+01:00","type":"block-waiting","block":"work","exec":1,"reason":"turn","turn":2,"cost":0.02,"choices":["answer","accept"]}
+{"seq":5,"time":"2026-12-03T14:06:00+01:00","type":"block-finished","block":"work","exec":1,"duration":60,"files":[]}

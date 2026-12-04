@@ -7,6 +7,7 @@ import type {
   GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
   ClaudeCommand, NewSnippet, Snippet, SnippetList, SnippetScope, SnippetText,
   RuleSwitches, RulesAnswer, RulesBody, MustBody, MustPreview, MustSuggest, RuleScope, StatusListBody, StatusLists,
+  Spend, SpendRange,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -17,7 +18,7 @@ import {
   parseEstimate, parseTicketInfo, parseTicketSetup, parseJiraKey, parseLinearKey, parseRenamed, parseTemplateRenamed,
   parseGitDraft, parseGitRefusal, parseGitStatus, parseQuitStopping, parseQuitWorking,
   parseCommands, parseDeletedSnippet, parseSnippet, parseSnippetList, parseStaleSnippet,
-  parseRules, parseRuleSet, parseMustSuggest, parseMustPreview, parseMustDeleted, parseStatusLists, parseStatusSet,
+  parseRules, parseRuleSet, parseMustSuggest, parseMustPreview, parseMustDeleted, parseStatusLists, parseStatusSet, parseSpend,
 } from './parse';
 import { STOPPED, holdPresence, type ReachSignal } from './presence';
 
@@ -202,6 +203,8 @@ export interface Server {
   rules: RulesApi;
   /** E72 and E73 (api.md §42.5). */
   statuses: StatusesApi;
+  /** E74 (api.md §43.6): spend per project and per agent over `range`. Refused (400), it throws a `Refused`. */
+  spend(range: SpendRange): Promise<Spend>;
   /** E57 (api.md §37.4): `force` quits even while Claude works. 202 also tells `watch` (`quit`); a 409 answers the work.
    *  Any other refusal throws a `Refused`. The recorded runs never quit. */
   quit(force: boolean): Promise<QuitAnswer>;
@@ -336,11 +339,15 @@ const openEventSource = (url: string): Stream => new EventSource(url);
 /** `navigator.locks` where the browser has it (127.0.0.1 is a secure context); without, each tab holds its own E58. */
 const browserLocks = () => (typeof navigator !== 'undefined' && 'locks' in navigator ? navigator.locks : null);
 
+/** A GET: refused, it throws the server's own words with the status; a refusal that is not JSON (a proxy's 502) says
+ *  "Error <status>: <statusText>". */
 async function getJson(fetchImpl: Fetch, url: string, init?: RequestInit): Promise<unknown> {
   const res = await fetchImpl(url, init);
-  const body: unknown = await res.json();
-  if (!res.ok) throw new Refused(res.status, parseErrorBody(body) ?? `${url}: HTTP ${res.status}`);
-  return body;
+  if (!res.ok) {
+    const body: unknown = await res.json().catch(() => null);
+    throw new Refused(res.status, parseErrorBody(body) ?? `Error ${res.status}: ${res.statusText}`);
+  }
+  return res.json();
 }
 
 /** A POST: refused, it throws the server's own words with the status. */
@@ -516,6 +523,7 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
       read: async () => parseStatusLists(await getJson(fetchImpl, '/api/statuses')),
       save: async (body) => parseStatusLists(await postJson(fetchImpl, '/api/statuses', body, 'Saving the statuses refused')),
     },
+    spend: async (range) => parseSpend(await getJson(fetchImpl, `/api/spend?${new URLSearchParams({ range })}`)),
   };
 }
 
