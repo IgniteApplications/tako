@@ -128,6 +128,11 @@ arrives on the stream, never from the POST response.
 | E72 | `GET /api/statuses` | The default status list and every project's own list (section 42) |
 | E73 | `POST /api/statuses` | Replace or remove the default list or a project's list (section 42) |
 | E74 | `GET /api/spend?range=` | Tako's spend per project and per agent (subagents split from the stream files), as an estimated share of the weekly window and in dollars; this week also shows the use outside Tako (section 43) |
+| E75 | `GET /api/schedules` | Every schedule with its next fire time, its last result and its newest 10 entries (section 44) |
+| E76 | `POST /api/schedules` | Create or replace a schedule; writes `~/.tako/schedules.json`, then its LaunchAgent (section 44) |
+| E77 | `POST /api/schedules/{id}/switch` | Turn a schedule on or off; installs or removes its LaunchAgent (section 44) |
+| E78 | `POST /api/schedules/{id}/delete` | Delete a schedule and its LaunchAgent; its runs keep their mark (section 44) |
+| E79 | `POST /api/schedules/{id}/fire` | What `tako fire` calls: skip (last run open, daily budget) or start the run as E11 does, with `run-started.schedule` (section 44) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -401,6 +406,7 @@ ignores fields it does not know.
 | `run-started`, `block-started`, turn `block-continued`, `block-finished`, `turn` waits | `stages`, `model_requested`, `effort_requested`, `model`: section 24 |
 | `block-waiting` reason `tool` | `subagent`, `subagent_type` when a subagent asks: section 25.4 |
 | `run-started`, `run-ticket` (new) | `ticket`: section 26 |
+| `run-started` | `schedule` (`{"id", "when"}`): only in a run a schedule started, section 44.5 |
 
 A gate writes `block-started`, then `block-waiting` (runner.md §4: only a
 running block can wait).
@@ -7892,3 +7898,409 @@ no costed event; storing the split in events; export.
    `tool_use_result.usage` for each subagent's last message, the rest of
    `modelUsage` shared evenly (43.2): the first lines undercount output 33×
    on v27 (conductor, after backend build).
+
+## 44. Scheduled runs: a LaunchAgent runs `tako fire`
+
+**Accepted 2026-12-04** ([ADR-043](decisions/ADR-043-scheduled-runs.md)).
+The maintainer's ask (ideas.md #9, schedules first) and his four decisions
+(44.16 #1 to #4). Facts: the [constraint check](notes/scheduled-runs-constraints.md),
+with a launchd probe. One config file, one log file, five endpoints (E75 to
+E79), one field on `run-started`, two commands. No language item: a
+schedule is a saved E11 body plus a time, not part of the pipeline.
+
+### 44.1 Where schedules live: `~/.tako/schedules.json` (44.16 #5)
+
+One file for all projects, written as `rules.json` is (temp file, then
+rename). It is config, not state: what happened is in the run logs and 44.5.
+
+```json
+{"version": 1,
+ "schedules": [
+   {"id": "shop-update-docs-0700", "project": "/Users/you/dev/shop", "pipeline": "update-docs",
+    "parameters": {"task": "Bring docs/ in line with yesterday's code changes."},
+    "skipped": [], "days": "weekdays", "time": "07:00",
+    "budget": {"cost": 3.0}, "on": true, "created": "2026-12-04T16:10:00+01:00"}]}
+```
+
+| Field | Rule |
+|---|---|
+| `id` | `<project name>-<pipeline>-<hhmm>`, lower-case, other characters to `-`, `-2`, `-3` on a clash. Never changes, also when the schedule is edited, so its label stays |
+| `project` | The main folder, absolute. The API speaks E13 ids |
+| `pipeline`, `parameters`, `skipped` | As E11's `template`, `parameters`, `skipped`. The `task` parameter is the task text |
+| `days` | `weekdays` (Mon to Fri) or `daily`. Nothing else |
+| `time` | `HH:MM`, 24-hour, local time |
+| `budget` | Required. §23.4's shape: `five_hour`, `cost`, or both |
+| `on` | `false`: the LaunchAgent is removed, the entry stays |
+
+**Why not per project** (`<project>/.tako/schedules.json`): a project's
+`.tako/` may be committed and shared, but a LaunchAgent belongs to one
+user on one Mac. One file matches one folder of LaunchAgents, and the list
+view shows every project's schedules at once.
+
+### 44.2 The LaunchAgent
+
+One per schedule that is on. Written by E76 and E77, removed by E77 and
+E78, and by `tako schedule uninstall`.
+
+| Rule | Value |
+|---|---|
+| Label | `local.tako.schedule.<id>`, as Tako.app is `local.tako.app` |
+| File | `~/Library/LaunchAgents/<label>.plist`. Tako writes, loads and removes only files with this prefix |
+| Program | `/usr/bin/env raku -I<checkout>/lib <checkout>/bin/tako fire <id> --port <port>`. `env` finds `raku` on the recorded `PATH`, so a Rakudo upgrade does not break it (ADR-035) |
+| Environment | `EnvironmentVariables`: the server's own values of `PATH LANG LC_* TAKO_CLAUDE TAKO_WEB GIT_SSH GIT_SSH_COMMAND` (the list in `App.rakumod:17`, exported for reuse), only those set |
+| Working folder | `~` (like `tako app open`); the project comes from the schedule |
+| When | `StartCalendarInterval`: five dicts (`Weekday` 1 to 5, `Hour`, `Minute`) for `weekdays`, one (`Hour`, `Minute`) for `daily`. `RunAtLoad` `false` |
+| Output | `StandardOutPath` and `StandardErrorPath`: `~/.tako/fire.log` |
+| Process | `ProcessType` `Standard` (unspecified means throttled CPU and I/O). `AbandonProcessGroup` `true`: the server that `tako fire` starts is in its process group, and launchd would kill it when `tako fire` exits |
+| Load | `launchctl bootout gui/<uid>/<label>` (an error for a job that is not loaded is ignored), then `launchctl bootstrap gui/<uid> <file>` |
+| Never | root, `sudo`, `/Library/LaunchDaemons`, `pmset`, waking the Mac |
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.tako.schedule.shop-update-docs-0700</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/env</string><string>raku</string><string>-I/Users/you/dev/Tako/lib</string>
+    <string>/Users/you/dev/Tako/bin/tako</string><string>fire</string>
+    <string>shop-update-docs-0700</string><string>--port</string><string>8256</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/Users/you/.local/bin:/usr/bin:/bin</string>
+    <key>LANG</key><string>en_US.UTF-8</string></dict>
+  <key>WorkingDirectory</key><string>/Users/you</string>
+  <key>StartCalendarInterval</key><array>
+    <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>0</integer></dict>
+    <!-- Weekday 2 to 5 alike -->
+  </array>
+  <key>RunAtLoad</key><false/>
+  <key>ProcessType</key><string>Standard</string>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>/Users/you/.tako/fire.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.tako/fire.log</string>
+</dict></plist>
+```
+
+**When it fires** (`man launchd.plist`): at the time if the Mac is awake;
+otherwise at the first wake after it. Several missed times give one fire.
+launchd starts no second copy of a job while one runs.
+
+**A stale plist.** If the checkout moves or `PATH` changes, switching the
+schedule off and on (E77) writes the plist again. Nothing repairs it by itself.
+
+**`tako schedule uninstall`** (macOS): boots out and removes every
+`local.tako.schedule.*` plist and sets every schedule `on: false`. It
+leaves other plists alone. This is the clean-up when Tako goes.
+
+### 44.3 `tako fire <id> [--port 8256]`
+
+What the LaunchAgent runs. It meets the server only at the API (E1, E13, E79).
+
+1. **Log.** If `~/.tako/fire.log` is over 5 MiB, rename it to `fire.log.1`.
+   Each fire ends with one line there:
+   `2026-12-05T07:00:12+01:00 shop-update-docs-0700 fired 2026-12-05-update-docs-bring-docs-in-line`
+   (or `skipped open (<run>)`, `skipped daily-budget`, `failed: <text>`).
+2. **Server.** `app-open` (App.rakumod:314) with `--idle-stop 60` and an
+   `open-url` that opens nothing. It reuses a Tako that answers, whether a
+   terminal one or the app's. If it gets nothing, or the port is taken by
+   another program, `tako fire` appends a `failed` line to 44.5's log
+   itself (the server cannot) and exits 1. No alert.
+3. **Fire.** `POST /api/schedules/{id}/fire` (E79). On `skipped` or
+   `failed`, it writes the log line and exits 0.
+4. **Keep the Mac awake while the run works.** On `fired`, it starts
+   `caffeinate -i -w <own pid>`. Every 30 s it reads the run's row from E1
+   of the project. While the row has `state` `running` and no `waits`
+   (§15.1), it holds on. Anything else releases it: a wait (a gate, a
+   question, a refused permission, a chat's turn), a pause, the end. It
+   also releases after three failed reads in a row. On release it stops
+   caffeinate and exits 0. If `tako fire` is killed, `-w` ends caffeinate.
+5. **The server stops by itself.** A server started with `--idle-stop`
+   stops 60 s after nothing works and no page is open (§37.3). An armed
+   budget reset counts as working, as today. A terminal Tako keeps running.
+
+Only `tako fire` calls E79. The UI has no "Run now" in this slice.
+
+### 44.4 When a fire is skipped
+
+E79 checks these in order, under one lock per schedule:
+
+| Case | Outcome |
+|---|---|
+| No such id | `404` (the line goes to `fire.log` only) |
+| `on` is `false` (a plist left over) | `skipped`, `why: "off"` |
+| **Last run still open** (44.16 #3): the newest run of this project whose `run-started.schedule.id` is this id, and its facts (§15.1) show `state` `running` or `paused`, or any wait (a chat's turn too), or `worktree.state` `open`, or `committed` with `files` not empty | `skipped`, `why: "open"`, `run`: that run |
+| **Daily budget pauses new runs** (§32.5: mode `pause`, ahead of pace) | `skipped`, `why: "daily-budget"`, `error`: E11's text (44.16 #6) |
+| E11's checks fail (template gone, does not parse, a blank task, folder gone) | `failed`, `error`: E11's `400` text |
+| Otherwise | `fired`: E11 steps 1 to 5 with the schedule's body and budget, never `daily_budget: false` |
+
+A run that is merged, discarded, or `committed` with no files is not open.
+A run in History is never open. Two different schedules may run at once:
+each run has its own worktree (ADR-012).
+
+**Where the run starts** (44.16 #2): exactly as a run started by hand. It
+works in a worktree whose base is the main folder as it is at that moment,
+uncommitted and untracked changes included (ADR-012). Only templates whose
+E15 `tree` is `worktree` can be scheduled. Optional interactive blocks
+start switched off, as in `tako run`. The conductor is always Tako.
+
+**Budget** (44.16 #4): the schedule's budget goes into `run-started` and is
+checked before every stage (§23.4). The daily check also applies before
+every stage (§32.5).
+
+### 44.5 The history: the run's own log, plus a log of skips and failures
+
+**A fired run is recorded only in its own log.** `run-started` gains `schedule`:
+
+```json
+{"seq":1,"time":"2026-12-05T07:00:09+01:00","type":"run-started","pipeline":"update-docs","parameters":{"task":"Bring docs/ in line with yesterday's code changes.","context":""},"skipped":[],"conductor":"tako","budget":{"cost":3.0},"schedule":{"id":"shop-update-docs-0700","when":"weekdays 07:00"}}
+```
+
+`when` is frozen, so a run still says how it started after its schedule is
+edited or deleted. Only E79 writes `schedule`; E11 ignores it in a body.
+
+**Skips and failures have no run**, so they go to
+`~/.tako/schedule-log.jsonl`, append-only, one line each, written before
+E79 answers:
+
+```json
+{"time":"2026-12-08T07:00:04+01:00","schedule":"shop-update-docs-0700","outcome":"skipped","why":"open","run":"2026-12-05-update-docs-bring-docs-in-line"}
+{"time":"2026-12-09T09:12:30+01:00","schedule":"shop-update-docs-0700","outcome":"skipped","why":"daily-budget","error":"The week is at 21%; today's pace allows 20%. Start anyway, or wait until tomorrow 00:00."}
+{"time":"2026-12-10T07:00:05+01:00","schedule":"shop-update-docs-0700","outcome":"failed","error":"There is no template \"update-docs\" in shop."}
+```
+
+A schedule's history is a fold of both sources, newest first. Its runs come
+from the first line of each run's `events.jsonl` in its project, memoised
+by size and modified time as E36's `imported` is. Its lines come from the
+schedule log. The log never repeats what a run log says.
+
+### 44.6 E75 `GET /api/schedules`
+
+```json
+GET /api/schedules
+200 {"schedules": [
+  {"id": "shop-update-docs-0700", "project": "-Users-you-dev-shop", "pipeline": "update-docs",
+   "parameters": {"task": "Bring docs/ in line with yesterday's code changes."}, "skipped": [],
+   "days": "weekdays", "time": "07:00", "budget": {"cost": 3.0}, "on": true, "installed": true,
+   "next": "2026-12-08T07:00:00+01:00",
+   "last": {"time": "2026-12-05T07:00:09+01:00", "outcome": "fired",
+            "run": "2026-12-05-update-docs-bring-docs-in-line",
+            "facts": {"state": "finished", "waits": [], "worktree": {"branch": "tako/2026-12-05-update-docs-bring-docs-in-line", "state": "committed", "files": ["docs/api.md"]}}},
+   "history": [{"time": "2026-12-05T07:00:09+01:00", "outcome": "fired", "run": "2026-12-05-update-docs-bring-docs-in-line"}]}]}
+```
+
+| Field | Rule |
+|---|---|
+| order | By project name, then `time` |
+| `installed` | The plist file exists. A live check, never stored. `on` with `installed` `false`: "not installed" |
+| `next` | The next local instant after now that matches `days` and `time`; `null` when off. "Or the first wake after" is the UI's words |
+| `last` | The newest history entry. For `fired`: `facts` (§15.1) of the run, so the UI words it with the same function as a run row. `null`: never fired |
+| `history` | The newest 10 entries: `fired` with `run`, `skipped` with `why` (and `run` for `open`), `failed` with `error` |
+
+### 44.7 E76 `POST /api/schedules`: create or replace
+
+```json
+POST /api/schedules
+{"project": "-Users-you-dev-shop", "pipeline": "update-docs",
+ "parameters": {"task": "Bring docs/ in line with yesterday's code changes."}, "skipped": [],
+ "days": "weekdays", "time": "07:00", "budget": {"cost": 3.0}}
+200 {"id": "shop-update-docs-0700", "installed": true}
+200 {"id": "shop-update-docs-0700", "installed": false, "error": "launchctl bootstrap: 5: Input/output error"}
+400 {"error": "A schedule needs a budget: a share of the 5-hour window, dollars, or both."}
+400 {"error": "days: weekdays or daily."}
+400 {"error": "time: HH:MM, 24-hour, like 07:00."}
+400 {"error": "\"solo\" works in your main folder. A schedule starts only pipelines that work in their own worktree."}
+400 {"error": "Run has problems: line 4, start \"update-docs\": \"doc-writer\" is no known agent — ..."}
+400 {"error": "raku is not on the PATH Tako would record (/usr/bin:/bin:/usr/sbin:/sbin). Start Tako from Tako.app or from a terminal where raku runs."}
+404 {"error": "There is no project -Users-you-dev-shp."}
+```
+
+- With `"id"` in the body, it replaces that schedule and keeps `on`.
+  Without it, it creates one, `on: true`.
+- It checks like E11 steps 1 and 3 and writes nothing in the project. A
+  warning, not a `400`, when `claude` is not on the recorded `PATH`
+  (`"warning"` in the `200`).
+- In order: write `schedules.json`, then the plist, then `launchctl`.
+  When `launchctl` fails, the schedule is saved and `installed` is `false`.
+
+### 44.8 E77 `POST /api/schedules/{id}/switch`, E78 `POST /api/schedules/{id}/delete`
+
+```json
+POST /api/schedules/shop-update-docs-0700/switch
+{"on": false}
+200 {"on": false, "installed": false}
+404 {"error": "There is no schedule shop-update-docs-0700."}
+
+POST /api/schedules/shop-update-docs-0700/delete
+{}
+200 {"deleted": "shop-update-docs-0700"}
+```
+
+E77 `on: false`: write the file, then `bootout`, then remove the plist.
+`on: true`: write the file, write the plist again, then `bootstrap`. E78:
+`bootout`, remove the plist, remove the entry. The runs it started keep
+`schedule`, and the schedule log keeps its lines.
+
+### 44.9 E79 `POST /api/schedules/{id}/fire`
+
+Body `{}`. The rules of 44.4. Always `200` once the id is known; the
+outcome is in the body.
+
+```json
+POST /api/schedules/shop-update-docs-0700/fire
+200 {"outcome": "fired", "run": "2026-12-05-update-docs-bring-docs-in-line", "project": "-Users-you-dev-shop", "seq": 1}
+200 {"outcome": "skipped", "why": "open", "run": "2026-12-05-update-docs-bring-docs-in-line", "project": "-Users-you-dev-shop"}
+200 {"outcome": "skipped", "why": "daily-budget", "error": "The week is at 21%; today's pace allows 20%. ..."}
+200 {"outcome": "failed", "error": "There is no template \"update-docs\" in shop."}
+404 {"error": "There is no schedule shop-update-docs-0700."}
+```
+
+### 44.10 E1 and E33 rows gain `schedule`
+
+`schedule`: the run's `run-started.schedule` (`{"id", "when"}`), else `null`.
+
+### 44.11 What the UI shows
+
+**Schedule… on a pipeline row** (Pipelines view, next to Run). It is shown
+only when the template's `tree` is `worktree` and it has no `problem`. It
+opens New run's form: the task, the parameters, the optional blocks, and
+the budget with E38's estimate. Under it:
+
+> Days: [Weekdays] [Every day] · Time: [07:00]
+> Budget (required): [ ] % of the 5-hour window [ ] $
+>
+> Starts from your folder as it is then, uncommitted changes included.
+> At 07:00 if your Mac is awake, otherwise once when it next wakes. Tako
+> keeps the Mac awake while the run works; closing the lid still puts it to sleep.
+> Skipped while its last run is still open: running, waiting for you, or
+> with a result to merge.
+> [Save schedule]
+
+Save stays disabled until a budget is set. When the daily budget's mode is
+`pause`, one more line: "When your daily budget pauses new runs, that day's
+run is skipped." A `200` with `installed: false` shows its `error` and
+[Try again] (E77 on).
+
+**Schedules**: a group at the top of the Pipelines view, for all projects.
+One row per schedule:
+
+> **update-docs** · shop · weekdays 07:00 · budget $3.00 · [● On]
+> next: Mon 07:00 (or the first wake after)
+> last: Fri 07:00 · done · result to merge · [Open run]
+
+| `last` | Words |
+|---|---|
+| `fired` | The run's words (§15.1, status.ts), with [Open run]: one click to its tab |
+| `skipped` `open` | skipped: last run still open · [Open run] |
+| `skipped` `daily-budget` | skipped: daily budget reached |
+| `skipped` `off` | skipped: schedule was off |
+| `failed` | failed: `error` |
+| `null` | not run yet |
+
+- **On/off** is one click (E77), with no confirmation. When off: "off", no `next`.
+- `on` and not `installed`: "not installed · [Install again]" (E77 on).
+- **Edit** opens the same form, filled in (E76 with `id`). **Delete** asks
+  "Delete this schedule? Runs it started stay." (E78).
+- Clicking a row folds out `history`: one line per entry, in the same words.
+- A pipeline row with a schedule that is on shows "scheduled · weekdays 07:00".
+
+**A scheduled run in the run list and the run header**: a clock mark plus
+the muted words "scheduled · weekdays 07:00". It is readable without colour.
+
+### 44.12 Fixtures
+
+| Path | Content |
+|---|---|
+| `web/fixtures/schedules/list.json` | E75 with four schedules: last `fired` with a result to merge; `skipped` `open`; `failed`; off. One `on` with `installed: false` |
+| `web/fixtures/scheduled-run/events.jsonl`, `graph.json` | A recorded `update-docs` run whose `run-started` has `schedule`, ending with a result to merge |
+| `t/fixtures/schedules/` | `schedules.json`, `schedule-log.jsonl`, the expected plists for `weekdays` and `daily`, a project with runs in each open and closed case of 44.4 |
+
+The fixture server answers E75 from `list.json`, and E76 to E78 from memory
+(`fixtureSchedules.ts`). E79 has no fixture: the UI never calls it.
+
+### 44.13 Build checklist and tests
+
+**raku-engineer**
+- `Tako::Schedule`: the file, `next-fire`, the plist text, the skip rules,
+  the history fold. Every outside program (`launchctl`, `caffeinate`) and
+  every folder (`agents`, `home`) is passed in, as in Tako::App.
+- E75 to E79 and `schedule` on E1 and E33 in Server.rakumod;
+  `run-started.schedule` through the E11 path. `tako fire` and
+  `tako schedule uninstall` in bin/tako (macOS only, as `tako app`).
+- **Never the real LaunchAgents.** TakoTest already gives a scratch HOME.
+  It also sets `TAKO_LAUNCHCTL` to a stub that appends its arguments to a
+  file, and dies at load if a test would reach `/bin/launchctl`. Tako uses
+  `TAKO_LAUNCHCTL` when it is set.
+- Tests (`t/59-schedules.rakutest`):
+  - the plist: label, program, only the recorded variables, five dicts for `weekdays` and one for `daily`, `RunAtLoad` false, `AbandonProcessGroup` true, `ProcessType` Standard; `plutil -lint` in `xt/` on macOS only;
+  - E76: each `400`; `solo` refused; the file is written before the plist and before `launchctl`; replace keeps the id; the stub gets `bootout`, then `bootstrap gui/<uid> <file>`; a failing stub gives `installed: false`;
+  - E77 off and on, E78: the plist goes and comes back; the entry stays on off and goes on delete; runs keep `schedule`;
+  - E79: `fired` writes `run-started.schedule` and the budget, and no `daily_budget: false`; `skipped` `open` for running, paused, a gate, a chat's turn, `open` worktree, `committed` with files, stopped with files; not skipped for merged, discarded, `committed` with no files, or a run in History; `daily-budget` in `pause` mode ahead, fired in `warn`; `off`; `failed` for a missing template; every skip and failure is one log line, written before the answer;
+  - `next-fire`: Friday 08:00 weekdays gives Monday 07:00; daily before and after the time; across 2026-03-29 and 2026-10-25;
+  - `tako fire` against a fake server: caffeinate starts with `-i -w <pid>` only on `fired`; it is stopped at the first row with a wait, a pause or an end, or after three failed reads; no server gives a `failed` line and exit 1; `fire.log` rolls at 5 MiB;
+  - `tako schedule uninstall` removes only `local.tako.schedule.*` in the scratch folder and leaves a foreign plist.
+- **Checked by hand on macOS**, once, in a scratch schedule:
+  - it fires 2 minutes ahead;
+  - with the lid closed over the time, it fires once at wake;
+  - the server outlives `tako fire`;
+  - `pmset -g assertions` shows caffeinate while the run works and not after;
+  - whether a Power Nap dark wake fires it;
+  - with the Mac off over the time, there is no catch-up.
+
+**react-engineer**
+- `contract.ts` (`Schedule`, `ScheduleEntry`, `schedule` on run rows),
+  `data.ts` (E75 to E78), `fixtureSchedules.ts`, `SchedulePanel.tsx`, the
+  Schedules group in the Pipelines view, the clock mark on run rows and the header.
+- Tests:
+  - Schedule… appears only for `worktree` templates with no problem;
+  - Save is disabled with no budget, and the three wording lines are always shown;
+  - the daily-budget line appears only in `pause` mode;
+  - each row of 44.11's `last` table, with Open run one click to the tab;
+  - on/off is one click; "not installed" shows Install again; Delete confirms;
+  - the history folds out;
+  - a scheduled run shows its mark in the list and the header.
+
+### 44.14 Out
+
+Git-event triggers; Linux (systemd timers) and Windows (Task Scheduler);
+waking the Mac (`pmset`, root) and 07:00 sharp; catching up a fire missed
+while the Mac was off; other day patterns (custom days, intervals, monthly);
+Run now; notifications when a scheduled run needs you; Claude-conducted and
+Just Claude schedules; per-stage model and effort; a base on `HEAD`; caffeinate
+for runs started by hand (the parked idea stays parked); repairing a stale
+plist by itself; a schedule in `.tako` text.
+
+### 44.15 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The Mac idle-sleeps after 1 minute; launchd fires at the next wake, several missed times as one | platform, measured + man page | note finding 2 |
+| Waking the Mac needs root (`pmset`) | platform | `man pmset:35` |
+| `caffeinate -i` stops idle sleep only, not a closed lid | platform | `man caffeinate` |
+| A launchd job starts with a bare `PATH` and `cwd` `/` | platform, measured | note finding 3 |
+| A plist outside `~/Library/LaunchAgents` lasts until logout | platform | note finding 1 |
+| launchd kills a job's process group when it exits, unless `AbandonProcessGroup` | platform, unverified here | `man launchd.plist`; checked by hand (44.13) |
+| An app-started Tako stops 60 s after its last page, unless something works | decided | ADR-036 |
+| A run's base includes uncommitted work | decided | ADR-012 |
+| New runs get `409` while the daily budget pauses | decided | §32.5 |
+| A refused tool ends a stage waiting; it does not hang | our code today | Runner.rakumod:1284-1290 |
+| The log is the only truth; write first, then act | law | overview.md, runner.md §1 |
+| Tako writes only `.tako/`, `~/.tako/` and its own app and plists | law, with the exceptions of ADR-035 and this section | overview.md |
+
+### 44.16 Decided (2026-12-04)
+
+1. **Timing:** the time if the Mac is awake, else once at the first wake
+   after. No root, no `pmset`. `caffeinate -i` while the scheduled run works (maintainer).
+2. **Base:** the working folder as it is then, uncommitted changes
+   included, as a run started by hand; the UI says so (maintainer).
+3. **Overlap:** skip while the schedule's last run is open (running,
+   waiting for him, or with an unmerged result), and show why (maintainer).
+4. **Budget:** required per schedule; the daily budget's pause applies too (maintainer).
+5. **Architect's, veto here:** one `~/.tako/schedules.json` for all
+   projects, not per project; only `weekdays` or `daily`; the server
+   applies the skip rules (E79), and `tako fire` is a thin client; fired
+   runs are recorded only in their own log, and the schedule log holds
+   only skips and failures; a paused run counts as open; only worktree
+   pipelines conducted by Tako.
+6. **Architect's, veto here:** when the daily budget pauses new runs, the
+   fire is **skipped**, not started paused. This is E11's rule for every
+   new run. A run started paused would resume at 00:01 without caffeinate
+   and would block the next fire as open.

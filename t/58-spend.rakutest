@@ -249,7 +249,7 @@ subtest 'memo: no second read; a grown stream from its last result; out of range
 subtest 'a CRLF stream (a Windows checkout) splits as an LF one' => {
     my %lf = answer('week');
     my ($home, $project) = setup();
-    for $project.add('.tako/runs').dir.map(*.add('blocks')).map(*.dir).flat -> $f {
+    for $project.add('.tako/runs').dir.map(*.add('blocks')).grep(*.d).map(*.dir).flat -> $f {
         $f.spurt($f.slurp.subst("\n", "\r\n", :g));
     }
     my $s = Tako::Spend.new(:$home);
@@ -265,6 +265,26 @@ subtest 'a CRLF stream (a Windows checkout) splits as an LF one' => {
     $file.spurt($res, :append);
     $s.spend('week', [$project.Str], now => $NOW);
     is $s.stream-bytes - $bytes, $res.encode.bytes, 'a grown CRLF stream: only the new bytes';
+}
+
+subtest 'a run with no blocks folder counts as empty' => {
+    my $home = temp-home();
+    my $project = temp-dir('tako-spend').add('bare');
+    $project.add('.git').mkdir;
+    my $run = $project.add('.tako/runs/2026-12-02-never-wrote-a-block');
+    $run.mkdir;
+    $run.add('events.jsonl').spurt(
+        '{"seq":1,"time":"2026-12-02T09:00:00+01:00","type":"run-started","pipeline":"build","parameters":{}}' ~ "\n" ~
+        '{"seq":2,"time":"2026-12-02T09:00:01+01:00","type":"block-started","block":"build","exec":1,"performer":"builder"}' ~ "\n" ~
+        '{"seq":3,"time":"2026-12-02T09:05:00+01:00","type":"block-finished","block":"build","exec":1,"cost":1.25}' ~ "\n");
+    my $imported = $project.add('.tako/runs/2026-12-01-imported-no-blocks');
+    $imported.mkdir;
+    $imported.add('events.jsonl').spurt(
+        '{"seq":1,"time":"2026-12-01T09:00:00+01:00","type":"run-started","pipeline":"build","imported":{"session":"x"}}' ~ "\n");
+    nok $run.add('blocks').e || $imported.add('blocks').e, 'neither run has a blocks folder';
+    my %a = Tako::Spend.new(:$home).spend('week', [$project.Str], now => $NOW);
+    is agent(%a, 'builder')<stage>, 1.25, 'the whole cost to the performer';
+    is-deeply %a<gaps>, { imported => 1, unsplit => 1 }, 'unsplit 1, imported 1';
 }
 
 # --- E74 on the server ----------------------------------------------------------------
