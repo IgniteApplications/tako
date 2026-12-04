@@ -778,7 +778,7 @@ sub record-rows(%graph, %state, @events, @loaded, IO::Path :$home!, :@trees --> 
 #| The lines of every closed `<boundaries>…</boundaries>` section of TEXT
 #| (a /build-prompt prompt): trimmed, a markdown bullet or number dropped,
 #| empty ones left out, each cut to 200 characters. An unclosed tag gives none.
-sub boundary-lines($text --> List) is export {
+sub boundary-lines(Mu $text --> List) is export {
     return () unless $text ~~ Str;
     $text.match(/ '<boundaries>' (.*?) '</boundaries>' /, :g).map({ .[0].Str.lines }).flat
          .map({ .trim.subst(/^ [ <[-*+]> | \d+ <[.)]> ] \s+ /, '').trim })
@@ -802,7 +802,10 @@ sub boundary-rows(@events --> List) {
     }
     my %started = (@events.first({ (.<type> // '') eq 'run-started' }) // {}).Hash;
     my @begun = @events.grep({ (.<type> // '') eq 'block-started' && .<block> ~~ Str });
-    for ((%started<parameters> // {}) ~~ Associative ?? %started<parameters>.sort(*.key) !! ()) -> (:key($name), :value($v)) {
+    # Bound once: a run-started without parameters (an older run) has none,
+    # never an (Any) to sort.
+    my $parameters = %started<parameters>;
+    for ($parameters ~~ Associative ?? $parameters.sort(*.key) !! ()) -> (:key($name), :value($v)) {
         my @where = @begun.grep({ (.<inputs> // []).grep(* eq $name) }).map(*<block>).unique;
         add($_, 'Task text', @where) for boundary-lines($v);
     }

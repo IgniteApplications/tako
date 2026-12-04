@@ -407,6 +407,18 @@ subtest 'E67 sets, removes and refuses; a started run keeps its switches (§40.6
     is-deeply ($r<json><frozen>, $r<json><switches><no_coauthor>), (False, { on => False, from => 'default' }),
         'a run without rules: not frozen, switches off';
     nok $r<json><rules>.first(*<kind> eq 'switch'), '...no switch rows';
+
+    # An older run whose run-started has no parameters at all (the maintainer's bug: Mu in boundary-lines).
+    my $bare = $srepo.add('.tako/runs/2026-11-20-test-bare');
+    $bare.mkdir(:p);
+    $bare.add('run.tako').spurt($dir.add('run.tako').slurp);
+    Tako::EventLog.new(path => $bare.add('events.jsonl')).append({ type => 'run-started', pipeline => 'solo' });
+    $r = get("/api/rules?project=$pid&run=2026-11-20-test-bare");
+    is $r<status>, 200, 'E66 on a run-started without parameters: 200' or diag $r<body>;
+    nok $r<json><rules>.first(*<kind> eq 'boundary'), '...no boundary rows';
+    is record-rows({}, {}, ({ type => 'run-started' },), (), home => temp-home()).grep(*<kind> eq 'boundary').elems, 0,
+        'record-rows: no parameters, no boundary rows';
+    is-deeply boundary-lines(Mu), (), 'boundary-lines takes anything';
 }
 
 done-testing;

@@ -167,7 +167,8 @@ sub run-resume(%state, $target, IO::Path :$repo!, IO::Path :$home!, :%cleanup = 
     my $h = $target<project>;
     my $k = $h // '';
     my $tree = do with (%state<worktrees> // []).first({ (.<project> // '') eq $k }) { .<path>.IO }
-               else { $h.defined && (%state<projects> // {}){$h} ?? %state<projects>{$h}.IO !! $repo };
+               else { my $p = $h.defined && %state<projects> ~~ Associative ?? %state<projects>{$h} !! Nil;
+                      $p ~~ Str ?? $p.IO !! $repo };
     my $file = transcript-dir($tree, :$home).add("{$target<session>}.jsonl");
     my $modified = try $file.modified;
     my $days = %cleanup<days>;
