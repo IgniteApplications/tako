@@ -1,9 +1,10 @@
 // The Rules panel's words (api.md §40.7, §41.8): every row in the group the server gives it (Enforced, Advice only), the
-// "Not in force" lines at the foot; the UI words labels and sources, never a row's group, text or caveat. Plain functions; RulesPanel only draws them.
+// "Not in force" lines at the foot. Each row is the server's plain `text`, its `caveat` and the exact setting in `detail`;
+// the UI words only sources and where, never a row's group, text, caveat or detail. Plain functions; RulesPanel only draws them.
 import type { MustOfRow, MustSuggest, MustTemplate, RuleForce, RuleFrom, RuleRow, RuleSwitchName, RulesAnswer } from './contract';
 import { draftCost } from './git';
 
-export const FORCE_WORDS: Record<RuleForce, string> = { enforced: 'Enforced', advice: 'Advice only' };
+export const FORCE_WORDS: Record<RuleForce, string> = { enforced: 'Enforced', advice: 'Advice only', off: 'Not in force' };
 export const NOT_IN_FORCE = 'Not in force';
 /** Advice only's last part: the `<boundaries>` lines of the task text or a chat's first message. */
 export const BOUNDARIES = 'Boundaries in your prompt';
@@ -33,25 +34,12 @@ export function fromWords(from: RuleFrom, projectName: string): string {
   return 'default';
 }
 
-const KIND_WORDS: Record<string, string> = {
-  mode: 'Permission mode',
-  hook: 'Hook',
-  setting: 'Setting',
-  tools: 'Tools',
-  instructions: 'Instructions file',
-  agent: 'Agent',
-  framework: 'Framework',
-  must: 'Must',
-};
-/** Kinds whose text is a rule or a file name, shown in monospace; the others are words. */
-const CODE_KINDS = new Set(['permission', 'hook', 'setting', 'instructions']);
-
-/** A row's plain label: what kind of rule it is, a permission with its effect; null when the text already says it
- *  ("Permission mode: manual"). A kind this UI does not know shows as the server's word. */
-export function ruleLabel(row: RuleRow): string | null {
-  const label = row.kind === 'permission' ? (row.effect === null ? 'Permission' : `Permission ${row.effect}`) : KIND_WORDS[row.kind] ?? row.kind;
-  const first = label.split(/[\s:]/)[0].toLowerCase();
-  return row.text.toLowerCase().startsWith(first) ? null : label;
+/** A row's text in parts: a part in backticks is the user's own value (`git …`, `prod/**`), shown as code (api.md
+ *  §40.5 "Plain words"). An unpaired backtick stays as it is. */
+export function textParts(text: string): { text: string; code: boolean }[] {
+  const pieces = text.split('`');
+  if (pieces.length % 2 === 0) return [{ text, code: false }];
+  return pieces.map((t, i) => ({ text: t, code: i % 2 === 1 })).filter((p) => p.text !== '');
 }
 
 /** A path in the project as the project sees it; any other source as the server gave it. */
@@ -59,20 +47,30 @@ export function shortSource(source: string, projectPath: string | null): string 
   return projectPath !== null && source.startsWith(`${projectPath}/`) ? source.slice(projectPath.length + 1) : source;
 }
 
-/** `where` in words: the blocks by name, or nothing when the row holds for all. */
-export function whereWords(where: readonly string[] | null, nameOf: (id: string) => string = (id) => id): string | null {
-  return where === null || where.length === 0 ? null : `in ${where.map(nameOf).join(', ')}`;
+/** Where a row applies (api.md §40.5 "Where"): nothing in a chat or New run (`stageCount` null or 1), nor when it holds
+ *  for every stage; the names for 1 to 3; else a fold, "in N of M stages", that opens to the names. */
+export type WhereView = { line: string; names: null } | { line: string; names: string } | null;
+export function whereWords(
+  where: readonly string[] | null, stageCount: number | null, nameOf: (id: string) => string = (id) => id,
+): WhereView {
+  if (stageCount === null || stageCount <= 1) return null;
+  const ids = where === null ? null : [...new Set(where)];
+  // Every stage: nothing to say, so the rows that hold for a few stand out.
+  if (ids === null || ids.length >= stageCount || ids.length === 0) return null;
+  const names = ids.map(nameOf).join(', ');
+  return ids.length <= 3 ? { line: `in ${names}`, names: null } : { line: `in ${ids.length} of ${stageCount} stages`, names };
 }
 
 /** One row as the panel draws it. */
 export interface RuleView {
   key: string;
-  label: string | null;
+  /** The headline: the server's plain text, in parts (backticks: code). */
   text: string;
-  /** The text is a rule or a file name. */
-  code: boolean;
+  parts: { text: string; code: boolean }[];
   caveat: string | null;
-  where: string | null;
+  /** The exact setting, muted. */
+  detail: string | null;
+  where: WhereView;
   source: string;
   /** The source is a path, not a word (`Tako`, `default`). */
   sourceIsPath: boolean;
@@ -99,17 +97,14 @@ export function switchSource(source: string, projectName: string): string {
 /** The groups in order, Enforced, Advice only (its boundaries last, apart), Not in force; an empty one left out. Every
  *  row's group, text and caveat are the server's (api.md §40.5): the UI only words the label and the source. */
 export function ruleGroups(
-  answer: Pick<RulesAnswer, 'rules' | 'notInForce'>,
+  answer: Pick<RulesAnswer, 'rules' | 'notInForce'> & { stageCount?: number | null },
   { projectPath = null, projectName = 'the project', nameOf }: { projectPath?: string | null; projectName?: string; nameOf?: (id: string) => string } = {},
 ): RuleGroup[] {
   const view = (r: RuleRow, i: number): RuleView => {
     const source = shortSource(r.source, projectPath);
-    // "Agent backend-engineer" reads as "Agent: backend-engineer", like every other row.
-    const agent = r.kind === 'agent' && r.text.startsWith('Agent ');
     const base: RuleView = {
-      key: `${i}:${r.kind}:${r.text}`, label: agent ? 'Agent' : ruleLabel(r), text: agent ? r.text.slice('Agent '.length) : r.text,
-      code: CODE_KINDS.has(r.kind), caveat: r.caveat,
-      where: whereWords(r.where, nameOf), source, sourceIsPath: source !== 'Tako', changed: r.changed === true,
+      key: `${i}:${r.kind}:${r.text}`, text: r.text, parts: textParts(r.text), caveat: r.caveat, detail: r.detail,
+      where: whereWords(r.where, answer.stageCount ?? null, nameOf), source, sourceIsPath: source !== 'Tako', changed: r.changed === true,
       status: null, from: null, must: null, canMust: r.canMust, line: '',
     };
     // A must: never a bare "Enforced"; its caveat says how far (api.md §41.8). Its file in the switches' words.
@@ -119,36 +114,41 @@ export function ruleGroups(
         source: switchSource(r.source, projectName), sourceIsPath: false, canMust: false,
       };
     }
-    // A switch's text says itself ("Commits ask first: yes"); its source is who set it.
-    if (r.kind === 'switch') return { ...base, label: null, code: false, source: switchSource(r.source, projectName), sourceIsPath: false };
-    // A boundary is a line of the prompt: no label; its source ("Task text") is a word; the dialog starts with it.
-    if (r.kind === 'boundary') return { ...base, label: null, sourceIsPath: false, line: r.text };
+    // A switch's source is who set it.
+    if (r.kind === 'switch') return { ...base, source: switchSource(r.source, projectName), sourceIsPath: false };
+    // A boundary is a line of the prompt, as typed (no code parts); its source ("Task text") is a word; the dialog starts with it.
+    if (r.kind === 'boundary') return { ...base, parts: [{ text: r.text, code: false }], sourceIsPath: false, line: r.text };
     return base;
   };
   const enforced: RuleView[] = [];
   const advice: RuleView[] = [];
   const boundaries: RuleView[] = [];
+  /** `force: "off"` rows lead Not in force, before its plain lines. */
+  const off: RuleView[] = [];
   answer.rules.forEach((r, i) => {
-    if (r.force === 'enforced') enforced.push(view(r, i));
+    if (r.force === 'off') off.push(view(r, i));
+    else if (r.force === 'enforced') enforced.push(view(r, i));
     else if (r.kind === 'boundary') boundaries.push(view(r, i));
     else advice.push(view(r, i));
   });
   const lines: RuleView[] = answer.notInForce.map((text, i) => ({
-    key: `not:${i}`, label: null, text, code: false, caveat: null, where: null, source: '', sourceIsPath: false, changed: false,
+    key: `not:${i}`, text, parts: [{ text, code: false }], caveat: null, detail: null, where: null, source: '', sourceIsPath: false, changed: false,
     status: null, from: null, must: null, canMust: false, line: '',
   }));
   const groups: RuleGroup[] = [
     { title: FORCE_WORDS.enforced, rows: enforced, sub: null },
     { title: FORCE_WORDS.advice, rows: advice, sub: boundaries.length > 0 ? { title: BOUNDARIES, rows: boundaries } : null },
-    { title: NOT_IN_FORCE, rows: lines, sub: null },
+    { title: NOT_IN_FORCE, rows: [...off, ...lines], sub: null },
   ];
   return groups.filter((g) => g.rows.length > 0 || g.sub !== null);
 }
 
 /** New run's line for a switch, from E66's own row: its text and who set it; null when E66 has no row for it. */
-export function switchRowLine(rows: readonly RuleRow[], name: RuleSwitchName, projectName: string): { text: string; caveat: string | null } | null {
+export function switchRowLine(
+  rows: readonly RuleRow[], name: RuleSwitchName, projectName: string,
+): { text: string; source: string; caveat: string | null } | null {
   const r = rows.find((x) => x.kind === 'switch' && x.name === name);
-  return r ? { text: `${r.text}, ${switchSource(r.source, projectName)}`, caveat: r.caveat } : null;
+  return r ? { text: r.text, source: switchSource(r.source, projectName), caveat: r.caveat } : null;
 }
 
 /** A must row's one line (api.md §41.8): its force and the server's caveat, restyled ("Enforced for file edits…" reads

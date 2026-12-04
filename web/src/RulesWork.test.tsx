@@ -3,14 +3,18 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from './App';
-import type { MustBody, MustSuggest, RulesBody } from './contract';
+import type { MustBody, MustSuggest, RuleRow, RulesBody } from './contract';
 import type { Server } from './data';
 import { fixtureServer } from './fixtureSource';
 import { FIRST_PROJECT } from './fixtures.test-util';
-import { DUPLICATE, REMOVE_QUESTION, RULES_TOP_LINE } from './rules';
-import { COAUTHOR_CAVEAT, fixtureBroken, fixturePerl } from './fixtureRules';
+import { DUPLICATE, FORCE_WORDS, REMOVE_QUESTION, RULES_TOP_LINE, mustStatus } from './rules';
+import guardOffText from '../fixtures/rules/guard-off.json?raw';
+import runText from '../fixtures/rules/run.json?raw';
+import perlText from '../fixtures/rules/perl-missing.json?raw';
+import mustsText from '../fixtures/rules/musts.json?raw';
+import { fixtureBroken, fixturePerl } from './fixtureRules';
 import { RulesPanel } from './RulesPanel';
-import { ParseError } from './parse';
+import { ParseError, parseRules } from './parse';
 import { Refused, type RulesApi } from './data';
 
 /** The recorded server with every E67, E68, E69 and E70 call noted. */
@@ -50,6 +54,13 @@ const lineOf = (el: HTMLElement) => el.closest('label')?.parentElement?.textCont
 // A busy machine can take more than findBy's 1 s to open the panel (a CI-speed flake, seen once under TZ=UTC).
 const rulesPanel = (name: string) => screen.findByRole('complementary', { name }, { timeout: 5000 });
 /** The visible text of each row of a group, in order. */
+/** A New run line: its sentence and, in its own span, who set it. */
+const lineText = (text: string) => (_: string, el: Element | null) => el?.tagName === 'P' && el.textContent === text;
+/** A rule row by its headline as read (a value in backticks shows as code, without them). */
+const rowText = (headline: string) => (_: string, el: Element | null) => el?.tagName === 'LI' && el.firstElementChild?.textContent === headline;
+/** A paragraph by its whole text as read, across its code parts. */
+const paraText = (text: string | RegExp) => (_: string, el: Element | null) =>
+  el?.tagName === 'P' && (typeof text === 'string' ? el.textContent === text : text.test(el.textContent ?? ''));
 const rowsOf = (panel: HTMLElement, group: string) =>
   within(within(panel).getByRole('region', { name: group })).getAllByRole('listitem').map((li) => li.textContent ?? '');
 
@@ -69,29 +80,35 @@ describe('the Rules panel of a chat', () => {
     expect(groups.indexOf('Enforced')).toBeLessThan(groups.indexOf('Advice only'));
     // The heading says whose rules these are; the switches lead their groups, worded by their outcome.
     expect(within(panel).getByRole('heading', { name: 'This chat keeps the rules it started with' })).toBeTruthy();
+    // Each row, as recorded from the server: its plain text as the headline, its caveat, its exact setting muted; no
+    // label of the UI's own; in a chat no "in <stage>"; the source muted.
+    const recorded = parseRules(JSON.parse(runText));
+    // A value in backticks shows as code: its text without the backticks.
+    const plain = (t: string | null) => (t ?? '').replaceAll('`', '');
+    const line = (r: RuleRow, source: string, extra = '') =>
+      `${plain(r.text)}${r.changed ? ' changed since start' : ''}${plain(r.caveat)}${r.detail ?? ''}${source}${extra}`;
     const enforced = rowsOf(panel, 'Enforced');
-    expect(enforced[0]).toBe('Commits ask first: yesIt sees the command, not what a script runsdefault');
-    expect(enforced.some((t) => t.includes('Tako switch') || t.includes("enforced by Tako's hook"))).toBe(false);
-    // The co-author line blocks nothing: advice, with the honest caveat; its source as the project sees it.
+    const want = recorded.rules.filter((r) => r.force === 'enforced');
+    expect(enforced).toEqual(want.map((r) => line(r, r.kind === 'switch' ? 'default' : r.source)));
+    expect(enforced[0]).toBe(line(want[0], 'default'));
+    expect(enforced.filter((t) => t.includes('changed since start')).length).toBe(want.filter((r) => r.changed).length);
+    // The co-author switch is advice, first, its source as the project sees it.
     const advice = rowsOf(panel, 'Advice only');
-    expect(advice[0]).toBe(`Co-author line: removed${COAUTHOR_CAVEAT}set for Tako`);
-    expect(enforced.some((t) => t.includes('Co-author'))).toBe(false);
-    expect(enforced.find((t) => t.startsWith('Setting: attribution'))).toContain('Overridden by Tako: no co-author line');
-    expect(enforced.find((t) => t.startsWith('Hook: PreToolUse'))).toContain('changed since start');
-    expect(enforced.find((t) => t.startsWith('Permission allow: Bash(git:*)'))).toContain("Tako's hook still asks before a commit");
-    // A label that repeats the text is left out.
-    expect(enforced.find((t) => t.includes('Permission mode'))).toMatch(/^Permission mode: manual/);
-    // Recorded from the real server: the sandbox row off, the instructions file by its absolute path (another project's).
-    expect(advice[1]).toBe('Sandbox: offdefault');
-    expect(advice[2]).toBe('Instructions file: CLAUDE.mdin work · /Users/you/dev/shop/CLAUDE.mdMake it a must');
-    expect(rowsOf(panel, 'Not in force')[0]).toContain('~/.claude/settings.json');
+    const coauthor = recorded.rules.find((r) => r.name === 'no_coauthor') as RuleRow;
+    expect(advice[0]).toBe(line(coauthor, 'set for Tako'));
+    expect(advice.some((t) => t.includes(' in work'))).toBe(false);
+    // Not in force: the switch that is off first (its headline, no caveat), the plain lines last.
+    const sandboxOff = recorded.rules.find((r) => r.name === 'sandbox') as RuleRow;
+    expect(sandboxOff.force).toBe('off');
+    expect(rowsOf(panel, 'Not in force')[0]).toBe(line(sandboxOff, 'default'));
+    expect(rowsOf(panel, 'Not in force').slice(1)).toEqual(recorded.notInForce);
     // The chat's first message had a <boundaries> section: its three lines, last under Advice only, source muted.
     const advicePart = within(panel).getByRole('region', { name: 'Advice only' });
     const bounds = within(within(advicePart).getByRole('region', { name: 'Boundaries in your prompt' })).getAllByRole('listitem');
     expect(bounds.map((li) => li.textContent)).toEqual([
-      'Never touch the real Tako on port 8256.in work · First messageMake it a must',
-      'Do not commit.in work · First messageMake it a must',
-      'Touch no file under lib/, bin/ or t/.in work · First messageMake it a must',
+      'Never touch the real Tako on port 8256.First messageMake it a must',
+      'Do not commit.First messageMake it a must',
+      'Touch no file under lib/, bin/ or t/.First messageMake it a must',
     ]);
     expect(advice.slice(-3)).toEqual(bounds.map((li) => li.textContent));
   });
@@ -130,8 +147,8 @@ describe('the Rules panel of a chat', () => {
     expect(sets[1]).toEqual({ scope: 'project', project: FIRST_PROJECT, no_coauthor: null });
     expect(within(coauthor).getByRole<HTMLButtonElement>('button', { name: /^Use mine/ }).disabled).toBe(true);
     // The run keeps what it started with.
-    expect(rowsOf(panel, 'Enforced')[0]).toContain('Commits ask first: yes');
-    expect(rowsOf(panel, 'Advice only')[0]).toContain('Co-author line: removed');
+    expect(rowsOf(panel, 'Enforced')[0]).toMatch(/^Each commit or merge waits for your OK/);
+    expect(rowsOf(panel, 'Advice only')[0]).toMatch(/^Claude is no longer told to add itself as co-author/);
   });
 });
 
@@ -141,21 +158,32 @@ describe('runs with other rules', () => {
     open(recording().server);
     fireEvent.click(await runHeader());
     const panel = await rulesPanel('Rules of bugfix-tkt-1234');
-    // Its group, text and caveat are the server's.
-    await within(panel).findByRole('region', { name: 'Advice only' });
-    expect(rowsOf(panel, 'Advice only')[0]).toBe('Commits ask first: no.claude/settings.local.json allows Bash(git:*): commits go throughset by you');
+    // Its group, text and caveat are the server's: the group its `force` names (Not in force once it records "off").
+    await within(panel).findByRole('region', { name: 'Enforced' });
+    const guard = parseRules(JSON.parse(guardOffText)).rules.find((r) => r.name === 'commit_guard') as RuleRow;
+    expect(guard.force).not.toBe('enforced');
+    expect(rowsOf(panel, FORCE_WORDS[guard.force])[0]).toBe(
+      'Claude commits without asking.claude/settings.local.json allows gitcommit_guard off; allow Bash(git:*)set by you',
+    );
+    expect(within(panel).getByText('.claude/settings.local.json', { selector: 'code' })).toBeTruthy();
+    // A four-stage run: a row for all of them says nothing about stages; one for a few names them.
+    const enforced = rowsOf(panel, 'Enforced');
+    expect(enforced[0]).toBe('Stages edit files without askingAnything that needs your OK is refused: no one is there to answerPermission mode: acceptEdits, prompts offTako');
+    expect(enforced.find((t) => t.startsWith('Claude can only read files'))).toContain('in fix · .claude/agents/backend-engineer.md');
     expect(within(panel).getByRole('heading', { name: 'This run keeps the rules it started with' })).toBeTruthy();
   });
 
-  it('a run started without perl: the guard is Advice only, "no", with why; never Enforced', async () => {
+  it('a run started without perl: the guard is off, with why; never Enforced', async () => {
     window.history.replaceState(null, '', '/?run=bugfix-rerun');
     open(recording().server);
     fireEvent.click(await runHeader());
     const panel = await rulesPanel('Rules of bugfix-rerun');
-    await within(panel).findByRole('region', { name: 'Advice only' });
-    expect(rowsOf(panel, 'Advice only')[0]).toBe('Commits ask first: noperl not found: the guard cannot rundefault');
-    expect(rowsOf(panel, 'Enforced').some((t) => t.includes('Commits ask first'))).toBe(false);
-    expect(rowsOf(panel, 'Enforced').find((t) => t.startsWith('Permission allow'))).not.toContain("Tako's hook still asks");
+    await within(panel).findByRole('region', { name: 'Enforced' });
+    // As recorded: the guard row says why, in the group its force names; never in Enforced.
+    const guard = parseRules(JSON.parse(perlText)).rules.find((r) => r.name === 'commit_guard') as RuleRow;
+    expect(guard.force).not.toBe('enforced');
+    expect(rowsOf(panel, FORCE_WORDS[guard.force])[0]).toBe(`${guard.text}${(guard.caveat ?? '').replaceAll('`', '')}${guard.detail ?? ''}default`);
+    expect(rowsOf(panel, 'Enforced').some((t) => t.startsWith(guard.text))).toBe(false);
   });
 
   it('a run from before rules says so', async () => {
@@ -176,8 +204,10 @@ describe("New run's Options", () => {
     fireEvent.click(await screen.findByRole('button', { name: 'New run' }));
     const newRun = await screen.findByRole('complementary', { name: 'New run in Tako' });
     const lines = within(newRun).getByRole('region', { name: 'Rules' });
-    await within(lines).findByText('Co-author line: removed, set for Tako');
-    expect(within(lines).getByText('Commits ask first: yes, default')).toBeTruthy();
+    // Who set it in its own muted span, apart from the sentence.
+    await within(lines).findByText(lineText('Claude is no longer told to add itself as co-author · set for Tako'));
+    expect(within(lines).getByText('· default').className).toContain('muted');
+    expect(within(lines).getByText(lineText('Each commit or merge waits for your OK · default'))).toBeTruthy();
     fireEvent.click(within(lines).getByRole('button', { name: 'All rules…' }));
     const panel = await rulesPanel('Rules for new runs in Tako');
     expect(screen.queryByRole('complementary', { name: 'New run in Tako' })).toBeNull();
@@ -188,11 +218,12 @@ describe("New run's Options", () => {
     fireEvent.click(box(coauthor, 'For Tako'));
     await waitFor(() => expect(box(coauthor, 'For Tako').checked).toBe(false));
     // The rows above follow, as E66 words them: no row still says the line is removed.
-    await waitFor(() => expect(rowsOf(panel, 'Advice only')[0]).toBe('Co-author line: Claude adds itset for Tako'));
-    expect(rowsOf(panel, 'Enforced').some((t) => t.includes('Co-author line'))).toBe(false);
+    // Off now: under Not in force, with its exact setting.
+    await waitFor(() => expect(rowsOf(panel, 'Not in force')[0]).toBe("Claude adds itself as co-author to commitsClaude Code's defaultset for Tako"));
+    expect(rowsOf(panel, 'Enforced').some((t) => t.includes('Claude adds itself') || t.includes('no longer told'))).toBe(false);
     fireEvent.click(within(panel).getByRole('button', { name: 'Close' }));
     const back = await screen.findByRole('complementary', { name: 'New run in Tako' });
-    await within(back).findByText('Co-author line: Claude adds it, set for Tako');
+    await within(back).findByText(lineText('Claude adds itself as co-author to commits · set for Tako'));
   });
 
   it("without perl New run says commits do not ask, and why: E66's row, not the switch's on", async () => {
@@ -202,9 +233,10 @@ describe("New run's Options", () => {
       fireEvent.click(await screen.findByRole('button', { name: 'New run' }));
       const newRun = await screen.findByRole('complementary', { name: 'New run in Tako' });
       const lines = within(newRun).getByRole('region', { name: 'Rules' });
-      await within(lines).findByText('Commits ask first: no, default');
-      expect(within(lines).getByText('perl not found: the guard cannot run')).toBeTruthy();
-      expect(within(lines).queryByText(/Commits ask first: yes/)).toBeNull();
+      await within(lines).findByText(lineText('Claude commits without asking · default'));
+      expect(within(lines).getByText(paraText("perl was not found, so Tako's check cannot run. .claude/settings.local.json allows git"))).toBeTruthy();
+      expect(within(lines).getByText('.claude/settings.local.json', { selector: 'code' })).toBeTruthy();
+      expect(within(lines).queryByText(/waits for your OK/)).toBeNull();
     } finally {
       fixturePerl.found = true;
     }
@@ -246,7 +278,7 @@ describe('Make it a must (api.md §41.8)', () => {
   it('three clicks from a chat to a saved must: Rules, Make it a must on the line, Make it a must; E68 pre-picked it', async () => {
     const { server, suggests, musts } = recording();
     // The project's file has no git push must yet (the recorded one would make this a duplicate).
-    await server.rules.removeMust('m-7c2a', 'project', FIRST_PROJECT);
+    await server.rules.removeMust('m-830b', 'project', FIRST_PROJECT);
     open(server);
     await screen.findByRole('textbox', { name: 'Your message' });
     fireEvent.click(await runHeader()); // 1
@@ -261,7 +293,8 @@ describe('Make it a must (api.md §41.8)', () => {
     expect(within(d).getByRole<HTMLInputElement>('textbox', { name: 'Command words' }).value).toBe('git push');
     expect(within(d).getByText('Picked by Claude · $0.001')).toBeTruthy();
     // The preview, every sentence the server's: words, the exact rules, stages, the limit.
-    await within(d).findByText('Claude may not run git push, in chats and stages, from the next run or chat.');
+    await within(d).findByText(paraText('Claude cannot run git push, in chats and stages, from the next run or chat.'));
+    expect(within(d).getByText('git push', { selector: 'code' })).toBeTruthy();
     expect(within(within(d).getByRole('list', { name: 'Exact rules' })).getAllByRole('listitem').map((li) => li.textContent))
       .toEqual(['permissions.deny: Bash(git push:*)', 'tako-hook must: deny git push']);
     expect(within(d).getByText(/^Stages cannot run git push\. /)).toBeTruthy();
@@ -280,7 +313,7 @@ describe('Make it a must (api.md §41.8)', () => {
     // This chat keeps its rules: its line is matched against its frozen musts only.
     expect(within(row).queryByText('Made a must')).toBeNull();
     // A new run gets it.
-    expect((await server.rules.read(FIRST_PROJECT, null)).rules.some((r) => r.kind === 'must' && r.text === 'Claude may not run git push')).toBe(true);
+    expect((await server.rules.read(FIRST_PROJECT, null)).rules.some((r) => r.kind === 'must' && r.text === 'Claude cannot run `git push`')).toBe(true);
   });
 
   it('a duplicate has no save; For me previews for that file; a bad value shows the server words and no save', async () => {
@@ -374,7 +407,7 @@ describe('Make it a must (api.md §41.8)', () => {
     fireEvent.click(await runHeader());
     const panel = await rulesPanel('Rules of solo-chat');
     await within(panel).findByRole('region', { name: 'Advice only' });
-    const instructions = within(panel).getAllByRole('listitem').find((li) => li.textContent?.startsWith('Instructions file: CLAUDE.md'));
+    const instructions = within(panel).getAllByRole('listitem').find((li) => li.textContent?.includes('/Users/you/dev/shop/CLAUDE.md'));
     fireEvent.click(within(instructions as HTMLElement).getByRole('button', { name: 'Make it a must' }));
     const d = await dialog();
     fireEvent.change(within(d).getByRole('textbox', { name: 'Line' }), { target: { value: 'No Claude co-author line in commits.' } });
@@ -400,7 +433,7 @@ describe('Make it a must (api.md §41.8)', () => {
     fireEvent.click(await runHeader());
     const panel = await rulesPanel('Rules of solo-chat');
     await within(panel).findByRole('region', { name: 'Advice only' });
-    const instructions = within(panel).getAllByRole('listitem').find((li) => li.textContent?.startsWith('Instructions file: CLAUDE.md'));
+    const instructions = within(panel).getAllByRole('listitem').find((li) => li.textContent?.includes('/Users/you/dev/shop/CLAUDE.md'));
     fireEvent.click(within(instructions as HTMLElement).getByRole('button', { name: 'Make it a must' }));
     const d = await dialog();
     const field = within(d).getByRole<HTMLInputElement>('textbox', { name: 'Line' });
@@ -422,17 +455,19 @@ describe('must rows and the sandbox', () => {
     const panel = await rulesPanel('Rules of bugfix-tkt-1288');
     await within(panel).findByRole('region', { name: 'Enforced' });
     const rows = rowsOf(panel, 'Enforced');
-    expect(rows[2]).toBe('Must: Claude may not change files in prod/**Enforced · for file edits and shell writes; a program can still writefrom: Do not touch prod/.set for TakoRemove');
-    expect(rows[1]).toContain('Enforced · It sees the command, not what a script runs');
-    expect(rows.filter((t) => t.startsWith('Must:')).every((t) => /Enforced · ./.test(t))).toBe(true);
+    // As recorded: the text, its caveat on the "Enforced ·" line, the exact rules muted, from: its line, its file, Remove.
+    const prod = parseRules(JSON.parse(mustsText)).rules.find((r) => r.must?.id === 'm-6c0d') as RuleRow;
+    expect(rows[2]).toBe(`${prod.text.replaceAll('`', '')}${mustStatus(prod)}${prod.detail ?? ''}from: Do not touch prod/.set for TakoRemove`);
+    expect(rows.slice(1, 3).every((t) => /Enforced · ./.test(t))).toBe(true);
     // The boundary line it came from says so, stays advice, and offers no second must.
     const made = within(panel).getByText('Do not touch prod/.', { selector: 'span' }).closest('li') as HTMLElement;
     expect(made.textContent).toContain('Made a must');
     expect(within(made).queryByRole('button', { name: 'Make it a must' })).toBeNull();
-    // Sandbox off is advice, no caveat.
-    expect(rowsOf(panel, 'Advice only')).toContain('Sandbox: offdefault');
+    // Sandbox off: under Not in force, no caveat.
+    const sandboxOff = parseRules(JSON.parse(mustsText)).rules.find((r) => r.name === 'sandbox') as RuleRow;
+    expect(rowsOf(panel, 'Not in force')[0]).toBe(`${sandboxOff.text}${sandboxOff.detail ?? ''}default`);
 
-    const row = within(panel).getByText('Claude may not change files in prod/**').closest('li') as HTMLElement;
+    const row = within(panel).getByText(rowText('Claude cannot change files in prod/**'));
     // Remove asks; the focus goes to the question's Cancel, and back to Remove when cancelled.
     within(row).getByRole('button', { name: 'Remove' }).focus();
     fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
@@ -443,32 +478,32 @@ describe('must rows and the sandbox', () => {
     fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
     expect(removes).toEqual([]);
     fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
-    await waitFor(() => expect(removes).toEqual(['project:m-91be']));
+    await waitFor(() => expect(removes).toEqual(['project:m-6c0d']));
     // The run keeps it: "Removed for new runs" in Remove's place, the focus on the row.
     await waitFor(() => expect(within(row).queryByRole('button', { name: 'Remove' })).toBeNull());
     expect(within(row).getByText('Removed for new runs')).toBeTruthy();
     expect(document.activeElement).toBe(row);
-    expect(within(panel).getByText('Claude may not change files in prod/**')).toBeTruthy();
+    expect(within(panel).getByText(rowText('Claude cannot change files in prod/**'))).toBeTruthy();
   });
 
   it('with the sandbox on a path must has no caveat: no status line at all, never a bare Enforced', async () => {
     const { server } = recording();
     await server.rules.set({ scope: 'project', project: FIRST_PROJECT, sandbox: true });
     render(<RulesPanel api={server.rules} project={FIRST_PROJECT} projectName="Tako" run={null} onClose={() => {}} />);
-    const row = (await screen.findByText('Claude may not change files in prod/**')).closest('li') as HTMLElement;
-    expect(row.textContent).toBe('Must: Claude may not change files in prod/**from: Do not touch prod/.set for TakoRemove');
+    const row = await screen.findByText(rowText('Claude cannot change files in prod/**'));
+    expect(row.textContent).toBe('Claude cannot change files in prod/**permissions.deny: Edit(prod/**)from: Do not touch prod/.set for TakoRemove');
     // The command must keeps its caveat on the line.
-    expect((screen.getByText('Claude may not run git push').closest('li') as HTMLElement).textContent).toContain('Enforced · It sees the command');
+    expect(screen.getByText(rowText('Claude cannot run git push')).textContent).toContain('Enforced · A script that runs it is not caught');
   });
 
   it('a new run no longer lists a removed must', async () => {
     window.history.replaceState(null, '', '/');
     const { server } = recording();
     render(<RulesPanel api={server.rules} project={FIRST_PROJECT} projectName="Tako" run={null} onClose={() => {}} />);
-    const row = (await screen.findByText('Claude may not run git push')).closest('li') as HTMLElement;
+    const row = await screen.findByText(rowText('Claude cannot run git push'));
     fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
     fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
-    await waitFor(() => expect(screen.queryByText('Claude may not run git push')).toBeNull());
+    await waitFor(() => expect(screen.queryByText(rowText('Claude cannot run git push'))).toBeNull());
     // Its row is gone: the focus goes to the rows' heading, not the page.
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'A new run in Tako gets these rules' })));
   });
@@ -548,7 +583,7 @@ describe('the sandbox never goes on unasked, and a broken rules file is said', (
       fireEvent.click(box(coauthor, 'For Tako'));
       expect((await within(screen.getByRole('region', { name: 'New runs' })).findByRole('alert')).textContent).toBe(words);
       // E70
-      const row = (await screen.findByText('Claude may not run git push')).closest('li') as HTMLElement;
+      const row = await screen.findByText(rowText('Claude cannot run git push'));
       fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
       fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
       expect((await within(row).findByRole('alert')).textContent).toBe(words);
@@ -627,13 +662,13 @@ describe('Make it a must under pressure', () => {
     fireEvent.click(radio(d, 'No writes in a path'));
     const value = within(d).getByRole('textbox', { name: 'Path in the project' });
     fireEvent.change(value, { target: { value: 'a/**' } });
-    await within(d).findByText(/^Claude may not change files in a\/\*\*/);
+    await within(d).findByText(paraText(/^Claude cannot change files in a\/\*\*/));
     await waitFor(() => expect(save(d).disabled).toBe(false));
     fireEvent.change(value, { target: { value: 'b/**' } });
-    expect(within(d).queryByText(/^Claude may not change files in a\/\*\*/)).toBeNull();
+    expect(within(d).queryByText(paraText(/^Claude cannot change files in a\/\*\*/))).toBeNull();
     expect(save(d).disabled).toBe(true);
     held.settle();
-    await within(d).findByText(/^Claude may not change files in b\/\*\*/);
+    await within(d).findByText(paraText(/^Claude cannot change files in b\/\*\*/));
     fireEvent.click(save(d));
     fireEvent.click(save(d));
     await waitFor(() => expect(screen.queryByRole('region', { name: 'Make it a must' })).toBeNull());
@@ -662,23 +697,105 @@ describe('Remove under pressure', () => {
   it('a double click on Remove sends E70 once', async () => {
     const { server, removes } = recording();
     panelOf(server.rules);
-    const row = (await screen.findByText('Claude may not run git push')).closest('li') as HTMLElement;
+    const row = await screen.findByText(rowText('Claude cannot run git push'));
     fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
     const confirm = within(row).getByRole('button', { name: 'Remove' });
     fireEvent.click(confirm);
     fireEvent.click(confirm);
-    await waitFor(() => expect(screen.queryByText('Claude may not run git push')).toBeNull());
-    expect(removes).toEqual(['project:m-7c2a']);
+    await waitFor(() => expect(screen.queryByText(rowText('Claude cannot run git push'))).toBeNull());
+    expect(removes).toEqual(['project:m-830b']);
   });
 
   it('already removed (404, another tab): no error, the rows read again without it', async () => {
     const { server } = recording();
     panelOf(server.rules);
-    const row = (await screen.findByText('Claude may not run git push')).closest('li') as HTMLElement;
-    await server.rules.removeMust('m-7c2a', 'project', FIRST_PROJECT);
+    const row = await screen.findByText(rowText('Claude cannot run git push'));
+    await server.rules.removeMust('m-830b', 'project', FIRST_PROJECT);
     fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
     fireEvent.click(within(row).getByRole('button', { name: 'Remove' }));
-    await waitFor(() => expect(screen.queryByText('Claude may not run git push')).toBeNull());
+    await waitFor(() => expect(screen.queryByText(rowText('Claude cannot run git push'))).toBeNull());
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('plain words and where (api.md §40.5)', () => {
+  const row = (over: Partial<RuleRow>): RuleRow => ({
+    force: 'enforced', kind: 'mode', name: null, effect: null, text: 'x', caveat: null, detail: null, where: null, source: 'Tako',
+    changed: null, must: null, madeMust: null, canMust: false, ...over,
+  });
+  const stages = Array.from({ length: 28 }, (_, i) => `s${i + 1}`);
+  const panelWith = (rules: RuleRow[], stageCount: number | null) => {
+    const real = fixtureServer().rules;
+    const api: RulesApi = {
+      ...real,
+      read: async (p, r) => (r === null ? real.read(p, r) : { ...(await real.read(FIRST_PROJECT, null)), frozen: true, stageCount, rules }),
+    };
+    render(<RulesPanel api={api} project={FIRST_PROJECT} projectName="Tako" run="r1" nameOf={(id) => id.toUpperCase()} onClose={() => {}} />);
+  };
+
+  it('text as the headline, a value in backticks as code, then the caveat, then the exact setting muted', async () => {
+    panelWith([row({
+      kind: 'permission', effect: 'deny', text: 'Claude cannot run `git push --force …`', caveat: 'A script that runs it is not caught',
+      detail: 'deny Bash(git push --force:*)', source: '.claude/settings.json',
+    })], 1);
+    const li = (await screen.findByText('git push --force …')).closest('li') as HTMLElement;
+    expect(within(li).getByText('git push --force …').tagName).toBe('CODE');
+    expect([...li.querySelectorAll('p')].map((p) => p.textContent)).toEqual([
+      'A script that runs it is not caught', 'deny Bash(git push --force:*)', '.claude/settings.json',
+    ]);
+    expect(li.textContent?.startsWith('Claude cannot run git push --force …')).toBe(true);
+  });
+
+  it('where: nothing for all stages, the names for 1 to 3, else "in N of M stages ▸" that opens to the names', async () => {
+    panelWith([
+      row({ text: 'Stages edit files without asking', where: stages }),
+      row({ text: 'Two stages', where: ['fix', 'review'] }),
+      row({ text: 'Five stages', where: ['a', 'b', 'c', 'd', 'e'] }),
+      row({ text: 'Every stage', where: null }),
+    ], 28);
+    const liOf = async (text: string) => (await screen.findByText(text)).closest('li') as HTMLElement;
+    expect((await liOf('Stages edit files without asking')).textContent).toMatch(/askingTako$/);
+    expect((await liOf('Every stage')).textContent).toMatch(/stageTako$/);
+    expect((await liOf('Two stages')).textContent).toContain('in FIX, REVIEW · Tako');
+    const five = await liOf('Five stages');
+    const fold = within(five).getByRole('button', { name: 'in 5 of 28 stages ▸' });
+    expect(fold.getAttribute('aria-expanded')).toBe('false');
+    expect(within(five).queryByText('A, B, C, D, E')).toBeNull();
+    fireEvent.click(fold);
+    expect(within(five).getByText('A, B, C, D, E')).toBeTruthy();
+    expect(within(five).getByRole('button', { name: 'in 5 of 28 stages ▾' }).getAttribute('aria-expanded')).toBe('true');
+    // The 28 names never show inline.
+    expect(screen.queryByText(/S1, S2/)).toBeNull();
+  });
+
+  it('nothing about stages in a chat (stage_count 1)', async () => {
+    panelWith([row({ text: 'Claude asks you before it edits a file or runs a command', where: ['work'] })], 1);
+    const li = (await screen.findByText('Claude asks you before it edits a file or runs a command')).closest('li') as HTMLElement;
+    expect(li.textContent).not.toMatch(/ in |stages|WORK/);
+  });
+});
+
+describe('off switches, the exact setting and the badge (UX)', () => {
+  it('a switch that is off sits under Not in force with its headline and caveat, never under Advice only', async () => {
+    const { server } = recording();
+    await server.rules.set({ scope: 'project', project: FIRST_PROJECT, commit_guard: false });
+    render(<RulesPanel api={server.rules} project={FIRST_PROJECT} projectName="Tako" run={null} onClose={() => {}} />);
+    const off = await screen.findByRole('region', { name: 'Not in force' });
+    await waitFor(() => expect(rowsOf(document.body, 'Not in force').some((t) => t.startsWith('Claude commits without asking'))).toBe(true));
+    const rows = rowsOf(document.body, 'Not in force');
+    expect(rows.find((t) => t.startsWith('Claude commits without asking'))).toContain('.claude/settings.local.json allows git');
+    expect(rows.find((t) => t.startsWith('Commands Claude runs can write anywhere and reach any site'))).toContain('Sandbox off');
+    expect(within(off).getAllByRole('listitem').at(-1)?.textContent).toContain('~/.claude/settings.json');
+    const advice = rowsOf(document.body, 'Advice only');
+    expect(advice.some((t) => t.startsWith('Claude commits without asking') || t.startsWith('Commands Claude runs'))).toBe(false);
+  });
+
+  it('the exact setting is one cut line, all of it on hover (title) and focus', async () => {
+    const { server } = recording();
+    render(<RulesPanel api={server.rules} project={FIRST_PROJECT} projectName="Tako" run={null} onClose={() => {}} />);
+    const detail = await screen.findByText("Tako's hook on git commit, merge, pull, cherry-pick, revert, rebase, am");
+    expect(detail.getAttribute('title')).toBe(detail.textContent);
+    expect(detail.tabIndex).toBe(0);
+    expect(detail.className).toMatch(/detail/);
   });
 });

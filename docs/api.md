@@ -127,6 +127,7 @@ arrives on the stream, never from the POST response.
 | E71 | `POST /api/runs/{id}/status` | Set or clear a run's own status and note; writes `run-status` (section 42) |
 | E72 | `GET /api/statuses` | The default status list and every project's own list (section 42) |
 | E73 | `POST /api/statuses` | Replace or remove the default list or a project's list (section 42) |
+| E74 | `GET /api/spend?range=` | Tako's spend per project and per agent (subagents split from the stream files), as an estimated share of the weekly window and in dollars; this week also shows the use outside Tako (section 43) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -6853,7 +6854,7 @@ One script shipped with Tako, `resources/hooks/tako-hook` (perl, which macOS has
 - **Not seen:** the guard reads the command text, not what a program does. A commit inside a script file (`sh ./c.sh`), `make` or `python x.py` goes through. The guard is not a sandbox.
 - **Over-cautious, known:** it asks on the words anywhere in the text, quotes included (`grep "git merge" notes.md`). In a chat that is one extra card; in a stage, a refusal.
 - **Off:** no hook. Commits still ask unless a project rule allows git (rules-constraints finding 2); E66 says which.
-- **perl missing:** the hook cannot run. At start Tako checks that perl is on PATH; if not, `rules` records `"perl": false` and E66's guard row reads "Commits ask first: no", caveat "perl not found: the guard cannot run", labelled advice, never enforced.
+- **perl missing:** the hook cannot run. At start Tako checks that perl is on PATH; if not, `rules` records `"perl": false` and E66's guard row reads "Tako cannot check commits", caveat "perl was not found, so the check cannot run", labelled advice, never enforced.
 
 ### 40.3 What loaded: the `InstructionsLoaded` hook
 
@@ -6903,30 +6904,102 @@ Without `run`: the switches a new run in `project` would get now, and the config
 ```
 GET /api/rules?project=-Users-you-dev-shop&run=2026-12-02-solo-fix-the-login
 200 {"switches": {"no_coauthor": {"on": true, "from": "project"}, "commit_guard": {"on": true, "from": "default"}},
-     "frozen": true,
+     "frozen": true, "stage_count": 1,
      "rules": [
-       {"force": "enforced", "kind": "switch", "name": "commit_guard", "text": "Commits ask first: yes", "caveat": "It sees the command, not what a script runs", "where": null, "source": "Tako", "changed": null},
-       {"force": "enforced", "kind": "mode", "text": "Permission mode: manual", "caveat": null, "where": ["work"], "source": "Tako", "changed": null},
-       {"force": "enforced", "kind": "permission", "effect": "allow", "text": "Bash(git:*)", "caveat": "Tako's hook still asks before a commit", "where": null, "source": ".claude/settings.local.json", "changed": false},
-       {"force": "enforced", "kind": "hook", "text": "PreToolUse Bash: ./scripts/guard.sh", "caveat": null, "where": null, "source": ".claude/settings.json", "changed": true},
-       {"force": "enforced", "kind": "setting", "text": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"", "caveat": "Overridden by Tako: no co-author line", "where": null, "source": ".claude/settings.json", "changed": false},
-       {"force": "advice", "kind": "switch", "name": "no_coauthor", "text": "Co-author line: removed", "caveat": "Removed from Claude's instructions; Claude could still write one", "where": null, "source": ".tako/rules.json", "changed": null},
-       {"force": "advice", "kind": "instructions", "text": "CLAUDE.md", "caveat": null, "where": ["work"], "source": "/Users/you/dev/shop/CLAUDE.md", "changed": null},
-       {"force": "advice", "kind": "boundary", "text": "Never push to main", "caveat": null, "where": ["work"], "source": "Task text", "changed": null},
-       {"force": "advice", "kind": "framework", "text": "Framework full: appended prompt", "caveat": null, "where": null, "source": "~/.claude/CLAUDE.md", "changed": null}],
+       {"force": "enforced", "kind": "switch", "name": "commit_guard", "text": "Each commit or merge waits for your OK", "caveat": "A script that commits is not caught", "detail": "Tako's hook on git commit, merge, pull, cherry-pick, revert, rebase, am", "where": null, "source": "Tako", "changed": null},
+       {"force": "enforced", "kind": "mode", "text": "Claude asks you before it edits a file or runs a command", "caveat": "Reading files, and commands your project allows, go ahead without asking", "detail": "Permission mode: manual", "where": ["work"], "source": "Tako", "changed": null},
+       {"force": "enforced", "kind": "permission", "effect": "allow", "text": "Claude can run `git …` without asking", "caveat": "Commits still wait for your OK (Tako's commit check)", "detail": "allow Bash(git:*)", "where": null, "source": ".claude/settings.local.json", "changed": false},
+       {"force": "enforced", "kind": "hook", "text": "A script checks before Claude runs a command", "caveat": "It can block the command", "detail": "PreToolUse Bash: ./scripts/guard.sh", "where": null, "source": ".claude/settings.json", "changed": true},
+       {"force": "enforced", "kind": "setting", "text": "Your project's co-author line for commits is not used", "caveat": "Tako's co-author switch replaces it", "detail": "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"", "where": null, "source": ".claude/settings.json", "changed": false},
+       {"force": "advice", "kind": "switch", "name": "no_coauthor", "text": "Claude is no longer told to add itself as co-author", "caveat": "Nothing blocks the line: Claude could still write it", "detail": "attribution: {\"commit\": \"\", \"pr\": \"\"}", "where": null, "source": ".tako/rules.json", "changed": null},
+       {"force": "advice", "kind": "instructions", "text": "Claude read the instructions in CLAUDE.md", "caveat": null, "detail": null, "where": ["work"], "source": "/Users/you/dev/shop/CLAUDE.md", "changed": null},
+       {"force": "advice", "kind": "boundary", "text": "Never push to main", "caveat": null, "detail": null, "where": ["work"], "source": "Task text", "changed": null},
+       {"force": "advice", "kind": "framework", "text": "Claude also gets the instructions of your framework \"full\"", "caveat": null, "detail": "Appended to Claude's system prompt", "where": null, "source": "~/.claude/CLAUDE.md", "changed": null}],
      "not_in_force": ["~/.claude/settings.json: Tako runs with project and local settings only."],
      "cut": false, "problem": null}
 ```
 
-- **A row:** `force` (`enforced` or `advice`), `kind`, `text` (one line, made by the server), `caveat` (one line or `null`), `where` (block ids, or `null` for all), `source` (a path in the tree, `~/…` under HOME, an absolute path elsewhere, or `Tako`; a switch's is `.tako/rules.json`, `~/.tako/rules.json` or `Tako`), `changed` (`true` when the file's hash differs now; `null` without a hash or without `run`). A switch row adds `name`.
-- **Order:** enforced first (switch `commit_guard`, mode, permission `deny` `ask` `allow`, hook, setting, tools), then advice (switch `no_coauthor`, instructions in load order, agent, boundary, framework). A switch row opens its group.
-- **The two switch lines:** `commit_guard` on: "Commits ask first: yes", caveat "It sees the command, not what a script runs"; off: "Commits ask first: no", `force: "advice"`, with the caveat "Commits still ask unless a rule allows git" or "`<source>` allows `<rule>`: commits go through"; on without perl: "Commits ask first: no", caveat "perl not found: the guard cannot run", `force: "advice"` (40.2). `no_coauthor` is always `advice`: on: "Co-author line: removed", caveat "Removed from Claude's instructions; Claude could still write one"; off: "Co-author line: Claude adds it".
-- **Overrides:** a project setting Tako's `--settings` replaces is a `setting` row with the caveat "Overridden by Tako: …"; `disableAllHooks: true` gives "Overridden by Tako: hooks stay on".
-- **Rows from the run's record:** `mode` per block (a stage: "acceptEdits, nobody answers prompts"; a chat: its current mode from the fold); `framework` from `run-started`'s `framework` (§12.3); `instructions` from `instructions.jsonl` (`where`: the blocks of the sessions that loaded it; one row per file); `boundary` (below).
+- **A row:** `force` (`enforced`, `advice`, or `off`: a switch that is off or cannot run; never counted as Enforced, shown under "Not in force"), `kind`, `text` (one line in plain words, made by the server: what it means for you), `caveat` (one line or `null`: the limit), `detail` (the exact setting, shown muted, or `null`), `where` (block ids, or `null` for all; always the full list), `source` (a path in the tree, `~/…` under HOME, an absolute path elsewhere, or `Tako`; a switch's is `.tako/rules.json`, `~/.tako/rules.json` or `Tako`), `changed` (`true` when the file's hash differs now; `null` without a hash or without `run`). A switch row adds `name`.
+- **Order:** enforced first (switch `commit_guard`, mode, permission `deny` `ask` `allow`, hook, setting, tools), then advice (switch `no_coauthor`, instructions in load order, agent, boundary, framework), then `off` (the switches that are off). A switch row opens its group.
+- **The switch lines:** `commit_guard` on is enforced; off, or on without perl (40.2), it is `force: "off"`. `no_coauthor` on is `advice`, off is `off`. Their words lead with the effect: the table below. The commit check's words depend on the run: a **chat** (every stage interactive, or AI-conducted), a **pipeline** (no interactive stage), or both (a mix, or no `run`).
+- **Overrides:** a project setting Tako's `--settings` replaces is a `setting` row (`attribution`, `disableAllHooks: true`); its words say it is not used (table below).
+- **Rows from the run's record:** `mode` per block, grouped by mode (a stage: `acceptEdits` with prompts off; a chat: its current mode from the fold); `framework` from `run-started`'s `framework` (§12.3); `instructions` from `instructions.jsonl` (`where`: the blocks of the sessions that loaded it; one row per file); `boundary` (below).
 - **`boundary` rows** (decided by the maintainer 2026-12-02): a prompt made by /build-prompt carries a `<boundaries>…</boundaries>` section. When a run's task text (`run-started.parameters`: New run's Task and More information) or a chat's first message (its first `block-started.message`) holds one, E66 adds one row per line of it: `force: "advice"`, `kind: "boundary"`, `text` the line trimmed with a markdown bullet or number dropped, cut to 200 characters; `where` the blocks it was handed to (the stages whose `block-started.inputs` name that parameter, or the chat), `null` when none yet; `source` `"Task text"` or `"First message"`; `caveat` and `changed` `null`. A line in both is one row with both places. At most 40 rows. An unclosed tag gives none; angle brackets inside the text are kept. Read from `events.jsonl` only, never frozen: no new event.
 - **`not_in_force`:** `~/.claude/settings.json` always; `~/.claude/CLAUDE.md` when the framework excludes it.
 - **`frozen`:** `false` without `run`, and for a run without `rules` (then only the record rows show, and the panel says so).
 - **Neither `project` nor `run`:** `200`; `switches` resolve personal, then default (no project level); `rules` holds only the two switch rows. The switch toggles read only `switches` from it.
+- **`stage_count`:** the number of stages in the run's frozen graph (an AI-conducted run counts 1). `null` without `run`. See "Where" below.
+
+#### Plain words
+
+Each row says what it means for you: what Claude can or cannot do. The setting's name goes to `detail`. Enforced and Advice only, and every limit, stay exactly as before.
+
+- **Made at read time.** `run-started.rules.read[].text` keeps the technical form: no log change. E66 makes `text` and `caveat` from it and puts it in `detail`. Old runs get plain words too. Server checks (`allows-git`, `changed`) read the technical form, never `text`.
+- **Code in backticks** (`git …`, `prod/**`) is the user's own value; the UI shows it as code.
+- **Switch `sandbox` and `must` rows:** §41.7.
+- **Fixtures** (40.8, 41.9) take the new words, `detail` and `stage_count`.
+
+| Kind · case | Today: `text` · `caveat` | New `text` | New `caveat` | `detail` |
+|---|---|---|---|---|
+| switch `commit_guard` on, a chat | "Commits ask first: yes" · "It sees the command, not what a script runs" | Each commit or merge waits for your OK | A script that commits is not caught | Tako's hook on git commit, merge, pull, cherry-pick, revert, rebase, am |
+| switch `commit_guard` on, a pipeline | as above | Stages cannot commit or merge | A script that commits is not caught | as above |
+| switch `commit_guard` on, both (a mix, or no `run`) | as above | Each commit or merge waits for your OK | In stages it is refused: no one is there to answer. A script that commits is not caught | as above |
+| switch `commit_guard` off (`force: "off"`) | "Commits ask first: no" · "Commits still ask unless a rule allows git" | Commits get no extra check from Tako | They still wait for your OK, as any command does, unless a project rule allows git | commit_guard off |
+| switch `commit_guard` off, a pipeline (`off`) | as above | Commits get no extra check from Tako | In stages they are refused unless a rule allows git | commit_guard off |
+| switch `commit_guard` off, a rule allows git (`off`) | "Commits ask first: no" · "`.claude/settings.local.json` allows `Bash(git:*)`: commits go through" | Claude commits without asking | `<source>` allows git | commit_guard off; allow `<rule>` |
+| switch `commit_guard` on, no perl (`off`) | "Commits ask first: no" · "perl not found: the guard cannot run" | as off: Commits get no extra check from Tako, or Claude commits without asking | perl was not found, so Tako's check cannot run. Then the off caveat | commit_guard on; perl missing (; allow `<rule>`) |
+| switch `no_coauthor` on | "Co-author line: removed" · "Removed from Claude's instructions; Claude could still write one" | Claude is no longer told to add itself as co-author | Nothing blocks the line: Claude could still write it | `attribution: {"commit": "", "pr": ""}` |
+| switch `no_coauthor` off (`off`) | "Co-author line: Claude adds it" · — | Claude adds itself as co-author to commits | — | Claude Code's default |
+| mode, a stage | "Permission mode: acceptEdits, nobody answers prompts" · — | Stages edit files without asking | Anything that needs your OK is refused: no one is there to answer | Permission mode: acceptEdits, prompts off |
+| mode, chat `manual` | "Permission mode: manual" · — | Claude asks you before it edits a file or runs a command | Reading files, and commands your project allows, go ahead without asking | Permission mode: manual |
+| mode, chat `acceptEdits` | "Permission mode: acceptEdits" · — | Claude edits files without asking | Commands still ask you first, unless a rule allows them | Permission mode: acceptEdits |
+| mode, chat `plan` | "Permission mode: plan" · — | Claude only reads and plans: it does not edit your code | Once you approve the plan, it asks as in manual | Permission mode: plan |
+| permission `deny` `Bash(git push --force:*)` | "Bash(git push --force:*)" · — | Claude cannot run `git push --force …` | A script that runs it is not caught | deny Bash(git push --force:*) |
+| permission `ask` `Bash(npm publish:*)` | "Bash(npm publish:*)" · — | Claude asks you before running `npm publish …` | In stages it is refused: no one is there to answer | ask Bash(npm publish:*) |
+| permission `allow` `Bash(git:*)`, guard on | "Bash(git:*)" · "Tako's hook still asks before a commit" | Claude can run `git …` without asking | Commits still wait for your OK (Tako's commit check); in a pipeline: Stages still cannot commit or merge (Tako's commit check) | allow Bash(git:*) |
+| permission `deny` `Edit(prod/**)` | "Edit(prod/**)" · — | Claude cannot edit `prod/**` | Sandbox off: a program Claude starts can still write there. On: — | deny Edit(prod/**) |
+| permission `deny` `Read(.env)` | "Read(.env)" · — | Claude cannot read `.env` | Sandbox off: a program Claude starts can still read it. On: — | deny Read(.env) |
+| permission `deny` `WebFetch(domain:x.com)` | "WebFetch(domain:x.com)" · — | Claude cannot fetch pages from `x.com` | A command (curl, a script) can still reach it | deny WebFetch(domain:x.com) |
+| permission `allow` `mcp__github__create_issue` | "mcp__github__create_issue" · — | Claude can use `create_issue` (MCP server `github`) without asking | — | allow mcp__github__create_issue |
+| hook `PreToolUse Bash` | "PreToolUse Bash: ./scripts/guard.sh" · — | A script checks before Claude runs a command | It can block the command | PreToolUse Bash: ./scripts/guard.sh |
+| hook `PostToolUse Edit` | "PostToolUse Edit: ./fmt.sh" · — | A script runs after Claude edits a file | It runs after: it cannot undo the edit | PostToolUse Edit: ./fmt.sh |
+| setting `attribution.commit` (`.pr`) | "attribution.commit: \"Co-Authored-By: Bot <bot@x>\"" · "Overridden by Tako: no co-author line" | Your project's co-author line for commits (pull requests) is not used | Tako's co-author switch replaces it | attribution.commit: "…" |
+| setting `disableAllHooks` | "disableAllHooks: true" · "Overridden by Tako: hooks stay on" | Your setting that turns hooks off is not used | Tako keeps hooks on: its checks and your project's hooks run | disableAllHooks: true |
+| tools, an agent's `tools:` | "Only Read, Grep, Edit, Bash" · — | Claude can only read files, search, edit files and run commands | — | tools: Read, Grep, Edit, Bash |
+| tools, R2 in `parallel` | "No Edit, Write, NotebookEdit: inside parallel" · — | Parallel stages cannot use Claude's file-editing tools | A command they run can still write files | --disallowedTools Edit,Write,NotebookEdit |
+| instructions | "CLAUDE.md" · — | Claude read the instructions in `CLAUDE.md` (the short path) | — | — (`source` has the full path) |
+| agent | "Agent backend-engineer" · — | Claude works as the agent `backend-engineer` | — | — |
+| framework | "Framework full: appended prompt" · — | Claude also gets the instructions of your framework "full" | — | Appended to Claude's system prompt |
+| boundary | the line · — | the line, unchanged | — | — |
+| boundary, made a must | the line · "Made a must" | the line, unchanged | Made a must: see Enforced | — |
+
+**Permission rows, the general form.** `deny`: "Claude cannot <do>". `ask`: "Claude asks you before <doing>", caveat "In stages it is refused: no one is there to answer". `allow`: "Claude can <do> without asking".
+
+| Rule | <do> |
+|---|---|
+| `Bash(P:*)`, `Bash(P *)` | run `P …` |
+| `Bash(C)` | run `C` |
+| `Bash`, `Bash(*)` | run any command |
+| `Edit(G)`, `Write(G)` | edit `G` |
+| `Edit`, `Write` | edit any file |
+| `Read(G)` / `Read` | read `G` / read any file |
+| `WebFetch(domain:H)` / `WebFetch` | fetch pages from `H` / fetch web pages |
+| `WebSearch` | search the web |
+| `mcp__S__T` / `mcp__S` | use `T` (MCP server `S`) / use the tools of MCP server `S` |
+| any other `T(x)` / `T` | use `T` for `x` / use `T` |
+
+- **Permission caveats:** a Bash `deny` or `ask`: "A script that runs it is not caught" (after the stage sentence for `ask`). An `Edit`/`Read` `deny`: the program limit, `null` with the sandbox on. A `WebFetch` `deny`: "A command (curl, a script) can still reach it", sandbox on or off (not measured with the sandbox). An `allow` that lets git through, guard on: "Commits still wait for your OK (Tako's commit check)", in a pipeline "Stages still cannot commit or merge (Tako's commit check)". Others: `null`.
+- **Hook rows:** `PreToolUse`: "A script checks before Claude <acts>", caveat "It can block <it>". `PostToolUse`: "A script runs after Claude <acts>", caveat "It runs after: it cannot undo <it>". `UserPromptSubmit`: "A script reads each message before Claude does", caveat "It can block the message". Any other event: "A script runs at `<event>`", caveat `null`. <acts> by matcher: `Bash` runs a command; `Edit`, `Write`, `MultiEdit` edits a file; `Read` reads a file; `WebFetch` fetches a page; none or `*` uses any tool; else uses `<matcher>`.
+- **Tool words** (tools rows): Read read files; Grep search; Glob find files; Edit, MultiEdit edit files; Write create files; Bash run commands; WebFetch fetch web pages; WebSearch search the web; NotebookEdit edit notebooks; Task, Agent start helper agents; `mcp__S__T` use `T` (MCP `S`); else the name.
+
+#### Where: which stages a row applies to
+
+- **The server keeps the full list** in `where`. It never cuts it.
+- **The UI shows,** in this order:
+  - nothing, when `stage_count` is `null` or 1 (a chat, or New run);
+  - nothing, when `where` is `null` or names every stage (`where` length = `stage_count`): a rule that holds everywhere needs no place;
+  - the names inline, for 1 to 3 stages ("in fix, review");
+  - else "in N of M stages ▸" (M = `stage_count`); a click shows the names.
 
 ### 40.6 E67 `POST /api/rules`: set a switch
 
@@ -6945,7 +7018,7 @@ POST /api/rules  {"scope": "mine", "commit_guard": false}
 
 - **Rules** in each run's header, next to the framework name (a chat is a run). It opens a side panel from E66 with `run`.
 - **Top line:** "Enforced: Claude Code applies it, whatever Claude does. Advice only: text Claude reads and may ignore."
-- **Two groups, Enforced then Advice only.** Each row shows its plain label, `text`, the `caveat` under it, `where`, and `source` muted. It shows "changed since start" when `changed`. "Not in force" lines sit at the foot, muted.
+- **Two groups, Enforced then Advice only.** Each row shows its plain label, `text`, the `caveat` under it, `where` as 40.5's "Where" says, and `detail` and `source` muted. It shows "changed since start" when `changed`. "Not in force" lines sit at the foot, muted.
 - **Under the switches:** "This run keeps the rules it started with." Then "Change for new runs" with two toggles per switch, For me and For <project>. Each has a Reset for the project (E67 `null`).
 - **New run's Options:** the two switches with where each comes from (E66 without `run`), and "All rules…" opening the same panel for the chosen project.
 - **No `rules`:** "Not recorded: this run started before rules were recorded."
@@ -6970,6 +7043,8 @@ POST /api/rules  {"scope": "mine", "commit_guard": false}
 
 - **Maintainer, 2026-12-02:** the co-author switch (`attribution`, commit and PR) and the commit guard (Tako's hook, `disableAllHooks: false`), both on by default; per project in `<main folder>/.tako/rules.json` over personal `~/.tako/rules.json`; stages refuse the ask; `attribution` labelled as removed from Claude's instructions; Tako's overrides shown; instruction files from an `InstructionsLoaded` hook; every rule labelled Enforced or Advice only, Enforced first.
 - **Architect, 2026-12-02 (veto here):** the guard asks on `commit`, `merge`, `pull`, `cherry-pick`, `revert`, `rebase`, `am`, not `commit-tree`, `stash`, `tag`; one shipped perl script for both hooks; `instructions.jsonl` in the run folder as a process output; frozen in `run-started`; the project file symmetric for both switches.
+- **Conductor, after the maintainer found the rows unreadable, 2026-12-04 (veto here):** every row's `text` and `caveat` in plain words, the effect on Claude, never the setting's name; the exact setting in a new `detail`, muted; made at read time, so no log change; `where` stays the full list, and a new `stage_count` lets the UI show nothing for a row that holds in every stage, 1 to 3 names, or "in N of M stages ▸", and nothing in a chat (after UX: "in all stages" on most rows buried the few that hold only somewhere).
+- **Conductor, after UX, 2026-12-04 (veto here):** the commit check speaks to the run (a pipeline: "Stages cannot commit or merge", and its git allow rule never says commits wait for you; a chat: no stage sentence); a switch that is off or cannot run is `force: "off"`, under "Not in force", its words leading with the effect; sandbox off reads "Commands Claude runs can write anywhere and reach any site" with no caveat; the manual caveat drops the untested read-only-commands claim; every enforced must and permission row says "cannot".
 
 ### 40.11 Out
 
@@ -6983,11 +7058,11 @@ More switches (push, PRs); editing a project's allow rules from the panel (Tako 
 
 | `template` | `value` | Compiles to (always) | With `sandbox` on, also | Label without the sandbox |
 |---|---|---|---|---|
-| `no-command` | Command words, e.g. `git push` | `permissions.deny` `Bash(<value>:*)`, and the `must` hook answers `deny` (41.3) | Nothing more | Enforced, caveat "It sees the command, not what a script runs" |
-| `ask-command` | Command words | `permissions.ask` `Bash(<value>:*)`, and the `must` hook answers `ask` | Nothing more | Enforced, caveat "Stages: never, nobody can answer. It sees the command, not what a script runs" |
-| `no-write` | A glob in the tree, e.g. `prod/**` | `permissions.deny` `Edit(<value>)` | Nothing more: the sandbox enforces the `Edit` deny itself (V30, V31) | "Enforced for file edits and shell writes; a program can still write" |
-| `no-read` | A glob in the tree | `permissions.deny` `Read(<value>)` | Nothing more: the sandbox enforces the `Read` deny itself (V31) | "Enforced for file reads and shell reads; a program can still read" |
-| `no-host` | A host, e.g. `api.stripe.com` | `permissions.deny` `WebFetch(domain:<value>)`, and the `must` hook answers `deny` on the host in a Bash command | `sandbox.network.deniedDomains` `[<value>]` | "Enforced for web fetches and commands that name the host; a program can still connect" |
+| `no-command` | Command words, e.g. `git push` | `permissions.deny` `Bash(<value>:*)`, and the `must` hook answers `deny` (41.3) | Nothing more | Enforced, caveat "A script that runs it is not caught" |
+| `ask-command` | Command words | `permissions.ask` `Bash(<value>:*)`, and the `must` hook answers `ask` | Nothing more | Enforced, caveat "In stages it is refused: no one is there to answer. A script that runs it is not caught" |
+| `no-write` | A glob in the tree, e.g. `prod/**` | `permissions.deny` `Edit(<value>)` | Nothing more: the sandbox enforces the `Edit` deny itself (V30, V31) | "Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there" |
+| `no-read` | A glob in the tree | `permissions.deny` `Read(<value>)` | Nothing more: the sandbox enforces the `Read` deny itself (V31) | "Blocks Claude's reads and shell reads. A program Claude starts can still read there" |
+| `no-host` | A host, e.g. `api.stripe.com` | `permissions.deny` `WebFetch(domain:<value>)`, and the `must` hook answers `deny` on the host in a Bash command | `sandbox.network.deniedDomains` `[<value>]` | "Blocks web fetches and commands that name the host. A program Claude starts can still connect" |
 
 - **Values Tako accepts:** command words, at most 200 characters, no newline, no `:` or `*` (Tako adds `:*`), and none of `"` `'` `;` `|` `&` `(` `)` `$`, a backtick or a backslash: the hook compares plain words, so `git "push"` would read Enforced and match nothing ("Use plain command words: quotes and shell characters cannot be matched."). A must in a file that fails these checks is ignored and named in E66's `problem`. A glob relative to the tree, with no `..`, no leading `/` or `~`, and no `//`. A host name (letters, digits, `-`, `.`, an optional leading `*.`). Anything else is `400`.
 - **Rules are made by the server only.** Neither the Claude call nor the UI ever sends rule text.
@@ -7016,7 +7091,7 @@ Both `.tako/rules.json` files of §40.1 gain three keys:
 
 - **The sandbox only adds limits.** It never removes a prompt: `autoAllowBashIfSandboxed` is always `false`, set explicitly. A stage asks or is refused exactly as without the sandbox; shell commands still need a project allow rule (runner.md V30).
 - `allowUnsandboxedCommands: false` closes `dangerouslyDisableSandbox` (measured). The keys are from 2.1.332's schema.
-- **`failIfUnavailable: true`, always.** Where the sandbox cannot start, a stage fails instead of running unsandboxed (default `false` runs it with a warning, V31). So "Sandbox: on" is never a lie.
+- **`failIfUnavailable: true`, always.** Where the sandbox cannot start, a stage fails instead of running unsandboxed (default `false` runs it with a warning, V31). So the sandbox row is never a lie.
 - **Never `excludedCommands`.** An excluded command escapes the musts: an excluded `npm run` wrote into a `no-write` path (V30).
 - **Built-in allow list**, always added with the sandbox on: `allowWrite` `~/.npm`, `~/.raku`, `~/.cache`; `allowedDomains` `registry.npmjs.org`. Without them `npm install` and a first `use Test` fail (V30). `~` is expanded by Claude Code.
 - **`sandbox_allow`:** more entries, `{"write": […], "hosts": […]}`. The lists of the project file and the personal file both apply, as with `musts`; a duplicate counts once. Edited in the file only; no UI in this slice. E67, E69 and E70 keep the key as it is.
@@ -7039,7 +7114,7 @@ The same script as §40.2 gets a third mode. Tako adds a second PreToolUse entry
 - **Hosts:** the host anywhere in the command text. Answer: `deny`.
 - **Measured:** the hook stopped 12 of 13 push forms, also under `bypassPermissions`. `sh ./p.sh` got through: the hook sees text, not what a script does. It also over-blocks words in the text (`ls prod`, `echo api.stripe.com`).
 - **Combined with the guard:** both hooks run, and `deny` beats `ask`. Unreadable input answers `deny`, so the hook never fails open.
-- **Without perl:** a `no-command`, `ask-command` or `no-host` must row is `force: "advice"`, caveat "perl not found: the must hook cannot run". A `no-write` or `no-read` must uses no hook and stays Enforced.
+- **Without perl:** a `no-command`, `ask-command` or `no-host` must row is `force: "advice"`, caveat "perl was not found, so Tako's check cannot run". A `no-write` or `no-read` must uses no hook and stays Enforced.
 
 ### 41.4 E68 `POST /api/rules/suggest`: pre-pick a template
 
@@ -7097,19 +7172,38 @@ POST /api/rules/musts/m-91be/delete  {"scope": "project", "project": "-Users-you
 
 ### 41.7 E66 and E67 grow
 
-- **E66 `switches`** gains `"sandbox": {"on": false, "from": "default", "caveat_on": "<text>"}`. It is a row in the Enforced group: on gives "Sandbox: on", caveat "Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. Installs from other registries need an entry in .tako/rules.json sandbox_allow". With `sandbox_allow` entries, the last sentence names them instead: "Also allowed: ~/.gradle, npm.pkg.github.com". Off gives "Sandbox: off" as advice, with no caveat.
-- **`caveat_on`** is always present, on or off. It is the caveat the row has when on (the sentences above, with the same "Also allowed" form). The UI shows it before the user turns the sandbox on, and holds no copy of the text.
-- **E66 must rows:** `force: "enforced"` (`"advice"` for a hook-based must without perl, 41.3), `kind: "must"`, `id`, `template`, `scope`, `text` = the `words`' first sentence, `caveat` = 41.1's label limit or `null`, `source` = the file, `from` = the line. Order: right after the `commit_guard` switch.
-- **Boundary rows** whose text equals a must's `from` get `must: "<id>"` and the caveat "Made a must". They stay advice: the line itself is still text.
+- **E66 `switches`** gains `"sandbox": {"on": false, "from": "default", "caveat_on": "<text>"}`. On, it is a row in the Enforced group; off, `force: "off"` (Not in force). Its words: the table below.
+- **`caveat_on`** is always present, on or off. It is the caveat the row has when on (the table below, with the same "Also allowed" form). The UI shows it before the user turns the sandbox on, and holds no copy of the text.
+- **E66 must rows:** `force: "enforced"` (`"advice"` for a hook-based must without perl, 41.3), `kind: "must"`, `id`, `template`, `scope`, `text` = the `words`' first sentence, `caveat` = 41.1's label limit or `null`, `detail` = E69's `rules` joined with "; ", `source` = the file, `from` = the line. Order: right after the `commit_guard` switch.
+- **Boundary rows** whose text equals a must's `from` get `must: "<id>"` and the caveat "Made a must: see Enforced". They stay advice: the line itself is still text.
 - **Frozen, not live:** for a run, boundary rows are matched against that run's frozen musts (`run-started.rules.musts`). A must made during the run marks nothing there; it shows on new runs only (§40.4). Without a run, the live musts.
 - **Every advice row** gets `can_must: true`. The exceptions: switch rows (never), `framework` rows, must rows, and rows with `must`.
 - **E67** takes `sandbox` (true, false or null) next to `no_coauthor` and `commit_guard`.
 
 ```
 {"force": "enforced", "kind": "must", "id": "m-91be", "template": "no-write", "scope": "project",
- "text": "Claude may not change files in prod/**", "caveat": "Enforced for file edits and shell writes; a program can still write",
+ "text": "Claude cannot change files in `prod/**`",
+ "caveat": "Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there",
+ "detail": "permissions.deny: Edit(prod/**)",
  "from": "Do not touch prod/.", "where": null, "source": ".tako/rules.json", "changed": null}
 ```
+
+#### Plain words: sandbox and must rows
+
+As §40.5's "Plain words": `text` says the effect, `caveat` the limit, `detail` the exact setting. A must's `text` stays E69's first sentence, which now says "cannot" (the value as code): E69's `words` change with it.
+
+| Kind · case | Today: `text` · `caveat` | New `text` | New `caveat` | `detail` |
+|---|---|---|---|---|
+| switch `sandbox` on | "Sandbox: on" · "Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. Installs from other registries need an entry in .tako/rules.json sandbox_allow" | Commands need your OK to write outside the project or reach unlisted sites | In stages they are refused: no one is there to answer. To allow a folder or site, add it to sandbox_allow in .tako/rules.json | Sandbox on; always allowed: ~/.npm, ~/.raku, ~/.cache, registry.npmjs.org |
+| switch `sandbox` on, with `sandbox_allow` | as above, last sentence "Also allowed: ~/.gradle, npm.pkg.github.com" | as above | In stages they are refused: no one is there to answer. Also allowed: ~/.gradle, npm.pkg.github.com | as above |
+| switch `sandbox` off (`off`) | "Sandbox: off" · — | Commands Claude runs can write anywhere and reach any site | — | Sandbox off |
+| must `no-command` | "Claude may not run git push" · "It sees the command, not what a script runs" | Claude cannot run `git push` | A script that runs it is not caught | permissions.deny: Bash(git push:*); tako-hook must: deny git push |
+| must `ask-command` | "Claude must ask before running npm publish" · "Stages: never, nobody can answer. It sees the command, not what a script runs" | Claude asks you before running `npm publish` | In stages it is refused: no one is there to answer. A script that runs it is not caught | permissions.ask: Bash(npm publish:*); tako-hook must: ask npm publish |
+| must `no-write`, sandbox off | "Claude may not change files in prod/**" · "Enforced for file edits and shell writes; a program can still write" | Claude cannot change files in `prod/**` | Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there | permissions.deny: Edit(prod/**) |
+| must `no-read`, sandbox off | "Claude may not read files in prod/**" · "Enforced for file reads and shell reads; a program can still read" | Claude cannot read files in `prod/**` | Blocks Claude's reads and shell reads. A program Claude starts can still read there | permissions.deny: Read(prod/**) |
+| must `no-host`, sandbox off | "Claude may not reach api.stripe.com" · "Enforced for web fetches and commands that name the host; a program can still connect" | Claude cannot reach `api.stripe.com` | Blocks web fetches and commands that name the host. A program Claude starts can still connect | permissions.deny: WebFetch(domain:api.stripe.com); tako-hook must: deny commands that name api.stripe.com |
+| must `no-write`, `no-read`, `no-host`, sandbox on | unchanged · `null` | unchanged | — | E69's `rules`, sandbox lines included |
+| must, hook-based, no perl (advice) | unchanged · "perl not found: the must hook cannot run" | unchanged | perl was not found, so Tako's check cannot run | as above |
 
 ### 41.8 What the UI shows
 
@@ -7121,7 +7215,7 @@ POST /api/rules/musts/m-91be/delete  {"scope": "project", "project": "-Users-you
   - Scope: **This project** (preselected) or **All my projects**.
   - "From the next run or chat. This run keeps its rules." Then **Make it a must** (E69) and Cancel.
 - **Cannot be enforced:** "Cannot be enforced: not a tool call. It stays advice." No save button. For `commit-guard`: "The commit guard already does this", with **Turn on** when the guard is off (E67).
-- **A must row** renders its caveat on the same line as the label ("Enforced · for file edits and shell writes; a program can still write"), never a bare "Enforced". It shows "from: <line>" muted, and **Remove** (E70, "Remove this must? New runs and chats will not get it.").
+- **A must row** renders its caveat on the same line as the label ("Enforced · Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there"), never a bare "Enforced". It shows "from: <line>" muted, and **Remove** (E70, "Remove this must? New runs and chats will not get it.").
 - **Sandbox** toggles next to the other switches (For me / For <project>). Turning it on shows `switches.sandbox.caveat_on` first.
 
 ### 41.9 Fixtures
@@ -7150,7 +7244,7 @@ The fixture server answers E68 from `suggest.json` by the line's first word, and
 - Tests:
   - a `..` or absolute glob is `400`;
   - a must made during a run is not in that run's args, and does not mark that run's boundary rows in E66;
-  - without perl, a `no-command` must is advice ("perl not found: the must hook cannot run") and a `no-write` must stays Enforced;
+  - without perl, a `no-command` must is advice ("perl was not found, so Tako's check cannot run") and a `no-write` must stays Enforced;
   - E68: Claude's `none` gives `{"template": "none"}`, a failed call gives `null`;
   - a `no-write` must gives `Edit(...)` deny and never a `denyWrite` or `denyRead`, sandbox on or off;
   - a `no-host` must gives `deniedDomains` only with the sandbox on;
@@ -7197,6 +7291,7 @@ The fixture server answers E68 from `suggest.json` by the line's first word, and
   - command words with quotes or shell characters are `400`, and ignored in a file: the hook could not match them;
   - at most 50 musts per rules file: a 51st save is `400`, a longer file uses the first 50 and names the rest;
   - a rules file that does not parse is never overwritten: E67, E69's save and E70 answer `409`.
+- **Conductor, after the maintainer found the rows unreadable, 2026-12-04 (veto here):** sandbox and must rows in plain words (41.7's table), the same limits; a must row's `detail` is its exact rules; `caveat_on` follows the new sandbox caveat.
 
 ### 41.12 Out
 
@@ -7466,3 +7561,304 @@ Statuses on pipeline templates; a board or sub-groups by status; several filter 
 5. **The event stores the status id plus the label and `end` as they were when set** (conductor).
 6. **An `until` in the past is `gone: true`**, even while the transcript is still there: the UI shows the recap wording, never a date gone by (conductor, after frontend QA).
 7. **A round-2 tree that cannot be made waits with `failure` and offers only `retry`**: starting afresh would throw away the session, skip or Done would end an empty round (conductor, after backend QA).
+
+## 43. Spend per project and per agent: Tako's share of the week
+
+**Accepted 2026-12-04** ([ADR-042](decisions/ADR-042-spend-per-agent-and-project.md)).
+The maintainer's ask (ideas.md "Spend per agent and per project") and his
+four decisions (43.12 #1 to #4). Facts: the
+[constraint check](notes/spend-per-agent-constraints.md), probe at $0.
+No new event, no new file, no language item: one endpoint, E74, and a
+Spend view.
+
+**It corrects two lines.** §25.3 "No cost per card. The stream gives none."
+and §34.8 "per call only tokens" are wrong. Every subagent `assistant` line
+carries its own `usage` and `model`, and the `result` line's `modelUsage`
+prices each model (note, finding 1). Cards still show no cost (43.10).
+
+### 43.1 Where the numbers come from
+
+| Fact | Source |
+|---|---|
+| What an execution cost, and when | `block-finished.cost` and the `cost` of `block-waiting` `turn`, at the event's `time` (State.rakumod:278, :294) |
+| Who did it | That execution's `block-started.performer` |
+| Which project | The folder the run lives in. A multi-repo run counts for its home project (§19) |
+| How that cost splits by agent | The execution's stream file `blocks/<id>.<exec>.stream.jsonl` (§25.1), 43.2 |
+| The week's level | The readings in `usage.json` and `usage.jsonl` (§20, §23.2, §31) |
+| Dollars to a share of the week | 43.3, from `usage.jsonl` |
+
+- **The log decides the amount and the time.** The stream decides only how
+  an event's cost is split. The parts always add up to the event's cost.
+- **Runs in History count.** Runs are never deleted (ADR-018), so the
+  history goes back to the first run.
+- **Not counted** (`gaps` in E74): imported runs (cost `null`, §8); an
+  execution with no costed event (failed, then stopped or skipped); Tako
+  calls outside runs (E35's fallback, E53, E68), which `usage.jsonl` holds
+  without a project.
+- **Tako reads only the stream files it wrote.** Never a transcript in
+  `~/.claude/projects`.
+
+### 43.2 Splitting an execution by agent
+
+One pure function, `spend-by-agent(@lines)` in Claude.rakumod, over a
+stretch of stream lines. It returns dollars per agent; the main thread
+counts for the execution's performer.
+
+1. **Each message once.** Keep the first `assistant` line of each
+   `message.id`. Later lines with the same id repeat its `usage` (one line
+   per content block; note, finding 1).
+2. **Whose line.** No `parent_tool_use_id`: the main thread. Otherwise the
+   subagent named by its `agent_id`.
+3. **A nested subagent counts for the top one.** Walk up: the agent's
+   `task_started` gives its `tool_use_id`, and the line holding that
+   `tool_use` belongs to its parent. Stop at the agent whose call is on a
+   main-thread line; its `subagent_type` names the row. A broken chain: the
+   line's own `subagent_type`. The agent you or the conductor called is the
+   one you tune.
+4. **Weight** of a message: `input + 1.25 × cache_creation + 0.1 × cache_read + 5 × output`,
+   from its `message.usage`.
+5. **Price** per model: the stretch's `result.modelUsage[model].costUSD` ÷
+   the same weight of its `inputTokens`, `cacheCreationInputTokens`,
+   `cacheReadInputTokens`, `outputTokens`. A message costs its weight × the
+   price of its model.
+6. **Shares.** Each agent's dollars ÷ the stretch's sum. The event's cost
+   is split by these shares.
+
+**Unsplit.** No `result` with `modelUsage`, a message whose model is not in
+it, or no message with `usage`: the whole cost goes to the performer, and
+`gaps.unsplit` counts the execution. No price table.
+
+**Which stretch belongs to which event.** A chat's stream holds many
+turns, and each costed event covers the turns since the one before. Walk
+the `result` lines with `exec-totals`' running cost (Claude.rakumod:419).
+An event takes the stretch up to the `result` where that running cost
+reaches the sum of the execution's costed events so far (to $0.000001).
+This is exact, because `!unrecorded-cost` writes each event's cost that way
+(Runner.rakumod:2493). No `result` matches (a short or missing file): the
+event takes the shares of the whole execution.
+
+**One rule for all.** A pipeline stage, a Just Claude chat and a conductor
+session are split alike. In a plain stage nearly all of it goes to the
+performer.
+
+### 43.3 From dollars to the week
+
+`share` = dollars × `per_dollar_week`. It is an estimate, never a
+measurement: readings are account-wide whole points (§20).
+
+- `per_dollar_week` = `per_dollar` × `k`. `per_dollar` is §23.1's, unchanged:
+  the factor New run already uses, for the 5-hour window.
+- `k` turns 5-hour points into weekly points. Group the readings by
+  `five_hour.resets_at`, as `per_dollar` does. For each window whose first
+  and last readings share one `seven_day.resets_at`: `Δ5` and `Δ7`, last
+  `used` minus first. Keep windows with `Δ5` ≥ 0.10. `k` = Σ `Δ7` ÷ Σ `Δ5`
+  over the newest 20 kept. `k` counts all use, in Tako and outside, so use
+  outside Tako cannot bend it.
+- `null` when `per_dollar` or `k` is `null`: the view shows dollars and
+  "window % unknown yet".
+
+**What the estimate gets wrong, and how the view says so.**
+
+| Bias | Effect | Shown as |
+|---|---|---|
+| Use outside Tako in the same 5-hour window raises `per_dollar` (§23.1) | Tako's share reads high, outside reads low | the tooltip; `outside` is never shown below 0 (43.6) |
+| One factor for every model; Opus and haiku may use the window differently per dollar (unverified, note finding 3) | a row that is mostly haiku, or mostly Opus, is off | the tooltip |
+| Both spread the per-window values apart | the factor is shaky | `factor.spread`: the 80th ÷ the 20th percentile (nearest rank) of the windows behind `per_dollar`. Above 2, or fewer than 3 windows: the view says "rough" |
+
+**The ranking does not depend on the factor.** Every row uses the same
+one, so sorting by share is sorting by dollars, and dollars are exact
+relative to each other.
+
+### 43.4 Ranges
+
+| `range` | From | To |
+|---|---|---|
+| `week` (default) | The current weekly window's start: the newest reading's `seven_day.resets_at`, moved on by whole weeks while it lies in the past (the slot is fixed, §32.1), minus 7 days. No reading ever: now − 7 days | now |
+| `today` | Local midnight | now |
+| `30d` | now − 30 days | now |
+| `all` | The first event | now |
+
+An event counts when its `time` lies in [from, to). "Outside Tako" exists
+for `week` only: only the week has a level to compare with (§32.1 says why
+a day has none).
+
+### 43.5 Fresh and cheap
+
+`Tako::Spend`, a class like Tako::Estimate. Memos in memory, nothing on
+disk, each proven current by size and modified time (Attention.rakumod:6-14).
+
+- **Per run:** its costed events (time, block, exec, performer, cost), keyed
+  by the path of `events.jsonl`. Projects: E13's list, hidden ones
+  included, as E38.
+- **Per execution:** the shares of its stretches, keyed by the stream file.
+  A grown file (a live chat) is read again only from after its last
+  `result` line.
+- **Lazy:** a stream file is read only when one of its costed events falls
+  in the asked range. This week reads this week's streams, not all of them.
+- **The factor:** a memo of `usage.jsonl`, as E38's.
+- A restart empties the memos. The first E74 then reads what its range needs, once.
+
+### 43.6 E74 `GET /api/spend?range=`
+
+```json
+GET /api/spend?range=week
+200 {"range": {"name": "week", "from": "2026-11-28T22:00:00+01:00", "to": "2026-12-04T15:02:00+01:00"},
+     "factor": {"per_dollar_week": 0.0041, "windows": 9, "spread": 2.6},
+     "tako": {"cost": 31.20, "share": 0.128},
+     "window": {"used": 0.46, "seen_at": "2026-12-04T14:58:00+01:00"},
+     "outside": {"share": 0.332},
+     "projects": [
+       {"project": "-Users-you-dev-shop", "name": "shop", "cost": 18.40, "share": 0.075, "runs": 7,
+        "agents": [
+          {"agent": "backend-engineer", "cost": 7.10, "share": 0.029, "uses": 5, "stage": 5.90, "subagent": 1.20},
+          {"agent": "claude", "cost": 6.30, "share": 0.026, "uses": 3, "stage": 6.30, "subagent": 0},
+          {"agent": "echoer", "cost": 0.40, "share": 0.002, "uses": 6, "stage": 0, "subagent": 0.40}]}],
+     "gaps": {"imported": 2, "unsplit": 1}}
+400 {"error": "range: one of week, today, 30d, all."}
+```
+
+| Field | Rule |
+|---|---|
+| `range` | The name and the instants used, ISO 8601 with the local offset |
+| `factor` | `per_dollar_week` (43.3), `null` when unknown. `windows`: how many windows `per_dollar` rests on (0 to 10). `spread`: `null` under 2 windows |
+| `cost` | Dollars at API list price, two decimals, everywhere |
+| `share` | A share of one weekly window, three decimals; above 1 is possible over 30 days or all time. `null` when `per_dollar_week` is `null` |
+| `tako` | The sum over all projects |
+| `window` | `week` only: the newest reading's `seven_day.used` and `seen_at`, when its `resets_at` is this range's end. Otherwise `null` |
+| `outside` | `window.used − tako.share`, three decimals. `null` when `window` or `tako.share` is `null`. `{"share": null, "why": "above"}` when Tako's estimate is above the reading: the view never claims Tako filled the week |
+| `projects` | Projects with a cost in range, largest `cost` first, then name. `runs`: runs with a costed event in range |
+| `agents` | Per project, largest `cost` first. One row per name. `stage`: dollars as the main thread of executions it performed. `subagent`: dollars as a subagent, nested ones included (43.2). `claude` is the main thread of Just Claude and of a conductor. `uses`: its executions plus its subagent calls (`task_started`) in range |
+| `gaps` | `imported`: imported runs with an event in range. `unsplit`: executions in range not split (43.2) |
+
+Other methods: 405.
+
+### 43.7 What the UI shows
+
+**Where.** A sixth rail item, **Spend**, after Snippets (Rail.tsx, the
+`VIEWS` list). And in the usage line (UsageLine.tsx), the `week` row
+becomes a button that opens Spend on This week. One click either way.
+
+**The range switch** at the top: [This week] [Today] [30 days] [All time].
+Each time the view opens it shows This week.
+
+**The headline**, This week:
+
+> Tako ≈ 13% of this week · outside Tako ≈ 33% · week at 46% (as of 14:58)
+> [■■■ Tako][▨▨▨▨▨▨▨ outside Tako][ free ]
+> $31.20 at API list price · an estimate: Tako's dollars × one factor learned from your readings
+
+| Facts | Instead |
+|---|---|
+| Another range | "Tako ≈ 140% of a week in the last 30 days", no outside part |
+| `share` `null` | "Tako $31.20 at API list price · window % unknown yet"; dollars become the main number on every row |
+| `outside.why` `above` | "outside Tako: can't tell, Tako's estimate is above the week's reading" |
+| `window` `null` | No outside part; "no reading this week yet" |
+| Rough (43.3) | "· rough" after "an estimate"; tooltip "The windows behind the factor vary 2.6×: use outside Tako, or models that use the window differently" |
+
+Tooltip on "outside Tako": "Use Tako did not make: Claude Code in a
+terminal, VS Code, claude.ai. Tako sees only its own calls."
+
+**The rows.** One per project, open, with its agents under it:
+
+> **shop** ≈ 7.5% · $18.40 · 59% of Tako's
+>   backend-engineer ≈ 2.9% · $7.10 · 5 uses · stage $5.90 · subagent $1.20
+>   Claude (main thread) ≈ 2.6% · $6.30 · 3 uses
+>   echoer ≈ 0.2% · $0.40 · 6 uses · subagent
+
+- The share in plain type, dollars muted. Under 0.1%: "< 0.1%".
+- "% of Tako's" is `cost` ÷ `tako.cost`, computed in the UI.
+- `claude` reads "Claude (main thread)".
+- A Just Claude chat's subagents are rows of their own: "use the repo
+  agents" shows which repo agent cost what.
+- **Sort:** [Spend] (default) or [Name], one switch for both levels. A
+  project folds by clicking its name.
+- **The gaps line** at the foot, when not 0: "Not counted: 2 imported runs
+  (no cost recorded). 1 execution not split by agent (an older stream)."
+- Asked again on open, on a range switch, and every 60 s while the page is
+  visible.
+
+### 43.8 Fixtures
+
+Recorded from the real server.
+
+| Path | Content |
+|---|---|
+| `web/fixtures/spend/week.json` | 43.6's example: 3 projects; a pipeline run, a Just Claude chat with `echoer` and a nested subagent, a conducted run; `spread` 2.6 (rough); `gaps` |
+| `web/fixtures/spend/today.json`, `30d.json`, `all.json` | The same projects; `window` and `outside` `null`; `all` with a share above 1 |
+| `web/fixtures/spend/unknown.json` | `per_dollar_week` `null`: every `share` `null` |
+| `web/fixtures/spend/above.json` | `outside` is `{"share": null, "why": "above"}` |
+| `t/fixtures/spend/` | One project, runs whose `blocks/` hold: `v26-nested.jsonl` (nesting), `v27-bugfix.jsonl` (repeated ids), probe 2's stream (two models, sums to `total_cost_usd`), a two-turn chat, an old stream with no `modelUsage`; and a `usage.jsonl` |
+
+The fixture server answers E74 from `web/fixtures/spend/` by `range`
+(`fixtureSpend.ts`).
+
+### 43.9 Build checklist and tests
+
+**raku-engineer**
+- `spend-by-agent` in Claude.rakumod; `week-factor` and the per-window
+  values behind `per-dollar` in Usage.rakumod (`per-dollar` keeps its
+  answer); `Tako::Spend`; E74 in Server.rakumod.
+- Tests (`t/58-spend.rakutest`):
+  - probe 2's stream: the agents' dollars add up to `total_cost_usd` within $0.000001; haiku and sonnet priced apart;
+  - a repeated `message.id` counts once (v27: 3 repeats);
+  - a nested subagent counts for its top agent (v26);
+  - a two-turn chat: each `turn` wait gets its own stretch; the parts add up to each event's cost;
+  - no `modelUsage`, or no stream file: all to the performer, `unsplit` 1;
+  - ranges: a stale `resets_at` rolls forward by whole weeks; no reading gives now − 7 days; an event on the boundary;
+  - `k` and `per_dollar_week` from a hand-made `usage.jsonl`; `null` with no window; `spread` `null` under 2;
+  - `outside` below 0 gives `why: "above"`; other ranges give `null`;
+  - runs in History are counted; imported runs only in `gaps`;
+  - memo: a second E74 reads no file; a grown stream is read from after its last `result`; a stream out of range is not read;
+  - `400` on a bad `range`.
+
+**react-engineer**
+- `contract.ts` (`Spend`), `data.ts` (E74), `fixtureSpend.ts`,
+  `SpendView.tsx`, the rail item, the usage line's week button.
+- Tests: one click from the rail and from the week row; This week on open;
+  the four ranges; each case of 43.7's headline table; no share without
+  "≈"; no outside number with `why: "above"`; `share` `null` makes dollars
+  the main number; Spend and Name sorting at both levels; "< 0.1%";
+  "Claude (main thread)"; the gaps line.
+
+### 43.10 Out
+
+Cost on a subagent card (§25.3) or on the canvas; fixing `exec-totals`'
+token counts, which leave subagents out (note, finding 2); reading
+`~/.claude` transcripts for use outside Tako; one factor per model; a
+budget per agent or per project; charts over time; calls outside runs
+(E35's fallback, E53, E68) as a row; the cost of executions that end with
+no costed event; storing the split in events; export.
+
+### 43.11 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The log is the only truth; amounts and times come from it | law | overview.md, runner.md §1 |
+| Window readings are account-wide whole points; no call or agent has its own % | platform | §20, note finding 3 |
+| Every subagent `assistant` line has `usage`, `model`, `message.id`, `agent_id`, `subagent_type` | platform, measured (2.1.332) | note finding 1 |
+| One message with N content blocks gives N lines with the same `usage` | platform, measured | note finding 1 |
+| `modelUsage[*].costUSD` adds up to `total_cost_usd`; `costBasis` is `"list"` | platform, measured | note findings 1, 3 |
+| The cache-write weight 1.25 | platform, unverified | note finding 1 |
+| One `per_dollar` fits every model | unverified | note finding 3, §23.7 |
+| Use outside Tako raises `per_dollar` | our code today | §23.1 |
+| `total_cost_usd` is a running total per session; each costed event takes the difference | our code today | Claude.rakumod:419, Runner.rakumod:2493 |
+| Every execution's stream file is kept; runs are never deleted | our code today | §25.1, ADR-018 |
+| An imported run's cost is `null` | our code today | §8 |
+| An execution's cost is on `block-finished` and on `turn` waits | our code today | State.rakumod:278, :294 |
+| Memos proven by size and modified time | our code today | Attention.rakumod:6-14, Estimate.rakumod |
+| The weekly window is a fixed slot | platform, measured | §32.1 |
+| Tako writes only `.tako/` and `~/.tako/` | law | overview.md |
+| Tako reads no `~/.claude/projects` transcript for this | rule (maintainer, 2026-12-04) | this section |
+
+### 43.12 Decided (2026-12-04)
+
+1. **Unit:** the share of the weekly window, from cost × the factor Tako
+   learns; dollars at list price muted; said plainly to be an estimate (maintainer).
+2. **Range:** this week by default; today, 30 days and all time (maintainer).
+3. **Subagents** split in this slice, from the stream files Tako keeps; each
+   message once; nested ones walked up (maintainer).
+4. **Outside Tako:** "Tako's share" plus "outside Tako" from the readings,
+   never a claim to the whole window (maintainer).
+5. **Architect's, veto here:** a nested subagent counts for its top agent; a
+   multi-repo run for its home project; "outside Tako" for the week only;
+   `k`, from the readings, turns the 5-hour factor into a weekly one.

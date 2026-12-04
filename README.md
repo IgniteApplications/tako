@@ -498,7 +498,7 @@ the changed files and the last 10 commits.
 ### Rules
 
 **Rules** in a run's or chat's header lists every rule it runs under, in
-two kinds:
+two kinds, with switches that are off at the foot under **Not in force**:
 
 - **Enforced:** Claude Code applies it, whatever Claude decides:
   permission rules, the permission mode, hooks, tool limits.

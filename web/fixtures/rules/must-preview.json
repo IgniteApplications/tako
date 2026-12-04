@@ -12,5 +12,5 @@
     "permissions.deny: Edit(prod/**)"
   ],
   "stages": "Stages cannot write in prod/**. A stage whose work is there will fail its task without saying so.",
-  "words": "Claude may not change files in prod/**, in chats and stages, from the next run or chat."
+  "words": "Claude cannot change files in `prod/**`, in chats and stages, from the next run or chat."
 }

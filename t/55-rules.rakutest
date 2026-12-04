@@ -8,6 +8,7 @@ use Tako::Runner;
 use Tako::Server;
 use Tako::EventLog;
 use Tako::Git :on-path;
+use TakoFixtures;
 
 # api.md §40 (ADR-039): the two switches, Tako's hook, the merge of the one
 # `--settings`, `run-started.rules`, E66 and E67. Scratch HOME and repos,
@@ -215,14 +216,26 @@ subtest 'E66 rows: order, caveats, changed (§40.5)' => {
                          record => [{ force => 'advice', kind => 'instructions', text => 'CLAUDE.md', where => ['w'], source => '/x' },
                                     { force => 'enforced', kind => 'mode', text => 'Permission mode: manual', where => ['w'], source => 'Tako' }]);
     is-deeply @rows.map({ .<kind> ~ (.<name> // .<effect> // '').&{ $_ ?? ":$_" !! '' } }).List,
-        <switch:commit_guard mode permission:deny permission:allow switch:no_coauthor switch:sandbox instructions>,
-        'enforced first, in order; each group starts with its switch';
-    is-deeply @rows.map(*<force>).List, <enforced enforced enforced enforced advice advice advice>, 'no_coauthor is advice';
-    is @rows.first({ (.<effect> // '') eq 'allow' })<caveat>, "Tako's hook still asks before a commit", 'an allow git rule under the guard';
-    is-deeply @rows[0]<text caveat source>, ('Commits ask first: yes', 'It sees the command, not what a script runs', 'Tako'),
-        'guard on, by default';
+        <switch:commit_guard mode permission:deny permission:allow switch:no_coauthor instructions switch:sandbox>,
+        'enforced first, in order; each group starts with its switch; what is off last';
+    is-deeply @rows.map(*<force>).List, <enforced enforced enforced enforced advice advice off>, 'no_coauthor is advice, sandbox off is off';
+    is @rows.first({ (.<effect> // '') eq 'allow' })<caveat>, "Commits still wait for your OK (Tako's commit check)", 'an allow git rule under the guard';
+    is-deeply @rows[0]<text caveat source>, ('Each commit or merge waits for your OK', 'In stages it is refused: no one is there to answer. A script that commits is not caught', 'Tako'),
+        'guard on, by default, no run: both sentences';
+    my &ctx = -> $context { rule-rows(switches => %f, read => %f<read>.list, files => Nil, :$home, :$main, :$context) };
+    my @pipe = ctx('pipeline');
+    is-deeply @pipe[0]<text caveat>:v.List, ('Stages cannot commit or merge', 'A script that commits is not caught'), 'a pipeline: stages cannot commit';
+    is @pipe.first({ (.<effect> // '') eq 'allow' })<caveat>, "Stages still cannot commit or merge (Tako's commit check)",
+        "...its git allow rule never says commits wait for you";
+    my @chat = ctx('chat');
+    is-deeply @chat[0]<text caveat>:v.List, ('Each commit or merge waits for your OK', 'A script that commits is not caught'), 'a chat: no stage sentence';
+    is-deeply (run-context({ blocks => [{ id => 'w', kind => 'stage', interactive => True },] }, ()),
+               run-context({ blocks => [{ id => 'a', kind => 'stage' },] }, ()),
+               run-context({ blocks => [{ id => 'a', kind => 'stage' }, { id => 'w', kind => 'stage', interactive => True }] }, ()),
+               run-context({}, ({ type => 'run-started', conductor_prompt => 'x' },))),
+        ('chat', 'pipeline', Str, 'chat'), 'run-context: chat, pipeline, a mix, conducted';
     is-deeply @rows.first({ (.<name> // '') eq 'no_coauthor' })<text caveat>,
-        ('Co-author line: removed', "Removed from Claude's instructions; Claude could still write one"), 'no_coauthor on';
+        ('Claude is no longer told to add itself as co-author', 'Nothing blocks the line: Claude could still write it'), 'no_coauthor on';
     is-deeply @rows.map({ .<changed> // 'null' }).List, ('null', 'null', False, False, 'null', 'null', 'null'),
         'changed: false for hashed rows, null else';
     ok @rows.map({ .<force>.defined && .<text>.defined && (.<caveat>:exists) && (.<where>:exists) }).all, 'every field';
@@ -231,18 +244,23 @@ subtest 'E66 rows: order, caveats, changed (§40.5)' => {
     ok @rows.first({ (.<effect> // '') eq 'allow' })<changed>, 'an edited settings file is changed';
     my %off = %f, commit_guard => { on => False, from => 'mine' };
     @rows = rule-rows(switches => %off, read => %f<read>.list, files => Nil, :$home, :$main);
-    is-deeply @rows.first({ (.<name> // '') eq 'commit_guard' })<text caveat source>, ('Commits ask first: no',
-        '.claude/settings.json allows Bash(git:*): commits go through', '~/.tako/rules.json'), 'guard off, git allowed';
+    is-deeply @rows.first({ (.<name> // '') eq 'commit_guard' })<force text caveat source>, ('off', 'Claude commits without asking',
+        '`.claude/settings.json` allows git', '~/.tako/rules.json'), 'guard off, git allowed: off, the effect first';
     @rows = rule-rows(switches => %off, read => (), files => Nil, :$home, :$main);
     my $guard = @rows.first({ (.<name> // '') eq 'commit_guard' });
-    is $guard<caveat>, 'Commits still ask unless a rule allows git', 'guard off, no rule';
-    is $guard<force>, 'advice', 'guard off: advice, never enforced';
+    is-deeply $guard<text caveat>:v.List, ('Commits get no extra check from Tako',
+        'They still wait for your OK, as any command does, unless a project rule allows git'), 'guard off, no rule';
+    is $guard<force>, 'off', 'guard off: off, never enforced';
+    is rule-rows(switches => %off, read => (), files => Nil, :$home, :$main, context => 'pipeline').first({ (.<name> // '') eq 'commit_guard' })<caveat>,
+        'In stages they are refused unless a rule allows git', 'guard off in a pipeline: refused in stages';
+    is rule-rows(switches => %off, read => (), files => Nil, :$home, :$main, context => 'chat').first({ (.<name> // '') eq 'commit_guard' })<caveat>,
+        'They still wait for your OK, as any command does, unless a project rule allows git', '...in a chat: as today';
     my %proj = %f, no_coauthor => { on => False, from => 'project' };
     @rows = rule-rows(switches => %proj, read => (), files => Nil, :$home, :$main,
                       record => [{ force => 'advice', kind => 'instructions', text => 'x', where => Nil,
                                    source => $home.add('.claude/CLAUDE.md').absolute },]);
     is-deeply @rows.first({ (.<name> // '') eq 'no_coauthor' })<text caveat source>.map({ $_ // 'null' }).List,
-        ('Co-author line: Claude adds it', 'null', '.tako/rules.json'), 'no_coauthor off, from the project file';
+        ('Claude adds itself as co-author to commits', 'null', '.tako/rules.json'), 'no_coauthor off, from the project file';
     is @rows.first(*<kind> eq 'instructions')<source>, '~/.claude/CLAUDE.md', 'a path under HOME as ~/…';
 }
 
@@ -256,8 +274,8 @@ subtest 'perl missing: the guard is never claimed (§40.2, §40.5)' => {
     nok freeze-rules(:$main, :$home, managed => $none, :perl)<perl>:exists, 'perl found: no key';
     my @rows = rule-rows(switches => %f, read => %f<read>.list, files => %f<files>, :$home, :$main, :!perl);
     my %g = @rows.first({ (.<name> // '') eq 'commit_guard' });
-    is-deeply %g<force text caveat>, ('advice', 'Commits ask first: no', 'perl not found: the guard cannot run'),
-        'not enforced, says why';
+    is-deeply %g<force text caveat>, ('off', 'Claude commits without asking',
+        "perl was not found, so Tako's check cannot run. `.claude/settings.json` allows git"), 'not enforced: the effect, then why';
     nok @rows.first({ (.<effect> // '') eq 'allow' })<caveat>.defined, 'no "hook still asks" on an allow rule';
 }
 
@@ -333,6 +351,69 @@ subtest 'switches off at start: only InstructionsLoaded; a log without rules: no
     is %s<disableAllHooks>, False, 'disableAllHooks: false';
 }
 
+subtest 'plain words: text, caveat and detail from the technical form (§40.5 table)' => {
+    my sub row(Str $kind, Str $text, *%more) { %( force => 'enforced', :$kind, :$text, where => Nil, source => '.claude/settings.json', |%more ) }
+    my sub words(@read, :@record = (), Bool :$sandbox, Bool :$guard = True) {
+        rule-rows(switches => Nil, :@read, files => Nil, :@record, home => temp-home(), perl => True)
+            .map({ (.<text>, .<caveat> // '-', .<detail> // '-') }).List
+    }
+    my @read = row('permission', 'Bash(git push --force:*)', effect => 'deny'),
+               row('permission', 'Bash(npm publish:*)', effect => 'ask'),
+               row('permission', 'WebFetch', effect => 'ask'),
+               row('permission', 'Edit(prod/**)', effect => 'deny'),
+               row('permission', 'Read(.env)', effect => 'deny'),
+               row('permission', 'WebFetch(domain:x.com)', effect => 'deny'),
+               row('permission', 'mcp__github__create_issue', effect => 'allow'),
+               row('permission', 'Bash', effect => 'allow'),
+               row('permission', 'NotebookEdit(a.ipynb)', effect => 'deny');
+    is-deeply words(@read), (
+        ('Claude cannot run `git push --force …`', 'A script that runs it is not caught', 'deny Bash(git push --force:*)'),
+        ('Claude cannot edit `prod/**`', 'A program Claude starts can still write there', 'deny Edit(prod/**)'),
+        ('Claude cannot read `.env`', 'A program Claude starts can still read it', 'deny Read(.env)'),
+        ('Claude cannot fetch pages from `x.com`', 'A command (curl, a script) can still reach it', 'deny WebFetch(domain:x.com)'),
+        ('Claude cannot use `NotebookEdit` for `a.ipynb`', '-', 'deny NotebookEdit(a.ipynb)'),
+        ('Claude asks you before running `npm publish …`', 'In stages it is refused: no one is there to answer. A script that runs it is not caught',
+         'ask Bash(npm publish:*)'),
+        ('Claude asks you before fetching web pages', 'In stages it is refused: no one is there to answer', 'ask WebFetch'),
+        ('Claude can use `create_issue` (MCP server `github`) without asking', '-', 'allow mcp__github__create_issue'),
+        ('Claude can run any command without asking', '-', 'allow Bash')), 'permissions, deny then ask then allow';
+    is-deeply words([row('hook', 'PreToolUse Bash: ./scripts/guard.sh'), row('hook', 'PostToolUse Edit: ./fmt.sh'),
+                     row('hook', 'UserPromptSubmit: ./log.sh'), row('hook', 'Stop: ./bye.sh'), row('hook', 'PreToolUse: ./all.sh')]), (
+        ('A script checks before Claude runs a command', 'It can block the command', 'PreToolUse Bash: ./scripts/guard.sh'),
+        ('A script runs after Claude edits a file', 'It runs after: it cannot undo the edit', 'PostToolUse Edit: ./fmt.sh'),
+        ('A script reads each message before Claude does', 'It can block the message', 'UserPromptSubmit: ./log.sh'),
+        ('A script runs at `Stop`', '-', 'Stop: ./bye.sh'),
+        ('A script checks before Claude uses any tool', 'It can block the tool call', 'PreToolUse: ./all.sh')), 'hooks';
+    is-deeply words([row('setting', 'attribution.pr: ""'), row('setting', 'disableAllHooks: true')]), (
+        ("Your project's co-author line for pull requests is not used", "Tako's co-author switch replaces it", 'attribution.pr: ""'),
+        ('Your setting that turns hooks off is not used', "Tako keeps hooks on: its checks and your project's hooks run",
+         'disableAllHooks: true')), 'settings Tako overrides';
+    is-deeply words([row('tools', 'No Edit, Write, NotebookEdit: inside parallel'), row('tools', 'Only Read, Grep, Edit, Bash')]), (
+        ("Parallel stages cannot use Claude's file-editing tools", 'A command they run can still write files',
+         '--disallowedTools Edit,Write,NotebookEdit'),
+        ('Claude can only read files, search, edit files and run commands', '-', 'tools: Read, Grep, Edit, Bash')), 'tools';
+    my @record = (|('acceptEdits, nobody answers prompts', 'manual', 'acceptEdits', 'plan').map({
+                      %( force => 'enforced', kind => 'mode', text => "Permission mode: $_", where => ['x'], source => 'Tako' ) }),
+                  %( force => 'advice', kind => 'instructions', text => 'CLAUDE.md', where => Nil, source => '/r/CLAUDE.md' ),
+                  %( force => 'advice', kind => 'agent', text => 'Agent backend-engineer', where => Nil, source => 'a.md' ),
+                  %( force => 'advice', kind => 'framework', text => 'Framework full: appended prompt', where => Nil, source => '~' ),
+                  %( force => 'advice', kind => 'boundary', text => 'Never push to main', where => Nil, source => 'Task text' ));
+    is-deeply words((), :@record), (
+        ('Stages edit files without asking', 'Anything that needs your OK is refused: no one is there to answer',
+         'Permission mode: acceptEdits, prompts off'),
+        ('Claude asks you before it edits a file or runs a command', 'Reading files, and commands your project allows, go ahead without asking', 'Permission mode: manual'),
+        ('Claude edits files without asking', 'Commands still ask you first, unless a rule allows them', 'Permission mode: acceptEdits'),
+        ('Claude only reads and plans: it does not edit your code', 'Once you approve the plan, it asks as in manual', 'Permission mode: plan'),
+        ('Claude read the instructions in CLAUDE.md', '-', '-'),
+        ('Claude works as the agent `backend-engineer`', '-', '-'),
+        ('Never push to main', '-', '-'),
+        ('Claude also gets the instructions of your framework "full"', '-', "Appended to Claude's system prompt")),
+        'modes (a stage, then a chat in each mode), instructions, agent, boundary, framework';
+    ok rule-rows(switches => { commit_guard => { on => True }, no_coauthor => { on => False }, sandbox => { on => False } },
+                 read => [row('permission', 'Bash(git:*)', effect => 'allow'),], files => Nil, home => temp-home())
+           .all ~~ { .<detail>:exists }, 'every row has detail';
+}
+
 # --- The server ----------------------------------------------------------------------
 
 my $home = temp-home();
@@ -356,7 +437,8 @@ subtest 'E66 without run, and without project (§40.5)' => {
     $srepo.add('.claude/settings.json').spurt(to-json({ permissions => { allow => ['Bash(git:*)'] } }));
     $r = get("/api/rules?project=$pid");
     is $r<status>, 200, 'project: 200';
-    is $r<json><rules>.first(*<kind> eq 'permission')<text>, 'Bash(git:*)', "the main folder's rows";
+    is-deeply $r<json><rules>.first(*<kind> eq 'permission')<text detail>:v.List, ('Claude can run `git …` without asking', 'allow Bash(git:*)'),
+        "the main folder's rows, in plain words with the setting in detail";
     ok $r<json><rules>.map(*<changed>).all === Any, 'changed: null without run';
     is-deeply $r<json><not_in_force>, ['~/.claude/settings.json: Tako runs with project and local settings only.'], 'not in force';
     is get('/api/rules?project=nope')<status>, 404, 'unknown project: 404';
@@ -394,9 +476,10 @@ subtest 'E67 sets, removes and refuses; a started run keeps its switches (§40.6
     is $r<status>, 200, 'run: 200';
     is-deeply ($r<json><frozen>, $r<json><switches><commit_guard>), (True, { on => False, from => 'mine' }), 'the frozen switches';
     my @i = $r<json><rules>.grep(*<kind> eq 'instructions');
-    is-deeply (+@i, @i[0]<text>, @i[0]<where>), (1, 'CLAUDE.md', ['work']), 'one row per loaded file, its blocks';
-    is $r<json><rules>.first(*<kind> eq 'mode')<text>, 'Permission mode: acceptEdits, nobody answers prompts', 'a stage mode';
-    is $r<json><rules>.tail<force>, 'advice', 'advice last';
+    is-deeply (+@i, @i[0]<text>, @i[0]<where>), (1, 'Claude read the instructions in CLAUDE.md', ['work']), 'one row per loaded file, its blocks';
+    is-deeply $r<json><rules>.first(*<kind> eq 'mode')<text detail>:v.List, ('Stages edit files without asking', 'Permission mode: acceptEdits, prompts off'), 'a stage mode';
+    is $r<json><stage_count>, 1, 'stage_count: the frozen graph\'s stages';
+    is $r<json><rules>.tail<force>, 'off', 'what is off last (the sandbox)';
 
     my $old = $srepo.add('.tako/runs/2026-12-01-test-old');
     $old.mkdir(:p);
@@ -419,6 +502,128 @@ subtest 'E67 sets, removes and refuses; a started run keeps its switches (§40.6
     is record-rows({}, {}, ({ type => 'run-started' },), (), home => temp-home()).grep(*<kind> eq 'boundary').elems, 0,
         'record-rows: no parameters, no boundary rows';
     is-deeply boundary-lines(Mu), (), 'boundary-lines takes anything';
+}
+
+# --- web/fixtures/rules/ (§40.8, §41.9), recorded from the real server ---------------------
+# TAKO_RECORD_FIXTURES=1 records run, perl-missing, guard-off, none, new and musts.json.
+# and must-preview.json (E69). suggest.json (E68) needs a Claude call: not recorded here.
+
+my $web = fixtures-dir().add('rules');
+
+if %*ENV<TAKO_RECORD_FIXTURES> {
+    subtest 'record web/fixtures/rules/' => {
+        my $rhome = temp-home();
+        my $shop = temp-dir('tako-rules-rec').add('shop');
+        make-repo().rename($shop);
+        $shop.add('.claude/agents/builder.md').spurt("---\nname: builder\ndescription: Builds things\n---\nYou build.\n");
+        $shop.add('.claude/agents/backend-engineer.md').spurt(
+            "---\nname: backend-engineer\ndescription: Backend\ntools: Read, Grep, Edit, Bash\n---\nYou build the backend.\n");
+        $shop.add('CLAUDE.md').spurt("# Shop\n");
+        my %settings = permissions => { deny => ['Bash(git push --force:*)'] },
+                       hooks => { PreToolUse => [{ matcher => 'Bash', hooks => [{ type => 'command', command => './scripts/guard.sh' },] },] },
+                       attribution => { commit => 'Co-Authored-By: Bot <bot@x>' };
+        $shop.add('.claude/settings.json').spurt(to-json(%settings));
+        $shop.add('.claude/settings.local.json').spurt(to-json({ permissions => { allow => ['Bash(git:*)'] } }));
+        my $rserver = Tako::Server.new(repo => $shop, port => 0, home => $rhome, claude => fake-command(),
+                                       dist => temp-dir('tako-dist'), poll => 0.2).start;
+        LEAVE { $rserver.stop if $rserver }
+        my $rp = $rserver.port;
+        my sub rget(Str $path) { http-request($rp, 'GET', $path)<json> }
+        my sub rpost(Str $path, $body) { http-request($rp, 'POST', $path, :$body) }
+        my $id = rget('/api/projects')<projects>[0]<id>;
+        my %framework = name => 'full', prompt_file => 'framework.md', prompt_source => $rhome.add('.claude/CLAUDE.md').absolute;
+
+        #| A run folder: run.tako, run-started (with `rules` unless Nil), then EVENTS; instructions.jsonl for each session.
+        my sub make(Str $run, Str $tako, $rules, @events, :@sessions) {
+            my $dir = $shop.add(".tako/runs/$run");
+            $dir.mkdir(:p);
+            $dir.add('run.tako').spurt($tako);
+            my $log = Tako::EventLog.new(path => $dir.add('events.jsonl'));
+            $log.append(%( type => 'run-started', pipeline => $tako.match(/'pipeline ' (\w+)/)[0].Str,
+                           parameters => (@events.first(*<parameters>) // {})<parameters> // {},
+                           skipped => [], conductor => 'tako', :%framework, |(rules => $_ with $rules) ));
+            $log.append($_) for @events.grep({ !.<parameters> });
+            $dir.add('instructions.jsonl').spurt(@sessions.map({
+                to-json(%( session => $_, file_path => $shop.add('CLAUDE.md').absolute, memory_type => 'Project',
+                           load_reason => 'session_start' ), :!pretty) ~ "\n" }).join);
+        }
+        my sub record(Str $name, Str $query) {
+            my %j = rget("/api/rules?project=$id$query");
+            my $text = scrub(to-json(%j, :sorted-keys), repo => $shop, home => $rhome, id => 'none', name => 'none')
+                       .subst('/Users/you/dev/notes', '/Users/you/dev/shop', :g).subst('-Users-you-dev-notes', '-Users-you-dev-shop', :g);
+            ok !leaks($text), "$name: no machine path";
+            $web.add("$name.json").spurt($text ~ "\n");
+            diag "recorded web/fixtures/rules/$name.json";
+        }
+        my $chat = "start solo \{\n  task \"Fix the login\"\n}\n\npipeline solo(task: text) \{\n  interactive stage work: builder <- task\n}\n";
+        my $message = "Fix the login.\n<boundaries>\n- Never touch the real Tako on port 8256.\n- Do not commit.\n"
+                    ~ "- Touch no file under lib/, bin/ or t/.\n</boundaries>";
+        my @chat-events = { type => 'block-started', block => 'work', exec => 1, session => 'S1', performer => 'builder',
+                            turn => 1, mode => 'manual', :$message },
+                          { type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1, choices => [<answer accept>] };
+        my $four = "start feature \{\n  task \"Add the discount\"\n}\n\npipeline feature(task: text) \{\n"
+                 ~ "  stage plan: builder <- task\n  stage fix: backend-engineer <- task\n"
+                 ~ "  stage review: builder <- task\n  stage docs: builder <- task\n}\n";
+        my @performers = <plan builder fix backend-engineer review builder docs builder>.map(-> $s, $a { %( id => $s, agent => $a, repo => $shop ) });
+
+        # guard-off: commit_guard off for me, no project file yet; a four-stage pipeline.
+        $rhome.add('.tako').mkdir;
+        $rhome.add('.tako/rules.json').spurt(to-json({ commit_guard => False }));
+        make('2026-12-02-feature-discount', $four, freeze-rules(main => $shop, home => $rhome, :@performers, managed => $none),
+             ({ type => 'block-started', block => 'plan', exec => 1, session => 'P1', performer => 'builder', inputs => ['task'] },
+              { type => 'block-finished', block => 'plan', exec => 1 },
+              { type => 'block-started', block => 'fix', exec => 1, session => 'F1', performer => 'backend-engineer', inputs => ['task'] }),
+             sessions => <P1 F1>);
+        $rhome.add('.tako/rules.json').unlink;
+        # The others: no_coauthor on for the project.
+        $shop.add('.tako/rules.json').spurt(to-json({ no_coauthor => True }));
+        my @chat-performers = %( id => 'work', agent => 'builder', repo => $shop ),;
+        make('2026-12-02-solo-fix-the-login', $chat, freeze-rules(main => $shop, home => $rhome, performers => @chat-performers, managed => $none),
+             @chat-events, sessions => ('S1',));
+        make('2026-12-02-solo-no-perl', $chat,
+             freeze-rules(main => $shop, home => $rhome, performers => @chat-performers, managed => $none, :!perl),
+             @chat-events, sessions => ('S1',));
+        make('2026-11-20-quick-old', "start quick \{\n  task \"x\"\n}\n\npipeline quick(task: text) \{\n  stage work: builder <- task\n}\n", Nil,
+             ({ type => 'block-started', block => 'work', exec => 1, session => 'W1', performer => 'builder', inputs => ['task'] },),
+             sessions => ('W1',));
+        # settings.json changed since those runs started; settings.local.json not.
+        $shop.add('.claude/settings.json').spurt(to-json(%( |%settings, env => { EDITED => '1' } )));
+        record('run', '&run=2026-12-02-solo-fix-the-login');
+        record('perl-missing', '&run=2026-12-02-solo-no-perl');
+        record('guard-off', '&run=2026-12-02-feature-discount');
+        record('none', '&run=2026-11-20-quick-old');
+        record('new', '');
+        # E69's preview of a no-write must (§41.5), as must-preview.json.
+        my $pv = rpost('/api/rules/musts', { scope => 'project', project => $id, template => 'no-write', value => 'prod/**',
+                                            from => 'Do not touch prod/.', dry_run => True })<json>;
+        my $text = scrub(to-json($pv, :sorted-keys), repo => $shop, home => $rhome, id => 'none', name => 'none');
+        ok !leaks($text), 'must-preview: no machine path';
+        $web.add('must-preview.json').spurt($text ~ "\n");
+        diag 'recorded web/fixtures/rules/must-preview.json';
+        # musts: two lines of the task made musts, then a run.
+        for ('no-command', 'git push', 'Never push to main.'), ('no-write', 'prod/**', 'Do not touch prod/.') -> ($template, $value, $from) {
+            is rpost('/api/rules/musts', { scope => 'project', project => $id, :$template, :$value, :$from, dry_run => False })<status>,
+                201, "must $template saved";
+        }
+        my $task = "Fix the footer.\n<boundaries>\n- Never push to main.\n- Do not touch prod/.\n- Do not commit.\n- Write simply.\n</boundaries>";
+        make('2026-12-03-quick-footer', "start quick \{\n  task \"x\"\n}\n\npipeline quick(task: text) \{\n  stage fix: builder <- task\n}\n",
+             freeze-rules(main => $shop, home => $rhome, performers => (%( id => 'fix', agent => 'builder', repo => $shop ),), managed => $none),
+             ({ parameters => { :$task } },
+              { type => 'block-started', block => 'fix', exec => 1, session => 'X1', performer => 'builder', inputs => ['task'] }),
+             sessions => ('X1',));
+        record('musts', '&run=2026-12-03-quick-footer');
+    }
+}
+
+subtest 'web/fixtures/rules/: plain words, detail and stage_count (§40.5)' => {
+    for <run perl-missing guard-off none new musts> -> $name {
+        my %j = from-json($web.add("$name.json").slurp);
+        ok %j<rules>.all ~~ { (.<detail>:exists) && (.<caveat>:exists) }, "$name: every row has caveat and detail";
+        nok %j<rules>.first({ .<text>.starts-with('Permission mode') || .<text> eq 'Bash(git:*)' }), "$name: no technical text";
+        ok %j<stage_count>:exists, "$name: stage_count";
+    }
+    is from-json($web.add('new.json').slurp)<stage_count>, Any, 'new: stage_count null without run';
+    is from-json($web.add('guard-off.json').slurp)<stage_count>, 4, 'guard-off: four stages';
 }
 
 done-testing;

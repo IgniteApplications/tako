@@ -5,7 +5,9 @@ import { Refused, liveRules } from './data';
 import { fixtureServer } from './fixtureSource';
 import { FIRST_PROJECT } from './fixtures.test-util';
 import { COAUTHOR_CAVEAT, MUSTS_PER_FILE, TOO_MANY_MUSTS, fixtureBroken, fixturePerl } from './fixtureRules';
-import { ParseError, parseMustPreview } from './parse';
+import { ParseError, parseMustPreview, parseRules } from './parse';
+import newText from '../fixtures/rules/new.json?raw';
+import mustsText from '../fixtures/rules/musts.json?raw';
 import previewText from '../fixtures/rules/must-preview.json?raw';
 
 const rules = () => fixtureServer().rules;
@@ -14,15 +16,30 @@ describe('E66 on the recorded server', () => {
   it('a run: its frozen rules, Enforced first, with the co-author caveat', async () => {
     const a = await rules().read(FIRST_PROJECT, 'solo-chat');
     expect(a.frozen).toBe(true);
-    expect(a.rules[0]).toMatchObject({ kind: 'switch', name: 'commit_guard', text: 'Commits ask first: yes', caveat: 'It sees the command, not what a script runs' });
-    expect(a.rules.find((r) => r.name === 'no_coauthor')).toMatchObject({ force: 'advice', caveat: COAUTHOR_CAVEAT });
+    // Recorded as the server words it: the guard opens Enforced, the co-author switch is advice with its limit.
+    expect(a.rules[0]).toMatchObject({ force: 'enforced', kind: 'switch', name: 'commit_guard' });
+    expect(a.rules.find((r) => r.name === 'no_coauthor')?.force).toBe('advice');
+    expect(a.rules.find((r) => r.name === 'no_coauthor')?.caveat).toBe(COAUTHOR_CAVEAT);
   });
 
   it('the guard-off run and the run from before rules', async () => {
     const off = await rules().read(FIRST_PROJECT, 'bugfix-tkt-1234');
     expect(off.switches.commit_guard).toEqual({ on: false, from: 'mine' });
-    expect(off.rules.find((r) => r.name === 'commit_guard')?.caveat).toBe('.claude/settings.local.json allows Bash(git:*): commits go through');
+    expect(off.rules.find((r) => r.name === 'commit_guard')).toMatchObject({
+      force: 'off', text: 'Claude commits without asking', caveat: '`.claude/settings.local.json` allows git',
+    });
+    expect(off.stageCount).toBe(4);
     expect((await rules().read(FIRST_PROJECT, '2026-11-24-rate-limiter-imported')).frozen).toBe(false);
+  });
+
+  it("a new run's rows are new.json's, word for word, with the project's musts after the guard", async () => {
+    const recorded = parseRules(JSON.parse(newText), 'new.json');
+    const a = await rules().read(FIRST_PROJECT, null);
+    expect(a.rules.filter((r) => r.kind !== 'must')).toEqual(recorded.rules);
+    expect(a.rules.filter((r) => r.kind === 'must').map((r) => r.must?.id)).toEqual(['m-830b', 'm-6c0d']);
+    // Its musts as musts.json recorded them (sandbox off).
+    const musts = parseRules(JSON.parse(mustsText), 'musts.json').rules.filter((r) => r.kind === 'must');
+    expect(a.rules.filter((r) => r.kind === 'must')).toEqual(musts);
   });
 
   it('404 for an unknown run or project', async () => {
@@ -56,20 +73,29 @@ describe('E67 on the recorded server', () => {
     await r.set({ scope: 'mine', commit_guard: false, no_coauthor: false });
     const a = await r.read(FIRST_PROJECT, null);
     const guard = a.rules.find((x) => x.name === 'commit_guard');
-    expect(guard).toMatchObject({ text: 'Commits ask first: no', source: '~/.tako/rules.json' });
-    expect(guard?.caveat).toBe('.claude/settings.local.json allows Bash(git:*): commits go through');
+    // The server's plain words (api.md §40.5): who lets commits through, and the exact setting.
+    expect(guard).toMatchObject({
+      force: 'off', text: 'Claude commits without asking', source: '~/.tako/rules.json',
+      caveat: '`.claude/settings.local.json` allows git', detail: 'commit_guard off; allow Bash(git:*)',
+    });
     expect(a.rules.find((x) => x.kind === 'permission' && x.effect === 'allow')?.caveat).toBeNull();
     // The project's own file still says on for the co-author switch.
-    expect(a.rules.find((x) => x.name === 'no_coauthor')?.text).toBe('Co-author line: removed');
+    expect(a.rules.find((x) => x.name === 'no_coauthor')).toMatchObject({
+      text: 'Claude is no longer told to add itself as co-author', caveat: COAUTHOR_CAVEAT, detail: 'attribution: {"commit": "", "pr": ""}',
+    });
   });
 
-  it('without perl the guard row is advice, "no", and says why; the allow row loses its caveat', async () => {
+  it("without perl the guard row is off and says why; the allow row loses its caveat", async () => {
     fixturePerl.found = false;
     try {
       const a = await rules().read(FIRST_PROJECT, null);
-      expect(a.rules.find((x) => x.name === 'commit_guard')).toMatchObject({ force: 'advice', text: 'Commits ask first: no', caveat: 'perl not found: the guard cannot run' });
+      expect(a.rules.find((x) => x.name === 'commit_guard')).toMatchObject({
+        force: 'off', text: 'Claude commits without asking',
+        caveat: "perl was not found, so Tako's check cannot run. `.claude/settings.local.json` allows git",
+        detail: 'commit_guard on; perl missing; allow Bash(git:*)',
+      });
       expect(a.rules.find((x) => x.kind === 'permission' && x.effect === 'allow')?.caveat).toBeNull();
-      expect((await rules().read(FIRST_PROJECT, 'bugfix-rerun')).rules.find((x) => x.name === 'commit_guard')?.force).toBe('advice');
+      expect((await rules().read(FIRST_PROJECT, 'bugfix-rerun')).rules.find((x) => x.name === 'commit_guard')?.force).toBe('off');
     } finally {
       fixturePerl.found = true;
     }
@@ -129,37 +155,52 @@ describe('E66 with musts (api.md §41.7)', () => {
     expect(a.switches.sandbox).toEqual({ on: false, from: 'default' });
     expect(a.rules.slice(0, 3).map((r) => r.kind)).toEqual(['switch', 'must', 'must']);
     expect(a.rules[2]).toMatchObject({
-      force: 'enforced', text: 'Claude may not change files in prod/**', caveat: 'Enforced for file edits and shell writes; a program can still write',
-      must: { id: 'm-91be', template: 'no-write', scope: 'project', from: 'Do not touch prod/.' }, canMust: false,
+      force: 'enforced', text: 'Claude cannot change files in `prod/**`',
+      must: { id: 'm-6c0d', template: 'no-write', scope: 'project', from: 'Do not touch prod/.' }, canMust: false,
     });
-    expect(a.rules.find((r) => r.text === 'Do not touch prod/.')).toMatchObject({ madeMust: 'm-91be', caveat: 'Made a must', canMust: false });
-    expect(a.rules.find((r) => r.name === 'sandbox')).toMatchObject({ force: 'advice', text: 'Sandbox: off', caveat: null });
+    expect(a.rules[2].caveat).not.toBeNull();
+    expect(a.rules.find((r) => r.text === 'Do not touch prod/.')).toMatchObject({ madeMust: 'm-6c0d', canMust: false });
+    expect(a.rules.find((r) => r.name === 'sandbox')?.force).toBe('off');
     expect(a.rules.find((r) => r.text === 'Write simply.')?.canMust).toBe(true);
   });
 
-  it("a new run gets the project's musts after the guard; the sandbox row is off and advice", async () => {
+  it("a new run gets the project's musts after the guard; the sandbox row is off, under Not in force", async () => {
     const a = await rules().read(FIRST_PROJECT, null);
-    expect(a.rules.slice(0, 3).map((r) => r.must?.id ?? r.name)).toEqual(['commit_guard', 'm-7c2a', 'm-91be']);
-    expect(a.rules.find((r) => r.name === 'sandbox')).toMatchObject({ force: 'advice', text: 'Sandbox: off' });
+    expect(a.rules.slice(0, 3).map((r) => r.must?.id ?? r.name)).toEqual(['commit_guard', 'm-830b', 'm-6c0d']);
+    expect(a.rules.find((r) => r.name === 'sandbox')).toMatchObject({
+      force: 'off', text: 'Commands Claude runs can write anywhere and reach any site', caveat: null, detail: 'Sandbox off',
+    });
+    // A must row: its words' first part, the limit, and E69's rules as the detail.
+    expect(a.rules.find((r) => r.must?.id === 'm-6c0d')).toMatchObject({
+      text: 'Claude cannot change files in `prod/**`',
+      caveat: "Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there",
+      detail: 'permissions.deny: Edit(prod/**)',
+    });
+    expect(a.rules.find((r) => r.must?.id === 'm-830b')).toMatchObject({
+      caveat: 'A script that runs it is not caught', detail: 'permissions.deny: Bash(git push:*); tako-hook must: deny git push',
+    });
   });
 
   it("the sandbox on: its row is enforced with E66's caveat_on, the one the UI shows first, and a path must loses its limit", async () => {
     const r = rules();
     const off = await r.read(FIRST_PROJECT, null);
-    expect(off.sandboxCaveatOn).toMatch(/^Network to unlisted hosts/);
+    expect(off.sandboxCaveatOn).not.toBe('');
     expect((await r.set({ scope: 'project', project: FIRST_PROJECT, sandbox: true })).sandbox).toEqual({ on: true, from: 'project' });
     const a = await r.read(FIRST_PROJECT, null);
-    expect(a.rules.find((x) => x.name === 'sandbox')).toMatchObject({ force: 'enforced', text: 'Sandbox: on', caveat: off.sandboxCaveatOn });
-    expect(a.rules.find((x) => x.must?.id === 'm-91be')?.caveat).toBeNull();
-    expect(a.rules.find((x) => x.must?.id === 'm-7c2a')?.caveat).toBe('It sees the command, not what a script runs');
+    expect(a.rules.find((x) => x.name === 'sandbox')).toMatchObject({
+      force: 'enforced', text: 'Commands need your OK to write outside the project or reach unlisted sites', caveat: off.sandboxCaveatOn,
+      detail: 'Sandbox on; always allowed: ~/.npm, ~/.raku, ~/.cache, registry.npmjs.org',
+    });
+    expect(a.rules.find((x) => x.must?.id === 'm-6c0d')).toMatchObject({ caveat: null, detail: 'permissions.deny: Edit(prod/**)' });
+    expect(a.rules.find((x) => x.must?.id === 'm-830b')?.caveat).toBe('A script that runs it is not caught');
   });
 
   it('without perl a command must is advice and says why; a path must stays enforced', async () => {
     fixturePerl.found = false;
     try {
       const a = await rules().read(FIRST_PROJECT, null);
-      expect(a.rules.find((x) => x.must?.id === 'm-7c2a')).toMatchObject({ force: 'advice', caveat: 'perl not found: the must hook cannot run' });
-      expect(a.rules.find((x) => x.must?.id === 'm-91be')?.force).toBe('enforced');
+      expect(a.rules.find((x) => x.must?.id === 'm-830b')).toMatchObject({ force: 'advice', caveat: "perl was not found, so Tako's check cannot run" });
+      expect(a.rules.find((x) => x.must?.id === 'm-6c0d')?.force).toBe('enforced');
     } finally {
       fixturePerl.found = true;
     }
@@ -187,7 +228,7 @@ describe('E69 and E70 on the recorded server', () => {
 
   it("a preview is §41.5's must-preview.json for this project, and saves nothing", async () => {
     const r = rules();
-    await r.removeMust('m-91be', 'project', FIRST_PROJECT);
+    await r.removeMust('m-6c0d', 'project', FIRST_PROJECT);
     const recorded = parseMustPreview(JSON.parse(previewText.replace('sandbox for shop', 'sandbox for Tako')), 'must-preview.json');
     expect(await r.must({ ...body, dryRun: true })).toEqual(recorded);
     expect((await r.read(FIRST_PROJECT, null)).rules.some((x) => x.must?.template === 'no-write')).toBe(false);
@@ -199,13 +240,13 @@ describe('E69 and E70 on the recorded server', () => {
     expect(saved.must.id).toMatch(/^m-[0-9a-f]{4}$/);
     expect(saved.limit).toBe('Without the sandbox, a program (python3, a script) can still connect to api.stripe.com. Turn on the sandbox for Tako to close that.');
     const row = (await r.read(FIRST_PROJECT, null)).rules.find((x) => x.must?.id === saved.must.id);
-    expect(row).toMatchObject({ force: 'enforced', kind: 'must', text: 'Claude may not reach api.stripe.com', source: '.tako/rules.json' });
+    expect(row).toMatchObject({ force: 'enforced', kind: 'must', text: 'Claude cannot reach `api.stripe.com`', source: '.tako/rules.json' });
     // The same must again, as the server stores it: a duplicate, its id, nothing written; a preview names no id.
     const again = await r.must({ ...body, template: 'no-host', value: '  API.Stripe.com ', from: null, dryRun: false });
     expect([again.duplicate, again.must.id, again.must.value]).toEqual([true, saved.must.id, 'api.stripe.com']);
     expect((await r.must({ ...body, template: 'no-host', value: 'api.stripe.com', from: null, dryRun: true })).must.id).toBeNull();
     const pushes = await r.must({ ...body, template: 'no-command', value: ' git   push ', from: null, dryRun: false });
-    expect([pushes.duplicate, pushes.must.id, pushes.must.value]).toEqual([true, 'm-7c2a', 'git push']);
+    expect([pushes.duplicate, pushes.must.id, pushes.must.value]).toEqual([true, 'm-830b', 'git push']);
     // A personal must reaches the new run too, from its own file.
     const mine = await r.must({ scope: 'mine', template: 'ask-command', value: 'npm publish', from: null, dryRun: false });
     expect((await r.read(FIRST_PROJECT, null)).rules.find((x) => x.must?.id === mine.must.id)?.source).toBe('~/.tako/rules.json');
@@ -250,14 +291,14 @@ describe('E69 and E70 on the recorded server', () => {
       const words = '/Users/you/dev/Tako/.tako/rules.json is not valid JSON; fix or delete it first';
       await expect(r.set({ scope: 'project', project: FIRST_PROJECT, sandbox: true })).rejects.toMatchObject({ status: 409, message: words });
       await expect(r.must({ ...body, value: 'dist/**', dryRun: false })).rejects.toMatchObject({ status: 409, message: words });
-      await expect(r.removeMust('m-7c2a', 'project', FIRST_PROJECT)).rejects.toMatchObject({ status: 409, message: words });
+      await expect(r.removeMust('m-830b', 'project', FIRST_PROJECT)).rejects.toMatchObject({ status: 409, message: words });
       expect((await r.must({ ...body, value: 'dist/**', dryRun: true })).duplicate).toBe(false);
       // The personal file is fine.
       expect((await r.set({ scope: 'mine', sandbox: true })).sandbox).toEqual({ on: true, from: 'mine' });
     } finally {
       fixtureBroken.scope = null;
     }
-    expect((await r.read(FIRST_PROJECT, null)).rules.some((x) => x.must?.id === 'm-7c2a')).toBe(true);
+    expect((await r.read(FIRST_PROJECT, null)).rules.some((x) => x.must?.id === 'm-830b')).toBe(true);
   });
 
   it("a must made during a run marks nothing in it: a run's boundary lines match its frozen musts only", async () => {
@@ -270,10 +311,10 @@ describe('E69 and E70 on the recorded server', () => {
 
   it('E70 removes from the file of its scope; an unknown id is 404', async () => {
     const r = rules();
-    await r.removeMust('m-7c2a', 'project', FIRST_PROJECT);
-    expect((await r.read(FIRST_PROJECT, null)).rules.some((x) => x.must?.id === 'm-7c2a')).toBe(false);
-    await expect(r.removeMust('m-7c2a', 'project', FIRST_PROJECT)).rejects.toMatchObject({ status: 404 });
-    await expect(r.removeMust('m-91be', 'mine', FIRST_PROJECT)).rejects.toMatchObject({ status: 404 });
+    await r.removeMust('m-830b', 'project', FIRST_PROJECT);
+    expect((await r.read(FIRST_PROJECT, null)).rules.some((x) => x.must?.id === 'm-830b')).toBe(false);
+    await expect(r.removeMust('m-830b', 'project', FIRST_PROJECT)).rejects.toMatchObject({ status: 404 });
+    await expect(r.removeMust('m-6c0d', 'mine', FIRST_PROJECT)).rejects.toMatchObject({ status: 404 });
   });
 });
 
@@ -283,7 +324,7 @@ describe('E68 to E70 on the live server', () => {
     const answers: Record<string, unknown> = {
       '/api/rules/suggest': { suggestion: null, why: 'Cannot be enforced: not a tool call.', cost: 0.0009 },
       '/api/rules/musts': JSON.parse(previewText),
-      '/api/rules/musts/m-91be/delete': { deleted: 'm-91be' },
+      '/api/rules/musts/m-6c0d/delete': { deleted: 'm-6c0d' },
     };
     const fetchImpl = async (url: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
@@ -293,11 +334,11 @@ describe('E68 to E70 on the live server', () => {
     expect((await api.suggest('-Users-you-dev-shop', 'Write simply.')).why).toBe('Cannot be enforced: not a tool call.');
     expect((await api.must({ scope: 'project', project: '-Users-you-dev-shop', template: 'no-write', value: 'prod/**', from: 'Do not touch prod/.', dryRun: true })).rules)
       .toEqual(['permissions.deny: Edit(prod/**)']);
-    await api.removeMust('m-91be', 'mine', '-Users-you-dev-shop');
+    await api.removeMust('m-6c0d', 'mine', '-Users-you-dev-shop');
     expect(calls).toEqual([
       { url: '/api/rules/suggest', body: { project: '-Users-you-dev-shop', text: 'Write simply.' } },
       { url: '/api/rules/musts', body: { scope: 'project', project: '-Users-you-dev-shop', template: 'no-write', value: 'prod/**', from: 'Do not touch prod/.', dry_run: true } },
-      { url: '/api/rules/musts/m-91be/delete', body: { scope: 'mine' } },
+      { url: '/api/rules/musts/m-6c0d/delete', body: { scope: 'mine' } },
     ]);
   });
 

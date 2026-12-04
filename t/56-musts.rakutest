@@ -278,7 +278,7 @@ subtest 'E69: preview, save, duplicate, refusals (§41.5)' => {
     my $r = post('/api/rules/musts', %b);
     is $r<status>, 200, 'dry_run: 200';
     is-deeply $r<json>, { must => { id => Any, template => 'no-write', value => 'prod/**', from => 'Do not touch prod/.', scope => 'project' },
-        words => 'Claude may not change files in prod/**, in chats and stages, from the next run or chat.',
+        words => 'Claude cannot change files in `prod/**`, in chats and stages, from the next run or chat.',
         rules => ['permissions.deny: Edit(prod/**)'],
         stages => 'Stages cannot write in prod/**. A stage whose work is there will fail its task without saying so.',
         limit => "Without the sandbox, a program (python3, a script) can still write here. Turn on the sandbox for $pname to close that.",
@@ -363,22 +363,24 @@ subtest 'E66: must rows, the sandbox row, boundary rows, can_must (§41.7)' => {
     my @rows = $r<json><rules>.list;
     is-deeply @rows.head(3).map({ .<name> // .<template> }).List, <commit_guard no-command no-write>, 'musts right after the guard';
     is-deeply @rows[1]<force kind scope text caveat from source changed where>,
-        ('enforced', 'must', 'project', 'Claude may not run git push', 'It sees the command, not what a script runs',
+        ('enforced', 'must', 'project', 'Claude cannot run `git push`', 'A script that runs it is not caught',
          'Never push to main.', '.tako/rules.json', Any, Any), 'a no-command must row';
-    is @rows[2]<caveat>, 'Enforced for file edits and shell writes; a program can still write', 'no-write without the sandbox';
+    is @rows[1]<detail>, 'permissions.deny: Bash(git push:*); tako-hook must: deny git push', '...detail: the exact rules';
+    is @rows[2]<caveat>, "Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there", 'no-write without the sandbox';
     my %sb = @rows.first({ (.<name> // '') eq 'sandbox' });
-    is-deeply %sb<force text caveat source>, ('advice', 'Sandbox: off', Any, 'Tako'), 'sandbox off: advice, no caveat';
+    is-deeply %sb<force text caveat source>, ('off', 'Commands Claude runs can write anywhere and reach any site', Any, 'Tako'), 'sandbox off: off, no caveat';
     nok %sb<can_must>:exists, 'a switch row is never made a must';
-    my $installs = 'Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. '
-                 ~ 'Installs from other registries need an entry in .tako/rules.json sandbox_allow';
+    my $installs = 'In stages they are refused: no one is there to answer. '
+                 ~ 'To allow a folder or site, add it to sandbox_allow in .tako/rules.json';
     is-deeply $r<json><switches><sandbox>, { on => False, from => 'default', caveat_on => $installs },
         'switches: sandbox, caveat_on while off';
 
     write-rules($pf, { sandbox => True, sandbox_allow => { write => ['~/.gradle'], hosts => ['npm.pkg.github.com'] } });
     @rows = get("/api/rules?project=$pid")<json><rules>.list;
     my %on = @rows.first({ (.<name> // '') eq 'sandbox' });
-    is-deeply %on<force text caveat>, ('enforced', 'Sandbox: on', 'Network to unlisted hosts and writes outside the tree need approval; '
-        ~ 'in stages they are refused. Also allowed: ~/.gradle, npm.pkg.github.com'), 'sandbox on with entries: named';
+    is-deeply %on<force text caveat detail>, ('enforced', 'Commands need your OK to write outside the project or reach unlisted sites',
+        'In stages they are refused: no one is there to answer. Also allowed: ~/.gradle, npm.pkg.github.com',
+        'Sandbox on; always allowed: ~/.npm, ~/.raku, ~/.cache, registry.npmjs.org'), 'sandbox on with entries: named';
     is get("/api/rules?project=$pid")<json><switches><sandbox><caveat_on>, %on<caveat>, 'caveat_on: the row caveat, Also allowed form';
     write-rules($pf, { sandbox => False });
     is get("/api/rules?project=$pid")<json><switches><sandbox><caveat_on>, %on<caveat>, '...also while off';
@@ -387,8 +389,8 @@ subtest 'E66: must rows, the sandbox row, boundary rows, can_must (§41.7)' => {
     is-deeply @rows.head(4).map({ .<name> // .<template> }).List, <commit_guard no-command no-write sandbox>, 'then the sandbox';
     write-rules($pf, { sandbox_allow => Any });
     is get("/api/rules?project=$pid")<json><rules>.first({ (.<name> // '') eq 'sandbox' })<caveat>,
-        'Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. '
-        ~ 'Installs from other registries need an entry in .tako/rules.json sandbox_allow', 'sandbox on, no entries';
+        'In stages they are refused: no one is there to answer. '
+        ~ 'To allow a folder or site, add it to sandbox_allow in .tako/rules.json', 'sandbox on, no entries';
     write-rules($pf, { sandbox_allow => { write => ['/'] } });
     ok get("/api/rules?project=$pid")<json><problem>.contains('sandbox_allow.write'), "an invalid sandbox_allow: E66's problem";
     write-rules($pf, { sandbox => Any, sandbox_allow => Any });
@@ -408,7 +410,7 @@ subtest 'E66: must rows, the sandbox row, boundary rows, can_must (§41.7)' => {
     is @rows.grep(*<kind> eq 'must').elems, 2, 'the frozen musts, not one made since';
     my @b = @rows.grep(*<kind> eq 'boundary');
     is-deeply @b.map({ (.<text>, .<must> // '-', .<caveat> // '-', .<can_must> // '-') }).List,
-        (('Never push to main.', @rows[1]<id>, 'Made a must', '-'), ('Do not touch prod/.', @rows[2]<id>, 'Made a must', '-'),
+        (('Never push to main.', @rows[1]<id>, 'Made a must: see Enforced', '-'), ('Do not touch prod/.', @rows[2]<id>, 'Made a must: see Enforced', '-'),
          ('Write simply.', '-', '-', True)), 'boundary rows: made a must, or can_must';
     is-deeply @b.map(*<force>).unique.List, ('advice',), '...still advice';
     ok @rows.grep({ .<force> eq 'advice' && .<kind> ∉ <switch framework must> && !.<must> }).map(*<can_must>).all, 'every other advice row: can_must';
@@ -426,7 +428,7 @@ subtest 'E66 without perl: hook musts are advice (§41.3)' => {
                          musts => [{ id => 'm-0001', template => 'no-command', value => 'git push', scope => 'mine', from => Str },
                                    { id => 'm-0002', template => 'no-write', value => 'a/**', scope => 'project', from => Str }]);
     my %c = @rows.first({ (.<id> // '') eq 'm-0001' });
-    is-deeply %c<force caveat source>, ('advice', 'perl not found: the must hook cannot run', '~/.tako/rules.json'), 'a command must: advice';
+    is-deeply %c<force caveat source>, ('advice', "perl was not found, so Tako's check cannot run", '~/.tako/rules.json'), 'a command must: advice';
     is @rows.first({ (.<id> // '') eq 'm-0002' })<force>, 'enforced', 'a path must: no hook, still enforced';
 }
 

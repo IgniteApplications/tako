@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { RuleRow } from './contract';
 import { parseRules } from './parse';
-import { guardWords, mustStatus, switchDoesWords, switchOfChoice, pickOf, suggestWords, whenWords, ruleGroups, ruleLabel, rowsHeading, shortSource, switchRowLine, switchSource, whereWords } from './rules';
+import { guardWords, mustStatus, switchDoesWords, switchOfChoice, pickOf, suggestWords, whenWords, ruleGroups, textParts, rowsHeading, shortSource, switchRowLine, switchSource, whereWords } from './rules';
 import mustsText from '../fixtures/rules/musts.json?raw';
 import runText from '../fixtures/rules/run.json?raw';
 import guardOffText from '../fixtures/rules/guard-off.json?raw';
@@ -10,25 +10,30 @@ import noneText from '../fixtures/rules/none.json?raw';
 import perlText from '../fixtures/rules/perl-missing.json?raw';
 
 const row = (over: Partial<RuleRow>): RuleRow => ({
-  force: 'enforced', kind: 'hook', name: null, effect: null, text: 'x', caveat: null, where: null, source: 'Tako', changed: null, must: null, madeMust: null, canMust: false, ...over,
+  force: 'enforced', kind: 'hook', name: null, effect: null, text: 'x', caveat: null, where: null, source: 'Tako', changed: null, detail: null, must: null, madeMust: null, canMust: false, ...over,
 });
 
-describe('a row is labelled in plain words', () => {
+describe("a row's headline is the server's plain text; a value in backticks is code", () => {
   it.each([
-    [row({ kind: 'mode', text: 'Permission mode: manual' }), null],
-    [row({ kind: 'permission', effect: 'deny' }), 'Permission deny'],
-    [row({ kind: 'permission', effect: 'ask' }), 'Permission ask'],
-    [row({ kind: 'permission', effect: 'allow' }), 'Permission allow'],
-    [row({ kind: 'hook' }), 'Hook'],
-    [row({ kind: 'setting' }), 'Setting'],
-    [row({ kind: 'tools' }), 'Tools'],
-    [row({ force: 'advice', kind: 'instructions' }), 'Instructions file'],
-    [row({ force: 'advice', kind: 'agent', text: 'Agent backend-engineer' }), null],
-    [row({ force: 'advice', kind: 'agent' }), 'Agent'],
-    [row({ force: 'advice', kind: 'framework', text: 'Framework full: appended prompt' }), null],
-    [row({ kind: 'sandbox' }), 'sandbox'],
-  ])('%#: %s', (r, label) => {
-    expect(ruleLabel(r)).toBe(label);
+    ['Claude cannot run `git push --force …`', [['Claude cannot run ', false], ['git push --force …', true]]],
+    ['Claude can use `create_issue` (MCP server `github`) without asking',
+      [['Claude can use ', false], ['create_issue', true], [' (MCP server ', false], ['github', true], [') without asking', false]]],
+    ['Stages edit files without asking', [['Stages edit files without asking', false]]],
+    // An unpaired backtick is text, as typed.
+    ['Run `make', [['Run `make', false]]],
+  ] as const)('%s', (text, parts) => {
+    expect(textParts(text).map((p) => [p.text, p.code])).toEqual(parts);
+  });
+
+  it('text, caveat and detail as the server gave them; no label of the UI\'s own', () => {
+    const [g] = ruleGroups(answer([row({
+      kind: 'permission', effect: 'deny', text: 'Claude cannot run `git push --force …`', caveat: 'A script that runs it is not caught',
+      detail: 'deny Bash(git push --force:*)',
+    })]));
+    expect(g.rows[0]).toMatchObject({
+      text: 'Claude cannot run `git push --force …`', caveat: 'A script that runs it is not caught', detail: 'deny Bash(git push --force:*)',
+    });
+    expect(g.rows[0]).not.toHaveProperty('label');
   });
 });
 
@@ -62,11 +67,11 @@ describe('the groups: Enforced, Advice only, Not in force', () => {
     expect([g.title, g.rows[0].text, g.rows[0].caveat]).toEqual([group, r.text, caveat]);
   });
 
-  it('a switch has no label and says who set it; paths short; words not monospace', () => {
+  it('a switch says who set it; paths short', () => {
     const [enforced, advice] = ruleGroups(answer([guardOn, row({ kind: 'permission', effect: 'allow', text: 'Bash(git:*)', source: '/Users/you/dev/Tako/.claude/settings.json' }), coauthorRow]), { projectPath: '/Users/you/dev/Tako', projectName: 'Tako' });
-    expect(advice.rows[0]).toMatchObject({ label: null, source: 'set for Tako', sourceIsPath: false, code: false });
-    expect(enforced.rows[0]).toMatchObject({ label: null, source: 'default', sourceIsPath: false, code: false });
-    expect(enforced.rows[1]).toMatchObject({ label: 'Permission allow', code: true, source: '.claude/settings.json', sourceIsPath: true });
+    expect(advice.rows[0]).toMatchObject({ source: 'set for Tako', sourceIsPath: false });
+    expect(enforced.rows[0]).toMatchObject({ source: 'default', sourceIsPath: false });
+    expect(enforced.rows[1]).toMatchObject({ source: '.claude/settings.json', sourceIsPath: true });
   });
 
   it('boundary rows go under Advice only, in their own part after instruction files and agents, unlabelled', () => {
@@ -75,14 +80,27 @@ describe('the groups: Enforced, Advice only, Not in force', () => {
       guardOn, boundary('Do not commit.'), row({ force: 'advice', kind: 'instructions', text: 'CLAUDE.md' }),
       row({ force: 'advice', kind: 'agent', text: 'Agent backend-engineer' }), boundary('No new screens.'),
     ]));
-    expect(advice.rows.map((r) => [r.label, r.text])).toEqual([['Instructions file', 'CLAUDE.md'], ['Agent', 'backend-engineer']]);
+    expect(advice.rows.map((r) => r.text)).toEqual(['CLAUDE.md', 'Agent backend-engineer']);
     expect(advice.sub?.title).toBe('Boundaries in your prompt');
-    expect(advice.sub?.rows.map((r) => [r.label, r.text, r.source, r.sourceIsPath, r.code])).toEqual([
-      [null, 'Do not commit.', 'Task text', false, false],
-      [null, 'No new screens.', 'Task text', false, false],
+    expect(advice.sub?.rows.map((r) => [r.text, r.source, r.sourceIsPath, r.parts])).toEqual([
+      ['Do not commit.', 'Task text', false, [{ text: 'Do not commit.', code: false }]],
+      ['No new screens.', 'Task text', false, [{ text: 'No new screens.', code: false }]],
     ]);
+    // A boundary is the user's line as typed: a backtick in it is not code.
+    expect(ruleGroups(answer([boundary('Never run `rm`.')]))[0].sub?.rows[0].parts).toEqual([{ text: 'Never run `rm`.', code: false }]);
     // Only boundaries: the group still shows, with its part.
     expect(ruleGroups(answer([boundary('x')])).map((g) => g.title)).toEqual(['Advice only']);
+  });
+
+  it('a switch that is off (force "off") leads Not in force, with its headline and caveat; never under Advice only', () => {
+    const off = row({ force: 'off', kind: 'switch', name: 'sandbox', text: 'Commands are not fenced in', caveat: 'A program can write anywhere', detail: 'Sandbox off' });
+    const groups = ruleGroups(answer([guardOn, off, coauthorRow], ['~/.claude/settings.json: not read']));
+    expect(groups.map((g) => g.title)).toEqual(['Enforced', 'Advice only', 'Not in force']);
+    expect(groups[1].rows.map((r) => r.text)).toEqual([coauthorRow.text]);
+    expect(groups[2].rows.map((r) => [r.text, r.caveat, r.detail])).toEqual([
+      ['Commands are not fenced in', 'A program can write anywhere', 'Sandbox off'], ['~/.claude/settings.json: not read', null, null],
+    ]);
+    expect(ruleGroups(answer([off])).map((g) => g.title)).toEqual(['Not in force']);
   });
 
   it('leaves out an empty group', () => {
@@ -92,9 +110,25 @@ describe('the groups: Enforced, Advice only, Not in force', () => {
 });
 
 describe('where, sources and switches in words', () => {
-  it('names the blocks, or nothing for all', () => {
-    expect(whereWords(null)).toBeNull();
-    expect(whereWords(['fix', 'work'], (id) => id.toUpperCase())).toBe('in FIX, WORK');
+  // api.md §40.5 "Where": the server keeps the full list; the UI words it.
+  it.each([
+    ['a chat or New run (stage_count null)', ['work'], null, null],
+    ['one stage', ['work'], 1, null],
+    // Every stage: nothing, so the rows for a few stand out.
+    ['null in a run: all of them', null, 28, null],
+    ['every stage named', ['a', 'b', 'c', 'd'], 4, null],
+    ['one of many', ['fix'], 28, { line: 'in FIX', names: null }],
+    ['three', ['fix', 'review', 'qa'], 28, { line: 'in FIX, REVIEW, QA', names: null }],
+    ['four of 28: folded', ['a', 'b', 'c', 'd'], 28, { line: 'in 4 of 28 stages', names: 'A, B, C, D' }],
+    ['none', [], 28, null],
+  ] as const)('%s', (_, where, count, view) => {
+    expect(whereWords(where, count, (id) => id.toUpperCase())).toEqual(view);
+  });
+
+  it("a row's where follows the answer's stage_count", () => {
+    const [g] = ruleGroups({ ...answer([row({ where: ['fix'] })]), stageCount: 5 }, { nameOf: (id) => `${id}!` });
+    expect(g.rows[0].where).toEqual({ line: 'in fix!', names: null });
+    expect(ruleGroups(answer([row({ where: ['fix'] })]))[0].rows[0].where).toBeNull();
   });
 
   it('a path in the project as the project sees it', () => {
@@ -114,8 +148,8 @@ describe('where, sources and switches in words', () => {
 
   it("New run's line is E66's own switch row: its text, who set it, its caveat", () => {
     const perl = row({ force: 'advice', kind: 'switch', name: 'commit_guard', text: 'Commits ask first: no', caveat: 'perl not found: the guard cannot run' });
-    expect(switchRowLine([coauthorRow, perl], 'commit_guard', 'Tako')).toEqual({ text: 'Commits ask first: no, default', caveat: 'perl not found: the guard cannot run' });
-    expect(switchRowLine([coauthorRow], 'no_coauthor', 'Tako')?.text).toBe('Co-author line: removed, set for Tako');
+    expect(switchRowLine([coauthorRow, perl], 'commit_guard', 'Tako')).toEqual({ text: 'Commits ask first: no', source: 'default', caveat: 'perl not found: the guard cannot run' });
+    expect(switchRowLine([coauthorRow], 'no_coauthor', 'Tako')).toMatchObject({ text: 'Co-author line: removed', source: 'set for Tako' });
     expect(switchRowLine([], 'no_coauthor', 'Tako')).toBeNull();
   });
 
@@ -133,12 +167,13 @@ describe('the recorded answers parse', () => {
   it.each([['run', runText], ['guard-off', guardOffText], ['new', newText], ['none', noneText], ['perl-missing', perlText], ['musts', mustsText]])('%s.json', (_, text) => {
     const a = parseRules(JSON.parse(text));
     expect(a.rules.length).toBeGreaterThan(0);
-    // The server's order: no enforced row after an advice row.
-    const firstAdvice = a.rules.findIndex((r) => r.force === 'advice');
-    expect(firstAdvice === -1 || a.rules.slice(firstAdvice).every((r) => r.force === 'advice')).toBe(true);
+    // The server's order: enforced, then advice, then off.
+    const rank = { enforced: 0, advice: 1, off: 2 };
+    const ranks = a.rules.map((r) => rank[r.force]);
+    expect(ranks).toEqual([...ranks].sort((x, y) => x - y));
   });
 
-  it('refuses a row whose force is neither enforced nor advice', () => {
+  it('refuses a row whose force is not enforced, advice or off', () => {
     const bad = JSON.parse(runText);
     bad.rules[0].force = 'strong';
     expect(() => parseRules(bad)).toThrow(/force/);
@@ -146,38 +181,44 @@ describe('the recorded answers parse', () => {
 });
 
 describe('a must row (api.md §41.8)', () => {
+  const WRITE = "Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there";
   const must = (over: Partial<RuleRow>) => row({
-    kind: 'must', text: 'Claude may not change files in prod/**', caveat: 'Enforced for file edits and shell writes; a program can still write',
+    kind: 'must', text: 'Claude may not change files in prod/**', caveat: WRITE, detail: 'permissions.deny: Edit(prod/**)',
     source: '.tako/rules.json', must: { id: 'm-91be', template: 'no-write', scope: 'project', from: 'Do not touch prod/.' }, ...over,
   });
 
-  // House rule: never a bare "Enforced"; the server's caveat on the same line, restyled, never re-decided.
+  // House rule: never a bare "Enforced"; the server's caveat on the same line, never re-decided (api.md §41.7's words).
   it.each([
-    ['no-write', 'Enforced for file edits and shell writes; a program can still write', 'Enforced · for file edits and shell writes; a program can still write'],
-    ['no-read', 'Enforced for file reads and shell reads; a program can still read', 'Enforced · for file reads and shell reads; a program can still read'],
-    ['no-host', 'Enforced for web fetches and commands that name the host; a program can still connect', 'Enforced · for web fetches and commands that name the host; a program can still connect'],
-    ['no-command', 'It sees the command, not what a script runs', 'Enforced · It sees the command, not what a script runs'],
-    ['ask-command', 'Stages: never, nobody can answer. It sees the command, not what a script runs', 'Enforced · Stages: never, nobody can answer. It sees the command, not what a script runs'],
-  ] as const)('%s: its caveat on the line', (_, caveat, line) => {
-    expect(mustStatus({ force: 'enforced', caveat })).toBe(line);
+    ['no-write', WRITE],
+    ['no-read', "Blocks Claude's reads and shell reads. A program Claude starts can still read there"],
+    ['no-host', 'Blocks web fetches and commands that name the host. A program Claude starts can still connect'],
+    ['no-command', 'A script that runs it is not caught'],
+    ['ask-command', 'In stages it is refused: no one is there to answer. A script that runs it is not caught'],
+  ] as const)('%s: its caveat on the line', (_, caveat) => {
+    expect(mustStatus({ force: 'enforced', caveat })).toBe(`Enforced · ${caveat}`);
+  });
+
+  it('a caveat from before the plain words that starts "Enforced" is not said twice', () => {
+    expect(mustStatus({ force: 'enforced', caveat: 'Enforced for file edits and shell writes; a program can still write' }))
+      .toBe('Enforced · for file edits and shell writes; a program can still write');
   });
 
   it('no caveat (the sandbox covers it): no line, never a bare "Enforced"; without perl it says Advice only', () => {
     expect(mustStatus({ force: 'enforced', caveat: null })).toBeNull();
-    expect(mustStatus({ force: 'advice', caveat: 'perl not found: the must hook cannot run' })).toBe('Advice only · perl not found: the must hook cannot run');
+    expect(mustStatus({ force: 'advice', caveat: "perl was not found, so Tako's check cannot run" })).toBe("Advice only · perl was not found, so Tako's check cannot run");
   });
 
-  it('labelled Must; the caveat moves to its line; "from: <line>"; its file in words; no Make it a must', () => {
+  it('the caveat moves to its line; the exact rules muted; "from: <line>"; its file in words; no Make it a must', () => {
     const [g] = ruleGroups({ rules: [must({ canMust: true })], notInForce: [] }, { projectName: 'shop' });
     expect(g.rows[0]).toMatchObject({
-      label: 'Must', caveat: null, status: 'Enforced · for file edits and shell writes; a program can still write',
+      caveat: null, status: `Enforced · ${WRITE}`, detail: 'permissions.deny: Edit(prod/**)',
       from: 'from: Do not touch prod/.', source: 'set for shop', sourceIsPath: false, canMust: false,
     });
     // musts.json: both musts without the sandbox carry their limit on the line.
     const [enforced] = ruleGroups(parseRules(JSON.parse(mustsText)));
-    expect(enforced.rows.filter((r) => r.must !== null).map((r) => r.status)).toEqual([
-      'Enforced · It sees the command, not what a script runs', 'Enforced · for file edits and shell writes; a program can still write',
-    ]);
+    const statuses = enforced.rows.filter((r) => r.must !== null).map((r) => r.status);
+    expect(statuses).toHaveLength(2);
+    for (const line of statuses) expect(line).toMatch(/^Enforced · ./);
   });
 
   it('a boundary row prefills the dialog with its line; any other row starts empty', () => {

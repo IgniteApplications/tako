@@ -3,7 +3,7 @@ import type { RulesAnswer } from './contract';
 import type { RulesApi } from './data';
 import { STOPPED, shownError } from './presence';
 import { useAgain } from './useBack';
-import { NEW_RUN_SWITCHES, switchRowLine } from './rules';
+import { NEW_RUN_SWITCHES, switchRowLine, textParts } from './rules';
 import styles from './Rules.module.css';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -35,8 +35,13 @@ export function NewRunRules({ api, project, projectName, onAll }: {
         if (line === null) return null;
         return (
           <div key={name}>
-            <p>{line.text}</p>
-            {line.caveat !== null && <p className={styles.muted}>{line.caveat}</p>}
+            {/* Who set it in its own muted words, as the switches show it. */}
+            <p>{line.text} <span className={styles.muted}>· {line.source}</span></p>
+            {line.caveat !== null && (
+              <p className={styles.muted}>
+                {textParts(line.caveat).map((w, i) => (w.code ? <code key={i} className={styles.code}>{w.text}</code> : <span key={i}>{w.text}</span>))}
+              </p>
+            )}
           </div>
         );
       })}

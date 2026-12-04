@@ -2,17 +2,19 @@
   "cut": false,
   "frozen": false,
   "not_in_force": [
-    "~/.claude/settings.json: Tako runs with project and local settings only."
+    "~/.claude/settings.json: Tako runs with project and local settings only.",
+    "~/.claude/CLAUDE.md: the full framework leaves it out."
   ],
   "problem": null,
   "rules": [
     {
-      "caveat": null,
+      "caveat": "Anything that needs your OK is refused: no one is there to answer",
       "changed": null,
+      "detail": "Permission mode: acceptEdits, prompts off",
       "force": "enforced",
       "kind": "mode",
       "source": "Tako",
-      "text": "Permission mode: acceptEdits, nobody answers prompts",
+      "text": "Stages edit files without asking",
       "where": [
         "work"
       ]
@@ -21,10 +23,11 @@
       "can_must": true,
       "caveat": null,
       "changed": null,
+      "detail": null,
       "force": "advice",
       "kind": "instructions",
       "source": "/Users/you/dev/shop/CLAUDE.md",
-      "text": "CLAUDE.md",
+      "text": "Claude read the instructions in CLAUDE.md",
       "where": [
         "work"
       ]
@@ -32,13 +35,15 @@
     {
       "caveat": null,
       "changed": null,
+      "detail": "Appended to Claude's system prompt",
       "force": "advice",
       "kind": "framework",
       "source": "~/.claude/CLAUDE.md",
-      "text": "Framework full: appended prompt",
+      "text": "Claude also gets the instructions of your framework \"full\"",
       "where": null
     }
   ],
+  "stage_count": 1,
   "switches": {
     "commit_guard": {
       "from": "default",
@@ -49,7 +54,7 @@
       "on": false
     },
     "sandbox": {
-      "caveat_on": "Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. Installs from other registries need an entry in .tako/rules.json sandbox_allow",
+      "caveat_on": "In stages they are refused: no one is there to answer. To allow a folder or site, add it to sandbox_allow in .tako/rules.json",
       "from": "default",
       "on": false
     }

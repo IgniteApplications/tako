@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { MustPreview, MustTemplate, RuleScope } from './contract';
 import type { RulesApi } from './data';
 import {
-  CANNOT, DUPLICATE, MAKE_MUST, NEW_RUNS, STAYS_ADVICE, TEMPLATE_CHOICES, TYPE_LINE, pickOf, suggestWords, switchDoesWords, switchOfChoice, whenWords,
+  CANNOT, DUPLICATE, MAKE_MUST, NEW_RUNS, STAYS_ADVICE, TEMPLATE_CHOICES, TYPE_LINE, pickOf, suggestWords, switchDoesWords, switchOfChoice, textParts, whenWords,
   type MustChoice,
 } from './rules';
 import styles from './Rules.module.css';
@@ -210,7 +210,10 @@ export function MustDialog({ api, project, projectName, line: first, inRun, chat
       {isTemplate(choice) && preview.error !== null && <p role="alert" className={styles.problem}>{preview.error}</p>}
       {isTemplate(choice) && shown && (
         <div className={styles.preview}>
-          <p className={styles.caveat}>{shown.words}</p>
+          {/* The server's words; the user's own value (in backticks) as code. */}
+          <p className={styles.caveat}>
+            {textParts(shown.words).map((w, i) => (w.code ? <code key={i} className={styles.code}>{w.text}</code> : <span key={i}>{w.text}</span>))}
+          </p>
           <ul className={styles.ruleList} aria-label="Exact rules">
             {shown.rules.map((r) => <li key={r} className={styles.code}>{r}</li>)}
           </ul>

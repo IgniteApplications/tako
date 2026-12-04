@@ -29,8 +29,8 @@ type RulesFile = Partial<Record<RuleSwitchName, boolean>> & { musts: MustEntry[]
 
 /** The project file's musts as musts.json's run was started with them (its rows carry no `value`). */
 const SEEDED_MUSTS: MustEntry[] = [
-  { id: 'm-7c2a', template: 'no-command', value: 'git push', from: 'Never push to main.' },
-  { id: 'm-91be', template: 'no-write', value: 'prod/**', from: 'Do not touch prod/.' },
+  { id: 'm-830b', template: 'no-command', value: 'git push', from: 'Never push to main.' },
+  { id: 'm-6c0d', template: 'no-write', value: 'prod/**', from: 'Do not touch prod/.' },
 ];
 
 /** A file as the server would find it: the switches `fresh` says came from `from`. */
@@ -39,34 +39,61 @@ const seeded = (fresh: RulesAnswer, from: RuleFrom, musts: MustEntry[]): RulesFi
   musts,
 });
 
-/** The co-author switch takes the line out of Claude's instructions; it blocks nothing (api.md §40.5). */
-export const COAUTHOR_CAVEAT = "Removed from Claude's instructions; Claude could still write one";
+/** The co-author switch takes the line out of Claude's instructions; it blocks nothing (api.md §40.5 "Plain words"). */
+export const COAUTHOR_CAVEAT = 'Nothing blocks the line: Claude could still write it';
+/** Rules.rakumod NO-ONE: why a stage refuses what needs an answer. */
+const NO_ONE = 'In stages it is refused: no one is there to answer.';
+/** The sandbox's built-in allow list (api.md §41.2); the fixtures have no `sandbox_allow`. */
+const SANDBOX_ALWAYS = 'always allowed: ~/.npm, ~/.raku, ~/.cache, registry.npmjs.org';
 const SWITCH_WORDS = 'Rules take no_coauthor, commit_guard and sandbox: true, false, or null to remove.';
 
 const row = (over: Partial<RuleRow> & Pick<RuleRow, 'force' | 'kind' | 'text'>): RuleRow => ({
-  name: null, effect: null, caveat: null, where: null, source: 'Tako', changed: null, must: null, madeMust: null, canMust: false, ...over,
+  name: null, effect: null, caveat: null, detail: null, where: null, source: 'Tako', changed: null, must: null, madeMust: null, canMust: false,
+  ...over,
 });
 
-/** A switch row as the server words it (api.md §40.5, §41.7, Rules.rakumod `switch-rows`): the guard enforced while
- *  it runs, advice when off or without perl; the co-author line always advice; the sandbox enforced when on, with
- *  `caveatOn`. A switch row never offers Make it a must. */
+/** A switch row as the server words it for a new run (api.md §40.5, §41.7, Rules.rakumod `switch-rows`, no run
+ *  context): the guard enforced while it runs, `off` when off or without perl; the co-author line advice when on, `off`
+ *  when off; the sandbox enforced when on, with `caveatOn`, `off` when off. A switch row never offers Make it a must. */
 function switchRow(name: RuleSwitchName, on: boolean, source: string, allowGit: RuleRow | undefined, perl: boolean, caveatOn: string): RuleRow {
   const base = { kind: 'switch', name, source };
   if (name === 'commit_guard') {
-    if (on && perl) return row({ ...base, force: 'enforced', text: 'Commits ask first: yes', caveat: 'It sees the command, not what a script runs' });
-    if (on) return row({ ...base, force: 'advice', text: 'Commits ask first: no', caveat: 'perl not found: the guard cannot run' });
-    const caveat = allowGit ? `${allowGit.source} allows ${allowGit.text}: commits go through` : 'Commits still ask unless a rule allows git';
-    return row({ ...base, force: 'advice', text: 'Commits ask first: no', caveat });
+    if (on && perl) {
+      return row({
+        ...base, force: 'enforced', text: 'Each commit or merge waits for your OK', caveat: `${NO_ONE} A script that commits is not caught`,
+        detail: "Tako's hook on git commit, merge, pull, cherry-pick, revert, rebase, am",
+      });
+    }
+    const noPerl = on;
+    const caveat = [
+      ...(noPerl ? ["perl was not found, so Tako's check cannot run."] : []),
+      allowGit ? `\`${allowGit.source}\` allows git.` : 'They still wait for your OK, as any command does, unless a project rule allows git.',
+    ].join(' ').replace(/\.$/, '');
+    return row({
+      ...base, force: 'off', text: allowGit ? 'Claude commits without asking' : 'Commits get no extra check from Tako', caveat,
+      detail: `${noPerl ? 'commit_guard on; perl missing' : 'commit_guard off'}${allowGit ? `; allow ${ruleOf(allowGit)}` : ''}`,
+    });
   }
   if (name === 'sandbox') {
-    return on ? row({ ...base, force: 'enforced', text: 'Sandbox: on', caveat: caveatOn }) : row({ ...base, force: 'advice', text: 'Sandbox: off' });
+    return on
+      ? row({
+        ...base, force: 'enforced', text: 'Commands need your OK to write outside the project or reach unlisted sites', caveat: caveatOn,
+        detail: `Sandbox on; ${SANDBOX_ALWAYS}`,
+      })
+      : row({ ...base, force: 'off', text: 'Commands Claude runs can write anywhere and reach any site', detail: 'Sandbox off' });
   }
   return on
-    ? row({ ...base, force: 'advice', text: 'Co-author line: removed', caveat: COAUTHOR_CAVEAT })
-    : row({ ...base, force: 'advice', text: 'Co-author line: Claude adds it' });
+    ? row({
+      ...base, force: 'advice', text: 'Claude is no longer told to add itself as co-author', caveat: COAUTHOR_CAVEAT,
+      detail: 'attribution: {"commit": "", "pr": ""}',
+    })
+    : row({ ...base, force: 'off', text: 'Claude adds itself as co-author to commits', detail: "Claude Code's default" });
 }
 
-const allowsGit = (r: RuleRow) => r.kind === 'permission' && r.effect === 'allow' && /^Bash\(git[ :*)]/.test(r.text);
+/** A permission row's rule, from its exact setting ("allow Bash(git:*)"), or its text in a recording from before the
+ *  plain words. */
+const ruleOf = (r: RuleRow) => (r.detail ?? r.text).replace(/^(allow|ask|deny) /, '');
+const allowsGit = (r: RuleRow) => r.kind === 'permission' && r.effect === 'allow' && /^Bash\(git[ :*)]/.test(ruleOf(r));
 
 /** The server's sentences per template (api.md §41.1, §41.5; Rules.rakumod `must-preview`, `must-caveat`,
  *  `must-rule-lines`): `text` is the words' first part, the row's text. With the sandbox on, path and host musts have
@@ -79,34 +106,34 @@ function sentences(template: MustTemplate, v: string, sandbox: boolean, projectN
   switch (template) {
     case 'no-command':
       return {
-        text: `Claude may not run ${v}`, stages: `Stages cannot run ${v}. ${needs}`, limit: script,
-        label: 'It sees the command, not what a script runs', rules: [`permissions.deny: Bash(${v}:*)`, `tako-hook must: deny ${v}`],
+        text: `Claude cannot run \`${v}\``, stages: `Stages cannot run ${v}. ${needs}`, limit: script,
+        label: 'A script that runs it is not caught', rules: [`permissions.deny: Bash(${v}:*)`, `tako-hook must: deny ${v}`],
       };
     case 'ask-command':
       return {
-        text: `Claude must ask before running ${v}`, stages: `Stages never run ${v}: nobody can answer there. ${needs}`, limit: script,
-        label: 'Stages: never, nobody can answer. It sees the command, not what a script runs',
+        text: `Claude asks you before running \`${v}\``, stages: `Stages never run ${v}: nobody can answer there. ${needs}`, limit: script,
+        label: 'In stages it is refused: no one is there to answer. A script that runs it is not caught',
         rules: [`permissions.ask: Bash(${v}:*)`, `tako-hook must: ask ${v}`],
       };
     case 'no-write':
       return {
-        text: `Claude may not change files in ${v}`, stages: `Stages cannot write in ${v}. A stage whose work is there will fail its task without saying so.`,
+        text: `Claude cannot change files in \`${v}\``, stages: `Stages cannot write in ${v}. A stage whose work is there will fail its task without saying so.`,
         limit: sandbox ? null : `Without the sandbox, a program (python3, a script) can still write here. ${turnOn}`,
-        label: sandbox ? null : 'Enforced for file edits and shell writes; a program can still write',
+        label: sandbox ? null : "Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there",
         rules: [`permissions.deny: Edit(${v})`],
       };
     case 'no-read':
       return {
-        text: `Claude may not read files in ${v}`, stages: `Stages cannot read ${v}. ${needs}`,
+        text: `Claude cannot read files in \`${v}\``, stages: `Stages cannot read ${v}. ${needs}`,
         limit: sandbox ? null : `Without the sandbox, a program (python3, a script) can still read here. ${turnOn}`,
-        label: sandbox ? null : 'Enforced for file reads and shell reads; a program can still read',
+        label: sandbox ? null : "Blocks Claude's reads and shell reads. A program Claude starts can still read there",
         rules: [`permissions.deny: Read(${v})`],
       };
     case 'no-host':
       return {
-        text: `Claude may not reach ${v}`, stages: `Stages cannot reach ${v}. ${needs}`,
+        text: `Claude cannot reach \`${v}\``, stages: `Stages cannot reach ${v}. ${needs}`,
         limit: sandbox ? null : `Without the sandbox, a program (python3, a script) can still connect to ${v}. ${turnOn}`,
-        label: sandbox ? null : 'Enforced for web fetches and commands that name the host; a program can still connect',
+        label: sandbox ? null : 'Blocks web fetches and commands that name the host. A program Claude starts can still connect',
         rules: [`permissions.deny: WebFetch(domain:${v})`, `tako-hook must: deny commands that name ${v}`,
           ...(sandbox ? [`sandbox.network.deniedDomains: ${v}`] : [])],
       };
@@ -186,7 +213,7 @@ export function fixtureRules(
     const s = sentences(m.template, m.value, sandbox, projectName);
     const perlless = BY_HOOK.has(m.template) && !fixturePerl.found;
     return row({
-      force: perlless ? 'advice' : 'enforced', kind: 'must', text: s.text, caveat: perlless ? 'perl not found: the must hook cannot run' : s.label,
+      force: perlless ? 'advice' : 'enforced', kind: 'must', text: s.text, caveat: perlless ? "perl was not found, so Tako's check cannot run" : s.label, detail: s.rules.join('; '),
       source: sourceOf(scope), must: { id: m.id, template: m.template, scope, from: m.from },
     });
   };
@@ -202,12 +229,15 @@ export function fixtureRules(
         const s = switches[r.name];
         out.push(switchRow(r.name, s.on, sourceOf(s.from), allowGit, fixturePerl.found, recorded.fresh.sandboxCaveatOn));
         if (r.name === 'commit_guard' && project !== null) out.push(...mustsOf(project).map((x) => mustRow(x, switches.sandbox.on, nameOf(project))));
-      } else if (allowsGit(r)) out.push({ ...r, caveat: switches.commit_guard.on && fixturePerl.found ? "Tako's hook still asks before a commit" : null });
-      else if (r.kind === 'setting' && r.text.startsWith('attribution')) {
-        out.push({ ...r, caveat: switches.no_coauthor.on ? 'Overridden by Tako: no co-author line' : null });
+      } else if (allowsGit(r)) {
+        out.push({ ...r, caveat: switches.commit_guard.on && fixturePerl.found ? "Commits still wait for your OK (Tako's commit check)" : null });
+      }
+      else if (r.kind === 'setting' && (r.detail ?? r.text).startsWith('attribution')) {
+        out.push({ ...r, caveat: switches.no_coauthor.on ? "Tako's co-author switch replaces it" : null });
       } else out.push(r);
     }
-    return out.sort((a, b) => (a.force === b.force ? 0 : a.force === 'enforced' ? -1 : 1));
+    const rank = { enforced: 0, advice: 1, off: 2 };
+    return out.sort((a, b) => rank[a.force] - rank[b.force]);
   };
 
   const scopeOf = (body: { scope?: unknown; project?: unknown }): { scope: RuleScope; project: string | null } => {

@@ -967,7 +967,8 @@ method !rules(Str $query --> Hash) {
         my @musts = %proj ?? %live<musts>.list !! ();
         my ($rows, $cut) = cut-rows(rule-rows(switches => %live<switches>, :@read, files => Nil, :$home, :$main,
                                               perl => perl-found(), :@musts, allow => %live<allow>));
-        return json(200, { switches => with-caveat-on(%live<switches>, %live<allow>), frozen => False, rules => $rows, :$cut,
+        return json(200, { switches => with-caveat-on(%live<switches>, %live<allow>), frozen => False, stage_count => Any,
+                           rules => $rows, :$cut,
                            not_in_force => not-in-force(Nil).Array, problem => %live<problem> });
     }
     my %run = self!load(%proj, $id) // return no-run($id);
@@ -987,9 +988,11 @@ method !rules(Str $query --> Hash) {
     my ($rows, $cut) = cut-rows(rule-rows(switches => ($frozen ?? %switches !! Nil),
                                           read => ($frozen ?? ($frozen<read> // []).list !! ()),
                                           files => ($frozen ?? ($frozen<files> // {}) !! Nil), :@record, :$home, :$main,
-                                          perl => !($frozen && ($frozen<perl> // True) === False), :@musts, :$allow));
+                                          perl => !($frozen && ($frozen<perl> // True) === False), :@musts, :$allow,
+                                          context => run-context(%run<graph> // {}, @events)));
     # caveat_on: the run's own lists when it ran with the sandbox, else what turning it on gives now.
-    json(200, { switches => with-caveat-on(%switches, $allow // %live<allow>), frozen => so($frozen), rules => $rows,
+    json(200, { switches => with-caveat-on(%switches, $allow // %live<allow>), frozen => so($frozen),
+                stage_count => stage-count(%run<graph> // {}, @events), rules => $rows,
                 cut => so($cut || ($frozen && $frozen<cut>)),
                 not_in_force => not-in-force(%started<framework>).Array, problem => %live<problem> })
 }

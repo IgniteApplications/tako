@@ -4,7 +4,7 @@ Parked ideas. Built ones are at the bottom, one line each.
 
 ## Open
 
-- **Rewind and @-mentions in chat** (maintainer, 2026-12-01; **wanted, build when he says go**): both in README "Not built yet". (1) Rewind: pick an earlier message, drop everything after it, optionally roll the worktree back (Claude Code: Esc Esc, `/rewind`). (2) `@` autocompletes files and folders (E56 can feed it) and `@agent-name`. Rewind is the bigger win; check how `claude -p --resume` forks from an earlier message; architect + challenger first.
+- **Rewind and @-mentions in chat** (maintainer, 2026-12-01; parked 2026-12-04, not needed yet): both in README "Not built yet". (1) Rewind: pick an earlier message, drop everything after it, optionally roll the worktree back (Claude Code: Esc Esc, `/rewind`). (2) `@` autocompletes files and folders (E56 can feed it) and `@agent-name`. Rewind is the bigger win; check how `claude -p --resume` forks from an earlier message; architect + challenger first.
 - **Connectors for other AI providers** (maintainer, 2026-11-27; README says "coming soon"): today every chat and stage runs through Claude Code (lib/Tako/Claude.rakumod is the only performer). ACP checked 2026-12-01 (docs/notes/acp-constraints.md): keep Claude direct, add one ACP v1 performer. Wanted: Codex, Gemini CLI, GitHub Copilot (check an ACP adapter exists). Needs an ADR. Parked until he wants a non-Claude agent.
 - **Real parallel running** (maintainer, 2026-11-28; parked from Builder v2, ADR-022): a `parallel` runs its blocks one after another, read-only (R2, runner.md:376), so the canvas offers no parallel. Run the blocks at once (own worktree each, or still read-only), then `wrap-parallel` and "Run in parallel with…" on the canvas.
 - **Snippet variants** (maintainer, 2026-12-02): one snippet, several variants ("check all repos" → "check all <project> repos"). Likely a placeholder such as `{repos}` with saved values, picked on insert (ADR-038 "Revisit when"). Until then: one snippet per variant with a shared title start.
@@ -27,6 +27,8 @@ Parked ideas. Built ones are at the bottom, one line each.
 - **Keep the Mac awake while a run works** (QA, 2026-12-01): the Mac sleeps after 1 minute without input, even while agents run. `tako serve` could hold `caffeinate -i` only while a run or chat works. Today only the tests do (TakoTest.rakumod).
 - **Personal commands in Tako chats** (probe V28, 2026-12-02): chats start with `--setting-sources project,local`, so `~/.claude/commands` don't load (personal skills do, as `/tako-user:<name>`). Load them through Tako's plugin so the `/` picker lists them.
 - **Quit dialog: run names and chats** (react-engineer, 2026-12-02): E57's 409 rows carry the project name, not its id, and nothing marks a chat, so "Quit anyway?" shows the run id, not a renamed run's name, and general wording about chats. Add the project id and a chat flag (§37.4).
+- **Answer waits from the phone** (Paperclip, 2026-12-04): approve a gate, answer a question or set a status from a phone on the same network; Tako listens on 127.0.0.1 only, so this needs a pairing token and a security review first.
+- **Spend per agent and per project** (Paperclip, 2026-12-04; **queued 1st**, maintainer 2026-12-04): Tako's usage line and budgets count per run and per day; add a view of which agents and projects use the most of the window.
 
 ## From the tool research (2026-11-29)
 
@@ -38,7 +40,7 @@ Looked at JetBrains Air, n8n, Conductor, Cursor 3, GitHub Agent HQ and Imbue Scu
 3. **Terminal tab in the main folder or a run's worktree** (Air, [Conductor](https://www.conductor.build/docs/guides/parallel-agents/run-multiple-claude-code-sessions); L): xterm.js plus a pty behind the server, 127.0.0.1 only; needs a security review.
 5. **Push and open a PR from the result panel, with CI status** (Conductor, Cursor 3, GitHub Agent HQ; M): `gh pr create`, then checks and review comments, "Fix it" opens a chat.
 7. **Reviewer findings as line comments you accept or dismiss** (Air [agentic review](https://www.jetbrains.com/help/air/agentic-review.html); S, builds on #1).
-9. **Automations: start a pipeline on a git event or schedule** (Air Automations; M): rebase when behind main, update docs, keep CLAUDE.md current. Later: needs the R4 allow-list file first.
+9. **Automations: start a pipeline on a git event or schedule** (**queued 2nd**, maintainer 2026-12-04: scheduled pipeline runs first) (Air Automations; M): rebase when behind main, update docs, keep CLAUDE.md current. Later: needs the R4 allow-list file first.
 10. **Desktop notification and `(2) Tako` in the tab title when a run waits** (Air, n8n; S).
 
 ## Built

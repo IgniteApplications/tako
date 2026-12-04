@@ -730,8 +730,9 @@ export const RULE_FROM = ['project', 'mine', 'default'] as const;
 export type RuleFrom = (typeof RULE_FROM)[number];
 export interface RuleSwitch { on: boolean; from: RuleFrom }
 export type RuleSwitches = Record<RuleSwitchName, RuleSwitch>;
-export const RULE_FORCES = ['enforced', 'advice'] as const;
-/** `enforced`: Claude Code applies it whatever Claude does; `advice`: text Claude reads and may ignore. */
+export const RULE_FORCES = ['enforced', 'advice', 'off'] as const;
+/** `enforced`: Claude Code applies it whatever Claude does; `advice`: text Claude reads and may ignore; `off`: a switch
+ *  that is off or cannot run (the guard off or without perl, the sandbox off), shown under Not in force. */
 export type RuleForce = (typeof RULE_FORCES)[number];
 export const PERMISSION_EFFECTS = ['deny', 'ask', 'allow'] as const;
 export type PermissionEffect = (typeof PERMISSION_EFFECTS)[number];
@@ -757,6 +758,8 @@ export interface RuleRow {
   where: string[] | null;
   source: string;
   changed: boolean | null;
+  /** The exact setting, shown muted (api.md §40.5 "Plain words"); null when there is none. */
+  detail: string | null;
   must: MustOfRow | null;
   madeMust: string | null;
   canMust: boolean;
@@ -767,6 +770,8 @@ export interface RulesAnswer {
   /** `switches.sandbox.caveat_on` (api.md §41.7): the caveat the sandbox row has when on, shown before turning it on. */
   sandboxCaveatOn: string;
   frozen: boolean;
+  /** The stages of the run's frozen graph (an AI-conducted run counts 1); null without `run`. */
+  stageCount: number | null;
   rules: RuleRow[];
   notInForce: string[];
   cut: boolean;

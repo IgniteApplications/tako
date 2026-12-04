@@ -6,7 +6,7 @@ import { STOPPED, shownError } from './presence';
 import { useAgain } from './useBack';
 import {
   CHANGED_WORDS, MADE_FOR_NEW, MAKE_MUST, NEW_RUNS, REMOVED_FOR_NEW, REMOVE_QUESTION, RULES_TOP_LINE, SWITCH_ACTIONS, SWITCH_ORDER, fromWords,
-  ruleGroups, rowsHeading, type RuleView,
+  ruleGroups, rowsHeading, textParts, type RuleView,
 } from './rules';
 import panel from './DetailPanel.module.css';
 import styles from './Rules.module.css';
@@ -145,6 +145,11 @@ export function RulesPanel({ api, project, projectName, projectPath = null, chat
   );
 }
 
+/** Server words with the user's own values (in backticks) as code. */
+function Words({ parts }: { parts: { text: string; code: boolean }[] }) {
+  return <>{parts.map((p, i) => (p.code ? <code key={i} className={styles.code}>{p.text}</code> : <span key={i}>{p.text}</span>))}</>;
+}
+
 function Rule({ row, api, project, removed, made, onRemoved, onMake, open, children }: {
   row: RuleView; api: RulesApi; project: string; removed: boolean; made: boolean; onRemoved: (id: string) => void; onMake: () => void;
   open: boolean; children?: ReactNode;
@@ -157,6 +162,8 @@ function Rule({ row, api, project, removed, made, onRemoved, onMake, open, child
   const foot = [row.where, row.source].filter((x) => x !== null && x !== '');
   const [asking, setAsking] = useState(false);
   const [removing, setRemoving] = useState(false);
+  /** "in N of M stages ▸" opened to the names. */
+  const [showNames, setShowNames] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const must = row.must;
   const remove = () => {
@@ -197,18 +204,30 @@ function Rule({ row, api, project, removed, made, onRemoved, onMake, open, child
   };
   return (
     <li ref={item} tabIndex={-1} className={styles.row}>
-      {row.label !== null && <span className={styles.text}>{row.label}: </span>}
-      <span className={row.code ? styles.code : styles.text}>{row.text}</span>
+      {/* The headline is the server's plain text; a value in backticks is the user's own, as code. */}
+      <span className={styles.text}><Words parts={row.parts} /></span>
       {row.changed && <> <span className={styles.changed}>{CHANGED_WORDS}</span></>}
-      {row.status !== null && <p className={styles.caveat}>{row.status}</p>}
-      {row.caveat !== null && <p className={styles.caveat}>{row.caveat}</p>}
+      {row.status !== null && <p className={styles.caveat}><Words parts={textParts(row.status)} /></p>}
+      {row.caveat !== null && <p className={styles.caveat}><Words parts={textParts(row.caveat)} /></p>}
+      {/* The exact setting: one line, cut with an ellipsis; all of it on hover (title) or focus. */}
+      {row.detail !== null && <p className={`${styles.muted} ${styles.detail}`} title={row.detail} tabIndex={0}>{row.detail}</p>}
       {row.from !== null && <p className={styles.muted}>{row.from}</p>}
       {foot.length > 0 && (
         <p className={styles.muted}>
-          {row.where !== null && <>{row.where}{row.source !== '' && ' · '}</>}
+          {row.where !== null && (
+            <>
+              {row.where.names === null ? row.where.line : (
+                <button type="button" className={styles.where} aria-expanded={showNames} onClick={() => setShowNames((v) => !v)}>
+                  {row.where.line} {showNames ? '▾' : '▸'}
+                </button>
+              )}
+              {row.source !== '' && ' · '}
+            </>
+          )}
           {row.source !== '' && <span className={row.sourceIsPath ? styles.code : undefined}>{row.source}</span>}
         </p>
       )}
+      {row.where !== null && row.where.names !== null && showNames && <p className={styles.muted}>{row.where.names}</p>}
       {row.canMust && !made && (
         <button ref={make} type="button" className={styles.act} aria-expanded={open} onClick={onMake}>
           {MAKE_MUST}

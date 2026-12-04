@@ -30,6 +30,8 @@ my constant HOOK-CUT = 300;
 my constant R2-TOOLS = 'Edit,Write,NotebookEdit';
 my constant MAX-BOUNDARIES = 40;
 my constant BOUNDARY-CUT = 200;
+#| The sentence for an ask that nobody can answer in a stage (§40.5).
+my constant NO-ONE = 'In stages it is refused: no one is there to answer.';
 
 our constant BAD-RULES is export = 'Rules take no_coauthor, commit_guard and sandbox: true, false, or null to remove.';
 our constant BAD-TEMPLATE is export = 'template is one of no-command, ask-command, no-write, no-read, no-host.';
@@ -223,9 +225,9 @@ sub must-rule-lines(%m, Bool :$sandbox --> List) is export {
     @out.List
 }
 
-my %CORE = 'no-command' => 'Claude may not run %s', 'ask-command' => 'Claude must ask before running %s',
-           'no-write' => 'Claude may not change files in %s', 'no-read' => 'Claude may not read files in %s',
-           'no-host' => 'Claude may not reach %s';
+my %CORE = 'no-command' => 'Claude cannot run `%s`', 'ask-command' => 'Claude asks you before running `%s`',
+           'no-write' => 'Claude cannot change files in `%s`', 'no-read' => 'Claude cannot read files in `%s`',
+           'no-host' => 'Claude cannot reach `%s`';
 
 my %STAGES = 'no-command' => 'Stages cannot run %s. A stage whose work needs it will fail its task without saying so.',
              'ask-command' => 'Stages never run %s: nobody can answer there. A stage whose work needs it will fail its task without saying so.',
@@ -233,17 +235,18 @@ my %STAGES = 'no-command' => 'Stages cannot run %s. A stage whose work needs it 
              'no-read' => 'Stages cannot read %s. A stage whose work needs it will fail its task without saying so.',
              'no-host' => 'Stages cannot reach %s. A stage whose work needs it will fail its task without saying so.';
 
-#| 41.1's label limit: the caveat of an E66 must row. Path and host musts
-#| have none with the sandbox on.
+#| 41.1's label limit in plain words (§41.7): the caveat of an E66 must
+#| row. Path and host musts have none with the sandbox on.
 sub must-caveat(Str $template, Bool :$sandbox --> Str) is export {
     given $template {
-        when 'no-command'  { 'It sees the command, not what a script runs' }
-        when 'ask-command' { 'Stages: never, nobody can answer. It sees the command, not what a script runs' }
-        when 'no-write'    { $sandbox ?? Str !! 'Enforced for file edits and shell writes; a program can still write' }
-        when 'no-read'     { $sandbox ?? Str !! 'Enforced for file reads and shell reads; a program can still read' }
-        when 'no-host'     { $sandbox ?? Str !! 'Enforced for web fetches and commands that name the host; a program can still connect' }
+        when 'no-command'  { 'A script that runs it is not caught' }
+        when 'ask-command' { "{NO-ONE} A script that runs it is not caught" }
+        when 'no-write'    { $sandbox ?? Str !! "Blocks Claude's edits and shell writes. A program Claude starts (python3, a script) can still write there" }
+        when 'no-read'     { $sandbox ?? Str !! "Blocks Claude's reads and shell reads. A program Claude starts can still read there" }
+        when 'no-host'     { $sandbox ?? Str !! 'Blocks web fetches and commands that name the host. A program Claude starts can still connect' }
     }
 }
+
 
 #| E69's sentences, made by the server only (§41.5): `words`, `rules`,
 #| `stages`, `limit`. `sandbox`: whether it is on where the must applies;
@@ -603,21 +606,27 @@ my %ORDER = 'switch:commit_guard' => 0, 'switch:no_coauthor' => 0, must => 1, 's
             'permission:deny' => 4, 'permission:ask' => 5, 'permission:allow' => 6, hook => 7, setting => 9,
             tools => 10, instructions => 11, agent => 12, boundary => 13, framework => 14;
 
+# Enforced, then advice, then what is off (§40.5 `force`).
+my %FORCE-RANK = enforced => 0, advice => 1, off => 2;
+
 sub order-of(%r --> Int) {
     %ORDER{"%r<kind>:{%r<name> // %r<effect> // ''}"} // %ORDER{%r<kind>} // 99
 }
 
-#| Whether an allow rule lets a commit through without the guard.
+#| Whether an allow rule lets a commit through without the guard. Reads
+#| the technical text (a frozen `read` row), never the plain words.
 sub allows-git(%r --> Bool) {
     %r<kind> eq 'permission' && (%r<effect> // '') eq 'allow'
         && so %r<text> ~~ /^ 'Bash' [ $ | '(' \s* [ '*' | 'git' [ <[\s:*]> | ')' ] ] ] /
 }
 
-#| The two switch rows of E66 (§40.5). `allow`: the first rule that lets
-#| git through, for the caveat of a guard that is off. `perl`: whether the
-#| guard's perl was found (frozen at start); without it the guard cannot
-#| run and its row is not labelled enforced.
-sub switch-rows(%switches, :$allow, Bool :$perl = True, :@sandbox-allow --> List) {
+#| The switch rows of E66 (§40.5, §41.7). `allow`: the first rule that
+#| lets git through. `perl`: whether the guard's perl was found (frozen at
+#| start); without it the guard cannot run. `context`: `chat` (every stage
+#| is a chat), `pipeline` (none is), else both (a mix, or no run). A
+#| switch that is off, or cannot run, is `force: "off"`: never enforced,
+#| shown under "Not in force".
+sub switch-rows(%switches, :$allow, Bool :$perl = True, :@sandbox-allow, :$context --> List) {
     my sub source(%s) {
         given %s<from> {
             when 'project' { '.tako/rules.json' }
@@ -628,16 +637,26 @@ sub switch-rows(%switches, :$allow, Bool :$perl = True, :@sandbox-allow --> List
     my %g = %switches<commit_guard> // { on => False, from => 'default' };
     my %n = %switches<no_coauthor> // { on => False, from => 'default' };
     my $runs = %g<on> && $perl;
-    (%( force => $runs ?? 'enforced' !! 'advice', kind => 'switch', name => 'commit_guard',
-        text => $runs ?? 'Commits ask first: yes' !! 'Commits ask first: no',
-        caveat => $runs ?? 'It sees the command, not what a script runs'
-               !! %g<on> ?? 'perl not found: the guard cannot run'
-               !! $allow ?? "$allow<source> allows $allow<text>: commits go through"
-               !! 'Commits still ask unless a rule allows git',
-        where => Nil, source => source(%g), changed => Nil ),
-     %( force => 'advice', kind => 'switch', name => 'no_coauthor',
-        text => %n<on> ?? 'Co-author line: removed' !! 'Co-author line: Claude adds it',
-        caveat => %n<on> ?? "Removed from Claude's instructions; Claude could still write one" !! Nil,
+    my $no-perl = %g<on> && !$perl;
+    my %guard = $runs
+        ?? %( force => 'enforced',
+              text => ($context // '') eq 'pipeline' ?? 'Stages cannot commit or merge' !! 'Each commit or merge waits for your OK',
+              caveat => ($context // '') ?? 'A script that commits is not caught' !! "{NO-ONE} A script that commits is not caught",
+              detail => "Tako's hook on git commit, merge, pull, cherry-pick, revert, rebase, am" )
+        !! %( force => 'off',
+              text => $allow ?? 'Claude commits without asking' !! 'Commits get no extra check from Tako',
+              caveat => join(' ', ("perl was not found, so Tako's check cannot run." if $no-perl),
+                                  $allow ?? "`$allow<source>` allows git."
+                                  !! ($context // '') eq 'pipeline' ?? 'In stages they are refused unless a rule allows git.'
+                                  !! 'They still wait for your OK, as any command does, unless a project rule allows git.')
+                          .subst(/ '.' $ /, ''),
+              detail => ($no-perl ?? 'commit_guard on; perl missing' !! 'commit_guard off')
+                        ~ ($allow ?? "; allow $allow<text>" !! '') );
+    (%( kind => 'switch', name => 'commit_guard', |%guard, where => Nil, source => source(%g), changed => Nil ),
+     %( force => %n<on> ?? 'advice' !! 'off', kind => 'switch', name => 'no_coauthor',
+        text => %n<on> ?? 'Claude is no longer told to add itself as co-author' !! 'Claude adds itself as co-author to commits',
+        caveat => %n<on> ?? 'Nothing blocks the line: Claude could still write it' !! Nil,
+        detail => %n<on> ?? 'attribution: {"commit": "", "pr": ""}' !! "Claude Code's default",
         where => Nil, source => source(%n), changed => Nil ),
      sandbox-row(%switches<sandbox> // { on => False, from => 'default' }, source(%switches<sandbox> // {}),
                  @sandbox-allow)).List
@@ -650,16 +669,18 @@ sub switch-rows(%switches, :$allow, Bool :$perl = True, :@sandbox-allow --> List
 sub sandbox-caveat($allow --> Str) is export {
     my @all = $allow ~~ Associative ?? (|($allow<write> // []), |($allow<hosts> // [])) !! ($allow // ()).list;
     my @extra = @all.grep({ $_ ∉ (|@BUILTIN-WRITE, |@BUILTIN-HOSTS) });
-    'Network to unlisted hosts and writes outside the tree need approval; in stages they are refused. '
+    'In stages they are refused: no one is there to answer. '
         ~ (@extra ?? "Also allowed: {@extra.join(', ')}"
-                  !! 'Installs from other registries need an entry in .tako/rules.json sandbox_allow')
+                  !! 'To allow a folder or site, add it to sandbox_allow in .tako/rules.json')
 }
 
 #| E66's sandbox switch row (§41.7). `allow`: the resolved allow lists.
 sub sandbox-row(%s, Str $source, @allow --> Hash) {
-    %( force => %s<on> ?? 'enforced' !! 'advice', kind => 'switch', name => 'sandbox',
-       text => %s<on> ?? 'Sandbox: on' !! 'Sandbox: off',
+    %( force => %s<on> ?? 'enforced' !! 'off', kind => 'switch', name => 'sandbox',
+       text => %s<on> ?? 'Commands need your OK to write outside the project or reach unlisted sites'
+                      !! 'Commands Claude runs can write anywhere and reach any site',
        caveat => %s<on> ?? sandbox-caveat(@allow) !! Nil,
+       detail => %s<on> ?? "Sandbox on; always allowed: {(|@BUILTIN-WRITE, |@BUILTIN-HOSTS).join(', ')}" !! 'Sandbox off',
        where => Nil, :$source, changed => Nil )
 }
 
@@ -672,10 +693,147 @@ sub must-rows(@musts, Bool :$sandbox, Bool :$perl = True --> List) {
         my $runs = $perl || !$hooked;
         %( force => $runs ?? 'enforced' !! 'advice', kind => 'must', id => %m<id>, template => %m<template>,
            scope => %m<scope>, text => must-text(%m),
-           caveat => $runs ?? must-caveat(%m<template>, :$sandbox) !! 'perl not found: the must hook cannot run',
+           caveat => $runs ?? must-caveat(%m<template>, :$sandbox) !! "perl was not found, so Tako's check cannot run",
+           detail => must-rule-lines(%m, :$sandbox).join('; '),
            from => %m<from>, where => Nil,
            source => (%m<scope> // '') eq 'mine' ?? '~/.tako/rules.json' !! '.tako/rules.json', changed => Nil )
     }).List
+}
+
+# --- Plain words (§40.5 "Plain words", §41.7) ------------------------------------------
+
+my %TOOL-WORDS = Read => 'read files', Grep => 'search', Glob => 'find files', Edit => 'edit files',
+                 MultiEdit => 'edit files', Write => 'create files', Bash => 'run commands',
+                 WebFetch => 'fetch web pages', WebSearch => 'search the web', NotebookEdit => 'edit notebooks',
+                 Task => 'start helper agents', Agent => 'start helper agents';
+my %GERUND = run => 'running', edit => 'editing', read => 'reading', fetch => 'fetching',
+             search => 'searching', use => 'using';
+
+#| "a, b and c".
+sub and-list(@w --> Str) { @w > 1 ?? "{@w.head(*-1).join(', ')} and {@w.tail}" !! @w.join }
+
+#| What a permission rule lets Claude do: `<do>` of the §40.5 table.
+sub rule-do(Str $rule --> Str) {
+    given $rule {
+        when /^ 'Bash' [ '(' \s* '*' \s* ')' ]? $/        { 'run any command' }
+        when /^ 'Bash(' (.+?) [ ':*' | ' *' ] ')' $/       { "run `$0 …`" }
+        when /^ 'Bash(' (.+) ')' $/                        { "run `$0`" }
+        when /^ [ 'Edit' | 'Write' | 'MultiEdit' ] '(' (.+) ')' $/ { "edit `$0`" }
+        when /^ [ 'Edit' | 'Write' | 'MultiEdit' ] $/      { 'edit any file' }
+        when /^ 'Read(' (.+) ')' $/                        { "read `$0`" }
+        when 'Read'                                        { 'read any file' }
+        when /^ 'WebFetch(domain:' (.+) ')' $/             { "fetch pages from `$0`" }
+        when 'WebFetch'                                    { 'fetch web pages' }
+        when 'WebSearch'                                   { 'search the web' }
+        when /^ 'mcp__' / {
+            my @p = .split('__');
+            @p > 2 ?? "use `{@p[2..*].join('__')}` (MCP server `@p[1]`)" !! "use the tools of MCP server `@p[1]`"
+        }
+        when /^ (<-[(]>+) '(' (.*) ')' $/                  { "use `$0` for `$1`" }
+        default                                            { "use `$_`" }
+    }
+}
+
+#| A hook's matcher as `(acts, it)`: what Claude does and the noun for it.
+sub hook-acts($matcher --> List) {
+    given $matcher // '' {
+        when 'Bash'                        { ('runs a command', 'the command') }
+        when 'Edit' | 'Write' | 'MultiEdit' { ('edits a file', 'the edit') }
+        when 'Read'                        { ('reads a file', 'the read') }
+        when 'WebFetch'                    { ('fetches a page', 'the fetch') }
+        when '' | '*'                      { ('uses any tool', 'the tool call') }
+        default                            { ("uses `$_`", 'the tool call') }
+    }
+}
+
+#| `text`, `caveat` and `detail` of a row from its technical form (§40.5):
+#| made at read time, so old runs get them too. `git`: an allow rule that
+#| lets a commit through while the guard is on. `sandbox`: whether it is on.
+sub plain-words(%r, Bool :$git, Bool :$sandbox, :$context --> Hash) {
+    my $t = %r<text> // '';
+    given %r<kind> {
+        when 'permission' {
+            my $effect = %r<effect> // 'allow';
+            my $do = rule-do($t);
+            my $bash = so $t ~~ /^ 'Bash' /;
+            my $text = do given $effect {
+                when 'deny' { "Claude cannot $do" }
+                when 'ask'  { my ($v, $rest) = $do.split(' ', 2); "Claude asks you before {%GERUND{$v} // $v} $rest" }
+                default     { "Claude can $do without asking" }
+            };
+            my $caveat = do given $effect {
+                when 'deny' {
+                    $bash ?? 'A script that runs it is not caught'
+                    !! $t ~~ /^ [ 'Edit' | 'Write' | 'MultiEdit' ] '(' / ?? ($sandbox ?? Nil !! 'A program Claude starts can still write there')
+                    !! $t ~~ /^ 'Read(' / ?? ($sandbox ?? Nil !! 'A program Claude starts can still read it')
+                    !! $t ~~ /^ 'WebFetch' / ?? 'A command (curl, a script) can still reach it'
+                    !! Nil
+                }
+                when 'ask'  { $bash ?? "{NO-ONE} A script that runs it is not caught" !! NO-ONE.chop }
+                default     { !$git ?? Nil
+                              !! ($context // '') eq 'pipeline' ?? "Stages still cannot commit or merge (Tako's commit check)"
+                              !! "Commits still wait for your OK (Tako's commit check)" }
+            };
+            %( :$text, :$caveat, detail => "$effect $t" )
+        }
+        when 'hook' {
+            my ($event, $matcher) = ($t ~~ /^ (\S+?) [ ' ' (<-[:]>+) ]? ': ' /) ?? (~$0, $1 ?? ~$1 !! Nil) !! ($t, Nil);
+            my ($acts, $it) = hook-acts($matcher);
+            given $event {
+                when 'PreToolUse'       { %( text => "A script checks before Claude $acts", caveat => "It can block $it", detail => $t ) }
+                when 'PostToolUse'      { %( text => "A script runs after Claude $acts", caveat => "It runs after: it cannot undo $it", detail => $t ) }
+                when 'UserPromptSubmit' { %( text => 'A script reads each message before Claude does', caveat => 'It can block the message', detail => $t ) }
+                default                 { %( text => "A script runs at `$event`", caveat => Nil, detail => $t ) }
+            }
+        }
+        when 'setting' {
+            $t.starts-with('disableAllHooks')
+                ?? %( text => 'Your setting that turns hooks off is not used',
+                      caveat => "Tako keeps hooks on: its checks and your project's hooks run", detail => $t )
+                !! %( text => "Your project's co-author line for {$t.starts-with('attribution.pr') ?? 'pull requests' !! 'commits'} is not used",
+                      caveat => "Tako's co-author switch replaces it", detail => $t )
+        }
+        when 'tools' {
+            if $t ~~ /^ 'No ' .* 'inside parallel' $/ {
+                %( text => "Parallel stages cannot use Claude's file-editing tools",
+                   caveat => 'A command they run can still write files', detail => "--disallowedTools {R2-TOOLS}" )
+            }
+            else {
+                my @tools = $t.subst(/^ 'Only ' /, '').split(/ ',' \s* /).grep(*.chars);
+                my @words = @tools.map({
+                    /^ 'mcp__' / ?? do { my @p = .split('__'); "use `{@p[2..*].join('__') || @p[1]}` (MCP `@p[1]`)" }
+                                 !! %TOOL-WORDS{$_} // $_
+                }).unique;
+                %( text => "Claude can only {and-list(@words)}", caveat => Nil, detail => "tools: {@tools.join(', ')}" )
+            }
+        }
+        when 'mode' {
+            my $mode = $t.subst(/^ 'Permission mode: ' /, '');
+            given $mode {
+                when /^ 'acceptEdits, nobody' / | /^ 'acceptEdits, prompts off' / {
+                    %( text => 'Stages edit files without asking',
+                       caveat => 'Anything that needs your OK is refused: no one is there to answer',
+                       detail => 'Permission mode: acceptEdits, prompts off' )
+                }
+                when 'manual'      { %( text => 'Claude asks you before it edits a file or runs a command',
+                                        caveat => 'Reading files, and commands your project allows, go ahead without asking',
+                                        detail => $t ) }
+                when 'acceptEdits' { %( text => 'Claude edits files without asking',
+                                        caveat => 'Commands still ask you first, unless a rule allows them', detail => $t ) }
+                when 'plan'        { %( text => 'Claude only reads and plans: it does not edit your code',
+                                        caveat => 'Once you approve the plan, it asks as in manual', detail => $t ) }
+                default            { %( text => "Claude works in permission mode `$mode`", caveat => Nil, detail => $t ) }
+            }
+        }
+        when 'instructions' { %( text => "Claude read the instructions in $t", caveat => Nil, detail => Nil ) }
+        when 'agent'        { %( text => "Claude works as the agent `{$t.subst(/^ 'Agent ' /, '')}`", caveat => Nil, detail => Nil ) }
+        when 'framework' {
+            my $name = $t ~~ /^ 'Framework ' (.*) ': appended prompt' $/ ?? ~$0 !! $t;
+            %( text => "Claude also gets the instructions of your framework \"$name\"", caveat => Nil,
+               detail => "Appended to Claude's system prompt" )
+        }
+        default { %( text => $t, caveat => %r<caveat> // Nil, detail => %r<detail> // Nil ) }
+    }
 }
 
 #| E66's rows in order, each with every field (§40.5). `switches`: Nil for
@@ -689,37 +847,36 @@ sub must-rows(@musts, Bool :$sandbox, Bool :$perl = True --> List) {
 #| is a must's `from` names it; every other advice row but a switch, the
 #| framework and the musts can be made a must (`can_must`, §41.7).
 sub rule-rows(:$switches, :@read, :$files, :@record, IO::Path :$home!, IO::Path :$main,
-              Bool :$perl = True, :@musts, :$allow --> List) is export {
+              Bool :$perl = True, :@musts, :$allow, :$context --> List) is export {
     my $guard = switch-on($switches, 'commit_guard') && $perl;
     my sub changed(%r) {
         return Nil unless $files ~~ Associative && ($files{%r<source>}:exists) && $main.defined;
         (file-hash(source-file(%r<source>, $main)) // '') ne $files{%r<source>}
     }
+    my $sandbox = switch-on($switches, 'sandbox');
     my @rows = @read.map(-> %r {
-        my $caveat = %r<kind> eq 'setting'
-            ?? "Overridden by Tako: {%r<text>.starts-with('disableAllHooks') ?? 'hooks stay on' !! 'no co-author line'}"
-            !! $guard && allows-git(%r) ?? "Tako's hook still asks before a commit" !! Nil;
-        %( force => %r<force>, kind => %r<kind>, |(effect => $_ with %r<effect>), text => %r<text>,
-           :$caveat, where => %r<where>, source => %r<source>, changed => changed(%r) )
+        %( force => %r<force>, kind => %r<kind>, |(effect => $_ with %r<effect>),
+           |plain-words(%r, git => $guard && allows-git(%r), :$sandbox, :$context),
+           where => %r<where>, source => %r<source>, changed => changed(%r) )
     });
     if $switches ~~ Associative {
         my @sandbox-allow = $allow ~~ Associative ?? (|($allow<write> // []), |($allow<hosts> // [])) !! ();
-        @rows.append: switch-rows($switches.Hash, allow => @read.first(&allows-git), :$perl, :@sandbox-allow);
+        @rows.append: switch-rows($switches.Hash, allow => @read.first(&allows-git), :$perl, :@sandbox-allow, :$context);
         @rows.append: must-rows(@musts, sandbox => switch-on($switches, 'sandbox'), :$perl);
     }
-    @rows.append: @record.map({ %( caveat => Nil, changed => Nil, |$_ ) });
+    @rows.append: @record.map({ %( changed => Nil, |$_, |plain-words($_, :$sandbox) ) });
     my %made = @musts.grep({ .<from>.defined && .<from> ~~ Str }).map({ .<from> => .<id> }).reverse;     # the first must wins
     @rows = @rows.map(-> %r {
         my %o = %r;
         if %o<kind> eq 'boundary' && (%made{%o<text>}:exists) {
             %o<must> = %made{%o<text>};
-            %o<caveat> = 'Made a must';
+            %o<caveat> = 'Made a must: see Enforced';
         }
         %o<can_must> = True if %o<force> eq 'advice' && %o<kind> ∉ <switch framework must> && !%o<must>;
         %o
     });
     @rows.map({ %( |$_, source => tilde(.<source>, $home) ) })
-         .sort({ (.<force> eq 'enforced' ?? 0 !! 1, order-of($_)) }).List   # sort is stable
+         .sort({ (%FORCE-RANK{.<force>} // 1, order-of($_)) }).List   # sort is stable
 }
 
 #| An absolute path under HOME as `~/…`; anything else as it is.
@@ -815,6 +972,23 @@ sub boundary-rows(@events --> List) {
         add($_, 'First message', [%e<block>]) for boundary-lines(%e<message>);
     }
     @order.map({ my %r = %row{$_}; %r<where> = Nil unless %r<where>.elems; %r }).List
+}
+
+#| A run's context for the commit check's words (§40.5): `chat` when every
+#| stage is a chat (or Claude conducts it), `pipeline` when none is, else
+#| Nil (a mix).
+sub run-context(%graph, @events --> Str) is export {
+    return 'chat' if (@events.first({ (.<type> // '') eq 'run-started' }) // {})<conductor_prompt>;
+    my @s = graph-stages(%graph);
+    return Str unless @s;
+    @s.all.value ?? 'chat' !! @s.any.value ?? Str !! 'pipeline'
+}
+
+#| E66's `stage_count` (§40.5): the stages of the run's frozen graph; an
+#| AI-conducted run counts 1 (its one chat).
+sub stage-count(%graph, @events --> Int) is export {
+    return 1 if (@events.first({ (.<type> // '') eq 'run-started' }) // {})<conductor_prompt>;
+    graph-stages(%graph).elems
 }
 
 #| The stages of a graph in order: id => interactive.
