@@ -1,0 +1,11 @@
+start update-docs {
+  task "Bring docs/ in line with yesterday's code changes."
+  skip talk
+}
+
+# Frozen at start from .tako/update-docs.tako.
+pipeline update-docs(task: text) {
+  stage write: builder <- task
+  optional stage extra: builder <- task
+  optional interactive stage talk: builder <- write
+}

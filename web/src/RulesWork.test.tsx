@@ -446,6 +446,44 @@ describe('Make it a must (api.md §41.8)', () => {
   });
 });
 
+describe('Rules clicked the moment the run shows', () => {
+  // The click lands before the effects of the render that showed the header run: Start (a ready run) or the gate's panel
+  // (a waiting one) opening by themselves must not cover Rules. This was the panel's slow wait under load.
+  for (const [run, other] of [['bugfix-tkt-1288', 'Start bugfix'], ['bugfix-tkt-1234', 'Details of approve']] as const) {
+    it(`${run}: Rules shows, not ${other}`, async () => {
+      window.history.replaceState(null, '', `/?run=${run}`);
+      const early = new MutationObserver(() => {
+        const rules = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Rules');
+        if (!rules) return;
+        early.disconnect();
+        rules.click();
+      });
+      early.observe(document.body, { childList: true, subtree: true });
+      open(recording().server);
+      expect(await rulesPanel(`Rules of ${run}`)).toBeTruthy();
+      expect(screen.queryByRole('complementary', { name: other })).toBeNull();
+    });
+  }
+
+  // New run has no such gap: it outranks Start, a block's panel and Result where they render, and closing it closes them.
+  // Kept as a guard for that order.
+  it('New run clicked the moment a ready run shows: New run stays, and nothing opens when it closes', async () => {
+    window.history.replaceState(null, '', '/?run=bugfix-tkt-1288');
+    const early = new MutationObserver(() => {
+      if (![...document.querySelectorAll('button')].some((b) => b.textContent === 'Rules')) return;
+      early.disconnect();
+      [...document.querySelectorAll('button')].find((b) => b.textContent === 'New run')?.click();
+    });
+    early.observe(document.body, { childList: true, subtree: true });
+    open(recording().server);
+    const shown = () => [...document.querySelectorAll('[data-panel]')].filter((p) => !p.hasAttribute('hidden')).map((p) => p.getAttribute('aria-label'));
+    const panel = await screen.findByRole('complementary', { name: /^New run in/ }, { timeout: 5000 });
+    await waitFor(() => expect(shown()).toEqual([panel.getAttribute('aria-label')]));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(shown()).toEqual([]));
+  });
+});
+
 describe('must rows and the sandbox', () => {
   it('a must row: its caveat on the label line, never a bare Enforced; from: its line; Remove asks, then E70', async () => {
     window.history.replaceState(null, '', '/?run=bugfix-tkt-1288');

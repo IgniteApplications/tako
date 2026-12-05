@@ -1,0 +1,22 @@
+use Test;
+use Tako::Schedule;
+
+# The schedule plist (api.md §44.13) passes `plutil -lint`: the recorded
+# ones in t/fixtures/schedules/ and one with characters XML must escape.
+# macOS only; writes only to a temp folder.
+
+plan :skip-all('plutil is macOS only') unless $*KERNEL.name eq 'darwin' && '/usr/bin/plutil'.IO.x;
+
+my $fx = $*PROGRAM.parent.parent.add('t/fixtures/schedules');
+my $tmp = $*TMPDIR.add("tako-plist-{$*PID}.plist");
+LEAVE { $tmp.unlink if $tmp.e }
+$tmp.spurt: plist-text(%( id => 'a-b-0700', days => 'weekdays', time => '07:00' ),
+                       checkout => '/Users/you/dev/T&<>ko', home => '/Users/you',
+                       env => %( PATH => '/usr/bin:/bin', LANG => 'en_US.UTF-8' ), port => 8256);
+for $fx.add('weekdays.plist'), $fx.add('daily.plist'), $tmp -> $file {
+    my $p = run '/usr/bin/plutil', '-lint', ~$file, :out, :err;
+    my $out = $p.out.slurp(:close) ~ $p.err.slurp(:close);
+    is $p.exitcode, 0, "plutil -lint {$file.basename}" or diag $out;
+}
+
+done-testing;

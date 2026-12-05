@@ -4,6 +4,7 @@ import type { Server } from './data';
 import { pipelineState } from './builderRules';
 import { moveIn, ownShown } from './sideList';
 import { useReorder } from './useReorder';
+import { schedulable } from './schedule';
 import styles from './App.module.css';
 
 /** `offered`: whether the project's framework offers it (E15 with `?framework=`); null while unknown. */
@@ -14,11 +15,13 @@ interface Own { template: Template; state: { ready: boolean; words: string } | n
  *  offers all); one the framework does not offer says so and has no Run. Read again when `again` changes. Shipped ones
  *  stay in New run. Archive (E32, api.md §17.5) moves the file to History, one click; `onArchived` gets E32's answer.
  *  `order`: your own order (api.md §33.2), new ones on top; a drag or Alt+Shift+↑/↓ gives `onOrder` the whole list as
- *  shown. `onNames`: the names E15 lists now, so gone ones leave the order. */
-export function PipelineList({ server, project, framework, again, current, order, onOpen, onKeep, onRun, onArchived, onOrder, onNames }: {
+ *  shown. `onNames`: the names E15 lists now, so gone ones leave the order. `onSchedule` adds Schedule… beside Run, for a
+ *  pipeline in its own worktree (api.md §44.11); `scheduled` gives a row's "scheduled · weekdays 07:00". */
+export function PipelineList({ server, project, framework, again, current, order, onOpen, onKeep, onRun, onArchived, onOrder, onNames, onSchedule, scheduled }: {
   server: Server; project: string; framework: string; again: string; current: string | null; order?: readonly string[];
   onOpen: (t: Template) => void; onKeep: (t: Template) => void; onRun: (name: string) => void; onArchived: (moved: TemplateMove) => void;
   onOrder: (names: string[]) => void; onNames?: (names: string[]) => void;
+  onSchedule?: (name: string) => void; scheduled?: (name: string) => string | null;
 }) {
   const [own, setOwn] = useState<Own[]>([]);
   /** The other templates the last Archive took with it (a file that declares several, api.md §17.5). */
@@ -69,7 +72,10 @@ export function PipelineList({ server, project, framework, again, current, order
   return (
     <section className={styles.pipelines} aria-label="Pipelines">
       <ul aria-label="Pipelines">
-        {shown.map(({ template: t, state, offered }) => (
+        {shown.map(({ template: t, state, offered }) => {
+          // Run shows for a ready pipeline the framework offers that parses; Schedule… only beside it (api.md §44.11).
+          const runnable = state?.ready === true && offered !== false && t.problem === null;
+          return (
           <li
             key={t.name}
             className={`${styles.rowWithAction} ${t.name === current ? styles.pipelineCurrent : ''}`}
@@ -95,9 +101,14 @@ export function PipelineList({ server, project, framework, again, current, order
                 <span className={styles.pipelineState}><span aria-hidden="true">✎</span> {state.words}</span>
               )}
             </button>
-            {state?.ready && offered !== false && t.problem === null && (
+            {runnable && (
               <button type="button" className={styles.pipelineRun} aria-label={`Run ${t.name}`} onClick={() => onRun(t.name)}>
                 <span aria-hidden="true">▶</span> Run
+              </button>
+            )}
+            {onSchedule && runnable && schedulable(t) && (
+              <button type="button" className={styles.rowAction} aria-label={`Schedule ${t.name}`} onClick={() => onSchedule(t.name)}>
+                Schedule…
               </button>
             )}
             <button
@@ -109,9 +120,11 @@ export function PipelineList({ server, project, framework, again, current, order
             >
               Archive
             </button>
+            {scheduled?.(t.name) && <p className={styles.pipelineScheduled}>{scheduled(t.name)}</p>}
             {refused?.name === t.name && <p role="alert" className={styles.rowError}>{refused.message}</p>}
           </li>
-        ))}
+          );
+        })}
       </ul>
       <span aria-live="polite" className={styles.said}>{drag.said}</span>
       {also.length > 0 && <p className={styles.alsoArchived}>Also archived: {also.join(', ')}</p>}

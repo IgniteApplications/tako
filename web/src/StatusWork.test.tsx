@@ -136,7 +136,7 @@ describe('one list for every project (api.md §18.4, E33)', () => {
   const gate = { block: 'approve', reason: 'gate' as const, tool: null };
   const row = (id: string, waits: typeof gate[] = [], idle: 'running' | 'finished' = 'running') => ({
     id, pipeline: 'bugfix', state: waits.length ? 'waiting' as const : idle, waits, started: 't', updated: null, cost: 1,
-    problems: null, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null,
+    problems: null, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null,
   });
   const project = (id: string, name: string, runs: ReturnType<typeof row>[]): AllRunsProject => ({
     id, name, path: `/Users/you/dev/${name}`, history: { runs: 0, pipelines: 0 }, runs, unreadable: [],
@@ -221,9 +221,9 @@ describe('one list for every project (api.md §18.4, E33)', () => {
     const rail = within(screen.getByRole('navigation', { name: 'Views' }));
     expect(rail.getByRole('button', { name: 'Runs' }).getAttribute('aria-pressed')).toBe('true');
     fireEvent.click(rail.getByRole('button', { name: 'History' }));
-    // Tako: two gates, a budget pause and a result to merge; shop: results to merge in two repositories; notes: a question, a subagent's request and a conducted run's gate; blog: a gate and a daily budget pause.
-    expect(rail.getByRole('button', { name: 'Runs, 10 waiting for you' }).textContent).toBe('! 10');
-    fireEvent.click(rail.getByRole('button', { name: 'Runs, 10 waiting for you' }));
+    // Tako: two gates, a budget pause and a result to merge; shop: results to merge in two repositories; notes: two scheduled runs' results to merge, a question, a subagent's request and a conducted run's gate; blog: a gate and a daily budget pause.
+    expect(rail.getByRole('button', { name: 'Runs, 12 waiting for you' }).textContent).toBe('! 12');
+    fireEvent.click(rail.getByRole('button', { name: 'Runs, 12 waiting for you' }));
     expect(rail.getByRole('button', { name: 'Runs' }).textContent).toBe('');
   });
 });

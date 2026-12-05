@@ -107,7 +107,7 @@ describe('needsYou: one rule, both sides (api.md §15.1)', () => {
     expect(list.map((p) => [p.name, p.runs.filter(needsYou).map((r) => r.id)])).toEqual([
       ['Tako', ['bugfix-tkt-1234', 'bugfix-rerun', 'budget-paused', 'quick-worktree']],
       ['shop', ['2026-11-27-fullstack-discount']],
-      ['notes', ['bugfix-conducted', 'solo-question', 'solo-subagents']],
+      ['notes', ['scheduled-open', 'scheduled-run', 'bugfix-conducted', 'solo-question', 'solo-subagents']],
       ['blog', ['2026-11-27-bugfix-tkt-1301', 'daily-budget-paused']],
     ]);
     expect(list.find((p) => p.name === 'Tako')?.runs.find((r) => r.id === 'solo-chat')?.state).toBe('waiting');

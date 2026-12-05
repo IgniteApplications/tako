@@ -1,0 +1,7 @@
+{"seq":1,"time":"2026-12-01T07:00:01+01:00","type":"run-started","pipeline":"update-docs","parameters":{"task":"Bring docs/ in line."},"skipped":[],"conductor":"tako","budget":{"cost":3.0},"schedule":{"id":"case-history","when":"weekdays 07:00"}}
+{"seq":2,"time":"2026-12-01T07:00:02+01:00","type":"worktree-created","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-12-01-update-docs-history","branch":"tako/2026-12-01-update-docs-history","base":"5e0c41d9b2a7e4c18f3d6a90b1c2d3e4f5a6b7c8","head":"c2a8e7105d3f9b1e6a4c8d2f0b7e5a3c1d9f8e6b"}
+{"seq":3,"time":"2026-12-01T07:00:03+01:00","type":"block-started","block":"write","exec":1,"performer":"builder","session":"00000000-0000-4000-8000-000000000001"}
+{"seq":4,"time":"2026-12-01T07:00:04+01:00","type":"block-finished","block":"write","exec":1,"cost":0.2,"duration":60,"files":["docs/api.md"]}
+{"seq":5,"time":"2026-12-01T07:00:05+01:00","type":"worktree-committed","commit":"c0ffee","files":["docs/api.md"]}
+{"seq":6,"time":"2026-12-01T07:00:06+01:00","type":"run-finished"}
+{"seq":7,"time":"2026-12-01T07:00:07+01:00","type":"run-archived"}

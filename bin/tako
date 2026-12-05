@@ -13,6 +13,7 @@ use Tako::Projects;
 use Tako::Claude;
 use Tako::Git;
 use Tako::App;
+use Tako::Schedule;
 use JSON::Fast;
 
 my %*SUB-MAIN-OPTS = :named-anywhere;
@@ -263,9 +264,9 @@ multi MAIN('serve',
 
 sub app-checkout(--> IO::Path) { $*PROGRAM.IO.absolute.IO.parent.parent }
 
-sub mac-only() {
+sub mac-only(Str $what = 'tako app') {
     return if $*KERNEL.name eq 'darwin';
-    note "tako app is macOS only for now; run `tako serve`.";
+    note "$what is macOS only for now; run `tako serve`.";
     exit 1;
 }
 
@@ -324,4 +325,29 @@ multi MAIN('app', 'uninstall') {
     my @gone = app-uninstall(apps => $*HOME.add('Applications'));
     CATCH { default { note .message; exit 1 } }
     say @gone ?? "Removed {@gone.join(' and ')}." !! "Tako.app is not installed.";
+}
+
+# --- tako fire, tako schedule (api.md §44, macOS) ----------------------------------------
+
+#| macOS: what a schedule's LaunchAgent runs. Starts Tako unless it runs (no page),
+#| asks it to fire schedule ID (skipped while its last run is open or the daily
+#| budget pauses), keeps the Mac awake while the run works; one line in ~/.tako/fire.log.
+multi MAIN('fire', Str $id,
+           Int :$port = 8256,   #= port on 127.0.0.1
+) {
+    mac-only('tako fire');
+    my $checkout = app-checkout();
+    my @serve = $*EXECUTABLE.absolute, "-I{$checkout.add('lib')}", ~$checkout.add('bin/tako'),
+                'serve', '--port', ~$port, '--idle-stop', '60';
+    exit fire-schedule($id, :$port, home => $*HOME, :@serve, checkout => ~$checkout,
+                       say => -> $m { say $m if $*OUT.t });
+}
+
+#| macOS: remove every schedule's LaunchAgent (~/Library/LaunchAgents/local.tako.schedule.*)
+#| and switch every schedule off; ~/.tako/schedules.json stays.
+multi MAIN('schedule', 'uninstall') {
+    mac-only('tako schedule');
+    my @gone = uninstall-schedules(agents => $*HOME.add('Library/LaunchAgents'), home => $*HOME);
+    CATCH { default { note .message; exit 1 } }
+    say @gone ?? "Removed {@gone».basename.join(', ')}; every schedule is off." !! "No schedule is installed.";
 }

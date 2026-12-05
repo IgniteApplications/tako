@@ -1,0 +1,164 @@
+/* Scheduled runs (api.md §44.11): the Schedules group at the top of the Pipelines view, and the form's own rows. */
+
+.schedules {
+  padding: 4px 0 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.head {
+  margin: 0;
+  padding: 4px 14px 2px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.schedules > ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  padding: 4px 14px 4px 26px;
+  font-size: 12px;
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* The row's words: one click folds out its history. */
+.what {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.toggle,
+.action {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.toggle[aria-pressed='true'] {
+  font-weight: 600;
+}
+
+.action {
+  border-color: transparent;
+  background: none;
+  color: var(--text-muted);
+}
+
+.action:hover,
+.what:hover {
+  background: var(--hover);
+}
+
+.line {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.line a,
+.history a {
+  color: var(--accent-text);
+}
+
+.confirm {
+  margin: 4px 0 0;
+}
+
+.error {
+  margin: 2px 0 0;
+  color: var(--error);
+}
+
+.history {
+  margin: 4px 0 0;
+  padding: 0 0 0 10px;
+  border-left: 2px solid var(--line);
+  list-style: none;
+  color: var(--text-muted);
+}
+
+/* A scheduled run's clock mark and words, muted (api.md §44.11). */
+.scheduled {
+  color: var(--text-muted);
+}
+
+/* The form: days and time on one line, the budget's two fields under its legend. */
+.when {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.days {
+  display: inline-flex;
+}
+
+.days button {
+  padding: 1px 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.days button:first-child { border-radius: var(--r) 0 0 var(--r); }
+.days button:last-child { border-radius: 0 var(--r) var(--r) 0; border-left: 0; }
+
+.days button[aria-pressed='true'] {
+  background: var(--sel);
+  font-weight: 600;
+}
+
+.when input {
+  font: inherit;
+}
+
+.budget {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 13px;
+}
+
+.budget legend {
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}

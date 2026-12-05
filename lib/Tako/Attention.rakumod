@@ -129,6 +129,19 @@ method live-ids(IO::Path $repo --> List) {
     }
 }
 
+#| Every started run of one project as `{id, facts}`, from the memo
+#| (api.md §44.4, §44.5: a schedule's runs and its skip rule). Other
+#| projects' memo entries are kept.
+method started-runs(IO::Path $repo --> List) {
+    $!lock.protect: {
+        my %seen;
+        my @runs = (self!scan($repo, %seen) // ()).list;
+        %!runs{%seen.keys} = %seen.values;
+        @runs.grep({ .<facts> && .<facts><state> ne 'ready' })
+             .map({ %( id => .<dir>.basename, facts => .<facts> ) }).List
+    }
+}
+
 #| E34: the runs of one project whose fold is `running`, `waiting` or `paused`, by
 #| id, from the memo. Other projects' memo entries are kept.
 method busy-ids(IO::Path $repo --> List) {

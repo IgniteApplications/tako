@@ -31,6 +31,7 @@ Parked ideas. Built ones are at the bottom, one line each.
 - **Spend per agent and per project** (Paperclip, 2026-12-04; **queued 1st**, maintainer 2026-12-04): Tako's usage line and budgets count per run and per day; add a view of which agents and projects use the most of the window.
 - **Spend ranges on a summer-time change day** (backend QA, 2026-12-04): `today`, `week` and `30d` use now's UTC offset (Rakudo's `$*TZ` is fixed), so today's midnight can be an hour off on a change day; `all` is fixed. Needs the offset at any instant (native `localtime`, Windows too), which touches all of Tako.
 - **Spend of a cut-off turn** (backend QA, 2026-12-04): a killed turn's open messages are counted in the next turn's share. Drop them at `system/init` once a probe shows whether the resumed session's `total_cost_usd` includes the killed turn.
+- **A failed schedule shows outside Pipelines** (UX, 2026-12-04): a schedule that failed or is not installed shows only in the Pipelines view's Schedules list; add it to the "needs you" count and line (E33) so it is seen from anywhere.
 
 ## From the tool research (2026-11-29)
 

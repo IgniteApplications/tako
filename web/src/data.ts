@@ -7,7 +7,7 @@ import type {
   GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
   ClaudeCommand, NewSnippet, Snippet, SnippetList, SnippetScope, SnippetText,
   RuleSwitches, RulesAnswer, RulesBody, MustBody, MustPreview, MustSuggest, RuleScope, StatusListBody, StatusLists,
-  Spend, SpendRange,
+  Spend, SpendRange, Schedule, ScheduleBody, ScheduleSaved, ScheduleSwitched,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -19,6 +19,7 @@ import {
   parseGitDraft, parseGitRefusal, parseGitStatus, parseQuitStopping, parseQuitWorking,
   parseCommands, parseDeletedSnippet, parseSnippet, parseSnippetList, parseStaleSnippet,
   parseRules, parseRuleSet, parseMustSuggest, parseMustPreview, parseMustDeleted, parseStatusLists, parseStatusSet, parseSpend,
+  parseSchedules, parseScheduleSaved, parseScheduleSwitched, parseScheduleDeleted,
 } from './parse';
 import { STOPPED, holdPresence, type ReachSignal } from './presence';
 
@@ -129,6 +130,19 @@ export interface StatusesApi {
   save(body: StatusListBody): Promise<StatusLists>;
 }
 
+/** E75 to E78 (api.md §44.6 to §44.8): scheduled runs, `~/.tako/schedules.json`. Refused, each throws a `Refused` with
+ *  the server's words (400, 404). E79 is `tako fire`'s alone: the UI never calls it. */
+export interface SchedulesApi {
+  /** E75: every schedule of every project, with its next fire and its history. */
+  list(): Promise<Schedule[]>;
+  /** E76: creates one, or with `id` replaces it. A 200 may say the LaunchAgent is not installed. */
+  save(body: ScheduleBody): Promise<ScheduleSaved>;
+  /** E77: on or off, one click. */
+  switch(id: string, on: boolean): Promise<ScheduleSwitched>;
+  /** E78: the schedule goes; the runs it started keep `schedule`. */
+  remove(id: string): Promise<void>;
+}
+
 /** The server: its projects (E13 to E15), a new run (E11), and each project's runs. */
 export interface Server {
   kind: 'live' | 'fixtures';
@@ -205,6 +219,8 @@ export interface Server {
   statuses: StatusesApi;
   /** E74 (api.md §43.6): spend per project and per agent over `range`. Refused (400), it throws a `Refused`. */
   spend(range: SpendRange): Promise<Spend>;
+  /** E75 to E78 (api.md §44). */
+  schedules: SchedulesApi;
   /** E57 (api.md §37.4): `force` quits even while Claude works. 202 also tells `watch` (`quit`); a 409 answers the work.
    *  Any other refusal throws a `Refused`. The recorded runs never quit. */
   quit(force: boolean): Promise<QuitAnswer>;
@@ -524,6 +540,19 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
       save: async (body) => parseStatusLists(await postJson(fetchImpl, '/api/statuses', body, 'Saving the statuses refused')),
     },
     spend: async (range) => parseSpend(await getJson(fetchImpl, `/api/spend?${new URLSearchParams({ range })}`)),
+    schedules: liveSchedules(fetchImpl),
+  };
+}
+
+export function liveSchedules(fetchImpl: Fetch = defaultFetch): SchedulesApi {
+  const path = (id: string) => `/api/schedules/${encodeURIComponent(id)}`;
+  return {
+    list: async () => parseSchedules(await getJson(fetchImpl, '/api/schedules')),
+    save: async (body) => parseScheduleSaved(await postJson(fetchImpl, '/api/schedules', body, 'Saving the schedule refused')),
+    switch: async (id, on) => parseScheduleSwitched(await postJson(fetchImpl, `${path(id)}/switch`, { on }, 'Switching the schedule refused')),
+    remove: async (id) => {
+      parseScheduleDeleted(await postJson(fetchImpl, `${path(id)}/delete`, {}, 'Deleting the schedule refused'));
+    },
   };
 }
 

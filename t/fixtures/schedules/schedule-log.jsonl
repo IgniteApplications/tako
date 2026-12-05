@@ -1,0 +1,5 @@
+{"time":"2026-12-08T07:00:04+01:00","schedule":"shop-update-docs-0700","outcome":"skipped","why":"open","run":"2026-12-05-update-docs-bring-docs-in-line"}
+{"time":"2026-12-09T09:12:30+01:00","schedule":"shop-update-docs-0700","outcome":"skipped","why":"daily-budget","error":"The week is at 21%; today's pace allows 20%. Start anyway, or wait until tomorrow 00:00."}
+{"time":"2026-12-10T07:00:05+01:00","schedule":"shop-update-docs-0700","outcome":"failed","error":"There is no template \"update-docs\" in shop."}
+not json
+{"time":"2026-12-10T07:30:02+01:00","schedule":"blog-check-links-0730","outcome":"skipped","why":"off"}

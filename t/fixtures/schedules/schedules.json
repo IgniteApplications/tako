@@ -1,0 +1,10 @@
+{"version": 1,
+ "schedules": [
+   {"id": "shop-update-docs-0700", "project": "/Users/you/dev/shop", "pipeline": "update-docs",
+    "parameters": {"task": "Bring docs/ in line with yesterday's code changes."},
+    "skipped": [], "days": "weekdays", "time": "07:00",
+    "budget": {"cost": 3.0}, "on": true, "created": "2026-12-04T16:10:00+01:00"},
+   {"id": "blog-check-links-0730", "project": "/Users/you/dev/blog", "pipeline": "check-links",
+    "parameters": {"task": "Find and fix broken links."},
+    "skipped": ["explain"], "days": "daily", "time": "07:30",
+    "budget": {"five_hour": 0.2, "cost": 1.5}, "on": false, "created": "2026-12-04T16:20:00+01:00"}]}

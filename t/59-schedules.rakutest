@@ -1,0 +1,755 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use TakoFixtures;
+use JSON::Fast;
+use Tako::Schedule;
+use Tako::Server;
+use Tako::EventLog;
+use Tako::Attention;
+use Tako::Usage;
+use Tako::Projects;
+use Tako::App;
+
+# Scheduled pipeline runs (docs/api.md §44, ADR-043): the id, the plist,
+# next-fire across DST, the skip rule "last run still open", E75 to E79,
+# `run-started.schedule`, `tako fire` against a fake Tako, and `tako
+# schedule uninstall`. HOME is TakoTest's scratch folder, launchctl is
+# TakoTest's stub (TAKO_LAUNCHCTL), Claude is the fake: no test touches the
+# real ~/Library/LaunchAgents, ~/.tako, ~/.claude, port 8256 or launchctl.
+# TAKO_RECORD_FIXTURES=1 records web/fixtures/schedules/list.json and
+# web/fixtures/scheduled-run/ (fired, a result to merge) and
+# web/fixtures/scheduled-open/ (the run a later fire skipped as still open).
+
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $root   = $*PROGRAM.parent.parent.absolute.IO;
+my $fx     = $root.add('t/fixtures/schedules');
+my $win    = $*DISTRO.is-win;
+my $mac    = $*KERNEL.name eq 'darwin';
+my $record = so %*ENV<TAKO_RECORD_FIXTURES>;
+my $home   = $*HOME;                                   # TakoTest's scratch HOME (the stub reads it too)
+my $agents = $home.add('Library/LaunchAgents');
+my $calls  = %*ENV<TAKO_FAKE_LAUNCHCTL_LOG>.IO;
+my $uid    = user-id();
+
+sub stub-calls(--> List) { $calls.e ?? $calls.lines.map({ from-json($_) }).List !! () }
+sub reset-stub() { $calls.unlink if $calls.e }
+sub log-lines(IO::Path $h = $home --> List) { read-schedule-log(home => $h) }
+sub git(IO::Path $dir, *@args) {
+    my $p = run 'git', |@args, :cwd($dir), :out, :err;
+    $p.out.slurp(:close); my $err = $p.err.slurp(:close);
+    die "git {@args}: $err" unless $p.exitcode == 0;
+}
+sub copy-tree(IO::Path $from, IO::Path $to) {
+    $to.mkdir;
+    for $from.dir -> $f { $f.d ?? copy-tree($f, $to.add($f.basename)) !! $f.copy($to.add($f.basename)) }
+}
+my %env = PATH => '/opt/homebrew/bin:/Users/you/.local/bin:/usr/bin:/bin', LANG => 'en_US.UTF-8',
+          LC_ALL => 'en_US.UTF-8', TAKO_CLAUDE => '', ANTHROPIC_API_KEY => 'secret', HOME => '/Users/you';
+
+# --- The pure parts ---------------------------------------------------------------------
+
+subtest 'id, days, time, when (§44.1)' => {
+    is schedule-id('shop', 'update-docs', '07:00', ()), 'shop-update-docs-0700', '<project>-<pipeline>-<hhmm>';
+    is schedule-id('My_Shop', 'update-docs', '07:00', ()), 'my-shop-update-docs-0700', 'lower-case, other characters to -';
+    is schedule-id('shop', 'update-docs', '07:00', ('shop-update-docs-0700',)), 'shop-update-docs-0700-2', '-2 on a clash';
+    is schedule-id('shop', 'update-docs', '07:00', <shop-update-docs-0700 shop-update-docs-0700-2>),
+        'shop-update-docs-0700-3', '-3';
+    nok days-problem('weekdays').defined, 'weekdays';
+    nok days-problem('daily').defined, 'daily';
+    is days-problem('monthly'), 'days: weekdays or daily.', 'nothing else';
+    nok time-problem('07:00').defined, '07:00';
+    nok time-problem('23:59').defined, '23:59';
+    is time-problem($_), 'time: HH:MM, 24-hour, like 07:00.', "$_ refused" for '7:00', '24:00', '07:60', '0700';
+    is time-problem(700), 'time: HH:MM, 24-hour, like 07:00.', 'a number refused';
+    is schedule-when({ days => 'weekdays', time => '07:00' }), 'weekdays 07:00', 'when: weekdays';
+    is schedule-when({ days => 'daily', time => '07:30' }), 'every day 07:30', 'when: daily is "every day"';
+}
+
+subtest 'the plist (§44.2)' => {
+    my %w = id => 'shop-update-docs-0700', days => 'weekdays', time => '07:00';
+    my %d = id => 'shop-update-docs-0730', days => 'daily', time => '07:30';
+    my &text = -> %s { plist-text(%s, checkout => '/Users/you/dev/Tako', home => '/Users/you', :%env, port => 8256) };
+    is text(%w), $fx.add('weekdays.plist').slurp, 'weekdays: the recorded plist';
+    is text(%d), $fx.add('daily.plist').slurp, 'daily: the recorded plist';
+    my $t = text(%w);
+    ok $t.contains('<key>Label</key><string>local.tako.schedule.shop-update-docs-0700</string>'), 'label';
+    ok $t.contains("<string>/usr/bin/env</string><string>raku</string><string>-I/Users/you/dev/Tako/lib</string>\n"
+                 ~ "    <string>/Users/you/dev/Tako/bin/tako</string><string>fire</string>\n"
+                 ~ "    <string>shop-update-docs-0700</string><string>--port</string><string>8256</string>"),
+        'program: env raku from the checkout, fire <id> --port';
+    is-deeply $t.comb(/'<key>' (<-[<]>+) '</key><string>'/).map({ .Str.subst(/'<key>'|'</key><string>'/, '', :g) })
+                .grep(* ∈ <PATH LANG LC_ALL TAKO_CLAUDE ANTHROPIC_API_KEY HOME>).List,
+        <PATH LANG LC_ALL>, 'only the recorded variables that are set';
+    nok $t.contains('secret'), 'no secret';
+    is $t.comb('<key>Weekday</key>').elems, 5, 'weekdays: five dicts';
+    is (1..5).map({ $t.contains("<key>Weekday</key><integer>{$_}</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>0</integer>") }).all.so,
+        True, 'Weekday 1 to 5, Hour, Minute';
+    my $dt = text(%d);
+    is $dt.comb('<dict><key>Hour</key>').elems, 1, 'daily: one dict';
+    nok $dt.contains('Weekday'), 'daily: no Weekday';
+    ok $t.contains('<key>RunAtLoad</key><false/>'), 'RunAtLoad false';
+    ok $t.contains('<key>AbandonProcessGroup</key><true/>'), 'AbandonProcessGroup true';
+    ok $t.contains('<key>ProcessType</key><string>Standard</string>'), 'ProcessType Standard';
+    ok $t.contains('<key>WorkingDirectory</key><string>/Users/you</string>'), 'working folder ~';
+    ok $t.contains('<key>StandardOutPath</key><string>/Users/you/.tako/fire.log</string>')
+       && $t.contains('<key>StandardErrorPath</key><string>/Users/you/.tako/fire.log</string>'), 'output: ~/.tako/fire.log';
+    ok plist-text(%w, checkout => '/a&b<c', home => '/h', env => {}, port => 1).contains('-I/a&amp;b&lt;c/lib'),
+        'XML-escaped';
+    ok plist-text(%w, checkout => '/a', home => '/h', env => {}, port => 1)
+        .contains('<key>EnvironmentVariables</key><dict></dict>'), 'no variable set: an empty dict';
+}
+
+subtest 'next-fire (§44.6): weekends, before and after the time, across DST' => {
+    plan :skip-all('no tz database on Windows') if $win;
+    my $code = q:to/END/;
+        use Tako::Schedule;
+        my %w = on => True, days => 'weekdays', time => '07:00';
+        my %d = on => True, days => 'daily', time => '07:00';
+        .say for next-fire(%w, DateTime.new('2026-12-04T08:00:00+01:00')),
+                 next-fire(%d, DateTime.new('2026-12-04T06:00:00+01:00')),
+                 next-fire(%d, DateTime.new('2026-12-04T07:00:00+01:00')),
+                 next-fire(%d, DateTime.new('2026-12-04T08:00:00+01:00')),
+                 next-fire(%d, DateTime.new('2026-03-28T08:00:00+01:00')),
+                 next-fire(%d, DateTime.new('2026-10-24T08:00:00+02:00')),
+                 next-fire(%w, DateTime.new('2026-03-27T08:00:00+01:00')),
+                 next-fire(%w, DateTime.new('2026-10-23T07:30:00+02:00')),
+                 next-fire(%( |%d, on => False ), DateTime.new('2026-12-04T08:00:00+01:00')) // 'off';
+        END
+    my $p = run $*EXECUTABLE, "-I$root", '-e', $code, :out, :err, env => %( |%*ENV, TZ => 'Europe/Berlin' );
+    my @l = $p.out.slurp(:close).lines;
+    my $err = $p.err.slurp(:close);
+    is-deeply @l, ['2026-12-07T07:00:00+01:00', '2026-12-04T07:00:00+01:00', '2026-12-05T07:00:00+01:00',
+                   '2026-12-05T07:00:00+01:00', '2026-03-29T07:00:00+02:00', '2026-10-25T07:00:00+01:00',
+                   '2026-03-30T07:00:00+02:00', '2026-10-26T07:00:00+01:00', 'off'],
+        'Friday 08:00 weekdays: Monday 07:00; daily before, at and after; 07:00 local across 2026-03-29 and 2026-10-25'
+        or diag $err;
+    my $u = run $*EXECUTABLE, "-I$root", '-e',
+        q[use Tako::Schedule; say next-fire({ on => True, days => 'daily', time => '07:00' }, DateTime.new('2026-03-28T08:00:00Z'))],
+        :out, :err, env => %( |%*ENV, TZ => 'UTC' );
+    is $u.out.slurp(:close).trim, '2026-03-29T07:00:00Z', 'in UTC: no shift'; $u.err.slurp(:close);
+    # 02:30 is in the spring gap and twice in the autumn overlap; east and west
+    # of UTC alike (Berlin's gap gave 00:30Z, an hour before the gap, once).
+    my $gap = q[use Tako::Schedule; my %d = on => True, days => 'daily', time => '02:30';
+                .Instant.to-posix[0].Int.say for next-fire(%d, DateTime.new('2026-03-28T12:00:00Z')),
+                                                 next-fire(%d, DateTime.new('2026-03-07T12:00:00Z')),
+                                                 next-fire(%d, DateTime.new('2026-10-24T12:00:00Z'))];
+    my %want = 'Europe/Berlin'    => [DateTime.new('2026-03-29T01:30:00Z'), DateTime.new('2026-03-08T01:30:00Z'),
+                                      DateTime.new('2026-10-25T00:30:00Z')],
+               'America/New_York' => [DateTime.new('2026-03-29T06:30:00Z'), DateTime.new('2026-03-08T07:30:00Z'),
+                                      DateTime.new('2026-10-25T06:30:00Z')];
+    for %want.sort(*.key) -> (:key($tz), :value(@at)) {
+        my $g = run $*EXECUTABLE, "-I$root", '-e', $gap, :out, :err, env => %( |%*ENV, TZ => $tz );
+        my @got = $g.out.slurp(:close).lines».Int;
+        my $e = $g.err.slurp(:close);
+        is-deeply @got, @at».posix.Array, "$tz: a time in the spring gap fires an hour later (03:30); the overlap's first 02:30"
+            or diag $e;
+    }
+}
+
+subtest 'last run still open (§44.4): each case of t/fixtures/schedules/project' => {
+    my %cases = from-json($fx.add('cases.json').slurp);
+    for %cases.sort(*.key) -> (:key($sid), :value(%c)) {
+        my %f = run-facts(read-events($fx.add("project/.tako/runs/%c<run>/events.jsonl")));
+        is run-open(%f), %c<open>, "$sid: {%c<open> ?? 'open' !! 'not open'}";
+    }
+}
+
+subtest 'schedules.json and the schedule log (§44.1, §44.5)' => {
+    my $h = temp-home();
+    is-deeply read-schedules(home => $h), (), 'no file: none';
+    $h.add('.tako').mkdir;
+    $fx.add('schedules.json').copy(schedules-file($h));
+    my @s = read-schedules(home => $h);
+    is-deeply @s».<id>.Array, [<shop-update-docs-0700 blog-check-links-0730>], 'read in file order';
+    write-schedules(@s.reverse, home => $h);
+    is-deeply read-schedules(home => $h)».<id>.Array, [<blog-check-links-0730 shop-update-docs-0700>], 'written back';
+    is from-json(schedules-file($h).slurp)<version>, 1, 'version 1';
+    nok $h.add('.tako').dir.first(*.basename.ends-with('.tmp')), 'no temp file left';
+    schedules-file($h).spurt('{ broken');
+    throws-like { read-schedules(home => $h) }, Exception, message => /'is not valid JSON'/, 'broken: dies, never replaced';
+    schedules-file($h).spurt('{"schedules": [1]}');
+    throws-like { read-schedules(home => $h) }, Exception, message => /': schedule 1 is not an object; fix or delete it first.'/,
+        'an entry not an object: dies, naming it';
+    for '../../evil', 'a/b', 'Shop-0700', 'a.b', '', 7 -> $bad {
+        schedules-file($h).spurt(to-json({ schedules => [{ id => 'ok-0700' }, { id => $bad }] }));
+        throws-like { read-schedules(home => $h) }, Exception,
+            message => /'the schedule id ' .* 'is not a schedule id (a-z, 0-9 and -)'/, "id {$bad.raku}: dies, naming it";
+    }
+    schedules-file($h).spurt(to-json({ schedules => [{ day => 'x' },] }));
+    throws-like { read-schedules(home => $h) }, Exception, message => /'id Any is not'/, 'no id: dies';
+    throws-like { plist-path($h, '../x') }, Exception, message => /'Not a schedule id'/, 'plist-path refuses one too';
+    unless $win {
+        schedules-file($h).unlink;
+        run 'mkfifo', ~schedules-file($h);
+        throws-like { read-schedules(home => $h) }, Exception, message => /'is not a file'/, 'a FIFO: dies, never opened';
+        schedules-file($h).unlink;
+    }
+    $fx.add('schedule-log.jsonl').copy(schedule-log-file($h));
+    my @l = log-lines($h);
+    is @l.elems, 4, 'every line that parses';
+    log-schedule(%( schedule => 'x', outcome => 'skipped', why => 'off' ), home => $h, time => '2026-12-11T07:00:00+01:00');
+    is-deeply log-lines($h).tail, { time => '2026-12-11T07:00:00+01:00', schedule => 'x', outcome => 'skipped', why => 'off' },
+        'appended, time first';
+    my @runs = %( id => 'r1', facts => { started => '2026-12-05T07:00:09+01:00' } ),
+               %( id => 'r0', facts => { started => '2026-12-04T07:00:09+01:00' } );
+    my @h = schedule-history(@runs, @l.grep(*<schedule> eq 'shop-update-docs-0700'));
+    is-deeply @h».<outcome>.Array, [<failed skipped skipped fired fired>], 'newest first, both sources';
+    is-deeply @h[1], { time => '2026-12-09T09:12:30+01:00', outcome => 'skipped', why => 'daily-budget',
+                       error => "The week is at 21%; today's pace allows 20%. Start anyway, or wait until tomorrow 00:00." },
+        'a skip: why and error';
+    is-deeply @h[3], { time => '2026-12-05T07:00:09+01:00', outcome => 'fired', run => 'r1' }, 'a fired run: its start';
+}
+
+# --- The server ---------------------------------------------------------------------------
+
+my $repo = make-repo();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/update-docs.tako').spurt(q:to/END/);
+    # update-docs: bring docs/ in line with the code.
+    pipeline update-docs(task: text) {
+      stage write: builder <- task
+      optional stage extra: builder <- task
+      optional interactive stage talk: builder <- write
+    }
+    END
+$repo.add('.tako/other.tako').spurt("pipeline other(task: text) \{\n  stage write: builder <- task\n}\n");
+$repo.add('docs').mkdir;
+$repo.add('docs/api.md').spurt("# API\n");
+git($repo, 'add', '-A');
+git($repo, 'commit', '-q', '-m', 'templates and docs');
+my $name = $repo.resolve.basename;
+my $pid  = project-id($repo.resolve.Str);
+
+# A Monday afternoon: in pause mode a reading of 21% is ahead of the 20% allowed.
+my $now = DateTime.new('2027-01-04T16:20:00+01:00');
+sub put-reading(Real $used) {
+    $home.add('.tako').mkdir;
+    usage-file($home).spurt(to-json(%( seven_day => { used => $used, resets_at => '2027-01-09T22:00:00+01:00' },
+                                       five_hour => { used => 0.1, resets_at => DateTime.new(time + 3600).Str },
+                                       seen_at => DateTime.now.truncated-to('second').Str )));
+}
+sub daily(Str $mode) { daily-budget-file($home).spurt(to-json({ days => [<mon tue wed thu fri>], :$mode })) }
+
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2,
+                              dist => temp-dir('tako-dist'), clock => { $now },
+                              timer => -> $s, &then { Nil }).start;
+my $port = $server.port;
+END { $server.stop if $server }
+sub post(Str $path, $body = {}) { http-request($port, 'POST', $path, :$body) }
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub wait-for(&cond, Int :$tries = 600) { for ^$tries { return True if quietly cond(); sleep 0.1 }; False }
+sub row(Str $id) { get("/api/projects/$pid/runs")<json><runs>.first(*<id> eq $id) }
+sub run-log(Str $id --> List) { read-events($repo.add(".tako/runs/$id/events.jsonl")) }
+
+my %body = project => $pid, pipeline => 'update-docs',
+           parameters => { task => 'Bring docs/ in line with yesterday\'s code changes.' }, skipped => [],
+           days => 'weekdays', time => '07:00', budget => { cost => 3.0 };
+sub sid(Str $pipeline, Str $time --> Str) { "$name-$pipeline-{$time.subst(':', '')}".lc.subst(/<-[a..z0..9-]>/, '-', :g) }
+my $A = sid('update-docs', '07:00');
+
+subtest 'E76: every 400 and 404, solo refused, nothing written' => {
+    reset-stub;
+    my &err = -> %b { my $r = post('/api/schedules', %b); "{$r<status>} {$r<json><error> // ''}" };
+    is err(%( |%body, budget => Any )), '400 A schedule needs a budget: a share of the 5-hour window, dollars, or both.', 'no budget';
+    is err(%( |%body, budget => {} )), '400 A schedule needs a budget: a share of the 5-hour window, dollars, or both.', 'an empty budget';
+    is err(%( |%body, budget => { cost => -1 } )), '400 budget: cost is dollars for this run, more than 0, e.g. 5.0.', 'a bad budget';
+    is err(%( |%body, days => 'monthly' )), '400 days: weekdays or daily.', 'days';
+    is err(%( |%body, time => '7:00' )), '400 time: HH:MM, 24-hour, like 07:00.', 'time';
+    is err(%( |%body, pipeline => 'solo' )),
+        '400 "solo" works in your main folder. A schedule starts only pipelines that work in their own worktree.', 'solo refused';
+    is err(%( |%body, pipeline => 'nope' )), "400 There is no template \"nope\" in $name.", 'no such template';
+    is err(%( |%body, parameters => { task => '  ' } )), '400 The task "task" is empty.', 'a blank task';
+    like err(%( |%body, skipped => ['write'] )), /^ '400 Run has problems: '/, 'skipped names a block that is not optional';
+    like err(%( |%body, pipeline => Any )), /^ '400 pipeline must be '/, 'no pipeline';
+    is err(%( |%body, project => '-Users-you-dev-shp' )), '404 There is no project -Users-you-dev-shp.', 'no such project';
+    is err(%( |%body, id => 'nope-0700' )), '404 There is no schedule nope-0700.', 'no such schedule to replace';
+    unless $win {
+        temp %*ENV<PATH> = '/usr/bin:/bin';
+        is err(%body), '400 raku is not on the PATH Tako would record (/usr/bin:/bin). Start Tako from Tako.app or from a '
+                     ~ 'terminal where raku runs.', 'raku not on the recorded PATH';
+    }
+    nok schedules-file($home).e, 'no schedules.json';
+    nok $agents.e, 'no plist';
+    is stub-calls().elems, 0, 'no launchctl';
+    nok $repo.add('.tako/runs').e, 'nothing in the project';
+}
+
+subtest 'E76: refuses what Run refuses, in the same words (a draft, a parse problem, the framework)' => {
+    reset-stub;
+    my &both = -> Str $pipeline {
+        my $r = post('/api/schedules', %( |%body, :$pipeline ));
+        my $e = post('/api/runs', { template => $pipeline, parameters => %body<parameters> });
+        ($r<status>, $r<json><error>, $e<status>, $e<json><error>)
+    };
+    $repo.add('.tako/draft.tako').spurt("# draft: the builder's new pipeline, no blocks yet.\npipeline draft(task: text) \{\n}\n");
+    my ($s, $err, $es, $eerr) = both('draft');
+    is-deeply ($s, $es), (400, 400), 'a draft pipeline: 400 from E76 and E11';
+    is $err, $eerr, "a draft pipeline: Run's words ($err)";
+    $repo.add('.tako/draft.tako').unlink;
+    $repo.add('.tako/broken.tako').spurt("pipeline broken(task: text) \{\n  stage write builder <- task\n}\n");
+    ($s, $err, $es, $eerr) = both('broken');
+    is-deeply ($s, $es), (400, 400), 'a parse problem: 400 from both';
+    is $err, $eerr, "a parse problem: Run's words ($err)";
+    $repo.add('.tako/broken.tako').unlink;
+    is post("/api/projects/$pid/framework", { framework => 'default' })<status>, 200, 'the project on a framework that offers only solo';
+    ($s, $err, $es, $eerr) = both('update-docs');
+    is-deeply ($s, $es), (400, 400), 'not offered: 400 from both';
+    is $err, $eerr, "not offered: Run's words ($err)";
+    post("/api/projects/$pid/framework", { framework => 'full' });
+    nok schedules-file($home).e, 'nothing saved';
+    is stub-calls().elems, 0, 'no launchctl';
+    nok $repo.add('.tako/runs').e, 'no run';
+}
+
+subtest 'E76: creates; the file, then the plist, then bootout and bootstrap' => {
+    reset-stub;
+    my $r = post('/api/schedules', %body);
+    is $r<status>, 200, '200' or diag $r<body>;
+    is $r<json><id>, $A, 'the id';
+    ok $r<json><installed>, 'installed';
+    my @c = stub-calls;
+    is-deeply @c».<args>.Array, [['bootout', "gui/$uid/local.tako.schedule.$A"], ['bootstrap', "gui/$uid", ~plist-path($agents, $A)]],
+        'bootout gui/<uid>/<label>, then bootstrap gui/<uid> <file>';
+    ok (@c[0]<schedules> // '').contains($A), 'schedules.json was written before launchctl';
+    ok @c[1]<plist>, 'the plist was there for bootstrap';
+    my $plist = plist-path($agents, $A).slurp;
+    ok $plist.contains("<string>{$A}</string><string>--port</string><string>{$port}</string>"), 'fire <id> --port <the server\'s port>';
+    ok $plist.contains("<string>{$root.add('bin/tako')}</string>"), 'bin/tako of this checkout';
+    my %s = read-schedules(:$home).first(*<id> eq $A);
+    is-deeply %s<project pipeline days time on>:p.Hash,
+        { project => $repo.resolve.Str, pipeline => 'update-docs', days => 'weekdays', time => '07:00', on => True },
+        'saved: the main folder, on';
+    ok %s<created>, 'created';
+
+    reset-stub;
+    my $b = post('/api/schedules', %( |%body, id => $A, time => '07:15' ));
+    is-deeply $b<json>, { id => $A, installed => True }, 'replace: the same id' or diag $b<body>;
+    is read-schedules(:$home).grep(*<id> eq $A).elems, 1, 'one entry';
+    is read-schedules(:$home).first(*<id> eq $A)<time>, '07:15', 'its new time';
+    is-deeply stub-calls()».<args>».[0].Array, [<bootout bootstrap>], 'loaded again';
+    post('/api/schedules', %( |%body, id => $A ));      # back to 07:00
+}
+
+subtest 'E76: a failing launchctl saves the schedule, installed false' => {
+    reset-stub;
+    temp %*ENV<TAKO_FAKE_LAUNCHCTL_FAIL> = 'bootstrap';
+    my $r = post('/api/schedules', %( |%body, pipeline => 'other', time => '08:00' ));
+    my $C = sid('other', '08:00');
+    is-deeply $r<json>, { id => $C, installed => False, error => 'launchctl bootstrap: 5: Input/output error' },
+        '200, installed false, the error' or diag $r<body>;
+    ok read-schedules(:$home).first(*<id> eq $C)<on>, 'saved, on';
+    nok plist-path($agents, $C).e, 'no plist left: E75 says not installed';
+}
+
+subtest 'E76: a plist that cannot be written: the schedule is saved first' => {
+    my $s = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), dist => temp-dir('tako-dist'),
+                             launch-agents => do { my $f = temp-dir('tako-agents').add('file'); $f.spurt(''); $f }).start;
+    LEAVE $s.stop;
+    my $r = http-request($s.port, 'POST', '/api/schedules', body => %( |%body, time => '09:00' ));
+    is $r<status>, 200, '200';
+    nok $r<json><installed>, 'installed false';
+    like $r<json><error>, /^ 'Cannot write '/, 'why';
+    ok read-schedules(:$home).first(*<id> eq sid('update-docs', '09:00')), 'schedules.json has it';
+    post("/api/schedules/{sid('update-docs', '09:00')}/delete");
+}
+
+subtest 'E77 off and on, E78 (§44.8)' => {
+    my $D = sid('update-docs', '06:45');
+    post('/api/schedules', %( |%body, time => '06:45' ));
+    ok plist-path($agents, $D).e, 'a plist';
+    reset-stub;
+    my $off = post("/api/schedules/$D/switch", { on => False });
+    is-deeply $off<json>, { on => False, installed => False }, 'off';
+    nok plist-path($agents, $D).e, 'the plist went';
+    is-deeply stub-calls()».<args>.Array, [['bootout', "gui/$uid/local.tako.schedule.$D"],], 'bootout';
+    is read-schedules(:$home).first(*<id> eq $D)<on>, False, 'the entry stays, off';
+    my $on = post("/api/schedules/$D/switch", { on => True });
+    is-deeply $on<json>, { on => True, installed => True }, 'on';
+    ok plist-path($agents, $D).e, 'the plist came back';
+    is post("/api/schedules/$D/switch", { on => 'yes' })<status>, 400, 'on not a Bool: 400';
+    is post("/api/schedules/nope/switch", { on => True })<json><error>, 'There is no schedule nope.', '404';
+    reset-stub;
+    is-deeply post("/api/schedules/$D/delete")<json>, { deleted => $D }, 'delete';
+    nok plist-path($agents, $D).e, 'the plist went';
+    nok read-schedules(:$home).first(*<id> eq $D), 'the entry went';
+    is-deeply stub-calls()».<args>».[0].Array, ['bootout'], 'bootout';
+    is post("/api/schedules/$D/delete")<status>, 404, 'twice: 404';
+    is get("/api/schedules/$D/delete")<status>, 405, 'GET: 405';
+    is post('/api/schedules/x/y')<status>, 404, 'no such endpoint';
+}
+
+my $first;    # the run schedule A fired
+
+subtest 'E79 fired: run-started.schedule and the budget, no daily_budget false' => {
+    is post('/api/schedules/nope/fire')<status>, 404, 'no such schedule: 404';
+    my $lines = log-lines().elems;
+    fake-calls([ok-call('Docs updated.', write => { 'docs/api.md' => "# API\n\nNew.\n" }),]);
+    my $r = post("/api/schedules/$A/fire");
+    is $r<status>, 200, '200' or diag $r<body>;
+    is $r<json><outcome>, 'fired', 'fired';
+    is-deeply ($r<json><project>, $r<json><seq>), ($pid, 1), 'project and seq';
+    $first = $r<json><run>;
+    ok wait-for({ (row($first) // {})<state> eq 'finished' }), 'it runs to its end';
+    my %start = run-log($first).head;
+    is-deeply %start<schedule>, { id => $A, when => 'weekdays 07:00' }, 'run-started.schedule';
+    is-deeply %start<budget>, { cost => 3.0 }, 'the budget';
+    nok %start<daily_budget>:exists, 'no daily_budget';
+    is %start<conductor>, 'tako', 'conducted by Tako';
+    ok 'talk' ∈ %start<skipped>.list, 'the optional interactive block is off';
+    ok run-log($first).first(*<type> eq 'worktree-created'), 'in its own worktree';
+    is-deeply row($first)<schedule>, { id => $A, when => 'weekdays 07:00' }, 'E1 row: schedule';
+    is-deeply get('/api/all-runs')<json><projects>.first(*<id> eq $pid)<runs>.first(*<id> eq $first)<schedule>,
+        { id => $A, when => 'weekdays 07:00' }, 'E33 row: schedule';
+    is-deeply row($first)<worktree><files>, ['docs/api.md'], 'a result to merge';
+    is log-lines().elems, $lines, 'a fired run has no schedule-log line';
+}
+
+subtest 'E79 skipped open: the last run still has a result to merge' => {
+    my $lines = log-lines().elems;
+    my $r = post("/api/schedules/$A/fire");
+    is-deeply $r<json>, { outcome => 'skipped', why => 'open', run => $first, project => $pid }, 'skipped, open, that run';
+    is log-lines().elems, $lines + 1, 'one line';
+    is-deeply log-lines().tail<schedule outcome why run>:p.Hash, { schedule => $A, outcome => 'skipped', why => 'open', run => $first },
+        'the line';
+}
+
+my $B = sid('update-docs', '07:30');
+my $second;
+
+subtest 'E79 daily budget: skipped in pause mode ahead, fired in warn mode' => {
+    post('/api/schedules', %( |%body, time => '07:30' ));
+    put-reading(0.21);
+    daily('pause');
+    my $r = post("/api/schedules/$B/fire");
+    is-deeply $r<json>, { outcome => 'skipped', why => 'daily-budget',
+                          error => 'The week is at 21%; the daily budget allows 20% by tonight. New runs wait until Tue 00:01, or start anyway.' },
+        'skipped, with E11\'s text';
+    is log-lines().tail<why>, 'daily-budget', 'one line';
+    daily('warn');
+    sleep 1.1;          # the log and the run start count whole seconds: the fire comes a second later
+    fake-calls([ok-call('Docs updated.', write => { 'docs/api.md' => "# API\n\nNewer.\n" }),]);
+    my $w = post("/api/schedules/$B/fire");
+    is $w<json><outcome>, 'fired', 'warn mode: fired, while another schedule\'s run is open';
+    $second = $w<json><run>;
+    ok wait-for({ (row($second) // {})<state> eq 'finished' }), 'it runs';
+}
+
+subtest 'E79 off, failed (§44.4)' => {
+    my $C = sid('other', '08:00');
+    my $E = sid('update-docs', '06:00');
+    post('/api/schedules', %( |%body, time => '06:00' ));
+    post("/api/schedules/$E/switch", { on => False });
+    is-deeply post("/api/schedules/$E/fire")<json>, { outcome => 'skipped', why => 'off' }, 'off: skipped';
+    is log-lines().tail<why>, 'off', 'one line';
+    $repo.add('.tako/other.tako').unlink;
+    is-deeply post("/api/schedules/$C/fire")<json>, { outcome => 'failed', error => "There is no template \"other\" in $name." },
+        'a template gone: failed, E11\'s text';
+    is-deeply log-lines().tail<schedule outcome error>:p.Hash,
+        { schedule => $C, outcome => 'failed', error => "There is no template \"other\" in $name." }, 'one line';
+}
+
+subtest 'E79 on each case of the fixture project: open skips, closed goes on (§44.4)' => {
+    my $proj = temp-dir('tako-cases');
+    copy-tree($fx.add('project'), $proj);
+    git($proj, 'init', '-q');
+    my %cases = from-json($fx.add('cases.json').slurp);
+    my @all = read-schedules(:$home);
+    write-schedules((|@all, |%cases.keys.sort.map({ %( id => $_, project => $proj.resolve.Str, pipeline => 'update-docs',
+        parameters => { task => 'x' }, skipped => [], days => 'daily', time => '07:00', budget => { cost => 1.0 }, on => True ) })),
+        :$home);
+    daily('pause');     # a closed case gets as far as the daily budget, and is skipped there
+    for %cases.sort(*.key) -> (:key($sid), :value(%c)) {
+        my $r = post("/api/schedules/$sid/fire")<json>;
+        if %c<open> { is-deeply $r<outcome why run>:p.Hash, { outcome => 'skipped', why => 'open', run => %c<run> }, "$sid: skipped open" }
+        else        { is-deeply $r<outcome why>:p.Hash, { outcome => 'skipped', why => 'daily-budget' }, "$sid: not open" }
+    }
+    daily('warn');
+    write-schedules(@all, :$home);
+    nok $proj.add('.tako/runs').dir.first({ !.basename.starts-with('2026-12-01-') }), 'no run started there';
+}
+
+subtest 'E75 (§44.6)' => {
+    my %l = get('/api/schedules')<json>;
+    my @s = %l<schedules>.list;
+    is-deeply @s».<time>.Array, [<06:00 07:00 07:30 08:00>], 'by project, then time';
+    my %a = @s.first(*<id> eq $A);
+    is-deeply %a<project pipeline days time on installed>:p.Hash,
+        { project => $pid, pipeline => 'update-docs', days => 'weekdays', time => '07:00', on => True, installed => True }, 'fields';
+    is %a<next>, next-fire(%a, $now).Str, 'next: from the clock';
+    ok %a<next>.starts-with('2027-01-05T07:00:00'), 'Monday 16:20: Tuesday 07:00';
+    is-deeply %a<last>, { time => log-lines().first(*<schedule> eq $A)<time>, outcome => 'skipped', why => 'open', run => $first },
+        'last: skipped open';
+    is-deeply %a<history>».<outcome>.Array, [<skipped fired>], 'history: newest first';
+    my %b = @s.first(*<id> eq $B);
+    is-deeply %b<last><outcome run>:p.Hash, { outcome => 'fired', run => $second }, 'last fired';
+    is %b<last><facts><state>, 'finished', 'with its facts';
+    is-deeply %b<last><facts><worktree><files>, ['docs/api.md'], 'a result to merge';
+    is-deeply %b<history>».<outcome>.Array, [<fired skipped>], 'fired after the daily-budget skip';
+    my %e = @s.first(*<time> eq '06:00');
+    is-deeply (%e<on>, %e<installed>, %e<next>, %e<last><why>), (False, False, Any, 'off'), 'off: no next';
+    my %c = @s.first(*<time> eq '08:00');
+    is-deeply (%c<on>, %c<installed>, %c<last><outcome>), (True, False, 'failed'), 'on, not installed, failed';
+    is get('/api/schedules')<status>, 200, 'again';
+    is http-request($port, 'DELETE', '/api/schedules')<status>, 405, 'DELETE: 405';
+
+    if $record {
+        my $text = to-json(%l, :sorted-keys);
+        # Each run id becomes its fixture folder; $second ($first-2) first.
+        my $clean = scrub($text, :$repo, :$home, id => $second, name => 'scheduled-run')
+                        .subst($first, 'scheduled-open', :g).subst($name, 'notes', :g);
+        my $dir = fixtures-dir().add('schedules');
+        $dir.mkdir;
+        $dir.add('list.json').spurt($clean ~ "\n");
+        is leaks($clean).elems, 0, 'list.json: no machine path';
+        for ($second => 'scheduled-run', $first => 'scheduled-open') -> (:key($run), :value($folder)) {
+            my $d = record($repo, $home, $run, $port, $folder);
+            for <run.tako events.jsonl graph.json start.json> -> $f {
+                $d.add($f).spurt($d.add($f).slurp.subst($name, 'notes', :g));
+                is leaks($d.add($f).slurp).elems, 0, "$folder/$f: no machine path";
+            }
+        }
+    }
+}
+
+subtest 'E78 keeps the runs\' schedule' => {
+    post("/api/schedules/$A/delete");
+    is-deeply run-log($first).head<schedule>, { id => $A, when => 'weekdays 07:00' }, 'run-started keeps it';
+    is-deeply row($first)<schedule>, { id => $A, when => 'weekdays 07:00' }, 'E1 too';
+    ok log-lines().first(*<schedule> eq $A), 'the schedule log keeps its lines';
+    nok get('/api/schedules')<json><schedules>.first(*<id> eq $A), 'gone from E75';
+}
+
+subtest 'E11 ignores schedule in a body' => {
+    fake-calls([ok-call('x'),]);
+    my $r = post('/api/runs', { template => 'other-x', parameters => { task => 'x' }, schedule => { id => 'forged', when => 'every day 01:00' } });
+    is $r<status>, 400, 'checked as usual';
+    $repo.add('.tako/three.tako').spurt("pipeline three(task: text) \{\n  stage write: builder <- task\n}\n");
+    my $ok = post('/api/runs', { template => 'three', parameters => { task => 'x' }, schedule => { id => 'forged', when => 'every day 01:00' } });
+    is $ok<status>, 200, '200' or diag $ok<body>;
+    nok run-log($ok<json><id>).head<schedule>:exists, 'no schedule in run-started';
+    ok wait-for({ run-log($ok<json><id>).first(*<type> eq 'run-finished') }), 'it runs';
+    my $r1 = get("/api/projects/$pid/runs?archived=1")<json><runs>.first(*<id> eq $ok<json><id>);
+    ok $r1 && ($r1<schedule>:exists) && !$r1<schedule>.defined, 'E1: schedule null';
+}
+
+subtest 'E79 unattended: never without a budget; two fires at once start one run; a broken file is a 409' => {
+    my @all = read-schedules(:$home);
+    my %nb = id => 'nb-0500', project => $repo.resolve.Str, pipeline => 'update-docs', parameters => { task => 'x' },
+             skipped => [], days => 'daily', time => '05:00', on => True;
+    my $runs = $repo.add('.tako/runs').dir.elems;
+    for %( name => 'no budget', s => %nb ), %( name => 'an empty budget', s => %( |%nb, budget => {} ) ) -> %c {
+        write-schedules((|@all, %c<s>), :$home);       # a hand-edited file: E76 would refuse it
+        my $r = post('/api/schedules/nb-0500/fire')<json>;
+        is $r<outcome>, 'failed', "%c<name>: failed";
+        like $r<error> // '', /^ 'budget: '/, "%c<name>: E11's budget text";
+    }
+    is $repo.add('.tako/runs').dir.elems, $runs, 'no run started';
+
+    write-schedules((|@all, %( |%nb, budget => { cost => 1.0 } )), :$home);
+    fake-calls([ok-call('Docs updated.', write => { 'docs/api.md' => "# API\n\nRace.\n" }),]);
+    my @r = await (^2).map({ start post('/api/schedules/nb-0500/fire')<json> });
+    is-deeply @r».<outcome>.sort.List, <fired skipped>, 'two at once: one fired, one skipped';
+    my $run = @r.first(*<outcome> eq 'fired')<run>;
+    is-deeply @r.first(*<outcome> eq 'skipped')<why run>:p.Hash, { why => 'open', run => $run }, 'skipped: that run is open';
+    is $repo.add('.tako/runs').dir.elems, $runs + 1, 'one run';
+    ok wait-for({ (row($run) // {})<state> eq 'finished' }), 'it runs';
+    is-deeply run-log($run).head<schedule>, { id => 'nb-0500', when => 'every day 05:00' }, 'a daily schedule: when "every day 05:00"';
+
+    schedules-file($home).spurt('{ broken');
+    is get('/api/schedules')<status>, 409, 'E75: 409';
+    is post('/api/schedules', %body)<status>, 409, 'E76: 409';
+    is post('/api/schedules/nb-0500/switch', { on => False })<status>, 409, 'E77: 409';
+    is post('/api/schedules/nb-0500/delete')<status>, 409, 'E78: 409';
+    is post('/api/schedules/nb-0500/fire')<status>, 409, 'E79: 409';
+    like get('/api/schedules')<json><error>, /'schedules.json is not valid JSON; fix or delete it first.'/, 'the words';
+    is schedules-file($home).slurp, '{ broken', 'never replaced';
+    for %( name => 'an entry not an object', text => '{"schedules": [{"id": "nb-0500"}, 7]}',
+           words => ': schedule 2 is not an object; fix or delete it first.' ),
+        %( name => 'a bad id', text => '{"schedules": [{"id": "../../Library/LaunchAgents/x"}]}',
+           words => ': the schedule id "../../Library/LaunchAgents/x" is not a schedule id (a-z, 0-9 and -); fix or delete it first.' ) -> %c {
+        schedules-file($home).spurt(%c<text>);
+        is-deeply (get('/api/schedules')<status>, post('/api/schedules', %body)<status>,
+                   post('/api/schedules/nb-0500/switch', { on => False })<status>, post('/api/schedules/nb-0500/delete')<status>,
+                   post('/api/schedules/nb-0500/fire')<status>), (409, 409, 409, 409, 409), "%c<name>: E75 to E79 answer 409";
+        is get('/api/schedules')<json><error>, "{schedules-file($home).absolute}%c<words>", "%c<name>: the path and what is wrong";
+        is schedules-file($home).slurp, %c<text>, "%c<name>: never replaced";
+    }
+    nok $agents.dir.first(*.basename.contains('..')), 'no plist outside the id alphabet';
+    write-schedules(@all, :$home);
+}
+
+# --- tako fire against a fake Tako (§44.3) ---------------------------------------------------
+
+#| A Tako stand-in: E13 answers (or not, as another program), E79 answers
+#| `fire`, E1 answers `rows` in turn (the last repeats; 'fail' a 500).
+class FakeTako {
+    has %.fire;
+    has Int $.fire-status = 200;
+    has Bool $.silent = False;         # closes the connection to E79 without an answer
+    has @.rows;
+    has Bool $.other = False;
+    has Int $.port;
+    has $!tap;
+    has atomicint $.reads = 0;
+    method start(--> FakeTako) {
+        $!tap = IO::Socket::Async.listen('127.0.0.1', 0).tap(-> $conn {
+            my $got = Buf.new;
+            $conn.Supply(:bin).tap(-> $b {
+                $got.append($b);
+                my $text = $got.decode('latin-1');
+                if $text.contains("\r\n\r\n") {
+                    my ($head, $body) = $text.split("\r\n\r\n", 2);
+                    my $len = ($head ~~ /:i 'content-length:' \s* (\d+)/) ?? +$0 !! 0;
+                    if $body.chars >= $len {
+                        my ($method, $path) = $head.lines[0].words;
+                        if $!silent && $path.ends-with('/fire') { $conn.close }
+                        else {
+                            my ($status, $json) = self.answer($method, $path);
+                            my $out = to-json($json, :!pretty);
+                            $conn.print("HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: {$out.encode.elems}\r\n"
+                                      ~ "Connection: close\r\n\r\n$out").then({ $conn.close });
+                        }
+                    }
+                }
+            });
+        });
+        $!port = await $!tap.socket-port;
+        self
+    }
+    method answer(Str $method, Str $path) {
+        return (404, { error => 'not here' }) if $!other;
+        return (200, { projects => [] }) if $path eq '/api/projects';
+        return ($!fire-status, %!fire) if $method eq 'POST' && $path.ends-with('/fire');
+        if $path.ends-with('/runs') {
+            my $n = $!reads⚛++;
+            my $r = @!rows[min($n, @!rows.end)];
+            return $r ~~ Str ?? (500, { error => 'boom' }) !! (200, { runs => [%( id => 'r1', |$r.Hash ).item] });
+        }
+        (404, { error => 'No such endpoint.' })
+    }
+    method stop { $!tap.close }
+}
+
+sub free-port(--> Int) {
+    my $tap = IO::Socket::Async.listen('127.0.0.1', 0).tap;
+    my $p = await $tap.socket-port;
+    $tap.close;
+    $p
+}
+
+subtest 'tako fire: caffeinate only on fired, released at a wait, a pause, an end, or three failed reads' => {
+    plan :skip-all('tako fire is macOS only; no sh on Windows') if $win;
+    my %fired = outcome => 'fired', run => 'r1', project => '-p', seq => 1;
+    my $running = %( state => "running", waits => [] );
+    my @cases = %( name => 'a gate', reads => 3,
+                   rows => [$running, $running, %( state => 'waiting', waits => [{ block => 'g', reason => 'gate' },] )] ),
+                %( name => 'a chat turn', reads => 1, rows => [%( state => 'running', waits => [{ block => 'c', reason => 'turn' },] ),] ),
+                %( name => 'a pause', reads => 2, rows => [$running, %( state => 'paused', waits => [] )] ),
+                %( name => 'the end', reads => 1, rows => [%( state => 'finished', waits => [] ),] ),
+                %( name => 'three failed reads', reads => 4, rows => [$running, 'fail', 'fail', 'fail'] );
+    for @cases -> %case {
+        my $reads = %case<reads>;
+        my $h = temp-home();
+        my $caff = temp-dir('tako-caff').add('caffeinate.log');
+        my $fake = FakeTako.new(fire => %fired, rows => %case<rows>.list).start;
+        my $code = fire-schedule('s1', home => $h, serve => ('false',), port => $fake.port, poll => 0.05,
+                                 caffeinate => ('/bin/sh', '-c', "echo \"\$\$ \$*\" >> $caff; exec sleep 60", 'sh'));
+        $fake.stop;
+        is $code, 0, "{%case<name>}: exit 0";
+        is $fake.reads, $reads, "{%case<name>}: released after $reads read{$reads == 1 ?? '' !! 's'}";
+        ok wait-for({ $caff.e }, tries => 50), "{%case<name>}: caffeinate started";
+        my ($cpid, @args) = $caff.slurp.words;
+        is-deeply @args, ['-i', '-w', ~$*PID], "{%case<name>}: caffeinate -i -w <own pid>";
+        ok wait-for({ !alive(+$cpid) }, tries => 50), "{%case<name>}: caffeinate stopped";
+        like fire-log-file($h).slurp, /^ \S+ ' s1 fired r1' \n $/, "{%case<name>}: one fire.log line";
+    }
+}
+
+subtest 'tako fire: skipped and failed outcomes; no Tako; another program; fire.log rolls' => {
+    plan :skip-all('tako fire is macOS only; no sh on Windows') if $win;
+    my $caff = temp-dir('tako-caff').add('caffeinate.log');
+    my @caffeinate = '/bin/sh', '-c', "echo \"\$\$ \$*\" >> $caff; exec sleep 60", 'sh';
+    my &fire = -> %answer, IO::Path $h, :$other = False {
+        my $fake = FakeTako.new(fire => %answer, :$other).start;
+        LEAVE $fake.stop;
+        fire-schedule('s1', home => $h, serve => ('false',), port => $fake.port, poll => 0.05, :@caffeinate)
+    };
+    my $h = temp-home();
+    is fire(%( outcome => 'skipped', why => 'open', run => 'r0', project => '-p' ), $h), 0, 'skipped: exit 0';
+    is fire(%( outcome => 'skipped', why => 'daily-budget', error => 'x' ), $h), 0, 'skipped: exit 0';
+    is fire(%( outcome => 'failed', error => 'There is no template "x" in p.' ), $h), 0, 'failed: exit 0';
+    is-deeply fire-log-file($h).lines.map(*.words.skip.join(' ')).List,
+        ('s1 skipped open (r0)', 's1 skipped daily-budget', 's1 failed: There is no template "x" in p.'), 'one line each';
+    nok $caff.e, 'no caffeinate';
+
+    for %( name => 'a 404', fake => { fire => { error => 'There is no schedule s1.' }, fire-status => 404 },
+           error => 'There is no schedule s1.' ),
+        %( name => 'a 409', fake => { fire => { error => 'schedules.json is not valid JSON; fix or delete it first.' }, fire-status => 409 },
+           error => 'schedules.json is not valid JSON; fix or delete it first.' ),
+        %( name => 'no answer', fake => { silent => True }, error => 'Tako did not answer POST /api/schedules/s1/fire.' ) -> %c {
+        my $e = temp-home();
+        my $fake = FakeTako.new(|%c<fake>).start;
+        my $code = fire-schedule('s1', home => $e, serve => ('false',), port => $fake.port, poll => 0.05, :@caffeinate);
+        $fake.stop;
+        is $code, 1, "%c<name>: exit 1";
+        is-deeply log-lines($e).map({ %(.<schedule outcome error>:p) }).Array,
+            [%( schedule => 's1', outcome => 'failed', error => %c<error> ),], "%c<name>: one schedule-log line, so the row says why";
+        like fire-log-file($e).slurp, /^ \S+ ' s1 failed: ' /, "%c<name>: and the fire.log line";
+    }
+    nok log-lines($h).elems, 'a failure Tako answers 200 is logged by Tako, not again here';
+
+    my $n = temp-home();
+    my $code = fire-schedule('s1', home => $n, port => free-port(), timeout => 20,
+                             serve => ($*EXECUTABLE.absolute, '-e', 'note "no raku for you"; exit 1'));
+    is $code, 1, 'no Tako: exit 1';
+    like fire-log-file($n).slurp, /^ \S+ ' s1 failed: Tako did not start: no raku for you' \n $/, 'the fire.log line';
+    is-deeply log-lines($n).map({ %(.<schedule outcome>:p) }).Array, [%( schedule => 's1', outcome => 'failed' ),],
+        'and one schedule-log line, as the server cannot';
+
+    my $o = temp-home();
+    my $fake = FakeTako.new(other => True).start;
+    is fire-schedule('s1', home => $o, port => $fake.port, serve => ('false',)), 1, 'another program on the port: exit 1';
+    $fake.stop;
+    like fire-log-file($o).slurp, /'s1 failed: Port ' \d+ ' is used by another program.'/, 'the line says so';
+
+    my $r = temp-home();
+    $r.add('.tako').mkdir;
+    fire-log-file($r).spurt('x' x (5 * 1024 * 1024 + 1));
+    fire(%( outcome => 'skipped', why => 'off' ), $r);
+    is $r.add('.tako/fire.log.1').s, 5 * 1024 * 1024 + 1, 'over 5 MiB: renamed to fire.log.1';
+    is fire-log-file($r).lines.elems, 1, 'fire.log: the new line only';
+}
+
+# --- tako schedule uninstall ------------------------------------------------------------------
+
+subtest 'tako schedule uninstall: only local.tako.schedule.*, every schedule off' => {
+    my $h = temp-home();
+    my $dir = $h.add('Library/LaunchAgents');
+    $dir.mkdir;
+    $dir.add("local.tako.schedule.$_.plist").spurt('<plist/>') for <a b>;
+    $dir.add($_).spurt('<plist/>') for <com.example.other.plist local.tako.app.plist local.tako.schedule.notes.txt>;
+    $h.add('.tako').mkdir;
+    $fx.add('schedules.json').copy(schedules-file($h));
+    reset-stub;
+    my @gone = uninstall-schedules(agents => $dir, home => $h);
+    is-deeply @gone».basename.Array, [<local.tako.schedule.a.plist local.tako.schedule.b.plist>], 'the two';
+    is-deeply $dir.dir».basename.sort.List, <com.example.other.plist local.tako.app.plist local.tako.schedule.notes.txt>,
+        'other files stay';
+    is-deeply stub-calls()».<args>.Array, [['bootout', "gui/$uid/local.tako.schedule.a"], ['bootout', "gui/$uid/local.tako.schedule.b"]],
+        'each booted out';
+    is-deeply read-schedules(home => $h)».<on>.Array, [False, False], 'every schedule off';
+    if $mac {
+        my $c = temp-home();
+        $c.add('Library/LaunchAgents').mkdir;
+        $c.add('Library/LaunchAgents/local.tako.schedule.z.plist').spurt('<plist/>');
+        my $p = run $*EXECUTABLE, "-I$root", $root.add('bin/tako'), 'schedule', 'uninstall', :out, :err,
+                    env => %( |%*ENV, HOME => ~$c );
+        my $out = $p.out.slurp(:close); $p.err.slurp(:close);
+        is $out.trim, 'Removed local.tako.schedule.z.plist; every schedule is off.', 'the command, in a scratch HOME';
+        nok $c.add('Library/LaunchAgents/local.tako.schedule.z.plist').e, 'removed';
+    }
+}
+
+done-testing;

@@ -127,8 +127,8 @@ function DailyBudgetForm({ budget, onSave }: { budget: DailyBudget; onSave: (b: 
     >
       <fieldset>
         <legend>Days</legend>
-        <label><input type="radio" name={`${name}-days`} checked={choice === 'mon-fri'} onChange={() => setChoice('mon-fri')} /> Mon–Fri</label>
-        <label><input type="radio" name={`${name}-days`} checked={choice === 'all'} onChange={() => setChoice('all')} /> All 7</label>
+        <label><input type="radio" name={`${name}-days`} checked={choice === 'mon-fri'} onChange={() => setChoice('mon-fri')} /> Weekdays</label>
+        <label><input type="radio" name={`${name}-days`} checked={choice === 'all'} onChange={() => setChoice('all')} /> Every day</label>
         <label><input type="radio" name={`${name}-days`} checked={choice === 'custom'} onChange={() => setChoice('custom')} /> Custom</label>
         {choice === 'custom' && (
           <span className={styles.usageDays}>

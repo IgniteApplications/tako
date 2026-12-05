@@ -39,6 +39,14 @@ PROCESS::<$HOME> = temp-home();
 die "TakoTest: HOME is still the real one ($real-home); a test would write there."
     if $real-home && ($*HOME.Str | %*ENV<HOME>) eq $real-home;
 
+# No test reaches the real launchctl (api.md §44.13): Tako uses TAKO_LAUNCHCTL,
+# here a stub that appends its arguments to TAKO_FAKE_LAUNCHCTL_LOG.
+%*ENV<TAKO_LAUNCHCTL> = "{$*EXECUTABLE.absolute} {$?FILE.IO.parent.parent.add('bin/fake-launchctl.raku').absolute}";
+%*ENV<TAKO_FAKE_LAUNCHCTL_LOG> = $*TMPDIR.add("tako-launchctl-{$*PID}-{(^1_000_000_000).pick}.jsonl").absolute;
+%*ENV<TAKO_FAKE_LAUNCHCTL_FAIL>:delete;
+die "TakoTest: TAKO_LAUNCHCTL would reach the real launchctl."
+    if %*ENV<TAKO_LAUNCHCTL>.words.head.IO.basename eq 'launchctl';
+
 #| The HOME this test process was started with (fixtures scrub it); never
 #| hand it to a server, a runner or a child.
 sub real-home(--> Str) is export { $real-home }

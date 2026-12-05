@@ -337,13 +337,15 @@ method refusal(Str $block, Str $choice? --> Str) {
 #| `ticket` (api.md §26.5, §28.1): `{tracker, id, url, title?, state?}`, frozen in `run-started`.
 #| `daily-budget` False (api.md §32.5): the run skips the daily check;
 #| `run-started` carries `daily_budget: false`.
+#| `schedule` (api.md §44.5): `{id, when}` of the schedule that fired the
+#| run (only E79 passes one), frozen in `run-started`.
 #| `handles` (handle -> path, or a list for a shared folder name, as
 #| Tako::Projects::handle-paths gives them, api.md §19.9): each handle the
 #| pipeline names is resolved there; one of another project is frozen in
 #| `run-started.projects` with the chat's, the home's own means home, an
 #| unknown one refuses the start with nothing written.
 method start(:%parameters, :@skip is copy, Str :$conductor = 'tako', :%framework, :%projects, :%handles,
-             :%budget, :%stages, :%ticket, Bool :$daily-budget = True, :%session-choice --> Hash) {
+             :%budget, :%stages, :%ticket, Bool :$daily-budget = True, :%session-choice, :%schedule --> Hash) {
     my $session = $conductor eq 'session';
     if %session-choice {
         die X::Tako::Invalid.new(message => SESSION-CHOICE-ONLY) unless $session;
@@ -401,6 +403,7 @@ method start(:%parameters, :@skip is copy, Str :$conductor = 'tako', :%framework
                       |(conductor_prompt => %prompt if %prompt), |%session-choice,
                       |(framework => %frozen if %frozen), |(budget => %budget if %budget),
                       |(stages => %stages if %stages), |(ticket => %ticket if %ticket),
+                      |(schedule => %schedule if %schedule),
                       |(daily_budget => False unless $daily-budget),
                       |(projects => %all if %all), |(append_file => 'append.md' if %projects), :%rules);
     self!emit(type => 'block-skipped', block => $_, reason => 'switched off') for @skip;

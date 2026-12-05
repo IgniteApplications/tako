@@ -86,7 +86,7 @@ describe('the daily budget row (api.md §32.7)', () => {
   });
 
   it('the tooltip says what it is based on: the days, the share a day, carry-over, when it was read', () => {
-    expect(paceRow(paced(0.2, 0.4), warn, now)?.title).toBe('Mon–Fri, 20% a day; unused days carry over · as of 10:42');
+    expect(paceRow(paced(0.2, 0.4), warn, now)?.title).toBe('weekdays, 20% a day; unused days carry over · as of 10:42');
     expect(daysWords(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'])).toBe('every day');
     expect(daysWords(['fri', 'mon', 'wed'])).toBe('Mon, Wed, Fri');
   });

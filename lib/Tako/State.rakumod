@@ -158,6 +158,8 @@ sub run-ending(@events --> Str) is export {
 #| `ticket` (api.md §26.7): the last `run-ticket`'s ticket (null unpins),
 #| else `run-started.ticket`, else Nil.
 #|
+#| `schedule` (api.md §44.5): `run-started.schedule` (`{id, when}`), else Nil.
+#|
 #| `name` (api.md §27.1): the last `run-renamed`'s name (null goes back to
 #| the default), else Nil. It changes no state and does not set
 #| `updated` (a rename is not activity).
@@ -216,6 +218,8 @@ sub fold(%graph, @events --> Hash) is export {
                 %out<stages>     = %e<stages> if %e<stages> ~~ Associative;
                 # api.md §26.7: the ticket pinned at the start; absent: none.
                 %out<ticket>     = %e<ticket> ~~ Associative ?? %e<ticket> !! Nil;
+                # api.md §44.5: the schedule that started the run, {id, when}; absent: none.
+                %out<schedule>   = %e<schedule> ~~ Associative ?? %e<schedule> !! Nil;
             }
             when 'block-started' {
                 $b<state>    = 'running';

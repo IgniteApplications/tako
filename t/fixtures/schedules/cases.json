@@ -1,0 +1,46 @@
+{
+ "case-chat-turn": {
+  "open": true,
+  "run": "2026-12-01-update-docs-chat-turn"
+ },
+ "case-committed-empty": {
+  "open": false,
+  "run": "2026-12-01-update-docs-committed-empty"
+ },
+ "case-committed-files": {
+  "open": true,
+  "run": "2026-12-01-update-docs-committed-files"
+ },
+ "case-discarded": {
+  "open": false,
+  "run": "2026-12-01-update-docs-discarded"
+ },
+ "case-gate": {
+  "open": true,
+  "run": "2026-12-01-update-docs-gate"
+ },
+ "case-history": {
+  "open": false,
+  "run": "2026-12-01-update-docs-history"
+ },
+ "case-merged": {
+  "open": false,
+  "run": "2026-12-01-update-docs-merged"
+ },
+ "case-open-worktree": {
+  "open": true,
+  "run": "2026-12-01-update-docs-open-worktree"
+ },
+ "case-paused": {
+  "open": true,
+  "run": "2026-12-01-update-docs-paused"
+ },
+ "case-running": {
+  "open": true,
+  "run": "2026-12-01-update-docs-running"
+ },
+ "case-stopped-files": {
+  "open": true,
+  "run": "2026-12-01-update-docs-stopped-files"
+ }
+}

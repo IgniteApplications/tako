@@ -1,6 +1,36 @@
 {
   "runs": [
     {
+      "id": "scheduled-open",
+      "pipeline": "update-docs",
+      "state": "finished",
+      "waits": [],
+      "started": "2026-12-04T19:10:16+01:00",
+      "updated": "2026-12-04T19:10:18+01:00",
+      "cost": 0.2,
+      "problems": 0,
+      "imported": null,
+      "schedule": { "id": "notes-update-docs-0700", "when": "weekdays 07:00" },
+      "worktrees": [
+        { "branch": "tako/scheduled-open", "files": ["docs/api.md"], "project": null, "state": "committed" }
+      ]
+    },
+    {
+      "id": "scheduled-run",
+      "pipeline": "update-docs",
+      "state": "finished",
+      "waits": [],
+      "started": "2026-12-04T18:32:56+01:00",
+      "updated": "2026-12-04T18:32:58+01:00",
+      "cost": 0.2,
+      "problems": 0,
+      "imported": null,
+      "schedule": { "id": "notes-update-docs-0730", "when": "weekdays 07:30" },
+      "worktrees": [
+        { "branch": "tako/scheduled-run", "files": ["docs/api.md"], "project": null, "state": "committed" }
+      ]
+    },
+    {
       "id": "solo-flow",
       "pipeline": "solo",
       "state": "waiting",

@@ -43,6 +43,9 @@ import { fileOf, fixtureStatuses, listInForce, type StatusFile } from './fixture
 import { parseSpend, parseStatusLists } from './parse';
 import { fixtureSpend } from './fixtureSpend';
 import type { Resume } from './contract';
+import { fixtureSchedules } from './fixtureSchedules';
+import { parseSchedules } from './parse';
+import { scheduleOf } from './schedule';
 
 const files = import.meta.glob('../fixtures/**/*.{json,jsonl,tako,md,diff}', { query: '?raw', import: 'default', eager: true });
 /** Recorded attachments (E18), served by Vite from the fixtures folder. */
@@ -452,6 +455,8 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       name: foldName(r.events),
       status: foldStatus(r.events),
       resume: resumeOf(r, s),
+      // api.md §44.10: the log's `run-started.schedule`.
+      schedule: scheduleOf(r.events),
     };
   };
   /** E31 on a run archived by hand: only Discard and Clean up still apply (api.md §17.2). */
@@ -1038,8 +1043,18 @@ export function fixtureServer(): Server {
   }];
   // Its History (api.md §17.6): templates.json's `archived`, older copies of review-fix.
   const archivedSeed = templates.archived.map((a) => ({ ...seed[0], file: a.file }));
+  // notes' own `nightly` (api.md §44.12): a ready copy of quick, derived from the recorded quick run's drawing, so
+  // Pipelines shows Run and Schedule… where the recorded schedules live.
+  const quick = parseGraph(JSON.parse(fixtureFile('quick-worktree/graph.json')), 'quick-worktree/graph.json');
+  const nightly = [{
+    graph: { ...quick, pipeline: 'nightly', file: '.tako/nightly.tako' },
+    purpose: templates.templates.find((t) => t.name === 'quick')?.purpose ?? '',
+    text: null,
+  }];
   const builders = new Map<string, FixtureTemplates>(projects.map((p, i) => [
-    p.id, fixtureTemplates(agentsOf(p), () => templates.templates, graphOf, recordedText, i === 0 ? seed : [], i === 0 ? archivedSeed : []),
+    p.id, fixtureTemplates(
+      agentsOf(p), () => templates.templates, graphOf, recordedText, i === 0 ? seed : p.name === 'notes' ? nightly : [], i === 0 ? archivedSeed : [],
+    ),
   ]));
   const builder = (id: string): FixtureTemplates => {
     project(id);
@@ -1172,7 +1187,7 @@ export function fixtureServer(): Server {
       await runs.add(
         {
           id: newId, pipeline: t.name, state: 'ready', waits: [], started: null, updated: null, cost: 0, problems: 0, imported: null, worktrees: [], archived: null,
-          projects: body.projects ?? [], pause: null, ticket: null, name: null, status: null, resume: null,
+          projects: body.projects ?? [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null,
         },
         {
           graph: { ...graph, file }, start, source: lines.join('\n'), events: [], listeners: new Set(),
@@ -1338,6 +1353,30 @@ export function fixtureServer(): Server {
     statuses: fixtureStatuses(statusFile, (id) => listed().some((p) => p.id === id)),
     // E74 (api.md §43.8): spend/<range>.json by `range`.
     spend: fixtureSpend((range) => parseSpend(JSON.parse(fixtureFile(`spend/${range}.json`)), `spend/${range}.json`)),
+    // E75 to E78 (api.md §44.12): schedules/list.json, changed in memory.
+    schedules: fixtureSchedules(parseSchedules(JSON.parse(fixtureFile('schedules/list.json')), 'schedules/list.json'), {
+      project,
+      templates: offeredIn,
+      facts: async (id, run) => {
+        const s = sources.get(id);
+        // A run in History too: a run whose result went away moves there by itself.
+        const rows = s ? [...(await s.listRuns()).runs, ...(await s.listArchived()).runs] : [];
+        const row = rows.find((r) => r.id === run);
+        return row ? { state: row.state, waits: row.waits, worktrees: row.worktrees, pause: row.pause } : null;
+      },
+      // E76 checks as E11 does (api.md §44.7), in E11's words.
+      runRefusal: async (id, name) => {
+        const p = project(id);
+        const f = frameworks.find((x) => x.name === p.framework);
+        const t = offeredIn(p.id).find((x) => x.name === name);
+        if (!t) return null;
+        if (f && !offers(f, t)) return `Framework ${p.framework} does not offer the template ${t.name}.`;
+        const own = t.source === 'repository' ? await builders.get(p.id)?.read(t.name).catch(() => null) : null;
+        if (own && own.problems.length > 0) return `Run has problems: ${own.problems.map(problemText).join('\n')}`;
+        if (own?.graph?.blocks.length === 0) return `The template "${t.name}" has no blocks yet.`;
+        return null;
+      },
+    }),
     rules: fixtureRules(
       {
         run: rulesFixture('rules/run.json'), guardOff: rulesFixture('rules/guard-off.json'),

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
   AllRunsProject, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
-  RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates, Resume, StatusListBody, StatusLists,
+  RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates, Resume, StatusListBody, StatusLists, Schedule,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
 import { STOPPED, STOPPED_GRACE_MS, shownError } from './presence';
@@ -27,7 +27,7 @@ import { findBlock, liveReopens, gateInputs, latestFinishedExec, lineFile, loops
 import { changedBy, resultSendBlocked, stageIds, withHandles } from './comments';
 import { stageMode } from './chat';
 import { ON_HOLD, RUN_ICON, ageWords, onHold, blockProject, formatCost, parameterValues, problemText, runWords } from './labels';
-import { NEEDS_YOU, blockNamer, foldedWaits, runStatus, settledWords, toMerge, type ResultFacts, type RunStatusView } from './status';
+import { blockNamer, foldedWaits, runStatus, settledWords, toMerge, type ResultFacts, type RunStatusView } from './status';
 import { Canvas } from './Canvas';
 import { DetailPanel } from './DetailPanel';
 import { RunControls } from './RunControls';
@@ -80,22 +80,14 @@ import { USAGE_MAX_AGE, USAGE_POLL_MS, newerUsage } from './usage';
 import { SnippetsContext, type BoxPlace, type SnippetBox, type SnippetHub } from './useSnippetPicker';
 import { SnippetsView } from './SnippetsView';
 import { SpendView } from './SpendView';
+import { StatusText } from './StatusText';
+import { ScheduleList } from './ScheduleList';
+import { SchedulePanel, type ScheduleFormDraft } from './SchedulePanel';
+import { CLOCK, pipelineScheduled, scheduleOf, scheduledWords } from './schedule';
+import scheduleStyles from './Schedule.module.css';
 import styles from './App.module.css';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
-/** A status as api.md §15.1 shows it: a run that needs the user reads "! **waiting for you** · gate approve", loud. */
-function StatusText({ status }: { status: RunStatusView }) {
-  const sign = <span aria-hidden="true" className={styles.sign} data-sign={status.icon}>{status.icon}</span>;
-  if (status.needsYou) {
-    return (
-      <span className={styles.loud}>
-        {sign} <strong>{NEEDS_YOU}</strong>{status.words.slice(NEEDS_YOU.length)}
-      </span>
-    );
-  }
-  return status.problem ? <strong className={styles.loud}>{sign} {status.words}</strong> : <>{sign} {status.words}</>;
-}
 
 /** How often E33 is read again while the page is visible (api.md §18.2). */
 const RUN_LIST_EVERY_MS = 5000;
@@ -266,6 +258,14 @@ export function App({
   /** The Rules panel (api.md §40.7): a run's (from its header) or a new run's in a project (New run's "All rules…",
    *  `back`: New run shows again when it closes). Bumped after E67: New run's switch lines read again. */
   const [rulesFor, setRulesFor] = useState<{ project: string; run: string | null; back: boolean } | null>(null);
+  /** Rules opened by hand for this tab (or for new runs): a wait, Start or the result that the run's fold brings a moment
+   *  later does not cover it. Another run's Rules does not hold this one's panels back. A ref, set in the click itself: an
+   *  auto-open effect of the render before the click can still run after it, and must see it (a click as the run loads). */
+  const rulesOpen = rulesFor !== null && (rulesFor.run === null || (rulesFor.run === runId && rulesFor.project === project));
+  const rulesHeld = useRef(false);
+  useEffect(() => {
+    rulesHeld.current = rulesOpen;
+  }, [rulesOpen]);
   const [rulesAgain, setRulesAgain] = useState(0);
   /** E26's answer for a pipeline just made, until its builder tab first shows it; by `tabKey`. */
   const initials = useRef(new Map<string, TemplateFile>());
@@ -274,6 +274,16 @@ export function App({
   const builderHeld = useRef(false);
   /** Bumped after E26 and when a builder tab closes: the Pipelines view reads its lists again. */
   const [pipelinesAgain, setPipelinesAgain] = useState(0);
+  /** E75 as last read (api.md §44.6): when the Pipelines view shows, and after each change. */
+  const [schedules, setSchedules] = useState<{ list: Schedule[]; error: string | null }>({ list: [], error: null });
+  /** Schedule… or Edit (api.md §44.11): the form for one pipeline; `opened`: a new form each time. */
+  const [scheduling, setScheduling] = useState<{ project: string; pipeline: string; editing: Schedule | null; opened: number } | null>(null);
+  /** The schedule saved last: its row in Schedules is scrolled to and takes the focus (`n` counts the saves). */
+  const [scheduleSaved, setScheduleSaved] = useState<{ id: string; n: number } | null>(null);
+  /** What was typed in a schedule form that closed unsaved, by project, pipeline and schedule (none for a new one). */
+  const scheduleDrafts = useRef(new Map<string, ScheduleFormDraft>());
+  /** While it is open, a run's panels do not open by themselves (as for New run). */
+  const scheduleOpen = scheduling !== null;
   /** The pipeline made last (E26): marked in the Pipelines view. */
   const [made, setMade] = useState<{ project: string; name: string } | null>(null);
   /** Pipelines and History groups closed in this session (open by default: the lists are short). */
@@ -407,6 +417,23 @@ export function App({
     // Not read: rows show the frozen labels, and the filter offers none until a picker reads the lists.
     if (server) readStatuses().catch(() => {});
   }, [server, readStatuses]);
+  /** E75 (api.md §44.6): every project's schedules. Only the latest read lands: an older answer that comes last is dropped. */
+  const schedulesRead = useRef(0);
+  const readSchedules = useCallback(() => {
+    if (!server) return;
+    const n = ++schedulesRead.current;
+    const latest = () => mounted.current && n === schedulesRead.current;
+    server.schedules.list().then(
+      (list) => latest() && setSchedules({ list, error: null }),
+      // The server refused (a 409 on a schedules file that does not read): its words, and no rows from the old read.
+      // Not reached (Tako stopped): the rows stay.
+      (err: unknown) => latest() && setSchedules((s) => ({ list: err instanceof Refused ? [] : s.list, error: message(err) })),
+    );
+  }, [server]);
+  // Read each time the Pipelines view shows: its group and the rows' "scheduled · …" (api.md §44.11).
+  useEffect(() => {
+    if (ws.view === 'pipelines') readSchedules();
+  }, [ws.view, readSchedules]);
   /** E73, then the lists as the answer says. */
   const saveStatuses = useCallback(async (body: StatusListBody) => {
     if (!server) throw new Error(SERVER_DOWN);
@@ -688,10 +715,12 @@ export function App({
     const key = `${foldedId}#${seq}`;
     if (autoOpened.current.has(key)) return;
     autoOpened.current.add(key);
+    if (scheduleOpen) return;
+    if (rulesHeld.current) return;
     const active = document.activeElement;
     focusWhenOpen.current = active === null || active === document.body ? first.id : null;
     setSelected((s) => s ?? first.id);
-  }, [waits, run, foldedId]);
+  }, [waits, run, foldedId, scheduleOpen]);
   useEffect(() => {
     if (selected === null || selected !== focusWhenOpen.current) return;
     focusWhenOpen.current = null;
@@ -706,10 +735,11 @@ export function App({
   useEffect(() => {
     if (!single || !foldedId || !run || run.status === 'ready' || autoOpened.current.has(`${foldedId}#single`)) return;
     autoOpened.current.add(`${foldedId}#single`);
+    if (scheduleOpen) return;
     const active = document.activeElement;
     if (active === null || active === document.body) focusWhenOpen.current = single.id;
     setSelected((s) => s ?? single.id);
-  }, [single, foldedId, run]);
+  }, [single, foldedId, run, scheduleOpen]);
 
   // A ready run opens its start panel by itself, once, like a wait; Start takes the focus when nothing has it.
   /** Archived by hand (a run-archived): E4 and E16 refuse it (api.md §17.2), so neither Start nor a chat is offered. */
@@ -718,11 +748,13 @@ export function App({
   useEffect(() => {
     if (!ready || !foldedId || autoOpened.current.has(`${foldedId}#ready`)) return;
     autoOpened.current.add(`${foldedId}#ready`);
+    if (scheduleOpen) return;
+    if (rulesHeld.current) return;
     const active = document.activeElement;
     if (active === null || active === document.body) setFocusStart((n) => n + 1);
     setStartOpen(true);
-  }, [ready, foldedId]);
-  const showStart = ready && startOpen && selected === null;
+  }, [ready, foldedId, scheduleOpen]);
+  const showStart = ready && startOpen && selected === null && !scheduleOpen;
 
   const select = useCallback((id: string | null, byKey = false) => {
     focusWhenOpen.current = null;
@@ -732,6 +764,7 @@ export function App({
     if (id !== null) {
       setStartOpen(false);
       setNewRun(null);
+      setScheduling(null);
       setResultOpen(false);
       setRulesFor(null);
     }
@@ -754,18 +787,20 @@ export function App({
   useLayoutEffect(() => {
     if (!unmerged || !foldedId || autoOpened.current.has(`${foldedId}#result`)) return;
     autoOpened.current.add(`${foldedId}#result`);
-    if (newRunOpen) return;
+    if (newRunOpen || scheduleOpen) return;
+    if (rulesHeld.current) return;
     const active = document.activeElement;
     select(null);
     if (active === null || active === document.body || !active.isConnected) setFocusResult((n) => n + 1);
     setResultOpen(true);
-  }, [unmerged, foldedId, newRunOpen, select]);
+  }, [unmerged, foldedId, newRunOpen, scheduleOpen, select]);
   /** Every repository's end is committed (or settled): the results can be shown. */
   const resultsIn = worktrees.length > 0 && worktrees.every((w) => w.state !== 'open');
-  const showResult = resultOpen && resultsIn && selected === null && !newRunOpen && !showStart;
+  const showResult = resultOpen && resultsIn && selected === null && !newRunOpen && !scheduleOpen && !showStart;
   const openResult = useCallback(() => {
     select(null);
     setNewRun(null);
+    setScheduling(null);
     setStartOpen(false);
     setRulesFor(null);
     setFocusResult(0);
@@ -775,6 +810,7 @@ export function App({
   const openStart = useCallback(() => {
     select(null);
     setNewRun(null);
+    setScheduling(null);
     setRulesFor(null);
     setFocusStart(0);
     setStartOpen(true);
@@ -946,6 +982,7 @@ export function App({
     setNewRun((n) => (n !== null && newRunDirty.current ? { ...n, hidden: true } : null));
     setResultOpen(false);
     setRulesFor(null);
+    setScheduling(null);
     const card = selected === null ? null : cardOf(selected);
     select(null);
     card?.focus();
@@ -955,23 +992,51 @@ export function App({
   const blockView = selected ? run?.blocks.get(selected) : undefined;
   /** The stage fills the main area: a chat, or the one stage of the run, unless the user went back to the pipeline. */
   const chatLike = block?.kind === 'stage' && (block.interactive || blockView?.chat === true);
-  const focus = block !== null && !newRunOpen && (expanded ?? (chatLike || single?.id === block.id));
+  const focus = block !== null && !newRunOpen && !scheduleOpen && (expanded ?? (chatLike || single?.id === block.id));
 
   /** The Rules panel shows beside a focused chat, else in place of a block's panel; a run's only on its own tab. */
-  const showRules = rulesFor !== null && !newRunOpen && !showStart && !showResult && (selected === null || focus)
+  const showRules = rulesFor !== null && !newRunOpen && !scheduleOpen && !showStart && !showResult && (selected === null || focus)
     && (rulesFor.run === null || (rulesFor.run === runId && rulesFor.project === project));
+  /** Schedule… (api.md §44.11) takes the panel's place as New run does; New run, a block, Start, Result or Rules opened by
+   *  hand close it. */
+  const scheduleShown = scheduleOpen && !newRunOpen;
+  useEffect(() => {
+    if (newRunOpen) setScheduling(null);
+  }, [newRunOpen]);
+  /** Schedule… on a pipeline row, or Edit on a schedule: the form opens where New run does; a dirty New run is put away. */
+  /** The button that opened the form (Schedule… or Edit): closed, the focus goes back to it, never to the page. */
+  const scheduleOpener = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (scheduleOpen) return;
+    const opener = scheduleOpener.current;
+    scheduleOpener.current = null;
+    const lost = document.activeElement === null || document.activeElement === document.body;
+    if (opener?.isConnected && lost) opener.focus();
+  }, [scheduleOpen]);
+  const openSchedule = useCallback((p: string, pipeline: string, editing: Schedule | null) => {
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) scheduleOpener.current = document.activeElement;
+    select(null);
+    setStartOpen(false);
+    setResultOpen(false);
+    setRulesFor(null);
+    setNewRun((n) => (n !== null && newRunDirty.current ? { ...n, hidden: true } : null));
+    setScheduling({ project: p, pipeline, editing, opened: ++opens.current });
+  }, [select]);
   /** From the run header: the chat stays focused beside it; a block's panel gives way. A dirty New run is put away. */
   const openRules = useCallback((p: string, run: string | null) => {
     if (!focus) select(null);
     setStartOpen(false);
     setResultOpen(false);
     setNewRun((n) => (n !== null && newRunDirty.current ? { ...n, hidden: true } : null));
+    setScheduling(null);
+    rulesHeld.current = true;
     setRulesFor({ project: p, run, back: false });
   }, [focus, select]);
   /** From New run's "All rules…": New run is put away with what was typed, and shows again when Rules closes. */
   const openNewRunRules = useCallback((p: string) => {
     select(null);
     setNewRun((n) => (n === null ? n : { ...n, hidden: true }));
+    rulesHeld.current = true;
     setRulesFor({ project: p, run: null, back: true });
   }, [select]);
   const closeRules = useCallback(() => {
@@ -985,7 +1050,7 @@ export function App({
 
   // Escape goes back from the focused stage to the pipeline, else closes the detail panel.
   useEffect(() => {
-    if (selected === null && !showStart && !newRunOpen && !showResult && !showRules) return;
+    if (selected === null && !showStart && !newRunOpen && !showResult && !showRules && !scheduleShown) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape') return;
       // In the focused stage, Escape in a text box only leaves the box; the next one goes back to the pipeline.
@@ -1001,7 +1066,7 @@ export function App({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [selected, showStart, newRunOpen, showResult, showRules, closeRules, close, focus]);
+  }, [selected, showStart, newRunOpen, showResult, showRules, scheduleShown, closeRules, close, focus]);
 
   /** The active run tab is kept: any POST from it, and anything typed in it (api.md §18.6). */
   const keepRun = useCallback(() => {
@@ -1576,6 +1641,8 @@ export function App({
     return rowsOf(t.project).find((r) => r.summary.id === t.run)?.summary.name ?? null;
   }, [project, runId, loaded, name, rowsOf]);
 
+  /** The schedule that started the open run (api.md §44.11), from its log. */
+  const headSchedule = useMemo(() => scheduleOf(events), [events]);
   /** The header's status (api.md §42.8) as shown, and its picker. */
   const headOwn = project === null ? null : shownStatus(ownState, listOf(project));
   const headKey = project !== null && loaded ? runKey(project, loaded.id) : null;
@@ -1632,7 +1699,7 @@ export function App({
     onSend: sendToStage,
     handle: (p) => p ?? (loadedProject === null ? '' : homeHandle(loadedProject)),
   };
-  const panel = !newRunOpen && !building && block && blockView && graph && loaded && (
+  const panel = !newRunOpen && !scheduleOpen && !building && block && blockView && graph && loaded && (
     <DetailPanel
       key={block.id}
       block={block}
@@ -1862,6 +1929,10 @@ export function App({
                             </>
                           )}
                           {r.imported !== null && 'imported · '}
+                          {/* A scheduled run (api.md §44.11): a clock mark and its words, muted. */}
+                          {r.schedule && (
+                            <span className={scheduleStyles.scheduled}><span aria-hidden="true">{CLOCK}</span> {scheduledWords(r.schedule)} · </span>
+                          )}
                           <StatusText status={status} />
                           {hint !== null && <span className={statusStyles.headLine}> · {hint}</span>}
                           <span className={styles.sep}> · </span>
@@ -1929,6 +2000,29 @@ export function App({
     </>
   );
 
+  /** The Schedules group (api.md §44.11): every project's, at the top of the Pipelines view. */
+  const scheduleList = server && (
+    <ScheduleList
+      schedules={schedules.list}
+      error={shownError(schedules.error) ? schedules.error : null}
+      projectName={projectLabel}
+      statusOf={(p, run) => rowsOf(p).find((r) => r.summary.id === run)?.status ?? null}
+      onOpenRun={(p, run) => openRun(p, run)}
+      onEdit={(s) => openSchedule(s.project, s.pipeline, s)}
+      onSwitch={async (id, on) => {
+        try {
+          return await server.schedules.switch(id, on);
+        } finally {
+          readSchedules();
+        }
+      }}
+      onDelete={async (id) => {
+        await server.schedules.remove(id);
+        readSchedules();
+      }}
+      focus={scheduleSaved}
+    />
+  );
   const pipelinesView = server && groupList(allRuns ?? [], (p) => p.id, () => false, (p, drag) => {
     const key = `pipelines:${p.id}`;
     const framework = projectOf(p.id)?.framework ?? 'full';
@@ -1951,6 +2045,8 @@ export function App({
           onOpen={(t: Template) => openPipeline(p.id, t.name)}
           onKeep={(t: Template) => openPipeline(p.id, t.name, true)}
           onRun={(name) => openNewRun(p.id, name)}
+          onSchedule={(name) => openSchedule(p.id, name, null)}
+          scheduled={(name) => pipelineScheduled(schedules.list, p.id, name)}
           onArchived={(gone) => {
             // A builder tab showing it closes (api.md §17.7); the lists are read again.
             closeWhere((t) => t.kind === 'pipeline' && t.project === p.id && gone.names.includes(t.name));
@@ -2053,7 +2149,7 @@ export function App({
     () => (server ? { api: server.snippets, project, run: runId, projectName: projectLabel, last: lastSnippetBox, boxes: snippetBoxes, saved: savedSnippet } : null),
     [server, project, runId, projectLabel, savedSnippet],
   );
-  const withPanel = building ? newRunOpen : (block && !focus) || showStart || newRunOpen || showResult || showRules;
+  const withPanel = building ? newRunOpen || scheduleShown : (block && !focus) || showStart || newRunOpen || showResult || showRules || scheduleShown;
   const builderInitial = building ? initials.current.get(tabKey(building)) ?? null : null;
   // E26's answer is only where the builder starts: a later visit to the tab reads E27.
   const buildingKey = building ? tabKey(building) : null;
@@ -2083,6 +2179,7 @@ export function App({
           {sideHead}
           {sideAdd}
           {ws.view === 'runs' && runsView}
+          {ws.view === 'pipelines' && scheduleList}
           {ws.view === 'pipelines' && pipelinesView}
           {ws.view === 'history' && historyView}
           {ws.view === 'sessions' && sessionsView}
@@ -2250,6 +2347,9 @@ export function App({
             )}
             {ownState?.end && archived === null && (
               <span className={statusStyles.headLine}>{endLine(results.some(toMerge), [...(run?.blocks.values() ?? [])].some((v) => v.chat))}</span>
+            )}
+            {headSchedule && (
+              <span className={scheduleStyles.scheduled}><span aria-hidden="true">{CLOCK}</span> {scheduledWords(headSchedule)}</span>
             )}
             {/* The template as New run names it: Just Claude is one stage, not a pipeline. Its framework is the tooltip. */}
             {pipeline !== null && (
@@ -2470,7 +2570,7 @@ export function App({
               values={values}
               projectName={repoName}
               selectedId={selected}
-              panel={selected ?? (showResult ? '#result' : showStart ? '#start' : newRunOpen ? '#new-run' : null)}
+              panel={selected ?? (showResult ? '#result' : showStart ? '#start' : newRunOpen ? '#new-run' : scheduleShown ? '#schedule' : null)}
               // A conducted run's blocks have no panel of their own: a click opens the conductor's chat at the block's call.
               onSelect={inferred ? (id, byKey) => (id === null ? select(null) : openConductor(inferred.get(id)?.card?.key ?? null, byKey)) : select}
               subagents={subagents.children}
@@ -2608,12 +2708,39 @@ export function App({
           onChanged={() => setRulesAgain((n) => n + 1)}
         />
       )}
+      {scheduleShown && scheduling && server && (
+        <SchedulePanel
+          key={scheduling.opened}
+          project={scheduling.project}
+          projectName={projectLabel(scheduling.project)}
+          pipeline={scheduling.pipeline}
+          editing={scheduling.editing}
+          // E15 as Run reads it: under the project's framework (api.md §12.2).
+          load={() => server.templates(scheduling.project, projectOf(scheduling.project)?.framework ?? 'full')}
+          estimate={(body) => server.estimate(scheduling.project, body)}
+          usage={usage}
+          dailyPause={dailyBudget?.mode === 'pause'}
+          save={(body) => server.schedules.save(body)}
+          switchOn={(id) => server.schedules.switch(id, true)}
+          kept={scheduleDrafts.current.get(scheduleKey(scheduling)) ?? null}
+          onDraft={(d) => scheduleDrafts.current.set(scheduleKey(scheduling), d)}
+          onSaved={(id) => {
+            scheduleDrafts.current.delete(scheduleKey(scheduling));
+            readSchedules();
+            setScheduleSaved((f) => ({ id, n: (f?.n ?? 0) + 1 }));
+          }}
+          onClose={() => setScheduling(null)}
+        />
+      )}
       {!focus && panel}
     </div>
     </SnippetsContext.Provider>
     </BackContext.Provider>
   );
 }
+
+/** A schedule form's draft key: the project, the pipeline, and the schedule edited (none for a new one). */
+const scheduleKey = (s: { project: string; pipeline: string; editing: Schedule | null }) => `${s.project}\u0000${s.pipeline}\u0000${s.editing?.id ?? ''}`;
 
 /** E23 answers the project without `readiness` (api.md §12.2): the facts read before still hold, the framework is new. */
 function withReadiness(changed: Project, before: Project): Project {

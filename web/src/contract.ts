@@ -115,6 +115,8 @@ export type RunStartedEvent = EventBase & {
   type: 'run-started'; block?: string; imported?: Imported; parameters?: Readonly<Record<string, string>>; framework?: RunFramework;
   projects?: Readonly<Record<string, string>>; budget?: Budget; stages?: Readonly<Record<string, StageChoice>>; ticket?: Ticket;
   conductor?: Conductor; conductorPrompt?: { file: string; hash: string };
+  /** api.md §44.5: the schedule that started it, written only by E79; absent: started by hand. */
+  schedule?: RunSchedule;
 };
 /** Who conducts a run (api.md §34.4): Tako's runner, or one Claude session. */
 export type Conductor = 'tako' | 'session';
@@ -288,6 +290,8 @@ export interface RunSummary {
   status: OwnStatus | null;
   /** api.md §42.6: null unless the status is set and not `end`; null too from a server before it. */
   resume: Resume | null;
+  /** api.md §44.10: the run's `run-started.schedule`; null when started by hand, and from a server before it. */
+  schedule: RunSchedule | null;
 }
 
 /** Why a run is paused (api.md §23.4): `you` pressed Pause (E6), or it reached its `budget`. `next`: the stage that did not
@@ -821,3 +825,52 @@ export interface Spend {
   projects: SpendProject[];
   gaps: { imported: number; unsplit: number };
 }
+
+// ---- Scheduled runs (api.md §44, ADR-043) ----
+
+/** `run-started.schedule` (api.md §44.5), and E1's and E33's row `schedule` (§44.10): the schedule that started the run
+ *  and its days and time as they were then (`when`, frozen: "weekdays 07:00"). */
+export interface RunSchedule { id: string; when: string }
+
+/** A schedule's days (api.md §44.1): Monday to Friday, or every day. Nothing else. */
+export const SCHEDULE_DAYS = ['weekdays', 'daily'] as const;
+export type ScheduleDays = (typeof SCHEDULE_DAYS)[number];
+
+/** Why a fire was skipped (api.md §44.4): the schedule's last run still open, the daily budget pausing new runs, or the
+ *  schedule off (a plist left over). */
+export const SKIP_REASONS = ['open', 'daily-budget', 'off'] as const;
+export type SkipReason = (typeof SKIP_REASONS)[number];
+
+/** The facts (api.md §15.1) of a fired run, so its words are a run row's (§44.6 `last.facts`). */
+export interface ScheduleFacts { state: RunStatus; waits: Wait[]; worktrees: RowWorktree[]; pause: RunPause | null }
+
+/** One entry of a schedule's history (api.md §44.5, §44.6): `fired` with its run; `skipped` with `why` (and `run` for
+ *  `open`, `error` for `daily-budget`); `failed` with the server's `error`. */
+export type ScheduleEntry =
+  | { time: string; outcome: 'fired'; run: string }
+  | { time: string; outcome: 'skipped'; why: SkipReason; run: string | null; error: string | null }
+  | { time: string; outcome: 'failed'; error: string };
+
+/** E75's `last`: the newest history entry; for `fired`, the run's facts (null when the server could not read them). */
+export type ScheduleLast = ScheduleEntry & { facts: ScheduleFacts | null };
+
+/** One schedule of E75 (api.md §44.6). `project` is an E13 id. `installed`: its LaunchAgent file exists (a live check).
+ *  `next`: the next local instant that matches, null when off. `history`: the newest 10 entries, newest first. */
+export interface Schedule {
+  id: string; project: string; pipeline: string; parameters: Record<string, string>; skipped: string[];
+  days: ScheduleDays; time: string; budget: Budget; on: boolean; installed: boolean;
+  next: string | null; last: ScheduleLast | null; history: ScheduleEntry[];
+}
+
+/** E76's body (api.md §44.7): with `id` it replaces that schedule (and keeps `on`), without it creates one, on. */
+export interface ScheduleBody {
+  id?: string; project: string; pipeline: string; parameters: Record<string, string>; skipped: string[];
+  days: ScheduleDays; time: string; budget: Budget;
+}
+
+/** E76's 200 (api.md §44.7): saved; `installed` false with launchctl's `error`; `warning` when `claude` is not on the
+ *  recorded PATH. */
+export interface ScheduleSaved { id: string; installed: boolean; error: string | null; warning: string | null }
+
+/** E77's 200 (api.md §44.8); `error` when switching on could not load the LaunchAgent. */
+export interface ScheduleSwitched { on: boolean; installed: boolean; error: string | null }

@@ -301,6 +301,8 @@ sub run-summary(%run --> Hash) is export {
        archived => %s<archived> // Any,
        # api.md §26.7: the run's Linear ticket, null when none.
        ticket   => %s<ticket> // Any,
+       # api.md §44.10: the schedule that started it, {id, when}; null when none.
+       schedule => %s<schedule> // Any,
        # api.md §42.6: the run's own status, null when none; `resume` is
        # filled in by the caller that knows the folders (with-resume).
        status   => %s<status> // Any,

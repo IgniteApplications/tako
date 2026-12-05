@@ -1,0 +1,19 @@
+{
+  "conductor": "tako",
+  "line": 1,
+  "pipeline": "update-docs",
+  "skip": [
+    {
+      "line": 3,
+      "name": "talk"
+    }
+  ],
+  "values": [
+    {
+      "kind": "text",
+      "line": 2,
+      "name": "task",
+      "value": "Bring docs/ in line with yesterday's code changes."
+    }
+  ]
+}

@@ -27,6 +27,8 @@ use Tako::Commands;
 use Tako::Rules;
 use Tako::Statuses;
 use Tako::Spend;
+use Tako::Schedule;
+use Tako::App;
 
 #| The local HTTP API (docs/api.md, ADR-004): plain Raku on
 #| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
@@ -78,6 +80,14 @@ has Tako::Jira::Memo $!jira;        # E44's memo of Jira's answers (api.md §28.
 has %!git-actions;                  # project id -> the panel action or E21 merge running there (api.md §29.3)
 has %!drafts;                       # project id -> True while E53's call runs there
 has Lock $!git-lock = Lock.new;     # guards the two hashes above; taken inside $!lock, never around it
+#| Where schedules' LaunchAgents go (api.md §44.2); default `~/Library/LaunchAgents` of `home`.
+has IO::Path $.launch-agents;
+#| The launchctl command (api.md §44.13): TAKO_LAUNCHCTL when set, else /bin/launchctl.
+has @.launchctl = launchctl-command();
+#| The Tako checkout a schedule's LaunchAgent runs `bin/tako fire` from.
+has IO::Path $.checkout = $?FILE.IO.parent.parent.parent.absolute.IO;
+has Lock $!schedules-lock = Lock.new; # one write of schedules.json at a time; never taken inside $!lock
+has %!fire-locks;                   # schedule id -> the Lock E79 holds while it decides (api.md §44.4)
 
 submethod TWEAK() {
     $!attention = Tako::Attention.new(serve => $!repo, home => ($!home // $*HOME).IO);
@@ -683,6 +693,8 @@ method !route(%req --> Hash) {
         return self!set-statuses(%req) if $method eq 'POST';
         return error(405, 'Use GET or POST.');
     }
+    # api.md §44: E75 to E79.
+    return self!schedule-route(@p, %req) if @p[0] eq 'schedules';
     # api.md §43.6: E74.
     if @p[0] eq 'spend' {
         return error(404, 'No such endpoint.') unless @p.elems == 1;
@@ -1411,14 +1423,20 @@ method !daily-budget(%req --> Hash) {
 #| is: no call in a request.
 method !daily-refusal(%graph, $body --> Hash) {
     return Nil if ($body<daily_budget> // True) === False || chats-only(%graph);
+    with self!daily-words -> $error { return json(409, { :$error, code => 'daily_budget' }) }
+    Nil
+}
+
+#| The text of that 409 while the daily budget pauses new runs, else Nil
+#| (E79 skips a fire with it, api.md §44.4).
+method !daily-words(--> Str) {
     my %b = read-daily-budget(home => self!home);
     return Nil unless %b<mode> eq 'pause';
     my $u = read-usage(home => self!home);
     my $now = &!clock();
     my $pace = pace($u, %b<days>.list, $now);
     return Nil unless pace-ahead($u, $pace);
-    json(409, { error => "{ahead-words($u, $pace)} New runs wait until {when-words(pace-resumes($pace), $now)}, or start anyway.",
-                code => 'daily_budget' })
+    "{ahead-words($u, $pace)} New runs wait until {when-words(pace-resumes($pace), $now)}, or start anyway."
 }
 
 #| Why a body's `daily_budget` (E4, E11, api.md §32.5) cannot be used, or Nil.
@@ -2336,7 +2354,7 @@ sub shown-id(Str $id --> Str) { $id.subst(/^ \d ** 4 '-' \d ** 2 '-' \d ** 2 '-'
 #| first), then write `run-started`
 #| and drive the run in the background. Returns the seq of `run-started`,
 #| or an error response.
-method !start-run(%proj, %run is copy, $body, :%projects) {
+method !start-run(%proj, %run is copy, $body, :%projects, :%schedule) {
     my $id = %run<id>;
     with body-refusal($body) { return $_ }
     my %framework = self!body-framework(%proj, $body);
@@ -2382,7 +2400,7 @@ method !start-run(%proj, %run is copy, $body, :%projects) {
     my %e = $runner.start(:%parameters, skip => %run<start>.skip».name,
                           :$conductor, :%session-choice, :%framework, :%projects, handles => self!handles,
                           budget => ($budget // {}).Hash, stages => ($stages // {}).Hash,
-                          ticket => ($ticket // {}).Hash,
+                          ticket => ($ticket // {}).Hash, :%schedule,
                           |(daily-budget => False if ($body<daily_budget> // True) === False));
     CATCH {
         when X::Tako::Conflict { return error(409, .message) }
@@ -2399,6 +2417,15 @@ method !start-run(%proj, %run is copy, $body, :%projects) {
 method !create(%proj, %req --> Hash) {
     my $body = json-body(%req);
     return $body if $body<bytes>:exists;
+    self!create-run(%proj, $body)
+}
+
+#| E11 from its body. `scheduled` (api.md §44.4): only a template that
+#| works in a worktree, its optional interactive blocks switched off.
+#| `schedule` (E79): `{id, when}`, frozen in `run-started`; a body's
+#| `schedule` is never read. `check` (E76): steps 1 and 3 only, nothing
+#| written; Nil when they pass, else the error.
+method !create-run(%proj, $body, :%schedule, Bool :$scheduled, Bool :$check) {
     my $name = $body<template>;
     return error(400, 'template must be the name of a template, like {"template": "solo"}.')
         unless $name ~~ Str && $name.chars;
@@ -2434,6 +2461,11 @@ method !create(%proj, %req --> Hash) {
         return error(400, "The template \"$name\" has no blocks yet.") unless $t.pipeline.blocks;
         return error(400, "Framework %framework<name> does not offer the template $name.")
             unless offers-template(%framework, $name);
+        if $scheduled {
+            return error(400, "\"$name\" works in your main folder. A schedule starts only pipelines that work in "
+                            ~ "their own worktree.") unless wants-worktree($t.pipeline.data);
+            $skip = (|($skip // ()), |interactive-optionals(($t.pipeline.data<blocks> // []).list)).unique.Array;
+        }
         my $task = $t.pipeline.parameters.first({ .kind eq 'text' && !.default.defined });
         if $task && !(%given{$task.name} // '').trim {
             return error(400, "The task \"{$task.name}\" is empty.");
@@ -2483,6 +2515,7 @@ method !create(%proj, %req --> Hash) {
         if $stages { with stages-problem(%run<graph>, $stages) { return error(400, $_) } }
         with conductor-refusal(%run, $body<conductor> // %run<start>.conductor, $stages, $budget) { return error(400, $_) }
         with session-choice-refusal($body<conductor> // %run<start>.conductor, body-choice($body)) { return error(400, $_) }
+        return Nil if $check;
         # api.md §32.5: ahead of the week's pace in `pause` mode, nothing is written.
         with self!daily-refusal(%run<graph>, $body) { return $_ }
 
@@ -2502,7 +2535,7 @@ method !create(%proj, %req --> Hash) {
                                                                |(conductor => $body<conductor> if $body<conductor>.defined),
                                                                |body-choice($body),
                                                                |(daily_budget => False if ($body<daily_budget> // True) === False),
-                                                               |(ticket => $body<ticket> if $ticket) }, :%projects);
+                                                               |(ticket => $body<ticket> if $ticket) }, :%projects, :%schedule);
         $r ~~ Int ?? json(200, { :$id, seq => $r }) !! $r
     }
 }
@@ -3072,4 +3105,192 @@ method !arm-reset(%proj, Str $id, $runner) {
         note "Tako server: {%proj<name>}: run $id: $!" if $!;
         self!kick(%proj, $id) if $e;
     });
+}
+
+# --- Schedules (E75 to E79, api.md §44) -------------------------------------------------
+
+method !schedule-route(@p, %req --> Hash) {
+    my $method = %req<method>;
+    if @p.elems == 1 {
+        return self!schedules if $method eq 'GET';
+        return self!save-schedule(%req) if $method eq 'POST';
+        return error(405, 'Use GET or POST.');
+    }
+    return error(404, 'No such endpoint.') unless @p.elems == 3 && @p[2] eq any <switch delete fire>;
+    return error(405, 'Use POST.') unless $method eq 'POST';
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    given @p[2] {
+        when 'switch' { self!switch-schedule(@p[1], $body) }
+        when 'delete' { self!delete-schedule(@p[1]) }
+        default       { self!fire(@p[1]) }
+    }
+}
+
+method !agents(--> IO::Path) { $!launch-agents // self!home.add('Library/LaunchAgents') }
+
+#| Writes the schedule's plist and loads it (api.md §44.2): `{installed, error?}`.
+method !install(%s --> Hash) {
+    install-schedule(%s, agents => self!agents, home => self!home, :$!checkout, env => %*ENV.Hash,
+                     port => self.port, :@!launchctl)
+}
+
+#| The schedules, or a 409 when schedules.json does not parse: no write
+#| replaces a file it cannot read (as rules.json, §41).
+method !read-schedules {
+    my $s = try read-schedules(home => self!home);
+    $s.defined ?? $s !! error(409, $!.message)
+}
+
+sub no-schedule(Str $id --> Hash) { error(404, "There is no schedule $id.") }
+
+#| A schedule's project as the server uses one, from its main folder.
+sub schedule-project(%s --> Hash) {
+    my $path = %s<project>.IO;
+    %( id => project-id(%s<project>), name => $path.basename, :$path )
+}
+
+#| A run's facts as E75's `last` shows them (§15.1): the E33 row.
+sub shown-facts(%f --> Hash) { my %x = %f; %x<resume-of>:delete; %x }
+
+#| E75 (api.md §44.6).
+method !schedules(--> Hash) {
+    my $all = self!read-schedules;
+    return $all if $all ~~ Associative;
+    my @log = read-schedule-log(home => self!home);
+    my %runs;
+    my @out = $all.list.map(-> %s {
+        my %p = schedule-project(%s);
+        %runs{%s<project>} //= (%p<path>.d ?? $!attention.started-runs(%p<path>) !! ()).List;
+        my @mine = %runs{%s<project>}.grep({ ((.<facts><schedule> // {})<id> // '') eq %s<id> });
+        my @history = schedule-history(@mine, @log.grep({ (.<schedule> // '') eq %s<id> }));
+        my $last = @history.head;
+        if $last && $last<outcome> eq 'fired' {
+            $last = %( |$last, facts => shown-facts(@mine.first(*<id> eq $last<run>)<facts>) );
+        }
+        %( |(%s<id pipeline parameters skipped days time budget on>:p), project => %p<id>,
+           installed => plist-path(self!agents, %s<id>).e,
+           next => do { my $n = next-fire(%s, &!clock()); $n ?? $n.Str !! Any },
+           last => $last // Any, history => @history.head(10).Array, sort => (%p<name>, %s<time>) )
+    }).sort({ .<sort>[0], .<sort>[1] }).map({ my %x = $_; %x<sort>:delete; %x });
+    json(200, { schedules => @out.Array })
+}
+
+#| E76 (api.md §44.7): checks the body as E11 steps 1 and 3 would, writes
+#| schedules.json, then the plist, then launchctl.
+method !save-schedule(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $pid = $body<project>;
+    return error(400, 'project must be a project id, like "-Users-you-dev-shop".') unless $pid ~~ Str && $pid.chars;
+    my %proj = self!project($pid) // return error(404, "There is no project $pid.");
+    my $id = $body<id>;
+    if $id.defined {
+        return error(400, 'id must be the id of a schedule, like "shop-update-docs-0700".') unless $id ~~ Str;
+        my $all = self!read-schedules;
+        return $all if $all ~~ Associative;
+        return no-schedule($id) unless $all.first(*<id> eq $id);
+    }
+    my $name = $body<pipeline>;
+    return error(400, 'pipeline must be the name of a template, like {"pipeline": "update-docs"}.')
+        unless $name ~~ Str && $name.chars;
+    with days-problem($body<days>) { return error(400, $_) }
+    with time-problem($body<time>) { return error(400, $_) }
+    return error(400, 'A schedule needs a budget: a share of the 5-hour window, dollars, or both.')
+        unless $body<budget> ~~ Associative && $body<budget>.elems;
+    with budget-problem($body<budget>) { return error(400, $_) }
+    with body-refusal($body) { return $_ }
+    my %e11 = template => $name, parameters => ($body<parameters> // {}).Hash,
+              skipped => ($body<skipped> // []).Array, budget => $body<budget>.Hash, conductor => 'tako';
+    with self!create-run(%proj, %e11, :scheduled, :check) { return $_ }
+    my $path = %*ENV<PATH> // '';
+    return error(400, "raku is not on the PATH Tako would record ($path). Start Tako from Tako.app or from a "
+                    ~ "terminal where raku runs.") unless find-in-path('raku', $path);
+    my $claude = (%*ENV<TAKO_CLAUDE> // 'claude').words.head // 'claude';
+    my $warning = find-in-path($claude, $path) ?? Nil
+        !! "Claude Code ($claude) is not on the PATH Tako records ($path): the run cannot start until it is.";
+    $!schedules-lock.protect: {
+        my $all = self!read-schedules;
+        return $all if $all ~~ Associative;
+        my @all = $all.list;
+        my $old = $id.defined ?? (@all.first(*<id> eq $id) // return no-schedule($id)) !! Nil;
+        my %s = id => $old ?? $old<id> !! schedule-id(%proj<name>, $name, $body<time>, @all».<id>),
+                project => %proj<path>.Str, pipeline => $name, parameters => %e11<parameters>,
+                skipped => %e11<skipped>, days => $body<days>, time => $body<time>, budget => %e11<budget>,
+                on => $old ?? so $old<on> !! True,
+                created => $old ?? $old<created> !! DateTime.now.truncated-to('second').Str;
+        write-schedules($old ?? @all.map({ .<id> eq %s<id> ?? %s !! $_ }) !! (|@all, %s), home => self!home);
+        my %i = %s<on> ?? self!install(%s) !! %( installed => plist-path(self!agents, %s<id>).e );
+        json(200, %( id => %s<id>, |%i, |(warning => $warning with $warning) ))
+    }
+}
+
+#| E77 (api.md §44.8): off writes the file, boots out, removes the plist;
+#| on writes the file, the plist, then bootstraps it.
+method !switch-schedule(Str $id, $body --> Hash) {
+    return error(400, 'on must be true or false, like {"on": false}.') unless $body<on> ~~ Bool;
+    $!schedules-lock.protect: {
+        my $all = self!read-schedules;
+        return $all if $all ~~ Associative;
+        my @all = $all.list;
+        my %s = @all.first(*<id> eq $id) // return no-schedule($id);
+        %s<on> = $body<on>;
+        write-schedules(@all.map({ .<id> eq $id ?? %s !! $_ }), home => self!home);
+        return json(200, { on => True, |self!install(%s) }) if %s<on>;
+        remove-schedule-agent($id, agents => self!agents, :@!launchctl);
+        json(200, { on => False, installed => False })
+    }
+}
+
+#| E78 (api.md §44.8): boots out, removes the plist, then the entry. The
+#| runs it started keep `schedule`; the schedule log keeps its lines.
+method !delete-schedule(Str $id --> Hash) {
+    $!schedules-lock.protect: {
+        my $all = self!read-schedules;
+        return $all if $all ~~ Associative;
+        return no-schedule($id) unless $all.first(*<id> eq $id);
+        remove-schedule-agent($id, agents => self!agents, :@!launchctl);
+        write-schedules($all.grep(*<id> ne $id), home => self!home);
+        json(200, { deleted => $id })
+    }
+}
+
+#| E79 (api.md §44.9): the rules of §44.4 under one lock per schedule. A
+#| skip or a failure is one line of the schedule log, written before the answer.
+method !fire(Str $id --> Hash) {
+    my $lock = $!schedules-lock.protect: { %!fire-locks{$id} //= Lock.new };
+    $lock.protect: {
+        my $all = self!read-schedules;
+        return $all if $all ~~ Associative;
+        my %s = $all.first(*<id> eq $id) // return no-schedule($id);
+        my %out = self!fire-outcome(%s);
+        log-schedule(%( schedule => $id, |(%out<outcome why run error>:p).grep(*.value.defined) ), home => self!home)
+            unless %out<outcome> eq 'fired';
+        json(200, %out)
+    }
+}
+
+method !fire-outcome(%s --> Hash) {
+    return %( outcome => 'skipped', why => 'off' ) unless %s<on>;
+    my %proj = schedule-project(%s);
+    return %( outcome => 'failed', error => "There is no project {%proj<id>}: {%proj<path>} is gone or no git repository." )
+        unless is-project(%proj<path>);
+    my @mine = $!attention.started-runs(%proj<path>).grep({ ((.<facts><schedule> // {})<id> // '') eq %s<id> });
+    with @mine.sort({ (try DateTime.new(.<facts><started>).Instant) // 0 }).tail {
+        return %( outcome => 'skipped', why => 'open', run => .<id>, project => %proj<id> ) if run-open(.<facts>);
+    }
+    with self!daily-words { return %( outcome => 'skipped', why => 'daily-budget', error => $_ ) }
+    my %body = template => %s<pipeline>, parameters => (%s<parameters> // {}).Hash,
+               skipped => (%s<skipped> // []).Array, budget => (%s<budget> // {}).Hash, conductor => 'tako';
+    my ($status, $json) = answer-of(self!create-run(%proj, %body, :scheduled,
+                                                    schedule => %( id => %s<id>, when => schedule-when(%s) )));
+    $status == 200
+        ?? %( outcome => 'fired', run => $json<id>, project => %proj<id>, seq => $json<seq> )
+        !! %( outcome => 'failed', error => $json<error> // "HTTP $status" )
+}
+
+#| The status and the JSON body of a response this server built.
+sub answer-of(%r --> List) {
+    my ($head, $body) = %r<bytes>.decode('utf8').split("\r\n\r\n", 2);
+    (+$head.lines[0].words[1], (try from-json($body)) // {})
 }

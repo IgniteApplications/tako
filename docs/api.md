@@ -7932,6 +7932,14 @@ rename). It is config, not state: what happened is in the run logs and 44.5.
 | `budget` | Required. §23.4's shape: `five_hour`, `cost`, or both |
 | `on` | `false`: the LaunchAgent is removed, the entry stays |
 
+**A bad file is a `409`, never replaced** (44.16 #7). E75 to E79 answer
+`409 {"error": "<path>: <what is wrong>; fix or delete it first."}` when the
+file does not parse, is no plain file, an entry is not an object
+(`schedule 2 is not an object`), or an entry's `id` is not one the rule
+above makes: only `a-z`, `0-9` and `-` (`the schedule id "../x" is not a
+schedule id (a-z, 0-9 and -)`). Such an id never reaches a plist path.
+Nothing writes the file until it is fixed by hand.
+
 **Why not per project** (`<project>/.tako/schedules.json`): a project's
 `.tako/` may be committed and shared, but a LaunchAgent belongs to one
 user on one Mac. One file matches one folder of LaunchAgents, and the list
@@ -8055,7 +8063,8 @@ every stage (§32.5).
 ```
 
 `when` is frozen, so a run still says how it started after its schedule is
-edited or deleted. Only E79 writes `schedule`; E11 ignores it in a body.
+edited or deleted. It uses the app's day words: `weekdays 07:00` for
+`weekdays`, `every day 07:30` for `daily`. Only E79 writes `schedule`; E11 ignores it in a body.
 
 **Skips and failures have no run**, so they go to
 `~/.tako/schedule-log.jsonl`, append-only, one line each, written before
@@ -8118,6 +8127,12 @@ POST /api/schedules
 - It checks like E11 steps 1 and 3 and writes nothing in the project. A
   warning, not a `400`, when `claude` is not on the recorded `PATH`
   (`"warning"` in the `200`).
+- **It refuses what Run refuses** (44.16 #7): a `400` with E11's words for
+  a draft pipeline (`The template "x" has no blocks yet.`), one that does
+  not parse, one the project's framework does not offer, a blank task, an
+  agent or block problem; and the `solo` text above for a pipeline that
+  works in the main folder. E79 checks all of it again at fire time
+  (`failed`, the same words).
 - In order: write `schedules.json`, then the plist, then `launchctl`.
   When `launchctl` fails, the schedule is saved and `installed` is `false`.
 
@@ -8277,7 +8292,7 @@ plist by itself; a schedule in `.tako` text.
 | `caffeinate -i` stops idle sleep only, not a closed lid | platform | `man caffeinate` |
 | A launchd job starts with a bare `PATH` and `cwd` `/` | platform, measured | note finding 3 |
 | A plist outside `~/Library/LaunchAgents` lasts until logout | platform | note finding 1 |
-| launchd kills a job's process group when it exits, unless `AbandonProcessGroup` | platform, unverified here | `man launchd.plist`; checked by hand (44.13) |
+| launchd kills a job's process group when it exits, unless `AbandonProcessGroup` | platform, **verified** (runner.md V32: without it the child died within 4 s; with it the child lived on) | `man launchd.plist`; V32 |
 | An app-started Tako stops 60 s after its last page, unless something works | decided | ADR-036 |
 | A run's base includes uncommitted work | decided | ADR-012 |
 | New runs get `409` while the daily budget pauses | decided | §32.5 |
@@ -8304,3 +8319,8 @@ plist by itself; a schedule in `.tako` text.
    fire is **skipped**, not started paused. This is E11's rule for every
    new run. A run started paused would resume at 00:01 without caffeinate
    and would block the next fire as open.
+7. **Conductor, after QA (2026-12-04):** a bad `schedules.json` entry (not
+   an object, or an `id` outside `a-z`, `0-9`, `-`) gets the house answer of
+   a broken file, a `409` "<path>: <what is wrong>; fix or delete it first."
+   from E75 to E79, never a `500`, and the file is never replaced. E76
+   refuses whatever Run (E11) would refuse for that pipeline, with Run's words.

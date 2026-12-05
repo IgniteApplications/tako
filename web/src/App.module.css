@@ -1198,7 +1198,20 @@ button.runState.runReady {
 
 .pipelines li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+}
+
+/* "scheduled · weekdays 07:00" (api.md §44.11): its own line under the row, so Run, Schedule… and Archive never squeeze it. */
+.pipelineScheduled {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0 8px 4px 30px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 /* The name on its own line, the hint ("✎ nothing reads task", "! problem") below it: Run and Archive never squeeze the name. */

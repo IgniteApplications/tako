@@ -51,9 +51,9 @@ export const MON_FRI: readonly Weekday[] = DAY_KEYS.slice(0, 5);
 export const dayName = (d: Weekday): string => DAY_NAMES[d];
 const same = (a: readonly Weekday[], b: readonly Weekday[]) => a.length === b.length && a.every((d) => b.includes(d));
 
-/** "Mon–Fri", "every day", or the days: "Mon, Wed, Fri". */
+/** "weekdays", "every day", or the days: "Mon, Wed, Fri". The same words as a schedule's days (api.md §44.11). */
 export function daysWords(days: readonly Weekday[]): string {
-  if (same(days, MON_FRI)) return 'Mon–Fri';
+  if (same(days, MON_FRI)) return 'weekdays';
   if (same(days, DAY_KEYS)) return 'every day';
   return DAY_KEYS.filter((d) => days.includes(d)).map(dayName).join(', ');
 }

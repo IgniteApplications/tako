@@ -1,0 +1,81 @@
+{
+  "blocks": [
+    {
+      "id": "write",
+      "inputs": [
+        {
+          "maybe": false,
+          "ref": "task",
+          "result": null
+        }
+      ],
+      "interactive": false,
+      "kind": "stage",
+      "line": 8,
+      "name": "write",
+      "optional": false,
+      "performer": {
+        "kind": "agent",
+        "name": "builder",
+        "project": null
+      },
+      "task": null,
+      "when": null
+    },
+    {
+      "id": "extra",
+      "inputs": [
+        {
+          "maybe": false,
+          "ref": "task",
+          "result": null
+        }
+      ],
+      "interactive": false,
+      "kind": "stage",
+      "line": 9,
+      "name": "extra",
+      "optional": true,
+      "performer": {
+        "kind": "agent",
+        "name": "builder",
+        "project": null
+      },
+      "task": null,
+      "when": null
+    },
+    {
+      "id": "talk",
+      "inputs": [
+        {
+          "maybe": false,
+          "ref": "write",
+          "result": null
+        }
+      ],
+      "interactive": true,
+      "kind": "stage",
+      "line": 10,
+      "name": "talk",
+      "optional": true,
+      "performer": {
+        "kind": "agent",
+        "name": "builder",
+        "project": null
+      },
+      "task": null,
+      "when": null
+    }
+  ],
+  "file": ".tako/runs/scheduled-open/run.tako",
+  "line": 7,
+  "parameters": [
+    {
+      "default": null,
+      "kind": "text",
+      "line": 7,
+      "name": "task"
+    }
+  ],
+  "pipeline": "update-docs"
+}

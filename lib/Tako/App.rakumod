@@ -13,8 +13,15 @@ our constant QUIT-ID = 'local.tako.quit';   # the Quit Tako.app of §36: install
 our constant LOG-MAX = 5 * 1024 * 1024;
 
 #| The variables the launcher records from the install shell (§36.3): no others,
-#| so no secrets land in the bundle.
+#| so no secrets land in the bundle. A schedule's LaunchAgent records the
+#| same ones (api.md §44.2).
 my @recorded = <PATH LANG TAKO_CLAUDE TAKO_WEB GIT_SSH GIT_SSH_COMMAND>;
+
+#| The names `recorded` would take from `env`, in order: PATH, LANG, every
+#| `LC_*` (sorted), then Tako's own and git's.
+sub recorded-names(%env --> List) is export {
+    (|@recorded.head(2), |%env.keys.grep(/^ 'LC_' <[A..Z_]>+ $/).sort, |@recorded.skip(2)).List
+}
 
 #| Tako.app under `apps` (~/Applications).
 sub app-path(IO() $apps --> IO::Path) is export { $apps.add('Tako.app') }
@@ -37,7 +44,7 @@ sub as-quote(Str() $value --> Str) is export {
 #| moved, code that does not compile) an alert says so; once tako runs it
 #| speaks for itself and exits 0.
 sub launcher-command(:%env!, IO() :$checkout!, :@args!, Str :$osascript = '/usr/bin/osascript' --> Str) is export {
-    my @names = |@recorded.head(2), |%env.keys.grep(/^ 'LC_' <[A..Z_]>+ $/).sort, |@recorded.skip(2);
+    my @names = recorded-names(%env);
     my $alert = q[display alert "Tako could not start" message "Run tako app install in a terminal. Log: ~/.tako/serve.log"];
     join '; ',
         |@names.grep({ $_ eq 'PATH' | 'LANG' || (%env{$_} // '') ne '' })

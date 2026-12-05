@@ -98,7 +98,7 @@ describe('the daily budget row (api.md §32.7)', () => {
     render(<UsageLine usage={reading(0.22, 0.4)} refresh={() => Promise.resolve(null)} onUsage={() => {}} dailyBudget={MON_FRI} />);
     const row = usageLine().getByRole('button', { name: 'daily budget: week 22% · 40% by tonight' });
     expect(row.parentElement!.hasAttribute('data-high')).toBe(false);
-    expect(row.getAttribute('title')).toBe(`Mon–Fri, 20% a day; unused days carry over · as of ${localWhen(localIsoTime(new Date()), new Date())}`);
+    expect(row.getAttribute('title')).toBe(`weekdays, 20% a day; unused days carry over · as of ${localWhen(localIsoTime(new Date()), new Date())}`);
   });
 
   it('over: amber (data-high) with the word; in pause mode it says until when; off: no row', () => {
@@ -127,7 +127,7 @@ describe('the daily budget row (api.md §32.7)', () => {
     fireEvent.click(row);
     expect(row.getAttribute('aria-expanded')).toBe('true');
     const form = within(usageLine().getByRole('form', { name: 'Daily budget' }));
-    expect(form.getByRole<HTMLInputElement>('radio', { name: 'Mon–Fri' }).checked).toBe(true);
+    expect(form.getByRole<HTMLInputElement>('radio', { name: 'Weekdays' }).checked).toBe(true);
     expect(form.getByRole<HTMLInputElement>('radio', { name: 'Warn only' }).checked).toBe(true);
     expect(form.queryByRole('checkbox')).toBeNull();
     fireEvent.click(form.getByRole('radio', { name: 'Custom' }));
@@ -151,7 +151,7 @@ describe('the daily budget row (api.md §32.7)', () => {
     await screen.findByRole('region', { name: 'Claude usage' });
     fireEvent.click(await usageLine().findByRole('button', { name: /^daily budget: week \d+% · \d+% by tonight/ }));
     const form = within(usageLine().getByRole('form', { name: 'Daily budget' }));
-    fireEvent.click(form.getByRole('radio', { name: 'All 7' }));
+    fireEvent.click(form.getByRole('radio', { name: 'Every day' }));
     fireEvent.click(form.getByRole('radio', { name: 'Pause stages and new runs' }));
     fireEvent.click(form.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(usageLine().queryByRole('form', { name: 'Daily budget' })).toBeNull());

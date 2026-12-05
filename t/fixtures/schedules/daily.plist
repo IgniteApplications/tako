@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.tako.schedule.shop-update-docs-0730</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/env</string><string>raku</string><string>-I/Users/you/dev/Tako/lib</string>
+    <string>/Users/you/dev/Tako/bin/tako</string><string>fire</string>
+    <string>shop-update-docs-0730</string><string>--port</string><string>8256</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/Users/you/.local/bin:/usr/bin:/bin</string>
+    <key>LANG</key><string>en_US.UTF-8</string>
+    <key>LC_ALL</key><string>en_US.UTF-8</string></dict>
+  <key>WorkingDirectory</key><string>/Users/you</string>
+  <key>StartCalendarInterval</key><array>
+    <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
+  </array>
+  <key>RunAtLoad</key><false/>
+  <key>ProcessType</key><string>Standard</string>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>/Users/you/.tako/fire.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.tako/fire.log</string>
+</dict></plist>

@@ -37,6 +37,7 @@
     "Tako::Rules": "lib/Tako/Rules.rakumod",
     "Tako::Runner": "lib/Tako/Runner.rakumod",
     "Tako::Runs": "lib/Tako/Runs.rakumod",
+    "Tako::Schedule": "lib/Tako/Schedule.rakumod",
     "Tako::Server": "lib/Tako/Server.rakumod",
     "Tako::Session": "lib/Tako/Session.rakumod",
     "Tako::Snippets": "lib/Tako/Snippets.rakumod",

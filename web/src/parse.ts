@@ -14,6 +14,8 @@ import {
   MUST_TEMPLATES, RULE_SCOPES, type MustOfRow, type MustPreview, type MustSuggest, type MustSuggestion,
   type OwnStatus, type Resume, type StatusChoice, type StatusLists,
   SPEND_RANGES, type Spend, type SpendAgent, type SpendProject,
+  SCHEDULE_DAYS, SKIP_REASONS, type RunSchedule, type Schedule, type ScheduleEntry, type ScheduleFacts, type ScheduleLast, type ScheduleSaved,
+  type ScheduleSwitched,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -300,6 +302,7 @@ export function parseEvent(v: unknown, path = 'event'): TakoEvent {
           const c = object(x, k, p);
           return { file: str(c, 'file', `${p}.${k}`), hash: str(c, 'hash', `${p}.${k}`) };
         }),
+        schedule: optional(o, 'schedule', path, runSchedule),
       };
     // api.md §26.6: null unpins.
     case 'run-ticket':
@@ -475,9 +478,7 @@ function runSummary(v: unknown, path: string): RunSummary {
     problems: nullable(o, 'problems', path, num),
     imported: nullable(o, 'imported', path, imported),
     // api.md §19.12, home first. A server before it sends only `worktree` (the home one); before §11, neither: the main tree.
-    worktrees: o.worktrees !== undefined
-      ? list(o, 'worktrees', path, (x, p) => rowWorktree(obj(x, p), p, nullable(obj(x, p), 'project', p, str)))
-      : o.worktree === undefined || o.worktree === null ? [] : [rowWorktree(object(o, 'worktree', path), `${path}.worktree`, null)],
+    worktrees: worktreesOf(o, path),
     archived: archived(o, path),
     // Absent from a server before api.md §19: one repository.
     projects: o.projects === undefined ? [] : strings(o, 'projects', path),
@@ -490,7 +491,16 @@ function runSummary(v: unknown, path: string): RunSummary {
     // Absent from a server before api.md §42: none.
     status: nullable(o, 'status', path, ownStatus),
     resume: nullable(o, 'resume', path, resume),
+    // Absent from a server before api.md §44: started by hand.
+    schedule: nullable(o, 'schedule', path, runSchedule),
   };
+}
+
+/** `run-started.schedule` and a row's `schedule` (api.md §44.5, §44.10). */
+function runSchedule(o: Obj, k: string, path: string): RunSchedule {
+  const s = object(o, k, path);
+  const p = `${path}.${k}`;
+  return { id: str(s, 'id', p), when: str(s, 'when', p) };
 }
 
 /** An E1 or E33 row's `status` (api.md §42.6): the fold of the last `run-status`. */
@@ -1468,4 +1478,73 @@ export function parseSpend(v: unknown, path = 'spend response'): Spend {
     projects: list(o, 'projects', path, spendProject),
     gaps: { imported: num(g, 'imported', `${path}.gaps`), unsplit: num(g, 'unsplit', `${path}.gaps`) },
   };
+}
+
+// ---- Scheduled runs (api.md §44) ----
+
+/** The worktrees of a row or of `last.facts`: `worktrees`, else the one `worktree` (api.md §19.12), else none. */
+function worktreesOf(o: Obj, path: string): RowWorktree[] {
+  if (o.worktrees !== undefined) return list(o, 'worktrees', path, (x, p) => rowWorktree(obj(x, p), p, nullable(obj(x, p), 'project', p, str)));
+  return o.worktree === undefined || o.worktree === null ? [] : [rowWorktree(object(o, 'worktree', path), `${path}.worktree`, null)];
+}
+
+/** `last.facts` (api.md §44.6): §15.1's facts of the fired run. */
+function scheduleFacts(o: Obj, k: string, path: string): ScheduleFacts {
+  const f = object(o, k, path);
+  const p = `${path}.${k}`;
+  return {
+    state: oneOf(f, 'state', RUN_STATUSES, p), waits: f.waits === undefined ? [] : list(f, 'waits', p, wait),
+    worktrees: worktreesOf(f, p), pause: nullable(f, 'pause', p, runPause),
+  };
+}
+
+/** One history entry (api.md §44.5, §44.6). */
+function scheduleEntry(v: unknown, path: string): ScheduleEntry {
+  const o = obj(v, path);
+  const time = str(o, 'time', path);
+  const outcome = oneOf(o, 'outcome', ['fired', 'skipped', 'failed'] as const, path);
+  if (outcome === 'fired') return { time, outcome, run: str(o, 'run', path) };
+  if (outcome === 'failed') return { time, outcome, error: str(o, 'error', path) };
+  return { time, outcome, why: oneOf(o, 'why', SKIP_REASONS, path), run: nullable(o, 'run', path, str), error: nullable(o, 'error', path, str) };
+}
+
+function scheduleLast(o: Obj, k: string, path: string): ScheduleLast {
+  const p = `${path}.${k}`;
+  const l = object(o, k, path);
+  return { ...scheduleEntry(l, p), facts: nullable(l, 'facts', p, scheduleFacts) };
+}
+
+function schedule(v: unknown, path: string): Schedule {
+  const o = obj(v, path);
+  const time = str(o, 'time', path);
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) fail(`${path}.time`, 'HH:MM, 24-hour');
+  return {
+    id: str(o, 'id', path), project: str(o, 'project', path), pipeline: str(o, 'pipeline', path),
+    parameters: textValues(o, 'parameters', path), skipped: strings(o, 'skipped', path),
+    days: oneOf(o, 'days', SCHEDULE_DAYS, path), time, budget: budget(o, 'budget', path),
+    on: bool(o, 'on', path), installed: bool(o, 'installed', path), next: nullable(o, 'next', path, str),
+    last: nullable(o, 'last', path, scheduleLast), history: list(o, 'history', path, scheduleEntry),
+  };
+}
+
+/** E75 (api.md §44.6): every schedule, all projects, in the server's order. */
+export function parseSchedules(v: unknown, path = 'schedules response'): Schedule[] {
+  return list(obj(v, path), 'schedules', path, schedule);
+}
+
+/** E76's 200 (api.md §44.7). */
+export function parseScheduleSaved(v: unknown, path = 'schedule response'): ScheduleSaved {
+  const o = obj(v, path);
+  return { id: str(o, 'id', path), installed: bool(o, 'installed', path), error: nullable(o, 'error', path, str), warning: nullable(o, 'warning', path, str) };
+}
+
+/** E77's 200 (api.md §44.8). */
+export function parseScheduleSwitched(v: unknown, path = 'switch response'): ScheduleSwitched {
+  const o = obj(v, path);
+  return { on: bool(o, 'on', path), installed: bool(o, 'installed', path), error: nullable(o, 'error', path, str) };
+}
+
+/** E78's 200 (api.md §44.8): the id deleted. */
+export function parseScheduleDeleted(v: unknown, path = 'delete response'): string {
+  return str(obj(v, path), 'deleted', path);
 }

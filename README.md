@@ -653,6 +653,37 @@ to it, and a chat's **Done** button is not the Done status.
   `cleanupPeriodDays` in `~/.claude/settings.json` yourself (Claude Code
   suggests 3650 for about ten years); Tako never writes that file.
 
+### Scheduled runs (macOS)
+
+**Schedule…** on a pipeline row starts that pipeline by itself on
+weekdays or every day at a time, e.g. "update the docs, weekdays 07:00".
+It takes the same task, parameters and optional blocks as New run, and a
+budget, which is required. Only pipelines that work in their own worktree
+can be scheduled.
+
+- **At the time, or once at the first wake after.** Tako never wakes your
+  Mac. Several missed times give one run; a Mac that was off or logged
+  out does not catch up. While the run works, Tako keeps the Mac from idle sleep
+  (`caffeinate -i`); closing the lid still puts it to sleep.
+- **From your folder as it is then**, uncommitted changes included, as a
+  run you start by hand.
+- **Skipped while its last run is still open**: running, paused, waiting
+  for you, or with a result to merge. Also skipped while your daily budget
+  pauses new runs. A skip or a failure shows on the schedule's row, with why.
+- **Nothing alerts you when a scheduled run waits** for you (a gate, a
+  question, a refused command): its row and the run list show it.
+- **One LaunchAgent per schedule that is on**:
+  `~/Library/LaunchAgents/local.tako.schedule.<id>.plist`. It runs
+  `tako fire <id>`, which starts Tako without a page if none runs and stops
+  it a minute after the run stops working. The plist holds the `PATH` Tako
+  had when you saved the schedule: if you move the checkout or change
+  `PATH`, switch the schedule off and on again.
+- **Files**: the schedules in `~/.tako/schedules.json`, skips and failures
+  in `~/.tako/schedule-log.jsonl`, one line per fire in `~/.tako/fire.log`.
+  A fired run is marked "scheduled · weekdays 07:00" in its own log.
+- **Removing Tako**: `tako schedule uninstall` removes every schedule's
+  LaunchAgent and switches every schedule off. It touches no other plist.
+
 ### The builder
 
 **New pipeline** (under a project in **Pipelines**), or **Edit** /
@@ -713,6 +744,8 @@ to it, and a chat's **Done** button is not the Done status.
 | `tako sessions [--repo .]` | Lists this repo's Claude Code sessions, newest first, with their agent calls |
 | `tako import [SESSION] [--repo .] [--name NAME]` | Turns a past session into a finished run, a template and a ready run |
 | `tako app install \| open \| stop \| uninstall` | macOS: the desktop app that starts Tako and opens the page |
+| `tako fire ID [--port 8256]` | macOS: what a schedule's LaunchAgent runs; fires schedule ID once (or says why it skipped) |
+| `tako schedule uninstall` | macOS: removes every schedule's LaunchAgent and switches every schedule off |
 
 `tako --help` shows all options. The HTTP API is in [docs/api.md](docs/api.md).
 

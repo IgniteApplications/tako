@@ -111,7 +111,7 @@ describe('Pipelines in the side bar', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Close' }).at(-1)!);
     await waitFor(() => expect(s.templates.mock.calls.length).toBeGreaterThan(asked));
     const fix = await entry('review-fix');
-    await waitFor(() => expect(fix.textContent).toBe('review-fix▶ RunArchive'));
+    await waitFor(() => expect(fix.textContent).toBe('review-fix▶ RunSchedule…Archive'));
     fireEvent.click(within(fix).getByRole('button', { name: 'Run review-fix' }));
     const panel = await screen.findByRole('complementary', { name: /^New run in/ });
     await waitFor(async () => expect((await pipeSelect(panel)).value).toBe('review-fix'));
@@ -145,7 +145,7 @@ describe('Pipelines in the side bar', () => {
     const agents = within(screen.getByRole('navigation', { name: 'Agents' }));
     fireEvent.click(agents.getByRole('button', { name: 'qa-engineer' }));
     fireEvent.click(within(screen.getByRole('complementary', { name: 'Agent qa-engineer' })).getByRole('button', { name: 'Add to pipeline' }));
-    await waitFor(async () => expect((await entry('tidy')).textContent).toBe('tidy▶ RunArchive'));
+    await waitFor(async () => expect((await entry('tidy')).textContent).toBe('tidy▶ RunSchedule…Archive'));
     expect(s.template.mock.calls.filter(([, n]) => n === 'tidy').length).toBeGreaterThan(asked);
     expect(within(screen.getByRole('main')).getByText('pipeline tidy')).toBeTruthy(); // still in the builder
   });
