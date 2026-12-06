@@ -631,6 +631,7 @@ export function fixtureTemplates(
     task: f.graph?.parameters.some((p) => p.name === 'task') ? 'task' : null,
     context: f.graph?.parameters.some((p) => p.name === 'context') ? 'context' : null,
     problem: f.graph === null ? f.problems[0]?.message ?? 'does not parse' : null,
+    account: null,
   });
   /** Not this project's own: a shipped or home one is copied first (E26 `from`), unknown is 404. */
   const own = (name: string): Stored => {
@@ -808,7 +809,9 @@ const RECORDED_ESTIMATES: Record<string, { perDollar: number | null; stages: Est
 /** E38's answer as the server writes it, from E11's body and the template E15 lists. `agents`: E25's, for each stage's
  *  agent-file model and effort (api.md §24.2); a performer without a file gets the fallback, `sonnet` and no effort. */
 export function fixtureEstimate(
-  t: Template, body: { parameters: Record<string, string>; skipped: string[] }, agents: readonly AgentInfo[] = [],
+  t: Template, body: { parameters: Record<string, string>; skipped: string[]; stages?: Record<string, { account?: string }> }, agents: readonly AgentInfo[] = [],
+  /** api.md §45.6: the run's account, as resolved, and each account's factor; absent, every stage on `default`. */
+  accounts: { run: string; perDollar: (id: string) => number | null } = { run: 'default', perDollar: () => null },
 ): unknown {
   const recorded = RECORDED_ESTIMATES[t.name] ?? {
     perDollar: 0.031, loops: [],
@@ -818,24 +821,42 @@ export function fixtureEstimate(
   const valueOf = (name: string) => body.parameters[name] ?? t.parameters.find((p) => p.name === name)?.default ?? null;
   const stages = recorded.stages.filter((s) => !body.skipped.includes(s.block)).map((s) => {
     const performer = s.agent === undefined ? s.performer ?? null : valueOf(s.agent);
-    return { block: s.block, performer, low: s.low, high: s.high, from: performer === null ? 'guess' : s.from, chat: s.chat ?? false, inLoop: s.inLoop ?? false };
+    return {
+      block: s.block, performer, low: s.low, high: s.high, from: performer === null ? 'guess' : s.from, chat: s.chat ?? false, inLoop: s.inLoop ?? false,
+      account: body.stages?.[s.block]?.account ?? accounts.run,
+    };
   });
-  const sum = (end: 'low' | 'high') => stages.reduce((n, s) => n + s[end] * (s.inLoop ? loop[end] : 1), 0);
-  const cost = { low: Math.round(sum('low') * 100) / 100, high: Math.round(sum('high') * 100) / 100 };
+  const sum = (end: 'low' | 'high', list = stages) => list.reduce((n, s) => n + s[end] * (s.inLoop ? loop[end] : 1), 0);
+  const cents = (n: number) => Math.round(n * 100) / 100;
+  const cost = { low: cents(sum('low')), high: cents(sum('high')) };
   const guessed = stages.filter((s) => s.from === 'guess').length;
-  const pd = recorded.perDollar;
+  const five = (low: number, high: number, pd: number | null) =>
+    pd === null ? null : { low: Math.floor(low * pd * 100) / 100, high: Math.ceil(high * pd * 100) / 100 };
+  // The run's account's stages give `five_hour`; the others have their own entry (api.md §45.6).
+  const mine = stages.filter((s) => s.account === accounts.run);
+  const others = [...new Set(stages.map((s) => s.account))].filter((a) => a !== accounts.run);
+  const pd = accounts.run === 'default' ? recorded.perDollar : accounts.perDollar(accounts.run);
+  const own = others.length === 0 ? cost : { low: cents(sum('low', mine)), high: cents(sum('high', mine)) };
   return {
     cost,
-    five_hour: pd === null ? null : { low: Math.floor(cost.low * pd * 100) / 100, high: Math.ceil(cost.high * pd * 100) / 100 },
+    five_hour: five(own.low, own.high, pd),
     per_dollar: pd,
     basis: guessed === 0 ? 'history' : guessed === stages.length ? 'guess' : 'partly-guess',
     stages: stages.map((s) => {
       const file = agents.find((a) => a.name === s.performer);
       return {
         block: s.block, performer: s.performer, low: s.low, high: s.high, from: s.from, chat: s.chat,
-        model: file?.model ?? 'sonnet', effort: file?.effort ?? null,
+        model: file?.model ?? 'sonnet', effort: file?.effort ?? null, account: s.account,
       };
     }),
     loops: recorded.loops,
+    account: accounts.run,
+    other_accounts: others.map((a) => {
+      const list = stages.filter((s) => s.account === a);
+      const low = cents(sum('low', list));
+      const high = cents(sum('high', list));
+      const factor = a === 'default' ? recorded.perDollar : accounts.perDollar(a);
+      return { account: a, cost: { low, high }, five_hour: five(low, high, factor), per_dollar: factor };
+    }),
   };
 }

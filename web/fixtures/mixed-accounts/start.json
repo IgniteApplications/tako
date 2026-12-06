@@ -1,0 +1,25 @@
+{
+  "conductor": "tako",
+  "line": 1,
+  "pipeline": "bugfix",
+  "skip": [
+    {
+      "line": 4,
+      "name": "explain"
+    }
+  ],
+  "values": [
+    {
+      "kind": "text",
+      "line": 2,
+      "name": "ticket",
+      "value": "TKT-1320: CSV export drops the last row"
+    },
+    {
+      "kind": "name",
+      "line": 3,
+      "name": "builder",
+      "value": "backend-engineer"
+    }
+  ]
+}

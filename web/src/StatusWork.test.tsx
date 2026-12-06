@@ -136,13 +136,13 @@ describe('one list for every project (api.md §18.4, E33)', () => {
   const gate = { block: 'approve', reason: 'gate' as const, tool: null };
   const row = (id: string, waits: typeof gate[] = [], idle: 'running' | 'finished' = 'running') => ({
     id, pipeline: 'bugfix', state: waits.length ? 'waiting' as const : idle, waits, started: 't', updated: null, cost: 1,
-    problems: null, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null,
+    problems: null, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null, account: null,
   });
   const project = (id: string, name: string, runs: ReturnType<typeof row>[]): AllRunsProject => ({
     id, name, path: `/Users/you/dev/${name}`, history: { runs: 0, pipelines: 0 }, runs, unreadable: [],
   });
   const withAllRuns = (list: () => AllRunsProject[], onRead = () => {}): Server => ({
-    ...fixtureServer(), allRuns: async () => { onRead(); return { projects: list(), usage: null, dailyBudget: null }; },
+    ...fixtureServer(), allRuns: async () => { onRead(); return { projects: list(), usage: null, dailyBudget: null, accounts: null }; },
   });
 
   it('every project with runs is a group: badge, name, count and "! N" when runs need you; those that need you come first', async () => {

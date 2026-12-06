@@ -1640,3 +1640,39 @@ button.runModelOpen:hover { color: var(--text); }
   font-size: 12px;
   color: var(--text-muted);
 }
+
+/* ↻ and ⋯ (Accounts…) beside the usage rows (api.md §45.11). */
+.usageTools {
+  display: flex;
+  flex-direction: column;
+  align-self: start;
+  gap: 2px;
+}
+
+/* One account's block in the usage line (api.md §45.11): its name, then its rows. */
+.usageAccount {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.usageAccount + .usageAccount {
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.usageAccountName { color: var(--text); }
+
+/* A pipeline's saved account and a run's account in the lists (api.md §45.11): muted, after the name. */
+.pipelineAccount,
+.rowAccount {
+  color: var(--text-muted);
+  font-weight: normal;
+}
+
+/* The run header's account (api.md §45.11). */
+.runAccount {
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}

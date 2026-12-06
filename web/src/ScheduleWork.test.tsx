@@ -35,7 +35,7 @@ const said = (el: Element) => [...el.childNodes].map((n) => (n instanceof Elemen
 
 describe('Schedule… on a pipeline row', () => {
   const t = (name: string, over: Partial<Template> = {}): Template => ({
-    name, source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, parameters: [], optional: [], ...over,
+    name, source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null, parameters: [], optional: [], ...over,
   });
 
   it('shows only beside Run: a ready pipeline the framework offers, in its own worktree, with no problem', async () => {
@@ -188,7 +188,7 @@ describe('the form keeps a draft', () => {
 
 describe('the form, alone', () => {
   const t: Template = {
-    name: 'nightly', source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null,
+    name: 'nightly', source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null,
     parameters: [{ name: 'task', kind: 'text', default: null }], optional: [],
   };
   const form = (save: (b: ScheduleBody) => Promise<ScheduleSaved>) => {

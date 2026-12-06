@@ -1,0 +1,139 @@
+{
+  "accounts": [
+    {
+      "daily_budget": {
+        "days": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri"
+        ],
+        "mode": "warn"
+      },
+      "id": "default",
+      "logged_in": true,
+      "managed": true,
+      "name": "Work",
+      "pace": {
+        "allowed": 0.12,
+        "next": "2026-12-07T00:00:00+01:00",
+        "per_day": 0.2
+      },
+      "plan": "team",
+      "usage": {
+        "five_hour": {
+          "resets_at": "2026-12-11T09:37:30+01:00",
+          "used": 0.42
+        },
+        "pace": {
+          "allowed": 0.12,
+          "next": "2026-12-07T00:00:00+01:00",
+          "per_day": 0.2
+        },
+        "seen_at": "2026-12-06T09:37:30+01:00",
+        "seven_day": {
+          "resets_at": "2026-12-11T09:37:30+01:00",
+          "used": 0.61
+        }
+      }
+    },
+    {
+      "daily_budget": {
+        "days": [
+          "sat",
+          "sun"
+        ],
+        "mode": "warn"
+      },
+      "id": "private",
+      "logged_in": true,
+      "managed": false,
+      "name": "Private",
+      "pace": null,
+      "plan": "max",
+      "usage": {
+        "five_hour": {
+          "resets_at": "2026-11-29T15:50:00+01:00",
+          "used": 0.31
+        },
+        "pace": null,
+        "seen_at": "2026-12-06T09:37:30+01:00",
+        "seven_day": {
+          "resets_at": "2026-12-05T22:00:00+01:00",
+          "used": 0.17
+        }
+      }
+    }
+  ],
+  "daily_budget": {
+    "days": [
+      "mon",
+      "tue",
+      "wed",
+      "thu",
+      "fri"
+    ],
+    "mode": "warn"
+  },
+  "projects": [
+    {
+      "history": {
+        "pipelines": 0,
+        "runs": 5
+      },
+      "id": "-Users-you-dev-notes",
+      "name": "tako-repo-68023-476413819",
+      "path": "/Users/you/dev/notes",
+      "runs": [
+        {
+          "account": "private",
+          "archived": null,
+          "cost": 0.04,
+          "id": "account-switch",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "solo",
+          "problems": null,
+          "projects": [
+          ],
+          "resume": null,
+          "schedule": null,
+          "started": "2026-12-06T09:37:35+01:00",
+          "state": "waiting",
+          "status": null,
+          "ticket": null,
+          "updated": "2026-12-06T09:37:37+01:00",
+          "waits": [
+            {
+              "block": "work",
+              "reason": "turn",
+              "subagent_type": null,
+              "tool": null
+            }
+          ],
+          "worktree": null,
+          "worktrees": [
+          ]
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "five_hour": {
+      "resets_at": "2026-12-11T09:37:30+01:00",
+      "used": 0.42
+    },
+    "pace": {
+      "allowed": 0.12,
+      "next": "2026-12-07T00:00:00+01:00",
+      "per_day": 0.2
+    },
+    "seen_at": "2026-12-06T09:37:30+01:00",
+    "seven_day": {
+      "resets_at": "2026-12-11T09:37:30+01:00",
+      "used": 0.61
+    }
+  }
+}

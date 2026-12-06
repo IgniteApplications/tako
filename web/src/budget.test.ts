@@ -12,8 +12,8 @@ import { ev } from './fixtures.test-util';
 
 const estimate = (over: Partial<Estimate> = {}): Estimate => ({
   cost: { low: 1.28, high: 4.1 }, fiveHour: { low: 0.03, high: 0.13 }, perDollar: 0.031, basis: 'history',
-  stages: [{ block: 'fix', performer: 'backend-engineer', low: 0.62, high: 1.1, from: 'project', chat: false, model: null, effort: null }],
-  loops: [], ...over,
+  stages: [{ block: 'fix', performer: 'backend-engineer', low: 0.62, high: 1.1, from: 'project', chat: false, model: null, effort: null, account: null }],
+  loops: [], account: null, otherAccounts: [], ...over,
 });
 const usage = (used: number): ClaudeUsage => ({ fiveHour: { used, resetsAt: '2026-11-28T12:50:00+01:00' }, sevenDay: null, seenAt: '2026-11-28T10:41:07+01:00' });
 
@@ -30,7 +30,7 @@ describe('the estimate line (api.md §23.5)', () => {
   it('partly a guess names the performers without past runs; all a guess says so first', () => {
     const stages = [
       ...estimate().stages,
-      { block: 'test', performer: 'qa-engineer', low: 0.45, high: 1.2, from: 'guess' as const, chat: false, model: null, effort: null },
+      { block: 'test', performer: 'qa-engineer', low: 0.45, high: 1.2, from: 'guess' as const, chat: false, model: null, effort: null, account: null },
     ];
     expect(estimateLine(estimate({ basis: 'partly-guess', stages }), null))
       .toBe('≈ 3–13% of your 5-hour window · about $1.28–4.10 · partly a guess: no past runs of qa-engineer');
@@ -39,7 +39,7 @@ describe('the estimate line (api.md §23.5)', () => {
   });
 
   it('a budget the run may reach, and a chat stage, are named', () => {
-    const chat = estimate({ stages: [{ block: 'work', performer: 'claude', low: 0.5, high: 2, from: 'all', chat: true, model: null, effort: null }] });
+    const chat = estimate({ stages: [{ block: 'work', performer: 'claude', low: 0.5, high: 2, from: 'all', chat: true, model: null, effort: null, account: null }] });
     expect(estimateLine(estimate(), usage(0.6), { five_hour: 0.7 })).toBe('≈ 3–13% of your 5-hour window (now 60%) · about $1.28–4.10 · may pause at your budget');
     expect(estimateLine(estimate(), usage(0.5), { five_hour: 0.7 })).not.toContain('may pause');
     expect(estimateLine(estimate(), null, { cost: 4 })).toContain('· may pause at your budget');
@@ -48,7 +48,7 @@ describe('the estimate line (api.md §23.5)', () => {
 
   it('the tooltip says what each number is based on', () => {
     const e = estimate({
-      stages: [...estimate().stages, { block: 'test', performer: null, low: 0.5, high: 2, from: 'guess', chat: false, model: null, effort: null }],
+      stages: [...estimate().stages, { block: 'test', performer: null, low: 0.5, high: 2, from: 'guess', chat: false, model: null, effort: null, account: null }],
       loops: [{ block: 'loop:1', low: 1, high: 2, max: 3, runs: 5 }, { block: 'loop:2', low: 1, high: 2, max: 3, runs: 0 }],
     });
     expect(estimateBasis(e).split('\n')).toEqual([
@@ -193,12 +193,12 @@ describe('the edge (api.md §23.3, §23.4)', () => {
   it('reads E38\'s answer', () => {
     expect(parseEstimate({
       cost: { low: 1.28, high: 4.1 }, five_hour: null, per_dollar: null, basis: 'partly-guess',
-      stages: [{ block: 'fix', performer: 'backend-engineer', low: 0.62, high: 1.1, from: 'project', chat: false, model: null, effort: null }],
+      stages: [{ block: 'fix', performer: 'backend-engineer', low: 0.62, high: 1.1, from: 'project', chat: false, model: null, effort: null, account: null }],
       loops: [{ block: 'loop:1', low: 1, high: 2, max: 3, runs: 5 }],
     })).toEqual({
       cost: { low: 1.28, high: 4.1 }, fiveHour: null, perDollar: null, basis: 'partly-guess',
-      stages: [{ block: 'fix', performer: 'backend-engineer', low: 0.62, high: 1.1, from: 'project', chat: false, model: null, effort: null }],
-      loops: [{ block: 'loop:1', low: 1, high: 2, max: 3, runs: 5 }],
+      stages: [{ block: 'fix', performer: 'backend-engineer', low: 0.62, high: 1.1, from: 'project', chat: false, model: null, effort: null, account: null }],
+      loops: [{ block: 'loop:1', low: 1, high: 2, max: 3, runs: 5 }], account: null, otherAccounts: [],
     });
     expect(() => parseEstimate({ cost: { low: 1, high: 2 }, basis: 'maybe', stages: [], loops: [] })).toThrow();
   });

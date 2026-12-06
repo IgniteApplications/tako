@@ -32,7 +32,7 @@ has %!runs;                         # path of events.jsonl -> {size, modified, f
 has atomicint $!tickets = 0;        # one per `stamp`: a later read wins
 has atomicint $.folds = 0;          #= logs read and folded so far (tests)
 has atomicint $.listings = 0;       #= project lists built so far (tests)
-has $!usage;                        # {size, modified, usage} of ~/.tako/usage.json
+has %!usage;                        # account id -> {size, modified, usage} of its usage.json
 has atomicint $.usage-reads = 0;    #= times usage.json was read (tests)
 
 #| Taken before a list is read: `text`, the modified times the list
@@ -174,15 +174,17 @@ method holders(Str $id --> List) {
 
 #| E33's `usage` (api.md §20): the reading in `~/.tako/usage.json`, or
 #| Nil. Read again only when the file's size or modified time differs.
-method usage() {
-    my $file = usage-file($!home);
+#| ACCOUNT's reading (api.md §45.5), `default` when none is given.
+method usage(Str $account = 'default') {
+    my $file = usage-file($!home, $account);
     my ($size, $modified) = (try $file.s), (try $file.modified);
     return Nil without $modified;
     $!lock.protect: {
-        return $!usage<usage> if $!usage && $!usage<size> == $size && $!usage<modified> == $modified;
-        $!usage = %( :$size, :$modified, usage => read-usage(:$!home) );
+        my $u = %!usage{$account};
+        return $u<usage> if $u && $u<size> == $size && $u<modified> == $modified;
+        %!usage{$account} = %( :$size, :$modified, usage => read-usage(:$!home, :$account) );
         $!usage-reads⚛++;
-        $!usage<usage>
+        %!usage{$account}<usage>
     }
 }
 

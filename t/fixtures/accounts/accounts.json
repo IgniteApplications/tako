@@ -1,0 +1,8 @@
+{"version": 1,
+ "accounts": [
+   {"id": "default", "name": "Work", "dir": null,
+    "email": "you@corp.example", "org": "Corp", "plan": "team", "logged_in": true,
+    "checked": "2026-12-06T09:10:00+01:00"},
+   {"id": "private", "name": "Private", "dir": "/Users/you/.tako/accounts/private",
+    "email": "you@example.com", "org": null, "plan": "max", "logged_in": true,
+    "checked": "2026-12-06T09:12:00+01:00"}]}

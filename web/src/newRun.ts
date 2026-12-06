@@ -139,7 +139,8 @@ export function shownAgents(t: Template, draft: NewRunDraft): string[] {
 }
 
 /** Where a chip leads in Options: the field it was set in. `optional:<name>`, `param:<name>` name one field. */
-export type OptionTarget = 'model' | 'stages' | 'budget' | 'framework' | 'conductor' | `optional:${string}` | `param:${string}`;
+export type OptionTarget =
+  | 'model' | 'stages' | 'budget' | 'framework' | 'conductor' | 'account' | 'project-account' | `optional:${string}` | `param:${string}`;
 export interface Chip { target: OptionTarget; text: string }
 
 /** What New run's Options hold now, for its chips. */

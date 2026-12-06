@@ -133,6 +133,12 @@ arrives on the stream, never from the POST response.
 | E77 | `POST /api/schedules/{id}/switch` | Turn a schedule on or off; installs or removes its LaunchAgent (section 44) |
 | E78 | `POST /api/schedules/{id}/delete` | Delete a schedule and its LaunchAgent; its runs keep their mark (section 44) |
 | E79 | `POST /api/schedules/{id}/fire` | What `tako fire` calls: skip (last run open, daily budget) or start the run as E11 does, with `run-started.schedule` (section 44) |
+| E80 | `GET /api/accounts` | The Claude accounts: id, name, folder, email, plan, logged in, managed, and the login command (section 45) |
+| E81 | `POST /api/accounts` | Add an account (makes `~/.tako/accounts/<id>/`, returns the one terminal command) or rename one (section 45) |
+| E82 | `POST /api/accounts/check` | Run `claude auth status --json` for one account or all; stores email, org, plan, logged in (section 45) |
+| E83 | `POST /api/projects/{p}/account` | Set or clear the project's own account in `~/.tako/projects.json` (section 45) |
+| E84 | `POST /api/projects/{p}/pipelines/{name}/account` | Save or clear a pipeline's account in `~/.tako/projects.json` `pipeline_accounts`; its runs and schedules use it (section 45) |
+| E85 | `POST /api/accounts/{id}/remove` | Remove an account's entry from `~/.tako/accounts.json`; its folder and usage files stay; `default` is refused (section 45) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -8324,3 +8330,544 @@ plist by itself; a schedule in `.tako` text.
    a broken file, a `409` "<path>: <what is wrong>; fix or delete it first."
    from E75 to E79, never a `500`, and the file is never replaced. E76
    refuses whatever Run (E11) would refuse for that pipeline, with Run's words.
+
+## 45. Claude accounts: which login runs each run, chat and stage
+
+**Accepted 2026-12-06** ([ADR-044](decisions/ADR-044-claude-account-per-run.md)).
+The maintainer's decisions are 45.15 #1 to #7. The facts come from the
+[constraint check](notes/accounts-constraints.md), with $0 probes. This
+section adds one config file, a usage folder per extra account, six
+endpoints (E80 to E85), and an `account` field on existing events and
+bodies. No language item: a pipeline's account is saved in `~/.tako`, never
+in its `.tako` file, and a run's account is a start option, like model and
+effort (§24).
+
+### 45.1 The registry: `~/.tako/accounts.json`
+
+Config, not state. It is written as `schedules.json` is (temp file, then
+rename), and only by E81 and E82.
+
+```json
+{"version": 1,
+ "accounts": [
+   {"id": "default", "name": "Work", "dir": null,
+    "email": "you@corp.example", "org": "Corp", "plan": "team", "logged_in": true,
+    "checked": "2026-12-06T09:10:00+01:00"},
+   {"id": "private", "name": "Private", "dir": "/Users/you/.tako/accounts/private",
+    "email": "you@example.com", "org": null, "plan": "max", "logged_in": true,
+    "checked": "2026-12-06T09:12:00+01:00"}]}
+```
+
+| Field | Rule |
+|---|---|
+| `id` | Fixed. It goes into logs and paths. `a-z`, `0-9`, `-`, 1 to 24 characters, starting with a letter. Made from the name at E81: lower-case, other characters become `-`, then `-2`, `-3` on a clash |
+| `default` | The one account with `dir: null`: Claude Code's own login (VS Code's). Always present and never removed. **It runs with `CLAUDE_CONFIG_DIR` unset** (45.14). It is also the fallback of 45.2 |
+| `name` | Shown in the UI. 1 to 40 characters, can be changed (E81). `default` starts as "Default" |
+| `dir` | Absolute. Tako makes `~/.tako/accounts/<id>/` (mode 0700) and nothing inside it. Claude Code fills it at login |
+| `email`, `org`, `plan`, `logged_in` | From the last E82: `email`, `orgName`, `subscriptionType`, `loggedIn` of `claude auth status --json`. `null` before the first check |
+| `checked` | When E82 last ran for this account |
+
+- **Missing file:** E80 answers one account, `default`, never checked. Every
+  run behaves as today.
+- **A bad file** (does not parse, an entry is not an object, a bad `id`, a
+  second `dir: null`, or a `dir` that is not absolute): E80 to E84 answer
+  `409` "<path>: <what is wrong>; fix or delete it first." The file is
+  never overwritten (§44.1's rule).
+- **Tako never reads credentials**: no Keychain item, no
+  `.credentials.json`, no token in the environment. `CLAUDE_CODE_OAUTH_TOKEN`
+  and `CLAUDE_SECURESTORAGE_CONFIG_DIR` are not used (45.14).
+- **`managed`** (in answers, not in the file): `plan` is `team` or
+  `enterprise`. The organization's managed settings may apply to every
+  process on that account (45.9).
+
+### 45.2 Which account a launch uses
+
+The first row that gives a value wins.
+
+| Order | Source |
+|---|---|
+| 1. A chat's next turn | E5 `answer` or E16 `account` |
+| 2. A chat's later turns | The `account` of its last turn-starting event |
+| 3. This run's choice for the block | `run-started.stages[<block>].account` |
+| 4. The run | `run-started.account.id` |
+
+`run-started.account` is resolved once, at start (E11, E4, E79), from:
+the body's `account` (a change at New run or Start) → the pipeline's saved
+account (E84) → the project's own (E83) → `default`. `from` records which
+of them gave it: `run`, `pipeline`, `project` or `default`. A schedule's
+body has no `account`: its runs use the pipeline's saved account, like
+every other run of that pipeline.
+
+An unreadable `~/.tako/projects.json` is never "no saved account": E11 (New
+run, a chat too), E4 (Start) and `tako run` refuse with `409` "<path> is
+not valid JSON; fix or delete it first", nothing written, and E79 answers
+`failed` with that error, logged on the schedule's row (E75's `account` is
+then null). None of them falls to `default`.
+
+```json
+{"seq":1,"type":"run-started","pipeline":"release","parameters":{…},"conductor":"tako",
+ "account":{"id":"default","from":"pipeline"},
+ "stages":{"review":{"account":"default"}}}
+```
+
+- **Always written**, also with one account. A run with no `account` (from
+  before, or imported) ran on `default`.
+- **Frozen.** Recovery, retries, `afresh`, loop rounds, run again (§30) and
+  E16 all use it. Changing the pipeline's or the project's account never
+  moves a started run.
+- **`stages[<block>].account`** is the E11 and E4 `stages` value of §24.2,
+  with one more key. It follows the same refusals. One more refusal: in a
+  run conducted by Claude (§34), every stage runs in one session, so
+  `400` "A run conducted by Claude runs in one session, so on one account."
+- **A multi-repo stage** (§19) uses the run's account unless `stages` names one.
+- **A frozen id missing from the registry:** `block-failed`, class
+  `cannot-start`, with "The account private is no longer set up in
+  ~/.tako/accounts.json."
+- **Tako's own small calls** use the project's account (E83, else
+  `default`): E53's commit draft and E68. So no private
+  project's text reaches the work account unasked.
+
+### 45.3 The environment: `claude-env`
+
+`claude-env` (Claude.rakumod:292) takes the account. It is used for stages
+and E35 (:818) and for chats (:1137).
+
+| Account | Environment |
+|---|---|
+| `default` | `CLAUDE_CONFIG_DIR` **removed**, even when the shell that started Tako set it |
+| any other | `CLAUDE_CONFIG_DIR=<dir>` |
+
+Everything else stays the same. `--setting-sources project,local`
+(ADR-006), Tako's plugin linking `~/.claude/skills` (Claude.rakumod:143-153)
+and `--mcp-config` from `~/.claude.json` (:941) are the same for every
+account. So skills, MCP servers and Tako's rules are shared (45.15 #6).
+
+### 45.4 Events
+
+| Event | New field |
+|---|---|
+| `run-started` | `account`: `{id, from}` (45.2). `stages[<block>].account` when given |
+| `block-started` (stage or chat) | `account`: the id this launch uses. Always set |
+| `block-continued`, reason `answer` or `chat` | `account`. When it differs from the chat's previous turn, also `account_from` (the old id) and `transcript: "copy"` (45.8) |
+| `human-answered` | `account` as sent, absent when not sent (as `model`) |
+| `run-paused`, reason `budget` | `account`: whose reading reached the budget (45.6) |
+
+Write first: the account is known before the launch, so it goes on the
+event written before it. No new event type.
+
+### 45.5 Usage per account
+
+Each reading is filed under the account Tako started the process with.
+The stream and `/usage` never name one (45.14).
+
+| What | `default` | Another account `<id>` |
+|---|---|---|
+| Newest reading, history (readings and costs) | `~/.tako/usage.json`, `usage.jsonl`, as today | `~/.tako/usage/<id>/usage.json`, `usage.jsonl` |
+| `record-usage` from a stream's `rate_limit_event` (Claude.rakumod:1161, Usage.rakumod) | the process's account | the same |
+| One read at a time (`%usage-reads`, Claude.rakumod:694-697) | keyed by account, not by home | the same |
+| E35's back-off | per account | per account |
+| Dollars-to-% factor (§23.1) | from that account's `usage.jsonl` | the same |
+
+No migration. Past readings were all made with `default`, so they stay
+valid where they are.
+
+**E35** takes `account` (absent: `default`) and answers for that account.
+It runs `/usage` with that account's environment.
+
+```json
+POST /api/usage/refresh
+{"max_age": 300, "account": "private"}
+200 {"account": "private", "usage": {"five_hour": {...}, "seven_day": {...}, "seen_at": "...", "pace": {...}}, "refreshed": true}
+400 {"error": "There is no account \"privat\"."}
+```
+
+**E33** keeps `usage`, `pace` and `daily_budget` for `default`, so older
+pages still work. It gains `accounts`: one entry per account, in registry
+order.
+
+```json
+"accounts": [
+  {"id": "default", "name": "Work", "plan": "team", "managed": true, "logged_in": true,
+   "usage": {...}, "pace": {...}, "daily_budget": {"days": ["mon","tue","wed","thu","fri"], "mode": "pause"}},
+  {"id": "private", "name": "Private", "plan": "max", "managed": false, "logged_in": true,
+   "usage": {...}, "pace": {...}, "daily_budget": {"days": ["sat","sun"], "mode": "warn"}}]
+```
+
+E1 and E33 run rows gain `account`: the account in use. That is the
+`account` of the newest `block-started` or turn-starting `block-continued`,
+else `run-started.account.id`, else `default`.
+
+### 45.6 Budgets, the estimate, spend and schedules, per account
+
+| Consumer | Rule |
+|---|---|
+| **Run budget `five_hour`** (§23.4) | Checked before each stage against **that stage's account's** freshest reading. If the reading is older than 10 minutes, Tako first refreshes it with that account (Runner.rakumod:992-1000). `run-paused` names `account`. `resumes_at` is that account's reset. `cost` budgets are unchanged: dollars of this run |
+| **Daily budget** (§32) | `~/.tako/daily-budget.json` keeps its top-level keys for `default`. It gains `accounts: {"<id>": {days, mode}}` for the others. An account with no entry gets the default setting (Mon to Fri, `warn`). Each account's pace comes from its own reading. E55 takes `account`. E11's `409` checks the run's account. The check before each stage uses the stage's account |
+| **Estimate** E38 | The body takes `account` and `stages`, as E11 does. Each stage row gains `account`. `five_hour` and `per_dollar` are for the run's account, stages on it only. `other_accounts: [{account, cost, five_hour, per_dollar}]` covers stages on another account |
+| **Spend** E74 | `?range=&account=` (absent: `default`). Only executions whose `block-started.account` is that account, chat turns by their turn-starting event's. That account's factor and reading give `share`, `window` and `outside`. The answer gains `account` |
+| **Schedules** (§44) | No field of their own. E79 resolves 45.2 at fire time: the pipeline's saved account, then the project's, then `default`. E75 rows show that account. The daily-budget skip uses it |
+| **Rate-limit pause** of a stage (Claude.rakumod:323-327) | Unchanged. It is per process, so per account already |
+
+**Never moved by itself** (45.15 #3). When one account's window is full,
+Tako pauses or warns as today. It never starts the work on another account.
+
+### 45.7 Endpoints E80 to E84
+
+**E80 `GET /api/accounts`.** The registry, plus `managed` and `login` (the
+command to run in a terminal). The folder is quoted:
+`CLAUDE_CONFIG_DIR='<dir>' claude auth login` (a `'` in it becomes `'\''`),
+and on Windows the PowerShell form `$env:CLAUDE_CONFIG_DIR='<dir>'; claude auth login`
+(a `'` doubled). `default`'s is `claude auth login`.
+
+```json
+GET /api/accounts
+200 {"accounts": [
+  {"id": "default", "name": "Work", "dir": null, "email": "you@corp.example", "org": "Corp", "plan": "team",
+   "logged_in": true, "managed": true, "checked": "2026-12-06T09:10:00+01:00", "login": "claude auth login"},
+  {"id": "private", "name": "Private", "dir": "/Users/you/.tako/accounts/private", "email": null, "org": null, "plan": null,
+   "logged_in": false, "managed": false, "checked": null,
+   "login": "CLAUDE_CONFIG_DIR='/Users/you/.tako/accounts/private' claude auth login"}]}
+```
+
+**E81 `POST /api/accounts`: add, or rename.** Without `id`, it adds an
+account: it makes the folder (0700), then writes the file. With `id`, it
+only changes `name`.
+
+```json
+POST /api/accounts
+{"name": "Private"}
+200 {"account": {"id": "private", "name": "Private", "dir": "/Users/you/.tako/accounts/private", "logged_in": false, "checked": null,
+     "login": "CLAUDE_CONFIG_DIR='/Users/you/.tako/accounts/private' claude auth login"}}
+POST /api/accounts
+{"id": "default", "name": "Work"}
+200 {"account": {"id": "default", "name": "Work", ...}}
+400 {"error": "name: 1 to 40 characters."}
+404 {"error": "There is no account \"privat\"."}
+```
+
+A folder that already exists is reused: the check then shows whether it
+holds a login. Tako never runs `claude auth login` itself, because the
+login needs a browser and a person.
+
+**E82 `POST /api/accounts/check`.** Runs `claude auth status --json` for one
+account (`{"id": "private"}`) or for all of them (`{}`). Each call uses that
+account's environment, runs in `~/.tako/tmp/usage`, and times out after
+15 s. It stores `email`, `org`, `plan`, `logged_in` and `checked`, then
+answers as E80. When a call fails or `loggedIn` is false, the account gets
+`logged_in: false` and keeps its last email and plan. If the reported
+`configDirectory` is not the entry's `dir` (or `~/.claude` for `default`),
+the account gets `problem` in the answer: "Claude Code reads
+/x instead of /y for this account." The file never stores a problem.
+The UI calls E82 when the Accounts panel opens and when "Check" is pressed.
+
+**E83 `POST /api/projects/{p}/account`.** Sets the project's own account,
+as E23 sets its framework. `null` clears it. It is written to
+`~/.tako/projects.json` under `accounts`, keyed by the real path. E13 rows
+gain `account`: the stored id, or `null`.
+
+```json
+POST /api/projects/-Users-you-dev-blog/account
+{"account": "private"}
+200 {"project": {"id": "-Users-you-dev-blog", "name": "blog", ..., "account": "private"}}
+400 {"error": "There is no account \"privat\"."}
+```
+
+**E84 `POST /api/projects/{p}/pipelines/{name}/account`.** Saves the
+pipeline's account, for example `release` always on `default`. `null`
+clears it. `name` is any pipeline E15 lists for the project, shipped ones
+included. E15 template rows gain `account`: the saved id, or `null`.
+
+```json
+POST /api/projects/-Users-you-dev-shop/pipelines/release/account
+{"account": "default"}
+200 {"pipeline": "release", "account": "default"}
+400 {"error": "There is no account \"privat\"."}
+404 {"error": "There is no pipeline \"relase\" in shop."}
+```
+
+- **Store:** `~/.tako/projects.json`, next to `frameworks` and `accounts`,
+  keyed by the project's real path, then the pipeline's name. It is written
+  under the server lock (temp file, then rename). The store is personal,
+  because account ids exist only on this machine.
+
+  ```json
+  {"projects": ["/Users/you/dev/blog"],
+   "accounts": {"/Users/you/dev/blog": "private"},
+   "pipeline_accounts": {"/Users/you/dev/shop": {"release": "default", "update-docs": "private"}}}
+  ```
+
+- **Rename** (E43) copies the entry to the new name and keeps it under the
+  old one, so a ready run that still names the old pipeline resolves to the
+  same account, never silently to the project's, `default` or the work seat.
+  A `projects.json` that does not parse refuses the rename first: `409`
+  "<path> is not valid JSON; fix or delete it first".
+  **Archive** (§17) keeps the entry, so a restored pipeline has it again.
+  An entry whose pipeline is gone does no harm and is never read.
+
+**E85 `POST /api/accounts/{id}/remove`.** Removes the entry from
+`~/.tako/accounts.json` under the lock, then answers as E80. The account's
+folder (its login) is never deleted, and its usage files stay. Projects
+and pipelines that saved the id keep it: their runs then fail
+`cannot-start` "The account <id> is no longer set up in
+~/.tako/accounts.json." (45.2) until an account of that id is added again
+or another is saved.
+
+```json
+POST /api/accounts/private/remove
+{}
+200 {"removed": "private", "accounts": [{"id": "default", ...}]}
+400 {"error": "default is Claude Code's own login; it cannot be removed."}
+404 {"error": "There is no account \"privat\"."}
+409 {"error": "<path>: <what is wrong>; fix or delete it first."}
+```
+
+- **Built-in pipelines** (shipped, e.g. `bugfix`, `quick`, `solo`): E84
+  saves their account per project exactly as for a project's own, and a
+  run of them resolves it (`from: "pipeline"`).
+
+**Existing bodies:** E11 and E4 take `account` (a change at Start, for
+this run only) and `stages[<block>].account`.
+E5 (`choice: "answer"` on a chat's `turn` wait only, as `model` in §24.2)
+and E16 take `account`. E38, E55, E74 and E35 take it as listed
+above. An unknown id is a `400` everywhere. An account that is not logged
+in is not refused: the launch fails as in 45.10.
+
+### 45.8 A chat switches account
+
+1. E5 `answer` (or E16) carries `"account": "private"`. The chat's current
+   account is `default`.
+2. **Write first:** `human-answered`, then `block-continued` with
+   `account: "private"`, `account_from: "default"`, `transcript: "copy"`.
+3. Close the live process (Runner.rakumod:2187-2193, as for a model change).
+4. **Copy.** Find `<session>.jsonl` under the old account's `projects/*/`.
+   The old account's folder is `dir`, or `~/.claude` for `default`. Copy it
+   into the same-named folder under the new account's `projects/`, plus the
+   `<session>/` folder beside it when there is one. Each file goes to a temp
+   name, then is renamed. This replaces a stale copy from an earlier switch.
+   The source stays.
+5. **Resume** with `--resume <session>` in the new environment. The
+   conversation goes on whole (measured with the fake API).
+6. **The copy fails** (no source, write error): Tako starts fresh with the
+   recap of `!session-fallback` (Runner.rakumod:2327-2355). It writes
+   `block-continued`, reason `session-lost`, with `detail`: "copying the
+   conversation to private failed: <error>; started fresh with a recap". If
+   the copy works but the resume says "No conversation found", today's
+   fallback takes over as it is.
+
+A stage's own retries and question answers resume in the account of its
+`block-started`, so they never copy. A new stage under another account is a
+new session and needs no copy.
+
+### 45.9 The work seat's managed settings (45.15 #4)
+
+**E66** gains `account`: `{id, name, plan, org, managed}` for the run's
+account (with `run`), else the project's resolved account. Each `managed`
+account the run uses adds one row:
+
+```json
+{"force": "enforced", "kind": "managed", "text": "Corp's managed settings may apply to runs on Work (Team). Tako cannot list them.", "where": null, "source": "account default"}
+```
+
+`where` lists the stages when only some of them run on that account. The
+machine-wide managed file row (§40.4) stays, and it applies to every account.
+
+### 45.10 Not logged in
+
+A process on an account with no login fails before its first call. When
+the result's text says it is not logged in (Claude Code's "Not logged in"
+or "Please run /login"; the exact words are checked with the fake, 45.13),
+the block fails with `block-failed`, class `cannot-start`, and does not
+retry. The `detail` is "Private is not logged in. Run in a terminal:
+CLAUDE_CONFIG_DIR='/Users/you/.tako/accounts/private' claude auth login" (E80's
+`login`, so the PowerShell form on Windows). In
+a chat, the turn wait follows with that text.
+
+### 45.11 What the UI shows
+
+**One account: nothing changes.** Every item below appears only once the
+registry has two or more accounts, except Accounts… itself.
+
+- **Accounts panel** (from the usage line's ⋯ and the project's settings).
+  It lists each account as `name · email · plan`, with "not logged in" when
+  that is so. Below that: [Rename] and [Add account…]. Add asks for a name,
+  then shows the `login` command with [Copy], and
+  "Run this once in a terminal, then press Check." [Check] calls E82.
+- **Account picker**: `[Private · Max ▾]`. Accounts that are not logged in
+  are greyed out with "not logged in". It appears in four places:
+  - **the pipeline row** in the Pipelines view: a muted `· Work` when one
+    is saved, and "Account…" in the row's menu (E84). This is the one
+    place to save a pipeline's account;
+  - New run and Start: one "Account" row next to Model · Effort,
+    preselected with where it comes from ("Work (pipeline)", "Private
+    (project)"). A change there applies to this run only. "Per stage…"
+    gains an account column (§24.6 rules, field by field);
+  - a chat's header, next to the model;
+  - the project's settings, next to the framework (E83).
+
+  The Schedule… form shows the pipeline's account as text, with "Change
+  it on the pipeline row".
+- **A switch in a chat** shows under the input: "Tako copies this
+  conversation to Private. The first turn there costs more (no shared cache)."
+- **Rows and headers**: the run row adds a muted `· Private` (E1 `account`).
+  The run header shows "Account: Private" when every stage uses one account,
+  "mixed" otherwise (each stage's account in the tooltip). Stage details
+  show "Account: Private (pipeline)", naming 45.2's `from`.
+- **Usage line**: one block per account, the one in use by the active tab
+  first, e.g. "Work 5h 42% · week 61%  |  Private 5h 3% · week 12%". The
+  page polls E35 for each logged-in account (§31.3: `max_age: 300`). The
+  pace row and the daily-budget setting are per account.
+- **Spend**: an account switch at the top (E74 `account`).
+- **Rules panel**: the `managed` row of 45.9.
+- **Never silently on the work seat** (45.15 #4). New run, Start and the
+  Schedule… form say so when the resolved account is `managed` and comes
+  from `default`: "Runs on Work (Corp, Team): neither this pipeline nor
+  this project has an account of its own. Corp's settings apply. [Use
+  Private] [Save for this pipeline…] [Set for this project…]".
+  The line informs; it does not block.
+
+### 45.12 Fixtures
+
+| Path | Content |
+|---|---|
+| `web/fixtures/accounts/list.json` | E80: `default` (Team, managed, logged in), `private` (Max, logged in), `spare` (never checked, not logged in) |
+| `web/fixtures/templates-with-accounts.json` | E15 with `release` saved on `default`, `update-docs` on `private`, the rest `null` |
+| `web/fixtures/all-runs-two-accounts.json` | E33 with `accounts` for two accounts and rows with `account` |
+| `web/fixtures/account-switch/events.jsonl`, `graph.json` | A recorded `solo` chat that switches from `default` to `private` at turn 3 (45.4 fields), then a fourth turn |
+| `web/fixtures/account-switch-lost/events.jsonl` | The same, with the copy failing: the `session-lost` event and its detail |
+| `web/fixtures/mixed-accounts/events.jsonl`, `graph.json` | A `bugfix` run with `account` from `project` and `stages.review.account`, recorded while `review` works |
+| `t/fixtures/accounts/` | `accounts.json` (good, and each bad case of 45.1), two scratch config dirs with `projects/<slug>/<session>.jsonl`, `auth status --json` replies (logged in, logged out, wrong `configDirectory`) |
+
+Recorded from the server with the fake Claude (`TAKO_RECORD_FIXTURES=1`).
+The fixture server answers E80 from `list.json`, and E81 to E84 from memory.
+
+### 45.13 Build checklist and tests
+
+**raku-engineer**
+- `Tako::Accounts`: the file, ids, `resolve` (45.2), `env-for`, the check
+  (parsing `auth status --json`), and the transcript copy. The home folder
+  and the `claude` command are passed in.
+- `claude-env(:$account)` and every caller; `record-usage`, `usage-refresh`,
+  `read-usage`, the factor and the pace take the account.
+  `transcript-dir` and `cleanup-days` (Statuses.rakumod:153, Claude.rakumod:127)
+  read the account's folder, so §42.6 "Can resume until" is right for runs
+  on other accounts.
+- Server: E80 to E84, `account` on E15 rows, E43 carrying the entry, the
+  fields of 45.5 to 45.9; Runner: 45.2, 45.4, 45.8, 45.10.
+- The fake claude learns `auth status --json` (from `CLAUDE_CONFIG_DIR`) and
+  records `CLAUDE_CONFIG_DIR` for each call. TakoTest's scratch HOME keeps
+  every test away from the real Keychain.
+- Tests (`t/60-accounts.rakutest`):
+  - `claude-env`: `default` removes `CLAUDE_CONFIG_DIR` even when the base
+    has it; another account sets it;
+  - resolution: each row of 45.2 and each `from` (`run` beats `pipeline`
+    beats `project` beats `default`); frozen through recovery, run again
+    and E16; changing E84 or E83 after start moves nothing; a conducted run
+    refuses `stages.account`; a missing id is `cannot-start`;
+  - E84: saves, clears with `null`, `404` for an unknown pipeline, `400`
+    for an unknown account; E43 rename copies the entry (a broken
+    `projects.json` is a `409`); archive and restore
+    keep it; a schedule's fire uses the saved account (`from: "pipeline"`);
+  - a stream on `private` writes only `~/.tako/usage/private/`, never
+    `usage.json`; two accounts' refreshes run at once, the same account's
+    once;
+  - a `five_hour` budget and the daily pause check the stage's account;
+    `run-paused` names it; E38, E74 and E79 per account;
+  - switch: the events are on disk before the copy; the copy replaces a
+    stale target and keeps the source; a missing source gives `session-lost`
+    with the detail and a recap; the resume runs with the new
+    `CLAUDE_CONFIG_DIR`;
+  - E81: folder 0700, id rules, `default-2`; E82: the three replies; each
+    bad file is a `409`, never overwritten;
+  - not logged in: `cannot-start`, no retry, the login command in `detail`;
+  - no code path in `lib/` names `.credentials.json`, `security`,
+    `CLAUDE_CODE_OAUTH_TOKEN` or `CLAUDE_SECURESTORAGE_CONFIG_DIR` (in `xt/`).
+- **Checked by hand once, with both real accounts**:
+  - E82 shows both emails and plans;
+  - a chat switches work → private → work and its first turn on each
+    side answers (thinking signatures, 45.14);
+  - the work account's `plan` reads `team` or `enterprise`;
+  - Claude Code's not-logged-in words match 45.10.
+
+**react-engineer**
+- `contract.ts` (`Account`, `account` on rows, events and bodies), `data.ts`
+  (E80 to E84), `fixtureAccounts.ts`, `AccountsPanel.tsx`,
+  `AccountPicker.tsx`, the usage line per account, and Spend's switch.
+- Tests:
+  - with one account, no picker, no row mark, the usage line unchanged;
+  - with two, the picker in all four places; logged-out accounts are greyed;
+  - the pipeline row shows its saved account and sets it from its menu
+    (E84); New run preselects it with "(pipeline)", and a change there
+    sends `account` without saving it; the Schedule… form shows it as text;
+  - the switch warning; the header's "mixed";
+  - the work-seat line only for `managed` from `default`;
+  - Add shows the command with Copy and Check;
+  - the usage line shows one block per account.
+
+### 45.14 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| One Keychain item per `CLAUDE_CONFIG_DIR`, so two logins live side by side | platform, measured | note finding 1 |
+| `CLAUDE_CONFIG_DIR=~/.claude` is another login and `.claude.json`; `default` must leave it unset | platform, measured | note finding 1 |
+| `claude auth status --json` names email, org, plan, folder; $0, no model call | platform, measured | note finding 1 |
+| The stream and `/usage` never name the account | platform, measured | note finding 2 |
+| A resume in another account finds the chat after one file copy | platform, measured with the fake API | note finding 4 |
+| The other account accepts the old turns' thinking signatures | **unverified**; the recap is the fallback | note finding 4; hand check 45.13 |
+| `subscriptionType` is `team` or `enterprise` for a seat | inferred (the probe saw `pro`, `max`) | hand check 45.13 |
+| A prompt cache belongs to one organization; the first turn after a switch pays full input | law | note finding 4 |
+| MCP OAuth tokens and managed settings follow the login | platform, inferred | note finding 3 |
+| Skills reach every account through Tako's plugin | our design, measured | Claude.rakumod:143-153; runner.md V28 |
+| `CLAUDE_CODE_OAUTH_TOKEN` (no usage scope, a year-long token) and `CLAUDE_SECURESTORAGE_CONFIG_DIR` (undocumented, wrong label) are rejected | decided | note finding 5 |
+| The log is the only truth; write first, then act | law | overview.md, runner.md §1 |
+
+### 45.15 Decided (2026-12-06)
+
+1. **Accounts:** a default account; each project can set its own; a
+   pipeline or a chat can override it (maintainer).
+2. **Switching:** each stage can run under its own account; a chat can
+   switch and keeps its whole conversation, because Tako copies the
+   transcript (maintainer).
+3. **Never moved by itself:** a full window pauses or warns as today (maintainer).
+4. **The work account is a Team or Enterprise seat:** show that its
+   managed settings apply; never put a project on it silently (maintainer).
+5. **Usage and the window count per account**; the usage line shows each
+   (maintainer).
+6. **Skills and commands stay shared** for all accounts (maintainer).
+7. **The account is saved per pipeline** (maintainer, 2026-12-06): each
+   pipeline remembers its account; every run of it and its schedules use
+   it unless changed at Start. Order: stage, then Start or chat, then the
+   pipeline, then the project, then `default`. Stored in `~/.tako`, not in
+   the `.tako` file. **Architect's, veto here:** the store is
+   `~/.tako/projects.json` `pipeline_accounts` (E84), set only on the
+   pipeline row; a schedule has no account of its own; ids are fixed and
+   names can change; the fallback is always `default`, Claude Code's own
+   login; `default` keeps today's usage files, with no migration.
+8. **Architect's, veto here:** a daily budget per account, with the default
+   setting where none is set; a switch replaces a stale copy in the target
+   and leaves the source; Tako's small calls (E53 draft, E68) use the
+   project's account; a run conducted by Claude has one account; the
+   work-seat line informs and does not block.
+9. **Conductor, after QA (2026-12-06):** E43 copies a pipeline's saved
+   account to the new name and keeps the old entry, and refuses the rename
+   (`409`) while `projects.json` does not parse; a chat switch whose round is
+   retried still copies the transcript; the login command quotes the folder,
+   and is the PowerShell form on Windows.
+10. **Conductor, after the product check (2026-12-06):** an unreadable
+   `projects.json` refuses starts and fails schedule fires (`409`, as E43),
+   never `default`; the managed row says "may apply" until the hand check
+   confirms the seat value (45.14).
+11. **Conductor, after the UX check (2026-12-06):** E85 removes an account's
+   entry (never `default`, never its folder or usage files; saved ids stay
+   and their runs fail `cannot-start`); E84 treats built-in pipelines as a
+   project's own.
+
+### 45.16 Out
+
+Deleting an account's folder or login; Tako moving work between accounts by
+itself; an account in `.tako` text; saving a pipeline's account from
+Start or the builder; a schedule's own account; a default other
+than `default`; Xcode's login folder; session import, project discovery and
+"last used" from another account's `projects/` (they read `~/.claude`
+only); `tako run --account`; listing an organization's managed settings;
+a per-project rule "never on account X"; `--fork-session` on a switch;
+personal commands in Tako's plugin (ideas.md:28).

@@ -9,6 +9,8 @@ use Tako::Framework;
 use Tako::Usage;
 use Tako::Conductor;
 use Tako::Rules;
+use Tako::Accounts;
+use Tako::Projects;
 use JSON::Fast;
 
 #| Runs one run, block by block (docs/runner.md). Each step folds the event
@@ -261,8 +263,10 @@ method !emit(*%fields --> Hash) {
 
 #| Why E11's or E4's `stages` cannot be frozen for GRAPH, or Nil (api.md
 #| §24.2): an object keyed by stage block ids (`fix/review` inside a
-#| `use`), each value an object of `model` and/or `effort` (model-problem,
-#| effort-problem). A switched-off stage is allowed; it never runs.
+#| `use`), each value an object of `model`, `effort` and/or `account`
+#| (model-problem, effort-problem, an account id, api.md §45.2). Whether
+#| the account is set up is the caller's check. A switched-off stage is
+#| allowed; it never runs.
 sub stages-problem(%graph, $stages --> Str) is export {
     return 'stages must be an object of stage blocks, like {"fix": {"model": "opus", "effort": "high"}}.'
         unless $stages ~~ Associative;
@@ -275,10 +279,13 @@ sub stages-problem(%graph, $stages --> Str) is export {
         return "stages: \"$id\" is not a block of $name." without $kind;
         return "stages: \"$id\" is not a stage of $name (it is {%what{$kind} // $kind})." if $kind ne 'stage';
         my $v = $stages{$id};
-        return "stages: $id: give model and/or effort, like \{\"model\": \"opus\"\}."
+        return "stages: $id: give model and/or effort (or account), like \{\"model\": \"opus\"\}."
             unless $v ~~ Associative && $v.elems;
-        with $v.keys.sort.first(* ∉ <model effort>) {
-            return "stages: $id: \"$_\" is not a field; give model and/or effort.";
+        with $v.keys.sort.first(* ∉ <model effort account>) {
+            return "stages: $id: \"$_\" is not a field; give model and/or effort (or account).";
+        }
+        if $v<account>:exists {
+            return "stages: $id: account: the id of an account, like \"private\"." unless account-id-ok($v<account>);
         }
         if $v<model>:exists { with model-problem($v<model>) { return "stages: $id: $_" } }
         if $v<effort>:exists { with effort-problem($v<effort>) { return "stages: $id: $_" } }
@@ -302,6 +309,35 @@ our constant SESSION-CHOICE-ONLY is export
 #| conducts from the UI only, and Tako never conducts in its place.
 sub start-refusal(Str $conductor --> Str) is export {
     $conductor eq 'session' ?? 'Claude conducts from the UI only (`tako serve`).' !! Nil
+}
+
+#| api.md §45.2: the refusal of `stages.<block>.account` in a conducted run.
+our constant ONE-ACCOUNT is export = 'A run conducted by Claude runs in one session, so on one account.';
+
+#| Dies unless ID is an account of the registry (api.md §45.7): a 400 for
+#| an unknown id, a 409 for a broken file.
+method !check-account($id) {
+    die X::Tako::Invalid.new(message => 'account: the id of an account, like "private".') unless $id ~~ Str;
+    my %reg = read-accounts(:$!home);
+    die X::Tako::Conflict.new(message => %reg<problem>) if %reg<problem> && $id ne 'default';
+    die X::Tako::Invalid.new(message => no-account($id)) unless find-account(%reg, $id) || $id eq 'default';
+}
+
+#| The run's account (api.md §45.2 row 4): `run-started.account.id`; a run
+#| from before ran on `default`.
+method !run-account(--> Str) { (self!started<account> // {})<id> // 'default' }
+
+#| The account a new execution of block ID uses (api.md §45.2 rows 3, 4):
+#| this run's `stages` choice for it, else the run's.
+method !stage-account(Str $id --> Str) {
+    my $s = (self!started<stages> // {}){$id};
+    $s ~~ Associative && $s<account> ~~ Str ?? $s<account> !! self!run-account
+}
+
+#| The account of block ID's current execution or chat turn (api.md §45.2
+#| rows 2 to 4): its last launch event's, else as a new execution would.
+method !block-account(Str $id --> Str) {
+    (self.state<blocks>{$id} // {})<account> // self!stage-account($id)
 }
 
 #| Why the runner refuses an answer to `block`, or Nil (api.md §10.3):
@@ -339,14 +375,22 @@ method refusal(Str $block, Str $choice? --> Str) {
 #| `run-started` carries `daily_budget: false`.
 #| `schedule` (api.md §44.5): `{id, when}` of the schedule that fired the
 #| run (only E79 passes one), frozen in `run-started`.
+#| `account` (api.md §45.2): the id chosen at New run or Start, else the
+#| pipeline's saved account, the project's, then `default`; frozen in
+#| `run-started.account` as `{id, from}`, always. An id that is not set
+#| up refuses the start with nothing written.
 #| `handles` (handle -> path, or a list for a shared folder name, as
 #| Tako::Projects::handle-paths gives them, api.md §19.9): each handle the
 #| pipeline names is resolved there; one of another project is frozen in
 #| `run-started.projects` with the chat's, the home's own means home, an
 #| unknown one refuses the start with nothing written.
 method start(:%parameters, :@skip is copy, Str :$conductor = 'tako', :%framework, :%projects, :%handles,
-             :%budget, :%stages, :%ticket, Bool :$daily-budget = True, :%session-choice, :%schedule --> Hash) {
+             :%budget, :%stages, :%ticket, Bool :$daily-budget = True, :%session-choice, :%schedule,
+             :$account --> Hash) {
     my $session = $conductor eq 'session';
+    # api.md §45.2: every stage of a conducted run is in one session.
+    die X::Tako::Invalid.new(message => ONE-ACCOUNT)
+        if $session && %stages.values.first({ $_ ~~ Associative && ($_<account>:exists) });
     if %session-choice {
         die X::Tako::Invalid.new(message => SESSION-CHOICE-ONLY) unless $session;
         with choice-problem(%session-choice) { die X::Tako::Invalid.new(message => $_) }
@@ -358,6 +402,12 @@ method start(:%parameters, :@skip is copy, Str :$conductor = 'tako', :%framework
     }
     if %budget { with budget-problem(%budget) { die X::Tako::Invalid.new(message => $_) } }
     if %stages { with stages-problem(%!graph, %stages) { die X::Tako::Invalid.new(message => $_) } }
+    self!check-account($account) with $account;
+    self!check-account($_) for %stages.values.grep(Associative).map(*<account>).grep(Str);
+    # api.md §45.2: an unreadable projects.json is never "no saved account".
+    with projects-problem(:$!home) { die X::Tako::Conflict.new(message => $_) }
+    my %account = resolve-account(given => $account, pipeline => pipeline-account($!project.Str, %!graph<pipeline> // '', :$!home),
+                                  project => project-account($!project.Str, :$!home));
     self!lock;
     # A ready run's log may hold events that start nothing (api.md §17.1, §27.1).
     die X::Tako::Conflict.new(message => 'Run is already running.')
@@ -405,7 +455,7 @@ method start(:%parameters, :@skip is copy, Str :$conductor = 'tako', :%framework
                       |(stages => %stages if %stages), |(ticket => %ticket if %ticket),
                       |(schedule => %schedule if %schedule),
                       |(daily_budget => False unless $daily-budget),
-                      |(projects => %all if %all), |(append_file => 'append.md' if %projects), :%rules);
+                      |(projects => %all if %all), |(append_file => 'append.md' if %projects), :%rules, :%account);
     self!emit(type => 'block-skipped', block => $_, reason => 'switched off') for @skip;
     if %base { self!create-worktree(%base); self!ensure-tree }
     self!index-conductor if %prompt;
@@ -720,6 +770,7 @@ method answer(Int :$waiting!, Str :$choice!, Str :$text, :@files, Str :$mode,
     invalid('model and effort go with a message: choice answer on a turn wait, or E16.')
         if %asked && !($choice eq 'answer' && ($wait<reason> // '') eq 'turn');
     with choice-problem(%asked) { invalid($_) }
+    self!check-account(%asked<account>) if %asked<account>:exists;
     invalid('This wait asks for no verdict.')
         if $verdict.defined && !($choice eq 'accept' && $wait<verdicts>);
     my $question = ($wait<reason> // '') eq 'tool' && ($wait<tool> // '') eq 'AskUserQuestion';
@@ -738,7 +789,7 @@ method answer(Int :$waiting!, Str :$choice!, Str :$text, :@files, Str :$mode,
     %e<text> = $text if $text.defined && $text.chars;
     %e<mode> = $mode if $mode.defined;
     # api.md §24.3: as sent; an effort sent as null is kept as null.
-    %e{$_} = %asked{$_} for <model effort>.grep({ %asked{$_}:exists });
+    %e{$_} = %asked{$_} for <model effort account>.grep({ %asked{$_}:exists });
     %e<verdict> = $verdict if $verdict.defined && $choice eq 'accept';
     %e<answers> = $answers if $answers.defined;
     %e<attachments> = save-attachments($!dir, @files).Array if @files;
@@ -792,7 +843,8 @@ method resume(*%o --> Hash) {
     # Anything but `daily_budget: false` keeps the check: resuming while
     # still ahead would only pause again at the next stage (churn).
     if (%s<pause><reason> // '') eq 'daily-budget' && (%o<daily_budget> // True) {
-        with self!daily-ahead(read-usage(:$!home)) -> %d {
+        my $account = %s<pause><account> // self!run-account;
+        with self!daily-ahead(read-usage(:$!home, :$account), $account) -> %d {
             die X::Tako::Conflict.new(message => "{ahead-words(%d<reading>, %d<pace>)} It resumes on its own "
                                                ~ "{when-words(pace-resumes(%d<pace>), &!clock())}, or go on anyway.");
         }
@@ -831,7 +883,7 @@ method !reached-already(%b, %s --> Str) {
         return "This run has cost {dollars(%s<cost>)} already; a budget of {dollars(%b<cost>)} would pause again at once.";
     }
     if %b<five_hour>.defined {
-        with window-reached(read-usage(:$!home), %b<five_hour>) -> %r {
+        with window-reached(read-usage(:$!home, account => (%s<pause> // {})<account> // self!run-account), %b<five_hour>) -> %r {
             return "The 5-hour window is at {percent(%r<five_hour>)} already; "
                  ~ "a budget of {percent(%b<five_hour>)} would pause again at once.";
         }
@@ -944,7 +996,9 @@ method !budget-pause(Str $id, %s) {
     my %reached;
     my $resumes = Any;
     my $reading;
-    my &reading = { $reading //= self!fresh-reading };
+    # api.md §45.6: the reading and the daily budget of the stage's account.
+    my $account = self!stage-account($id);
+    my &reading = { $reading //= self!fresh-reading($account) };
     if $budget ~~ Associative {
         if $budget<cost>.defined && %s<cost> >= $budget<cost> {
             %reached<cost> = (%s<cost> * 1_000_000).round / 1_000_000;
@@ -958,30 +1012,31 @@ method !budget-pause(Str $id, %s) {
     }
     return self!budget-paused($id, $budget, %reached, Any) if %reached<cost>:exists;
     my %daily;
-    if !%!index{$id}<node><interactive> && (%s<daily_budget> // True) && read-daily-budget(:$!home)<mode> eq 'pause' {
-        %daily = self!daily-ahead(reading()) // %();
+    if !%!index{$id}<node><interactive> && (%s<daily_budget> // True) && read-daily-budget(:$!home, :$account)<mode> eq 'pause' {
+        %daily = self!daily-ahead(reading(), $account) // %();
     }
     if %reached {
         $resumes = later($resumes, DateTime.new(pace-resumes(%daily<pace>))) if %daily;
-        return self!budget-paused($id, $budget, %reached, $resumes);
+        return self!budget-paused($id, $budget, %reached, $resumes, :$account);
     }
     return Nil unless %daily;
     my $u = %daily<reading>;
     self!emit(type => 'run-paused', reason => 'daily-budget',
               reached => %( used => $u<seven_day><used>, allowed => %daily<pace><allowed>, seen_at => $u<seen_at> // Any ),
-              next => $id, resumes_at => pace-resumes(%daily<pace>))
+              next => $id, resumes_at => pace-resumes(%daily<pace>), :$account)
 }
 
-#| Writes the `run-paused` of a reached budget (api.md §23.4).
-method !budget-paused(Str $id, $budget, %reached, $resumes) {
+#| Writes the `run-paused` of a reached budget (api.md §23.4); `account`
+#| (§45.4): whose reading reached it, none for a `cost` budget.
+method !budget-paused(Str $id, $budget, %reached, $resumes, :$account) {
     self!emit(type => 'run-paused', reason => 'budget', budget => $budget, reached => %reached,
-              next => $id, resumes_at => $resumes.defined ?? $resumes.Str !! Any)
+              next => $id, resumes_at => $resumes.defined ?? $resumes.Str !! Any, |(:$account with $account))
 }
 
 #| `{reading, pace}` when reading `u` is ahead of the week's pace in `pause`
 #| mode (api.md §32.3, §32.5), at the clock's now; else Nil.
-method !daily-ahead($u --> Hash) {
-    my %b = read-daily-budget(:$!home);
+method !daily-ahead($u, $account? --> Hash) {
+    my %b = read-daily-budget(:$!home, :$account);
     return Hash unless %b<mode> eq 'pause';
     my $pace = pace($u, %b<days>.list, &!clock()) // return Hash;
     pace-ahead($u, $pace) ?? %( reading => $u, :$pace ) !! Hash
@@ -989,16 +1044,17 @@ method !daily-ahead($u --> Hash) {
 
 sub later($a, $b) { !$a.defined ?? $b !! !$b.defined ?? $a !! ($a.Instant >= $b.Instant ?? $a !! $b) }
 
-#| `~/.tako/usage.json`, refreshed first by one E35 call when it is missing
-#| or its `seen_at` is older than 10 minutes. A failed refresh keeps the old
-#| reading.
-method !fresh-reading() {
-    my $u = read-usage(:$!home);
+#| ACCOUNT's newest reading (api.md §45.5), refreshed first by one E35
+#| call with that account when it is missing or its `seen_at` is older
+#| than 10 minutes. A failed refresh keeps the old reading.
+method !fresh-reading(Str $account = 'default') {
+    my $u = read-usage(:$!home, :$account);
     my $seen = $u ?? (try DateTime.new($u<seen_at> // '')) !! Nil;
     if !$seen || DateTime.now.Instant - $seen.Instant > 600 {
-        my %r = usage-refresh(@!claude, :$!home);
+        my %a = launch-account($account, :$!home);
+        my %r = %a<error> ?? %( error => %a<error> ) !! usage-refresh(@!claude, :$!home, account => %a);
         note "Tako: {$!dir.basename}: usage refresh before the budget check failed: %r<error>" if %r<error>;
-        $u = read-usage(:$!home) // $u;
+        $u = read-usage(:$!home, :$account) // $u;
     }
     $u
 }
@@ -1103,7 +1159,8 @@ method !start-stage(%node, %s) {
     my $tree = $tree-error ?? Nil !! try self!snap($where);
     my $git-error = $tree-error // ($! ?? "No git working tree at {self!tree($where)}: {$!.message}" !! Nil);
     my %e = type => 'block-started', block => $id, :$exec, performer => %p<name>,
-            |(project => $_ with $where), :$session, inputs => @inputs.map(*<name>).Array;
+            |(project => $_ with $where), :$session, inputs => @inputs.map(*<name>).Array,
+            account => self!stage-account($id);     # api.md §45.4: the id this launch uses
     %e<round> = $_ with self!round($id, %s);
     with self!choice($id, %p) { %e<model_requested> = .<model>; %e<effort_requested> = .<effort> }
     %e<tree>  = $_ with $tree;
@@ -1271,13 +1328,17 @@ method !drive(Str $id, Int $exec, Str $session, Str $mode is copy,
     my @verdicts = %p<verdicts>.list;
     my $stream = self!file($id, $exec, 'stream.jsonl');
     my $where = self!where($id);
+    # api.md §45.2: a stage's retries and answers resume in its block-started's account.
+    my $account = self!block-account($id);
     loop {
         # A stopped run is final (api.md E8): its ended process is not
         # continued, and nothing more is written for it.
         return if self!stopped || $!interrupted;
-        my %call = self!call($session, $mode, $message, $full-message, %p, $stream, :$required, :$where);
+        my %call = self!call($session, $mode, $message, $full-message, %p, $stream, :$required, :$where, :$account);
         return if self!stopped || $!interrupted;    # interrupted: its ended call is no failure
         my %c = classify(%call, @verdicts);
+        # api.md §45.10: no login fails at once, with the command that logs it in.
+        %c<detail> = login-words(launch-account($account, :$!home)) if %c<login>;
         given %c<kind> {
             when 'finished' { return self!finish-stage($id, $exec) }
             when 'question' {
@@ -1355,8 +1416,11 @@ method !limit-waits-in-a-row(Str $id, $exec --> Int) {
 #| `--resume` on an id with no conversation starts fresh with that id and
 #| the full message; `--session-id` on an id already in use resumes it.
 method !call(Str $session, Str $mode, Str $message, Str $full-message, %p,
-             IO::Path $stream, Bool :$required, Str :$where --> Hash) {
+             IO::Path $stream, Bool :$required, Str :$where, Str :$account = 'default' --> Hash) {
     my $schema = ending-schema(%p<verdicts>.list, :verdict-required($required));
+    # api.md §45.2: an account no longer in the registry cannot start.
+    my %account = launch-account($account, :$!home);
+    with %account<error> { return %( lines => [], spawn-error => $_ ) }
     my %framework = self!framework-flags;
     with framework-missing(%framework) { return %( lines => [], spawn-error => $_ ) }
     my %plugin = self!plugin(%framework);
@@ -1372,9 +1436,9 @@ method !call(Str $session, Str $mode, Str $message, Str $full-message, %p,
                cli-args(:message($msg), :$session, :mode($m), :performer-args(%p<args>.list),
                         :$schema, :model(%p<model>), :effort(%p<effort>), :$plugin-dir, :$!max-turns, :$mcp-config,
                         settings => merge-settings(self!read-rule($where), self!rule-settings), :%framework),
-               :cwd(self!tree($where)), :$stream, :$!no-progress, :$!home);
-        # api.md §23.2: this call's own cost goes to usage.jsonl.
-        record-cost(exec-totals(read-stream($stream))<cost> - $before, :$!home);
+               :cwd(self!tree($where)), :$stream, :$!no-progress, :$!home, :%account);
+        # api.md §23.2: this call's own cost goes to usage.jsonl (§45.5: its account's).
+        record-cost(exec-totals(read-stream($stream))<cost> - $before, :$!home, account => %account<id>);
         %c
     };
     my %call = once($mode, $message);
@@ -1523,7 +1587,8 @@ method !answered(Str $id, %answer, %wait, %s) {
                                ~ 'or say exactly what you could not do.'
                             !! 'Try again: continue the task.';
                     self!emit(type => 'block-continued', block => $id, :$exec,
-                              reason => $choice, :$message);
+                              reason => $choice, :$message,
+                              |(account => self!block-account($id) if $choice eq 'answer'));
                     my %p = self!performer(%node, %s);
                     self!drive($id, $exec, %s<blocks>{$id}<session>, 'resume', $message,
                                self!message(%node, %p, self!inputs(%node, %s)));
@@ -1988,6 +2053,7 @@ method continue-chat(Str $id, Str :$text = '', :@files, Str :$mode = 'manual', :
     die X::Tako::Invalid.new(message => 'A chat needs a text or an attachment.')
         unless $text.trim || @files;
     with choice-problem(%asked) { die X::Tako::Invalid.new(message => $_) }
+    self!check-account(%asked<account>) if %asked<account>:exists;
     my $tree-problem = $round ?? self!new-round($h, %s) !! Nil;
     my $exec = $b<exec>;
     # api.md §24.1: E16 starts from the stage's last block-started.
@@ -1997,7 +2063,7 @@ method continue-chat(Str $id, Str :$text = '', :@files, Str :$mode = 'manual', :
         !! self!choice($id, self!performer($node, %s));
     my @attachments = @files ?? save-attachments($!dir, @files).list !! ();
     my %e = self!emit(|self!turn-event($id, $exec, 'chat', ($b<turn> // 1) + 1, $mode, $text, @attachments,
-                                       |next-choice(%base, %asked)));
+                                       |next-choice(%base, %asked), |self!next-account($id, %asked)));
     # api.md §42.7 step 4: the new round's tree could not be made. The
     # block waits with reason `failure`; `retry` makes the tree again and
     # sends this message. Never "your turn": Done there would commit an
@@ -2034,7 +2100,10 @@ method !retry-round(Str $id, $exec, %s) {
     my @attachments = ($start<attachments> // []).list;
     my $mode = $start<mode> // $b<mode> // 'manual';
     self!emit(|self!turn-event($id, $exec, 'retry', $start<turn> // ($b<turn> // 1), $mode, $text, @attachments,
-                               model => $start<model_requested> // Str, effort => $start<effort_requested> // Nil));
+                               model => $start<model_requested> // Str, effort => $start<effort_requested> // Nil,
+                               account => self!block-account($id),
+                               # api.md §45.8: a switch that has not resumed yet still copies.
+                               |(account-from => $_ with ($start<transcript> ?? $start<account_from> !! Nil))));
     self!chat-turn($id, $exec, $text, @attachments, $mode, how => 'resume');
 }
 
@@ -2096,6 +2165,14 @@ method !live-chat(Str $id) {
     $chat.alive ?? $chat !! Nil
 }
 
+#| The account of a chat's next turn (api.md §45.2 rows 1 and 2): what the
+#| message sent, else its previous turn's; with that previous one as
+#| `account-from`.
+method !next-account(Str $id, %sent --> Hash) {
+    my $before = self!block-account($id);
+    %( account => %sent<account> // $before, account-from => $before )
+}
+
 #| The model and effort of a chat's next turn (api.md §24.1): what the
 #| message sent (`sent`, its keys as given; an effort of null is none),
 #| else the chat's current choice (`base`).
@@ -2105,12 +2182,18 @@ sub next-choice(%base, %sent --> Hash) {
 }
 
 #| A `block-continued` that begins a turn (reason `answer` or `chat`), with
-#| the turn's `model_requested` and `effort_requested` (api.md §24.3).
+#| the turn's `model_requested` and `effort_requested` (api.md §24.3) and
+#| `account` (§45.4). When the account differs from the chat's previous
+#| turn: `account_from` (the old id) and `transcript: "copy"` (§45.8).
 method !turn-event(Str $id, $exec, Str $reason, Int $turn, Str $mode, Str $text, @attachments,
-                   Str :$model!, :$effort --> Hash) {
+                   Str :$model!, :$effort, Str :$account!, Str :$account-from --> Hash) {
     my %e = type => 'block-continued', block => $id, :$exec, :$reason, message => $text // '',
-            :$turn, :$mode, model_requested => $model, effort_requested => $effort // Nil,
+            :$turn, :$mode, model_requested => $model, effort_requested => $effort // Nil, :$account,
             stream => self!file($id, $exec, 'stream.jsonl').lines.elems;
+    if $account-from.defined && $account-from ne $account {
+        %e<account_from> = $account-from;
+        %e<transcript> = 'copy';
+    }
     %e<tree> = $_ with try self!snap(self!where($id));
     %e<trees> = self!snaps if self!projects;
     %e<attachments> = @attachments.Array if @attachments;
@@ -2181,13 +2264,15 @@ method !chat-turn(Str $id, $exec, Str $text, @attachments, Str $mode, Str :$how!
 #| or effort always ends it (api.md §24.4). Without a process, one is
 #| started (`how`: fresh or resume). False, with the
 #| turn ended, when no process could start.
-method !open-chat(Str $id, $exec, Str $text, @attachments, Str $mode, Str :$how! --> Bool) {
+method !open-chat(Str $id, $exec, Str $text, @attachments, Str $mode, Str :$how! is copy --> Bool) {
     my $chat = self!live-chat($id);
     # api.md §24.4: a new model or effort closes the process; the session
     # is resumed with the new flags (probed for --model on --resume).
     if $chat {
         my %l = self!launch($id, self!performer(%!index{$id}<node>, self.state));
-        if $chat.model ne %l<model> || ($chat.effort // '') ne (%l<effort> // '') {
+        # api.md §45.8 step 3: another account closes the process, as a model change does.
+        if $chat.model ne %l<model> || ($chat.effort // '') ne (%l<effort> // '')
+           || ($chat.account<id> // 'default') ne self!block-account($id) {
             $chat.close(wait => 5);
             $!chat-lock.protect({ %!chats{$id}:delete if (%!chats{$id} // Any) === $chat });
             $chat = Nil;
@@ -2201,6 +2286,17 @@ method !open-chat(Str $id, $exec, Str $text, @attachments, Str $mode, Str :$how!
     my @files = @attachments.map({ $!dir.add("attachments/$_") });
     my $line = user-line($text, @files);
     unless $chat {
+        # api.md §45.8 steps 4 to 6: the conversation is copied to the new
+        # account's folder; when that fails, a fresh session with a recap.
+        if $how eq 'resume' && (my $start = self.state<blocks>{$id}<turn-start> // {})<transcript> {
+            with self!copy-conversation($id, $start) -> $why {
+                my $to = $start<account>;
+                self!emit(type => 'block-continued', block => $id, :$exec, reason => 'session-lost', resumed => False,
+                          detail => "copying the conversation to $to failed: $why; started fresh with a recap");
+                $line = self!recap-line($id, $exec, $line);
+                $how = 'fresh';
+            }
+        }
         $chat = self!spawn-chat($id, $exec, $how, $mode, :$line);
         return False unless $chat;
     }
@@ -2220,6 +2316,9 @@ method !spawn-chat(Str $id, $exec, Str $how, Str $mode, Str :$line!) {
     $why //= %plugin<error>;
     my $where = self!where($id);
     $why //= self!ensure-tree($where);
+    # api.md §45.2: the chat's account now; one no longer set up cannot start.
+    my %account = launch-account(self!block-account($id), :$!home);
+    $why //= %account<error>;
     # api.md §19.4: per other project `--add-dir` and its agents inline.
     my %projects = self!projects;
     my %agents = project-agents(%projects);
@@ -2234,7 +2333,7 @@ method !spawn-chat(Str $id, $exec, Str $how, Str $mode, Str :$line!) {
         my $stream = self!file($id, $exec, 'stream.jsonl');
         my $mcp-config = self!mcp-file($stream, $where);
         my $chat = Tako::Claude::Chat.new(
-            command => @!claude, cwd => self!tree($where), :$stream, :$mode, :$how, mcp-file => $mcp-config, :$!home,
+            command => @!claude, cwd => self!tree($where), :$stream, :$mode, :$how, mcp-file => $mcp-config, :$!home, :%account,
             model => %l<model>, effort => %l<effort>,
             args => chat-args(session => self.state<blocks>{$id}<session>, :$how,
                               permission-mode => $mode,
@@ -2311,6 +2410,11 @@ method !drive-chat(Str $id, $exec) {
                 $!chat-lock.protect({ %!chats{$id}:delete if (%!chats{$id} // Any) === $chat });
                 next if self!session-fallback($id, $exec, $chat);
                 my $err = ($m<stderr> // '').trim;
+                if says-not-logged-in($err) {      # api.md §45.10
+                    my $detail = login-words(launch-account(self!block-account($id), :$!home));
+                    self!emit(type => 'block-failed', block => $id, :$exec, class => 'cannot-start', :$detail);
+                    return self!end-turn($id, $exec, text => $detail);
+                }
                 my $detail = "Claude's process ended without finishing the turn (exit {$m<exit> // '?'})"
                            ~ ($err ?? ": {$err.lines.head}" !! '.');
                 self!emit(type => 'block-failed', block => $id, :$exec, class => 'process-died', :$detail);
@@ -2337,23 +2441,40 @@ method !session-fallback(Str $id, $exec, $chat --> Bool) {
         # the chat's first message and the last reply, under 4,000 characters.
         self!emit(type => 'block-continued', block => $id, :$exec, reason => 'session-lost',
                   resumed => False, detail => 'session lost; started fresh');
-        my %node = %!index{$id}<node>;
-        my %s = self.state;
-        my %p = self!performer(%node, %s);
-        my $first = self!chat-message(%node, %p, self!inputs(%node, %s));
-        my @calls = split-calls(read-stream(self!file($id, $exec, 'stream.jsonl'))).map({ outcome-of($_) });
-        my $reply = @calls.reverse.map(&reply-text).first(*.chars) // '';
-        my &cut = -> $t, $n { $t.chars > $n ?? $t.substr(0, $n) ~ '…' !! $t };
-        my $recap = "(Tako could not resume this chat's earlier conversation; this is a new session. A recap:)\n\n"
-                  ~ "The chat's first message was:\n\n{cut($first, 1800)}"
-                  ~ ($reply ?? "\n\nYour last reply was:\n\n{cut($reply, 1800)}" !! '');
-        my %j = from-json($line);
-        %j<message><content>.unshift: { type => 'text', text => $recap };
-        $line = to-json(%j, :!pretty);
+        $line = self!recap-line($id, $exec, $line);
     }
     my $new = self!spawn-chat($id, $exec, $how, $chat.mode, :$line) // return False;
     $new.send($line);
     True
+}
+
+#| LINE (a `user` line) with the recap of a lost conversation in front:
+#| the chat's first message and the last reply, 1,800 characters each.
+method !recap-line(Str $id, $exec, Str $line --> Str) {
+    my %node = %!index{$id}<node>;
+    my %s = self.state;
+    my %p = self!performer(%node, %s);
+    my $first = self!chat-message(%node, %p, self!inputs(%node, %s));
+    my @calls = split-calls(read-stream(self!file($id, $exec, 'stream.jsonl'))).map({ outcome-of($_) });
+    my $reply = @calls.reverse.map(&reply-text).first(*.chars) // '';
+    my &cut = -> $t, $n { $t.chars > $n ?? $t.substr(0, $n) ~ '…' !! $t };
+    my $recap = "(Tako could not resume this chat's earlier conversation; this is a new session. A recap:)\n\n"
+              ~ "The chat's first message was:\n\n{cut($first, 1800)}"
+              ~ ($reply ?? "\n\nYour last reply was:\n\n{cut($reply, 1800)}" !! '');
+    my %j = from-json($line);
+    %j<message><content>.unshift: { type => 'text', text => $recap };
+    to-json(%j, :!pretty)
+}
+
+#| api.md §45.8 step 4: copies the chat's transcript from the config
+#| folder of `start.account_from` to that of `start.account` (START: the
+#| turn's `block-continued`, already on disk). Nil, or why it failed.
+method !copy-conversation(Str $id, %start --> Str) {
+    my $session = self.state<blocks>{$id}<session> // return 'the chat has no session';
+    my %to = launch-account(%start<account>, :$!home);
+    return %to<error> if %to<error>;
+    my $from = account-config-dir(%start<account_from>, :$!home);
+    copy-transcript($session, $from, config-dir(%to, :$!home))
 }
 
 #| A `can_use_tool` request: allowed at once when an "always" answer of
@@ -2454,6 +2575,10 @@ method !end-turn(Str $id, $exec, :%result, Str :$text is copy) {
         my $detail = (%result<errors> // []).join('; ') || %result<api_error_status> || %result<subtype> || 'error';
         my $unknown = unknown-model(%result);
         ($class, $detail) = 'cannot-start', $unknown if $unknown;      # api.md §24.4
+        if result-not-logged-in(%result) {                              # api.md §45.10
+            $unknown = login-words(launch-account(self!block-account($id), :$!home));
+            ($class, $detail) = 'cannot-start', $unknown;
+        }
         self!emit(type => 'block-failed', block => $id, :$exec, :$class, detail => ~$detail);
         $text //= $unknown // "The turn ended with an error: $detail";
     }
@@ -2473,7 +2598,7 @@ method !end-turn(Str $id, $exec, :%result, Str :$text is copy) {
     }
     %w<text> = $_ with $text;
     my %e = $!chat-lock.protect: { self!emit(|%w) };
-    record-cost(%w<cost>, :$!home) if %e;      # api.md §23.2: the turn's cost
+    record-cost(%w<cost>, :$!home, account => self!block-account($id)) if %e;      # api.md §23.2: the turn's cost
     self!reap-when-idle($id, $_) with %e<seq>;
     %e
 }
@@ -2521,9 +2646,9 @@ method !answered-turn(Str $id, $exec, %answer, %s) {
     my @attachments = (%answer<attachments> // []).list;
     my $text = %answer<text> // '';
     my %base = self!launch($id, self!performer(%!index{$id}<node>, %s));
-    my %sent = <model effort>.grep({ %answer{$_}:exists }).map({ $_ => %answer{$_} });
+    my %sent = <model effort account>.grep({ %answer{$_}:exists }).map({ $_ => %answer{$_} });
     self!emit(|self!turn-event($id, $exec, 'answer', ($b<turn> // 1) + 1, $mode, $text, @attachments,
-                               |next-choice(%base, %sent)));
+                               |next-choice(%base, %sent), |self!next-account($id, %sent)));
     self!chat-turn($id, $exec, $text, @attachments, $mode, how => 'resume');
 }
 
@@ -2597,7 +2722,7 @@ method !chat-done(Str $id, $exec, %answer, $b) {
     my $cost = self!unrecorded-cost($id, $exec);
     %e<cost> = $cost if $cost > 0;
     my %w = self!emit(|%e);
-    record-cost($cost, :$!home) if %w;         # api.md §23.2
+    record-cost($cost, :$!home, account => self!block-account($id)) if %w;         # api.md §23.2
     %w
 }
 

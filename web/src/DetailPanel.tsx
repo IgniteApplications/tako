@@ -11,6 +11,8 @@ import { CommentBar, CommentsContext, useDrafts, type CommentsApi } from './Diff
 import { commentCount, formatComments, type LineComment } from './comments';
 import { Markdown } from './Markdown';
 import { detailModel, runChoice } from './models';
+import { useAccounts } from './AccountPicker';
+import { stageAccountWords } from './accounts';
 import { RunAgain } from './RunAgain';
 import styles from './DetailPanel.module.css';
 import { STOPPED, shownError } from './presence';
@@ -202,6 +204,8 @@ export function DetailPanel(props: DetailPanelProps) {
   const [text, setText] = useState('');
   const panel = useRef<HTMLElement>(null);
   const wait = view.wait;
+  /** Two or more accounts: the stage's account under its model (api.md §45.11). */
+  const accounts = useAccounts();
   // The focus lands on what there is to do: a permission prompt's first choice, the message box, else Close.
   useEffect(() => {
     const p = panel.current;
@@ -308,6 +312,9 @@ export function DetailPanel(props: DetailPanelProps) {
           <span aria-hidden="true">{statusIcon(view)}</span> {statusWords(view)}
         </p>
         {view.asked !== null && <p className={styles.where} data-model>{detailModel(view.asked, view.model, runChoice(events, block.id))}</p>}
+        {accounts && block.kind === 'stage' && stageAccountWords([...accounts], events, block.id) !== null && (
+          <p className={styles.where} data-account>{stageAccountWords([...accounts], events, block.id)}</p>
+        )}
 
         {ownWait?.text && <p className={styles.waitText}>{ownWait.text}</p>}
         {ownWait?.choices.includes('answer') && (

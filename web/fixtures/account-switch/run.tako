@@ -1,0 +1,8 @@
+start solo {
+  task "Why does the export time out?"
+}
+
+# Frozen at start from <tako>/resources/templates/solo.tako.
+pipeline solo(task: text, context: text = "") {
+  interactive stage work: claude <- task, context
+}

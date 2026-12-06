@@ -376,7 +376,8 @@ sub draft-input(IO::Path $dir, %env, %status --> Hash) is export {
 #| `{error}` in plain words. The cost goes to usage.jsonl; the stream file
 #| is deleted. `settings`: Tako's `--settings` for the call (api.md §40.1:
 #| the `attribution` of the live `no_coauthor`); none when empty.
-sub draft-message(@claude, IO::Path $dir, %env, %status, IO::Path :$home!, :%settings --> Hash) is export {
+#| `account` (`{id, dir}`, api.md §45.2): the project's account; none is `default`.
+sub draft-message(@claude, IO::Path $dir, %env, %status, IO::Path :$home!, :%settings, :%account --> Hash) is export {
     my %in = draft-input($dir, %env, %status);
     return %( error => "Claude Code not found (\"{@claude.join(' ')}\"). Install it, or start Tako with --claude." )
         unless @claude && command-found(@claude[0]);
@@ -385,11 +386,11 @@ sub draft-message(@claude, IO::Path $dir, %env, %status, IO::Path :$home!, :%set
     my $stream = $cwd.add("stream-{$*PID}-{(^1_000_000_000).pick}.jsonl");
     my @args = |refresh-args(DRAFT-PROMPT), |(('--settings', to-json(%settings, :!pretty, :sorted-keys)) if %settings);
     my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home,
-                      input => %in<input>, :stoppable);
+                      input => %in<input>, :stoppable, :%account);
     try $stream.unlink;
     return %( error => %call<spawn-error> ) if %call<spawn-error>;
     my $cost = exec-totals(%call<lines>)<cost>;
-    record-cost($cost, :$home);
+    record-cost($cost, :$home, account => %account<id>);
     my $result = %call<lines>.grep({ ($_<type> // '') eq 'result' }).tail;
     my $message = $result && !$result<is_error> && $result<result> ~~ Str ?? $result<result>.trim !! '';
     unless $message {

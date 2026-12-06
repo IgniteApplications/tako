@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type FormEvent, useContext } from 'react';
 import type {
   AnswerMore, Answers, BlockFileKind, BlockWaitingEvent, ChatBody, ChatMode, Choice, LiveMessage, TakoEvent,
 } from './contract';
@@ -21,6 +21,8 @@ import { elapsedSeconds } from './card';
 import { EFFORT_ASKED, SWITCH_NOTE, modelForm, unknownModel } from './models';
 import { startsRound } from './ownStatus';
 import { EffortPicker, ModelPicker } from './ModelPickers';
+import { AccountPicker, AccountsContext, useAccounts } from './AccountPicker';
+import { DEFAULT_ACCOUNT, accountName, frozenAccount, launchAccount, switchNote } from './accounts';
 import { useSnippetHub, useSnippetPicker } from './useSnippetPicker';
 import { SaveAsSnippet } from './SnippetsView';
 import snippetStyles from './Snippets.module.css';
@@ -349,6 +351,8 @@ function Item({ item, props, sentFor, onChoose, onAnswers, marked }: {
   onAnswers: (answers: Answers, wait: BlockWaitingEvent) => void; marked: string | null;
 }) {
   const { block, exec, loadFile, attachmentUrl, root } = props;
+  /** Every account, to name one (api.md §45.8); never its id when a name is known. */
+  const allAccounts = useContext(AccountsContext);
   switch (item.kind) {
     case 'you':
       if (item.text === null && item.attachments.length === 0) return null;
@@ -419,12 +423,19 @@ function Item({ item, props, sentFor, onChoose, onAnswers, marked }: {
             {item.duration !== null && ` · ${formatDuration(item.duration)}`}
             {item.cost !== null && ` · ${formatCost(item.cost)}`}
             {item.model !== null && ` · ${item.model}`}
+            {item.account !== null && ` · on ${accountName(allAccounts ?? [], item.account)}`}
           </span>{' '}
           <TreeChanges load={loadFile} block={block} exec={exec} turn={item.turn} events={props.events} repos={props.repos} />
         </li>
       );
     case 'note':
       return <li className={styles.note}>{item.text}</li>;
+    case 'not-moved':
+      return (
+        <li className={styles.note}>
+          The conversation could not move to {accountName(allAccounts ?? [], item.account)}; Claude started fresh with a recap
+        </li>
+      );
     case 'done':
       return (
         <li className={styles.turnEnd}>
@@ -502,6 +513,13 @@ export function ChatView(props: ChatViewProps) {
   });
   const switching = Object.keys(modelMore()).length > 0;
   const badModel = unknownModel(events, block, exec, asked?.model ?? null);
+  /** The chat's account now (api.md §45.2 rows 2 to 4), and the one chosen for the next message (§45.8); with two or more
+   *  accounts only. */
+  const accounts = useAccounts();
+  const [chosenAccount, setChosenAccount] = useState<string | undefined>(undefined);
+  const currentAccount = launchAccount(events, block, exec) ?? frozenAccount(events, block)?.id ?? DEFAULT_ACCOUNT;
+  const accountMore = (): { account?: string } =>
+    accounts && chosenAccount !== undefined && chosenAccount !== currentAccount ? { account: chosenAccount } : {};
 
   const [text, setText] = useState(unsent ?? '');
   // Handed back on every change, so the next mount (another tab and back) starts from it.
@@ -536,6 +554,7 @@ export function ChatView(props: ChatViewProps) {
     setChosenMode(null);
     setChosenModel(undefined);
     setChosenEffort(undefined);
+    setChosenAccount(undefined);
     setSentCount((n) => n + 1);
     setContinuing(false);
   };
@@ -556,8 +575,8 @@ export function ChatView(props: ChatViewProps) {
     };
     setSending(true);
     keepUnsent.current?.('');
-    if (to === 'continue') void onContinue({ text: message, ...more, mode, ...modelMore() }).then(done);
-    else if (turnWait) void onAnswer('answer', turnWait, { ...more, ...modeMore(), ...modelMore() }).then(done);
+    if (to === 'continue') void onContinue({ text: message, ...more, mode, ...modelMore(), ...accountMore() }).then(done);
+    else if (turnWait) void onAnswer('answer', turnWait, { ...more, ...modeMore(), ...modelMore(), ...accountMore() }).then(done);
   };
   // Gone, the diffs take no new comments and drafts can't be edited; they stay to be read or deleted, with why.
   const commentsApi: CommentsApi | null = comments && !(gone !== null && drafted === 0)
@@ -735,6 +754,23 @@ export function ChatView(props: ChatViewProps) {
                 title={EFFORT_ASKED}
               />
             </label>
+            {/* api.md §45.11: the chat's account, next to the model; another one goes with the next message. */}
+            {accounts && (
+              <>
+                {' · '}
+                <label>
+                  Account:{' '}
+                  <AccountPicker
+                    label="Account"
+                    accounts={accounts}
+                    value={chosenAccount ?? currentAccount}
+                    onChange={(id) => setChosenAccount(id)}
+                    disabled={working && !(continuing && !view.chat)}
+                    title={working && !(continuing && !view.chat) ? 'Claude is working' : undefined}
+                  />
+                </label>
+              </>
+            )}
           </div>
           <AttachedList files={attach.files} problem={attach.problem} onRemove={attach.remove} attachInstead={attach.attachInstead} />
           <div className={snippetStyles.anchor}>
@@ -756,6 +792,9 @@ export function ChatView(props: ChatViewProps) {
             />
           </div>
           {switching && <p className={styles.hint}>{SWITCH_NOTE}</p>}
+          {accounts && accountMore().account !== undefined && (
+            <p className={styles.hint}>{switchNote(accountName(accounts, accountMore().account ?? ''))}</p>
+          )}
           <div className={styles.actions}>
             <button type="submit" className={styles.send} disabled={!canSend}>
               Send{props.startsRound != null && !view.chat ? startsRound(props.startsRound) : ''}

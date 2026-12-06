@@ -2,6 +2,7 @@ use JSON::Fast;
 use Tako::Base64;
 use Tako::Usage;
 use Tako::Git :on-path;
+use Tako::Accounts;
 
 #| Everything Tako knows about Claude Code's command line and its
 #| stream-json output (docs/runner.md §5, §7, §8). The parsing is pure; only
@@ -124,8 +125,9 @@ sub user-model(IO::Path :$home = $*HOME --> Str) is export {
 #| reads `model`, and nothing else of that file. `{days, from}`: an integer
 #| of at least 1 is `from` settings; else 30 days, `from` default. Tako
 #| never writes that file.
-sub cleanup-days(IO::Path :$home = $*HOME --> Hash) is export {
-    my $file = $home.add('.claude/settings.json');
+sub cleanup-days(IO::Path :$home = $*HOME, IO::Path :$config --> Hash) is export {
+    # api.md §45.13: another account's folder holds its own settings.
+    my $file = ($config // $home.add('.claude')).add('settings.json');
     my $settings = $file.f ?? (try from-json($file.slurp)) !! Nil;
     my $days = $settings ~~ Associative ?? $settings<cleanupPeriodDays> !! Nil;
     # Not a Bool (an Int in Raku: `true` would be 1 day).
@@ -289,8 +291,11 @@ sub merge-settings(*@parts --> Hash) is export {
 #| chat: Tako's own, plus `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so
 #| subagents run inside the turn and a turn ends at one `result` (api.md
 #| §10.1, runner.md V18; measured with Claude Code 2.1.332).
-sub claude-env(%base = %*ENV --> Hash) is export {
-    %( |%base, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS => '1' )
+#| `account` (`{id, dir}`, api.md §45.3): `CLAUDE_CONFIG_DIR` is removed
+#| for `default` (none given), even when BASE has it, and set to `dir` for
+#| any other account.
+sub claude-env(%base = %*ENV, :%account --> Hash) is export {
+    env-for(%( |%base, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS => '1' ), %account)
 }
 
 # --- Reading the stream -------------------------------------------------------
@@ -348,6 +353,7 @@ sub classify(%call, @verdicts --> Hash) is export {
     unless $r {
         return { kind => 'limit', resets => %o<limit> } if %o<limit>;
         my $stderr = (%call<stderr> // '').trim;
+        return not-logged-in() if says-not-logged-in($stderr);
         return %( kind => 'session-conflict', detail => $stderr )
             if $stderr ~~ /:i 'already in use'/;
         return failed('process-died',
@@ -373,6 +379,7 @@ sub classify(%call, @verdicts --> Hash) is export {
     }
     return failed('turn-limit', 'error_max_turns') if $subtype eq 'error_max_turns';
     with unknown-model($r) { return failed('cannot-start', $_) }
+    return not-logged-in() if result-not-logged-in($r);
     return { kind => 'limit', resets => %o<limit> } if %o<limit>;
     return %( kind => 'no-conversation', detail => $errors )
         if $errors ~~ /'No conversation found'/;
@@ -400,6 +407,16 @@ sub real-model(@lines --> Str) is export {
 
 sub failed($class, $detail --> Hash) {
     { kind => 'failed', :$class, detail => ~$detail }
+}
+
+#| A process on an account with no login (api.md §45.10): `cannot-start`,
+#| never retried; `login` tells the runner to name the login command.
+sub not-logged-in(--> Hash) { %( |failed('cannot-start', 'Not logged in'), :login ) }
+
+#| Whether a `result` line says Claude Code has no login (api.md §45.10).
+sub result-not-logged-in($result --> Bool) is export {
+    return False unless $result ~~ Associative;
+    so (|($result<errors> // []).list, $result<result> // '').grep(Str).first(&says-not-logged-in)
 }
 
 #| The reply text of a call: the assistant's text after its last tool call,
@@ -653,11 +670,13 @@ sub spend-tokens(@lines --> Hash) is export {
 #| `<command>.cmd` (an npm install of Claude Code). With `home`, each
 #| usage reading goes to `<home>/.tako/usage.json` (Tako::Usage).
 #| `stoppable`: a call no runner owns, which `end-calls` ends.
+#| `account` (`{id, dir}`, api.md §45.3, §45.5): the environment of that
+#| account, and its readings go under it; none is `default`.
 sub invoke(@command, @args, IO::Path :$cwd!, IO::Path :$stream!,
-           Real :$no-progress = 600, IO::Path :$home, Str :$input, Bool :$stoppable --> Hash) is export {
-    my %call = invoke-once(@command, @args, :$cwd, :$stream, :$no-progress, :$home, :$input, :$stoppable);
+           Real :$no-progress = 600, IO::Path :$home, Str :$input, Bool :$stoppable, :%account --> Hash) is export {
+    my %call = invoke-once(@command, @args, :$cwd, :$stream, :$no-progress, :$home, :$input, :$stoppable, :%account);
     if %call<spawn-error> && windows-fallback(@command) -> @cmd {
-        my %again = invoke-once(@cmd, @args, :$cwd, :$stream, :$no-progress, :$home, :$input, :$stoppable);
+        my %again = invoke-once(@cmd, @args, :$cwd, :$stream, :$no-progress, :$home, :$input, :$stoppable, :%account);
         %call = %again unless %again<spawn-error>;
     }
     %call
@@ -688,13 +707,16 @@ sub end-calls(IO::Path :$home! --> Int) is export {
 #| every few minutes). `{usage}`, or `{error}` in plain words when Claude
 #| Code is missing (`missing` True too) or gives no reading.
 #|
-#| One read per home at a time (api.md §31.2): a call while one runs for
-#| the same home (the server's button or poll, a runner's budget check)
-#| starts no second process; it waits for that one and gets its answer.
+#| One read per home and account at a time (api.md §31.2, §45.5): a call
+#| while one runs for the same account (the server's button or poll, a
+#| runner's budget check) starts no second process; it waits for that one
+#| and gets its answer. Two accounts read at once. `account` (`{id, dir}`):
+#| the read runs with that account's environment and files its reading
+#| under it; none is `default`.
 my Lock $usage-lock .= new;
-my %usage-reads;                    # home path -> Promise of the read running for it
-sub usage-refresh(@claude, IO::Path :$home!, Bool :$fallback = True --> Hash) is export {
-    my $key = $home.absolute;
+my %usage-reads;                    # "home path\0account id" -> Promise of the read running for it
+sub usage-refresh(@claude, IO::Path :$home!, Bool :$fallback = True, :%account --> Hash) is export {
+    my $key = "{$home.absolute}\0{%account<id> // 'default'}";
     my ($running, $mine) = $usage-lock.protect: {
         with %usage-reads{$key} { ($_, False) } else { %usage-reads{$key} = Promise.new; (%usage-reads{$key}, True) }
     };
@@ -707,34 +729,35 @@ sub usage-refresh(@claude, IO::Path :$home!, Bool :$fallback = True --> Hash) is
             $usage-lock.protect({ %usage-reads{$key}:delete });
             $vow.keep(%r || %( error => 'The usage refresh failed.' ));
         }
-        %r = usage-read(@claude, :$home, :$fallback);
+        %r = usage-read(@claude, :$home, :$fallback, :%account);
     }
     %r
 }
 
 #| E35's read itself (usage-refresh, which lets one run at a time).
-sub usage-read(@claude, IO::Path :$home!, Bool :$fallback! --> Hash) {
+sub usage-read(@claude, IO::Path :$home!, Bool :$fallback!, :%account --> Hash) {
+    my $id = %account<id> // 'default';
     return %( :missing, error => "Claude Code not found (\"{@claude.join(' ')}\"). Install it, or start Tako with --claude." )
         unless @claude && command-found(@claude[0]);
     my $cwd = $home.add('.tako/tmp/usage');
     try $cwd.mkdir;
     return %( error => "Cannot make the folder {$cwd.Str}." ) unless $cwd.d;
-    my %call = usage-call(@claude, usage-args(), :$cwd, :$home);
-    return %( usage => read-usage(:$home) ) if !%call<spawn-error> && %call<lines>.first({ usage-of($_).defined });
+    my %call = usage-call(@claude, usage-args(), :$cwd, :$home, :%account);
+    return %( usage => read-usage(:$home, account => $id) ) if !%call<spawn-error> && %call<lines>.first({ usage-of($_).defined });
     return %( error => %call<spawn-error> ) if %call<spawn-error>;
     return %( error => "Claude Code's /usage answered without usage numbers ({why-not(%call)})." ) unless $fallback;
-    %call = usage-call(@claude, refresh-args(), :$cwd, :$home);
+    %call = usage-call(@claude, refresh-args(), :$cwd, :$home, :%account);
     return %( error => %call<spawn-error> ) if %call<spawn-error>;
-    record-cost(exec-totals(%call<lines>)<cost>, :$home);
+    record-cost(exec-totals(%call<lines>)<cost>, :$home, account => $id);
     return %( error => "Claude Code answered without usage numbers ({why-not(%call)})." )
         unless %call<lines>.first({ usage-of($_).defined });
-    %( usage => read-usage(:$home) )
+    %( usage => read-usage(:$home, account => $id) )
 }
 
 #| One call of E35's in `cwd`; its stream file is deleted after.
-sub usage-call(@claude, @args, IO::Path :$cwd!, IO::Path :$home! --> Hash) {
+sub usage-call(@claude, @args, IO::Path :$cwd!, IO::Path :$home!, :%account --> Hash) {
     my $stream = $cwd.add("stream-{$*PID}-{(^1_000_000_000).pick}.jsonl");
-    my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home, :stoppable);
+    my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home, :stoppable, :%account);
     try $stream.unlink;
     %call
 }
@@ -784,7 +807,7 @@ sub not-installed(@command, Str $why --> Str) {
 }
 
 sub invoke-once(@command, @args, IO::Path :$cwd!, IO::Path :$stream!,
-                Real :$no-progress!, IO::Path :$home, Str :$input, Bool :$stoppable --> Hash) {
+                Real :$no-progress!, IO::Path :$home, Str :$input, Bool :$stoppable, :%account --> Hash) {
     my %call = lines => [], stderr => '';
     my @start = start-command(@command);
     unless @start {
@@ -807,7 +830,7 @@ sub invoke-once(@command, @args, IO::Path :$cwd!, IO::Path :$stream!,
                 $last = now;
                 my $j = try from-json($line);
                 %call<lines>.push: $j if $j ~~ Associative;
-                record-usage($j, :$home) if $home;
+                record-usage($j, :$home, account => %account<id>) if $home;
             }
             whenever $proc.stderr -> $chunk { %call<stderr> ~= $chunk }
             whenever $proc.ready {
@@ -815,7 +838,7 @@ sub invoke-once(@command, @args, IO::Path :$cwd!, IO::Path :$stream!,
                 my $written = $input.defined ?? $proc.write($input.encode).then({ True }) !! Promise.kept;
                 whenever $written { $proc.close-stdin }
             }
-            my $run = $proc.start(:cwd($cwd), :ENV(claude-env()));
+            my $run = $proc.start(:cwd($cwd), :ENV(claude-env(:%account)));
             $calls-lock.protect({ %calls{$key}{$proc.WHICH} = ($proc, $run) }) if $key;
             whenever $run -> $done {
                 %call<exit> = $done.exitcode;
@@ -1096,6 +1119,7 @@ class Chat is export {
     has Str $.first-line is rw;     #= the message this process was started for
     has $.mcp-file;                 #= the --mcp-config file, deleted when the process ends
     has IO::Path $.home;            #= where ~/.tako lives (usage.json); none: not recorded
+    has %.account;                  #= `{id, dir}`: its environment and its usage files (api.md §45.3); none: default
     has Channel $.events = Channel.new;
     has Promise $.ended;
     has Instant $.last = now;       #= when the last stdout line arrived
@@ -1134,7 +1158,7 @@ class Chat is export {
                     }
                     whenever $proc.stderr -> $chunk { $!stderr ~= $chunk }
                     whenever $proc.ready { $ready.keep(True) unless $ready }
-                    whenever $proc.start(:cwd($!cwd), :ENV(claude-env())) -> $done { $exit = $done.exitcode; done }
+                    whenever $proc.start(:cwd($!cwd), :ENV(claude-env(:%!account))) -> $done { $exit = $done.exitcode; done }
                 }
                 CATCH { default { $ready.keep(.message) unless $ready } }
             }
@@ -1158,7 +1182,7 @@ class Chat is export {
             }
             when 'control_request' | 'result' { $!events.send(%j) }
             when 'system' { $!inited = True if (%j<subtype> // '') eq 'init' }
-            when 'rate_limit_event' { record-usage(%j, :$!home) if $!home }
+            when 'rate_limit_event' { record-usage(%j, :$!home, account => %!account<id>) if $!home }
         }
     }
 

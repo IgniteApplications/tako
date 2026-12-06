@@ -182,7 +182,7 @@ describe('one list for every project, tabs (api.md §18.4, §18.6, §18.7)', () 
 
   it('"Add project…", last in New run\'s project list, adds one by its path: refused, it says why; added, New run is on it', async () => {
     const real = fixtureServer();
-    const blog = { id: '-Users-me-site', name: 'site', label: 'site', path: '/Users/me/site', source: 'added' as const, used: null, handle: 'site', orphans: { count: 0, folders: [], branches: [], pins: [] }, framework: 'full', readiness: null };
+    const blog = { id: '-Users-me-site', name: 'site', label: 'site', path: '/Users/me/site', source: 'added' as const, used: null, handle: 'site', orphans: { count: 0, folders: [], branches: [], pins: [] }, framework: 'full', readiness: null, account: null };
     let added = false;
     open({
       ...real,

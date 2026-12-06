@@ -16,8 +16,12 @@ export type ChatItem =
   | { kind: 'subagent'; key: string; card: SubagentCard }
   /** Claude's turn ended: its cost and time, and its diff (E10 `?turn=N`). `text` after a failure or a restart.
    *  `model`: what Claude really ran (api.md §24.3); null when not recorded. */
-  | { kind: 'turn-end'; key: string; turn: number; cost: number | null; duration: number | null; text: string | null; model: string | null }
+  /** `account`: the account id the turn ran on, once the chat has switched account (api.md §45.8); else null. */
+  | { kind: 'turn-end'; key: string; turn: number; cost: number | null; duration: number | null; text: string | null; model: string | null; account: string | null }
   | { kind: 'note'; key: string; text: string }
+  /** The conversation could not be copied to another account (api.md §45.8 step 6): the turn started fresh with a recap
+   *  on `account` (an id; the view names it). */
+  | { kind: 'not-moved'; key: string; account: string }
   /** Done (or a stage that finished): its verdict; the whole diff (E10). */
   | { kind: 'done'; key: string; verdict: string | null; duration: number | null };
 
@@ -74,9 +78,18 @@ export function chatOf(
   let turn = 0;
   let since: string | null = null;
   let mode: ChatMode = 'manual';
+  /** The account of the turn now, and whether the chat has switched account (api.md §45.4, §45.8). */
+  let account: string | null = null;
+  let switched = false;
+  /** Turns whose copy to another account failed: their "starts fresh" words are said once, by the not-moved line. */
+  const notMoved = new Set<number>();
   for (const e of mine) {
     if ((e.type === 'block-started' || e.type === 'block-continued') && e.mode) mode = e.mode;
     if (isTurnStart(e) && (e.type === 'block-started' || e.type === 'block-continued')) {
+      if (e.account !== undefined) {
+        if ((e.type === 'block-continued' && e.accountFrom !== undefined) || (account !== null && e.account !== account)) switched = true;
+        account = e.account;
+      }
       turn = e.type === 'block-started' ? e.turn ?? 1 : e.turn ?? turn + 1;
       since = e.time;
       if (e.stream !== undefined) starts.push({ turn, stream: e.stream });
@@ -90,10 +103,10 @@ export function chatOf(
       case 'block-waiting':
         if (e.reason === 'tool') t.asks.push({ wait: e, answer: answers.get(e.seq) ?? null });
         else if (e.reason === 'turn') {
-          const text = e.text !== undefined && e.text !== failed.get(Math.max(turn, 1)) ? e.text : null;
+          const text = e.text !== undefined && e.text !== failed.get(Math.max(turn, 1)) && !notMoved.has(Math.max(turn, 1)) ? e.text : null;
           t.after.push({
             kind: 'turn-end', key: `end${e.seq}`, turn: e.turn ?? turn, cost: e.cost ?? null, duration: e.duration ?? null, text,
-            model: e.model ?? null,
+            model: e.model ?? null, account: switched ? account : null,
           });
         }
         break;
@@ -106,6 +119,13 @@ export function chatOf(
         break;
       case 'block-finished':
         t.after.push({ kind: 'done', key: `done${e.seq}`, verdict: e.verdict ?? null, duration: e.duration ?? null });
+        break;
+      case 'block-continued':
+        // A turn that moved account and lost its conversation on the way (api.md §45.8 step 6).
+        if (e.reason === 'session-lost' && switched && account !== null) {
+          notMoved.add(Math.max(turn, 1));
+          t.after.push({ kind: 'not-moved', key: `moved${e.seq}`, account });
+        }
         break;
     }
   }

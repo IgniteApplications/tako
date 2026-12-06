@@ -1091,3 +1091,59 @@ button.num:focus-visible {
   display: flex;
   gap: 12px;
 }
+
+/* ---- Accounts (api.md §45.11) ---- */
+
+.accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.accountLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+}
+
+.accountOff { color: var(--text-muted); }
+
+.accountRename {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.accountLogin {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.accountLogin code {
+  padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.accountLogin .hint { flex-basis: 100%; margin: 0; }
+
+/* The work seat's line under Start (api.md §45.11): it informs, it does not block. */
+.workSeat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-muted);
+}

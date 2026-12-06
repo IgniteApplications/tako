@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Template, TemplateMove } from './contract';
 import type { Server } from './data';
 import { pipelineState } from './builderRules';
 import { moveIn, ownShown } from './sideList';
 import { useReorder } from './useReorder';
 import { schedulable } from './schedule';
+import { AccountPicker, useAccounts } from './AccountPicker';
+import { DEFAULT_ACCOUNT, accountLabel, projectChoice } from './accounts';
 import styles from './App.module.css';
 
 /** `offered`: whether the project's framework offers it (E15 with `?framework=`); null while unknown. */
@@ -16,13 +18,45 @@ interface Own { template: Template; state: { ready: boolean; words: string } | n
  *  stay in New run. Archive (E32, api.md §17.5) moves the file to History, one click; `onArchived` gets E32's answer.
  *  `order`: your own order (api.md §33.2), new ones on top; a drag or Alt+Shift+↑/↓ gives `onOrder` the whole list as
  *  shown. `onNames`: the names E15 lists now, so gone ones leave the order. `onSchedule` adds Schedule… beside Run, for a
- *  pipeline in its own worktree (api.md §44.11); `scheduled` gives a row's "scheduled · weekdays 07:00". */
-export function PipelineList({ server, project, framework, again, current, order, onOpen, onKeep, onRun, onArchived, onOrder, onNames, onSchedule, scheduled }: {
+ *  pipeline in its own worktree (api.md §44.11); `scheduled` gives a row's "scheduled · weekdays 07:00". With two or
+ *  more accounts (api.md §45.11): a muted "· Work" for a saved account, and Account… saves it (E84), the one place that
+ *  does, with New run's and Start's "Save for this pipeline…". Escape closes Account…. */
+export function PipelineList({
+  server, project, framework, again, current, order, onOpen, onKeep, onRun, onArchived, onOrder, onNames, onSchedule, scheduled, onAccount, projectAccount = null,
+}: {
+  /** The project's own account (E13): what a pipeline with none saved falls to. */
+  projectAccount?: string | null;
   server: Server; project: string; framework: string; again: string; current: string | null; order?: readonly string[];
   onOpen: (t: Template) => void; onKeep: (t: Template) => void; onRun: (name: string) => void; onArchived: (moved: TemplateMove) => void;
   onOrder: (names: string[]) => void; onNames?: (names: string[]) => void;
   onSchedule?: (name: string) => void; scheduled?: (name: string) => string | null;
+  /** After E84 saved a pipeline's account. */
+  onAccount?: (name: string, account: string | null) => void;
 }) {
+  const accounts = useAccounts();
+  /** The row whose Account… is open, and E84 on its way or refused. */
+  const [accountFor, setAccountFor] = useState<string | null>(null);
+  /** Account… closed with Escape: its button takes the focus back. */
+  const focusOpener = useRef<string | null>(null);
+  useEffect(() => {
+    const name = focusOpener.current;
+    if (name === null || accountFor !== null) return;
+    focusOpener.current = null;
+    [...document.querySelectorAll<HTMLElement>('button[aria-label^="Account of "]')].find((b) => b.getAttribute('aria-label') === `Account of ${name}`)?.focus();
+  });
+  const saveAccount = (name: string, id: string | null) => {
+    if (sending !== null) return;
+    setSending(name);
+    setRefused(null);
+    server.accounts.setPipeline(project, name, id).then(
+      (saved) => {
+        setOwn((o) => o.map((x) => (x.template.name === saved.pipeline ? { ...x, template: { ...x.template, account: saved.account } } : x)));
+        setAccountFor(null);
+        onAccount?.(saved.pipeline, saved.account);
+      },
+      (err: unknown) => setRefused({ name, message: err instanceof Error ? err.message : String(err) }),
+    ).finally(() => setSending(null));
+  };
   const [own, setOwn] = useState<Own[]>([]);
   /** The other templates the last Archive took with it (a file that declares several, api.md §17.5). */
   const [also, setAlso] = useState<string[]>([]);
@@ -100,6 +134,10 @@ export function PipelineList({ server, project, framework, again, current, order
               ) : state && !state.ready && (
                 <span className={styles.pipelineState}><span aria-hidden="true">✎</span> {state.words}</span>
               )}
+              {/* The saved account on the second line, only when it is not the default (api.md §45.11): it stands out. */}
+              {accounts && t.account !== null && t.account !== DEFAULT_ACCOUNT && (
+                <span className={`${styles.pipelineState} ${styles.pipelineAccount}`} data-pipeline-account>{accountLabel(accounts, t.account)}</span>
+              )}
             </button>
             {runnable && (
               <button type="button" className={styles.pipelineRun} aria-label={`Run ${t.name}`} onClick={() => onRun(t.name)}>
@@ -109,6 +147,17 @@ export function PipelineList({ server, project, framework, again, current, order
             {onSchedule && runnable && schedulable(t) && (
               <button type="button" className={styles.rowAction} aria-label={`Schedule ${t.name}`} onClick={() => onSchedule(t.name)}>
                 Schedule…
+              </button>
+            )}
+            {accounts && (
+              <button
+                type="button"
+                className={styles.rowAction}
+                aria-label={`Account of ${t.name}`}
+                aria-expanded={accountFor === t.name}
+                onClick={() => setAccountFor((f) => (f === t.name ? null : t.name))}
+              >
+                Account…
               </button>
             )}
             <button
@@ -121,6 +170,28 @@ export function PipelineList({ server, project, framework, again, current, order
               Archive
             </button>
             {scheduled?.(t.name) && <p className={styles.pipelineScheduled}>{scheduled(t.name)}</p>}
+            {accounts && accountFor === t.name && (
+              <p
+                className={styles.pipelineScheduled}
+                onKeyDown={(ev) => {
+                  if (ev.key !== 'Escape') return;
+                  ev.stopPropagation();
+                  setAccountFor(null);
+                  focusOpener.current = t.name;
+                }}
+              >
+                <AccountPicker
+                  label={`Saved account of ${t.name}`}
+                  accounts={accounts}
+                  value={t.account ?? undefined}
+                  inherit={projectChoice(accounts, projectAccount)}
+                  inheritId={projectAccount ?? DEFAULT_ACCOUNT}
+                  autoFocus
+                  disabled={sending === t.name}
+                  onChange={(id) => saveAccount(t.name, id ?? null)}
+                />
+              </p>
+            )}
             {refused?.name === t.name && <p role="alert" className={styles.rowError}>{refused.message}</p>}
           </li>
           );

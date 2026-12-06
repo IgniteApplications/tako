@@ -8,6 +8,7 @@ unit module Tako::Statuses;
 
 use JSON::Fast;
 use Tako::Claude;
+use Tako::Accounts;
 
 #| The list a project gets when neither it nor the file has one (§42.1).
 our constant @BUILT-IN is export = (
@@ -148,9 +149,11 @@ sub status-note($given --> List) is export {
 #| The folder Claude Code keeps the sessions of working tree `tree` in:
 #| ~/.claude/projects/<its real path, every character but a letter or
 #| digit written as `-`> (as Session.rakumod `project-dir`).
-sub transcript-dir(IO::Path $tree, IO::Path :$home! --> IO::Path) is export {
+#| `config` (api.md §45.13): the config folder of the account the session
+#| ran on; `~/.claude` when none is given.
+sub transcript-dir(IO::Path $tree, IO::Path :$home!, IO::Path :$config --> IO::Path) is export {
     my $real = (try $tree.resolve.absolute) // $tree.absolute;
-    $home.add('.claude/projects').add($real.subst(/<-[a..zA..Z0..9]>/, '-', :g))
+    ($config // $home.add('.claude')).add('projects').add($real.subst(/<-[a..zA..Z0..9]>/, '-', :g))
 }
 
 #| A run's `resume` (§42.6), or Nil: only for a run whose `status` is set
@@ -169,12 +172,16 @@ sub run-resume(%state, $target, IO::Path :$repo!, IO::Path :$home!, :%cleanup = 
     my $tree = do with (%state<worktrees> // []).first({ (.<project> // '') eq $k }) { .<path>.IO }
                else { my $p = $h.defined && %state<projects> ~~ Associative ?? %state<projects>{$h} !! Nil;
                       $p ~~ Str ?? $p.IO !! $repo };
-    my $file = transcript-dir($tree, :$home).add("{$target<session>}.jsonl");
+    # api.md §45.13: a session on another account lives in that account's folder.
+    my $account = $target<account> // 'default';
+    my $config = $account eq 'default' ?? IO::Path !! account-config-dir($account, :$home);
+    my %c = $config.defined ?? cleanup-days(:$home, :$config) !! %cleanup;
+    my $file = transcript-dir($tree, :$home, |(:$config with $config)).add("{$target<session>}.jsonl");
     my $modified = try $file.modified;
-    my $days = %cleanup<days>;
+    my $days = %c<days>;
     # A huge cleanupPeriodDays (1e20) would overflow DateTime: a million days is never.
     my $until = DateTime.new($_ + ($days min 1_000_000) * 86400, timezone => $*TZ).Date with $modified;
     $until = Nil if $until.defined && $until < $today;
-    %( block => $target<block>, :$days, from => %cleanup<from>,
+    %( block => $target<block>, :$days, from => %c<from>,
        until => $until.defined ?? $until.Str !! Any, gone => !$until.defined )
 }

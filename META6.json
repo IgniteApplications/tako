@@ -12,6 +12,7 @@
   "perl": "6.d",
   "provides": {
     "Tako": "lib/Tako.rakumod",
+    "Tako::Accounts": "lib/Tako/Accounts.rakumod",
     "Tako::Actions": "lib/Tako/Actions.rakumod",
     "Tako::App": "lib/Tako/App.rakumod",
     "Tako::Attention": "lib/Tako/Attention.rakumod",

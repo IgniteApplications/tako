@@ -12,7 +12,7 @@ const SHOP = '-Users-you-dev-shop';
 const SHOP_WEB = '-Users-you-dev-shop-web';
 const row = { id: 'r', pipeline: 'solo', state: 'ready', started: null, updated: null, cost: 0, problems: 0, imported: null, worktree: null };
 const project = (id: string, name: string, handle: string | null): Project => ({
-  id, name, label: name, path: `/Users/you/dev/${name}`, handle, source: 'added', used: null, orphans: { count: 0, folders: [], branches: [], pins: [] }, framework: 'full', readiness: null,
+  id, name, label: name, path: `/Users/you/dev/${name}`, handle, source: 'added', used: null, orphans: { count: 0, folders: [], branches: [], pins: [] }, framework: 'full', readiness: null, account: null,
 });
 const solo = { name: 'solo', tree: 'main' } as Template;
 const bugfix = { name: 'bugfix', tree: 'worktree' } as Template;

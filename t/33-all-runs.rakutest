@@ -120,8 +120,17 @@ if %*ENV<TAKO_RECORD_FIXTURES> {
     diag "recorded {$fixture.relative}";
 }
 
+#| E33 without the fields of api.md §45 (`accounts`, each row's `account`):
+#| web/fixtures/all-runs.json predates them; all-runs-two-accounts.json
+#| (t/60-accounts.rakutest) records them.
+sub before-accounts(%a --> Hash) {
+    %a<accounts>:delete;
+    .<account>:delete for %a<projects>.map({ |.<runs> });
+    %a
+}
+
 subtest 'E33: as web/fixtures/all-runs.json' => {
-    is-deeply all-runs(), from-json($fixture.slurp),
+    is-deeply before-accounts(all-runs()), from-json($fixture.slurp),
         'Tako (running, ready), blog (a gate, a chat on "your turn"), shop (History only); notes absent';
     is http('POST', '/api/all-runs')<status>, 405, 'POST: 405';
     is get('/api/all-runs/x')<status>, 404, 'nothing below it';

@@ -11,7 +11,7 @@ import { NO_BUDGET, budgetOf, type BudgetDraft } from './budget';
 import { BudgetFields } from './BudgetFields';
 import { EstimateLine, useEstimate } from './EstimateLine';
 import { StageModels } from './StageModels';
-import { stageRows, sessionChoice, stagesField, withGeneral, type StageRow } from './models';
+import { stageAccountsField, stageRows, sessionChoice, stagesField, withGeneral, type StageRow } from './models';
 import { errorField } from './start';
 import { shownError } from './presence';
 import { DailyStartGuard } from './BudgetPauseCard';
@@ -25,6 +25,8 @@ import snippetStyles from './Snippets.module.css';
 import styles from './DetailPanel.module.css';
 import { ConductorChoice } from './ConductorChoice';
 import { choicesRefusal } from './conduct';
+import { SaveAccount, useAccounts } from './AccountPicker';
+import { DEFAULT_ACCOUNT, accountName, defaultChoice, otherAccount, presetAccount, projectChoice, workSeatLine } from './accounts';
 
 export interface NewRunPanelProps {
   projectId: string;
@@ -90,6 +92,15 @@ export interface NewRunPanelProps {
   usage?: ClaudeUsage | null;
   /** E44, E40, E45 (api.md §28.8): "From a ticket…" on the Task line; absent, no such link. */
   tickets?: TicketApi;
+  /** An account's reading (api.md §45.5): the estimate line's "now" for a run on another account than `default`. */
+  usageOf?: (account: string) => ClaudeUsage | null;
+  /** The project's own account (E13 `account`, api.md §45.7): the picker's preset after the pipeline's. */
+  projectAccount?: string | null;
+  /** E83: the project's account, next to the framework; null clears it. Refused, it throws the server's words. */
+  onProjectAccount?: (account: string | null) => Promise<void>;
+  /** E84 from "Save for this pipeline…" (api.md §45.7, §45.11), any pipeline, built-in ones too; null clears it.
+   *  Refused, it throws the server's words. */
+  onPipelineAccount?: (name: string, account: string | null) => Promise<void>;
 }
 
 /** Run in the builder while New run is open on that project: choose pipe `name`; `n` counts the asks. */
@@ -135,7 +146,12 @@ function BusyLine({ problem, projectOf, onOpenRun }: {
 export function NewRunPanel({
   projectId, project, projects, onProject, onAddProject, onAddProjects, folders, children, projectPath, templates, loadError, frameworks, frameworksError, framework, projectFramework, onFramework,
   onMakeDefault, busyIn, onCreate, onOpenRun, runProject = () => projectId, onClose, onDirty, onDiscard, preferred = null, pick = null, hidden = false, onEdit, estimate, usage = null, tickets,
+  projectAccount = null, onProjectAccount, onPipelineAccount, usageOf,
 }: NewRunPanelProps) {
+  /** Two or more accounts (api.md §45.11); else no account item shows. */
+  const accounts = useAccounts();
+  /** The run's account changed here, for one template: sent as E11's `account`, never saved (api.md §45.7). */
+  const [accountChange, setAccountChange] = useState<{ template: string; id: string } | null>(null);
   /** Edit on its way, or what it was refused with. */
   const [editing, setEditing] = useState<{ name: string; error: string | null } | null>(null);
   const edit = (x: Template) => {
@@ -210,7 +226,15 @@ export function NewRunPanel({
   const [models, setModels] = useState<{ template: string; general: StageChoice; choices: Record<string, StageChoice> }>(
     { template: '', general: {}, choices: {} },
   );
-  const estimated = useEstimate(estimate, current ? estimateBody(current.template, current.draft) : null, (body, e) =>
+  /** E38 takes the accounts as E11 does (api.md §45.6): the run's change and each stage's own. */
+  /** With two or more accounts the resolved account always goes, so E38 is asked again whenever it changes: picked here,
+   *  saved for the pipeline or the project, or another project (api.md §45.6). */
+  const accountsBody = (name: string) => ({
+    ...(accountChange?.template === name ? { account: accountChange.id }
+      : accounts && current ? { account: presetAccount(current.template.account, projectAccount).id } : {}),
+    ...stageAccountsField(models.template === name ? models.choices : {}),
+  });
+  const estimated = useEstimate(estimate, current ? { ...estimateBody(current.template, current.draft), ...accountsBody(current.template.name) } : null, (body, e) =>
     setRows((r) => ({ template: body.template, rows: stageRows(r.template === body.template ? r.rows : [], e.stages, body.skipped) })));
 
   /** The ticket picked (api.md §26.8, §28.8): the ref as typed, sent as E11's `ticket`; its line goes into the task. */
@@ -256,6 +280,19 @@ export function NewRunPanel({
   };
 
   const missing = current ? missingFields(current.template, current.draft) : [];
+  /** Where the run's account comes from (api.md §45.2): the pipeline's saved one, the project's, or `default`. */
+  const preset = presetAccount(current?.template.account ?? null, projectAccount);
+  const chosenAccount = accountChange !== null && accountChange.template === current?.template.name ? accountChange.id : undefined;
+  const chooseAccount = (id: string | undefined) => {
+    if (!current) return;
+    setAccountChange(id === undefined ? null : { template: current.template.name, id });
+  };
+  /** "Runs on Work (Corp, Team): …" (api.md §45.11), when only the fallback puts it on a managed seat. */
+  const seat = accounts ? workSeatLine([...accounts], preset, chosenAccount) : null;
+  const other = accounts ? otherAccount([...accounts], preset.id) : null;
+  /** The run's account's reading (api.md §45.6): a daily budget refusal says its words from it. */
+  const runAccountId = chosenAccount ?? preset.id;
+  const runUsage = accounts && runAccountId !== 'default' && usageOf ? usageOf(runAccountId) : usage;
   /** Claude conducts a pipeline (api.md §34.4): not Just Claude, which is one session already. What it cannot take is
    *  said before Start, in the server's words: a model per stage, a budget. */
   const conducts = current !== null && current.template.tree === 'worktree' && conductor === 'session';
@@ -284,6 +321,8 @@ export function NewRunPanel({
         : stagesField(withGeneral(models.general, models.choices, rows.template === t.name ? rows.rows.map((r) => r.stage.block) : []))),
       ...(ticketRef !== null ? { ticket: ticketRef } : {}),
       ...(anyway ? { daily_budget: false as const } : {}),
+      // api.md §45.7: a change here applies to this run only.
+      ...(chosenAccount !== undefined ? { account: chosenAccount } : {}),
     };
     const draft = current.draft;
     onCreate({ ...body, framework, ...more }).then(() => saveLastStarts(withStart(loadLastStarts(), projectId, t, draft)), (err: unknown) => {
@@ -354,9 +393,9 @@ export function NewRunPanel({
     .map((s) => ({ block: s.block, performer: solo ? null : s.performer, model: s.model, effort: s.effort, off: current?.draft.skipped.includes(s.block) ?? false }));
   const choices = t !== null && models.template === t.name ? models.choices : {};
   const general = t !== null && models.template === t.name ? models.general : {};
-  /** Typed or changed: a task, a pipe, a field, a file, a ticket, a repo, a model, a budget, the conductor. */
+  /** Typed or changed: a task, a pipe, a field, a file, a ticket, a repo, a model, a budget, the conductor, the account. */
   const dirty = chosen !== null || attach.files.length > 0 || ticketRef !== null || also.length > 0 || models.template !== ''
-    || budgetDraft !== NO_BUDGET || conductor !== 'tako';
+    || budgetDraft !== NO_BUDGET || conductor !== 'tako' || accountChange !== null;
   useEffect(() => {
     onDirty?.(dirty);
   }, [dirty, onDirty]);
@@ -366,6 +405,7 @@ export function NewRunPanel({
       template: current.template, draft: current.draft, shown, general, choices, single: solo,
       budget: budget.budget, framework, projectFramework,
     }).filter((c) => !(conducts && current.template.optional.some((b) => b.interactive && c.target === `optional:${b.name}`))),
+    ...(accounts && chosenAccount !== undefined ? [{ target: solo ? 'model' as const : 'account' as const, text: `account ${accountName(accounts, chosenAccount)}` }] : []),
   ];
 
   const chooseFramework = (name: string) => {
@@ -659,7 +699,16 @@ export function NewRunPanel({
                   general={general}
                   onChange={(c) => setModels((m) => ({ template: t.name, general: m.template === t.name ? m.general : {}, choices: c }))}
                   onGeneral={(g) => setModels((m) => ({ template: t.name, general: g, choices: m.template === t.name ? m.choices : {} }))}
+                  account={accounts ? { accounts, preset, value: chosenAccount, onChange: chooseAccount } : undefined}
                 />
+                {/* Any pipeline can save its account (api.md §45.7 E84); on the work-seat line instead while that shows. */}
+                {accounts && onPipelineAccount && seat === null && (
+                  <SaveAccount
+                    opener="Save for this pipeline…" label={`Saved account of ${t.name}`} accounts={accounts} value={t.account ?? undefined}
+                    inherit={projectChoice(accounts, projectAccount)} inheritId={projectAccount ?? DEFAULT_ACCOUNT}
+                    onSave={(id) => onPipelineAccount(t.name, id)}
+                  />
+                )}
               </div>
             )}
             {t?.tree === 'worktree' && (
@@ -723,9 +772,36 @@ export function NewRunPanel({
               )}
             </div>
             {busyShown?.anyway && (
-              <DailyStartGuard usage={usage} refusal={busyShown.message} disabled={!ready || sending} onAnyway={() => start(true)} />
+              <DailyStartGuard usage={runUsage} refusal={busyShown.message} disabled={!ready || sending} onAnyway={() => start(true)} />
             )}
-            {estimate && current && <EstimateLine estimate={estimated} usage={usage} budget={budget.budget} />}
+            {seat !== null && (
+              <p className={styles.workSeat} data-work-seat>
+                <span>{seat}</span>
+                {other && <button type="button" onClick={() => chooseAccount(other.id)}>Use {other.name}</button>}
+                {accounts && onPipelineAccount && (
+                  <SaveAccount
+                    opener="Save for this pipeline…" label={`Saved account of ${t.name}`} accounts={accounts} value={t.account ?? undefined}
+                    inherit={projectChoice(accounts, projectAccount)} inheritId={projectAccount ?? DEFAULT_ACCOUNT}
+                    onSave={(id) => onPipelineAccount(t.name, id)}
+                  />
+                )}
+                {accounts && onProjectAccount && (
+                  <SaveAccount
+                    opener="Set for this project…" label={`Account for ${project}`} accounts={accounts} value={projectAccount ?? undefined}
+                    inherit={defaultChoice(accounts)} inheritId={DEFAULT_ACCOUNT}
+                    onSave={onProjectAccount}
+                  />
+                )}
+              </p>
+            )}
+            {estimate && current && (
+              <EstimateLine
+                estimate={estimated}
+                usage={estimated?.account && estimated.account !== 'default' && usageOf ? usageOf(estimated.account) : usage}
+                budget={budget.budget}
+                nameOf={accounts ? (id) => accountName(accounts, id) : undefined}
+              />
+            )}
           </div>
         )}
       </form>

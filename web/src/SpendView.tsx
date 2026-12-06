@@ -7,16 +7,21 @@ import {
   type SpendRowWords, type SpendSort,
 } from './spend';
 import styles from './Spend.module.css';
+import { useAccounts } from './AccountPicker';
+import { DEFAULT_ACCOUNT } from './accounts';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/** Opens on This week; mount it anew to open it again (api.md §43.7). */
-export function SpendView({ load, pollMs = SPEND_POLL_MS }: { load: (range: SpendRange) => Promise<Spend>; pollMs?: number }) {
+/** Opens on This week; mount it anew to open it again (api.md §43.7). With two or more accounts, an account switch at the
+ *  top (api.md §45.6): each account's spend against its own window; `default` first, as E74 counts it without one. */
+export function SpendView({ load, pollMs = SPEND_POLL_MS }: { load: (range: SpendRange, account?: string) => Promise<Spend>; pollMs?: number }) {
+  const accounts = useAccounts();
+  const [account, setAccount] = useState<string>(DEFAULT_ACCOUNT);
   const [range, setRange] = useState<SpendRange>('week');
   const [answer, setAnswer] = useState<Spend | null>(null);
   /** The latest This week answer's outside share: the other ranges say the bias by it (they have no outside part). */
   const [weekOutside, setWeekOutside] = useState<number | null>(null);
-  const [error, setError] = useState<{ range: SpendRange; text: string } | null>(null);
+  const [error, setError] = useState<{ range: SpendRange; account: string; text: string } | null>(null);
   const [sort, setSort] = useState<SpendSort>('spend');
   const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
 
@@ -26,15 +31,15 @@ export function SpendView({ load, pollMs = SPEND_POLL_MS }: { load: (range: Spen
     const ask = () => {
       if (asking || document.visibilityState !== 'visible') return;
       asking = true;
-      load(range)
+      (account === DEFAULT_ACCOUNT ? load(range) : load(range, account))
         .then(
           (s) => {
             if (!live) return;
             setAnswer(s);
-            if (s.range.name === 'week') setWeekOutside(s.outside?.share ?? null);
+            if (s.range.name === 'week' && (s.account ?? DEFAULT_ACCOUNT) === account) setWeekOutside(s.outside?.share ?? null);
             setError(null);
           },
-          (err: unknown) => live && setError({ range, text: `${SPEND_FAILED} ${message(err)}` }),
+          (err: unknown) => live && setError({ range, account, text: `${SPEND_FAILED} ${message(err)}` }),
         )
         .finally(() => {
           asking = false;
@@ -48,11 +53,11 @@ export function SpendView({ load, pollMs = SPEND_POLL_MS }: { load: (range: Spen
       clearInterval(timer);
       document.removeEventListener('visibilitychange', ask);
     };
-  }, [load, range, pollMs]);
+  }, [load, range, account, pollMs]);
 
-  // An answer or a refusal for another range is not shown under this one's switch.
-  const shown = answer !== null && answer.range.name === range ? answer : null;
-  const problem = error !== null && error.range === range ? error.text : null;
+  // An answer or a refusal for another range or account is not shown under this one's switch.
+  const shown = answer !== null && answer.range.name === range && (answer.account ?? DEFAULT_ACCOUNT) === account ? answer : null;
+  const problem = error !== null && error.range === range && error.account === account ? error.text : null;
   const gaps = shown === null ? null : gapsLine(shown.gaps);
   const fold = (id: string) =>
     setFolded((f) => {
@@ -63,6 +68,23 @@ export function SpendView({ load, pollMs = SPEND_POLL_MS }: { load: (range: Spen
 
   return (
     <section className={styles.view} aria-label="Spend">
+      {accounts && (
+        <div className={styles.switch} role="group" aria-label="Account">
+          {accounts.filter((a) => a.loggedIn).map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              aria-pressed={account === a.id}
+              onClick={() => {
+                setAccount(a.id);
+                setWeekOutside(null);
+              }}
+            >
+              {a.name}
+            </button>
+          ))}
+        </div>
+      )}
       <div className={styles.switch} role="group" aria-label="Range">
         {SPEND_RANGES.map((r) => (
           <button key={r} type="button" aria-pressed={range === r} onClick={() => setRange(r)}>{RANGE_WORDS[r]}</button>

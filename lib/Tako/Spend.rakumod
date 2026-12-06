@@ -20,8 +20,8 @@ has IO::Path $.home is required;    #= where ~/.tako lives
 has Lock $!lock = Lock.new;
 has %!runs;                         # path of events.jsonl -> {size, modified, facts}
 has %!streams;                      # path of a stream file -> {size, modified, offset, state, segments}
-has $!history;                      # {size, modified, facts} of ~/.tako/usage.jsonl
-has $!reading;                      # {size, modified, value} of ~/.tako/usage.json
+has %!history;                      # account id -> {size, modified, facts} of its usage.jsonl
+has %!reading;                      # account id -> {size, modified, value} of its usage.json
 has atomicint $.reads = 0;          #= files read so far (tests)
 has atomicint $.stream-bytes = 0;   #= bytes of stream files read so far (tests)
 
@@ -40,10 +40,13 @@ sub posix-of($time --> Int) {
 #| a later daylight-saving change does not alter), `times` (an imported run's event
 #| instants; its cost is unknown, §8) and `execs` (none for an imported run), every
 #| execution with a costed event in log order: `{block, exec, events}`,
-#| each event `{at, cost, performer}` (`block-finished` and `turn` waits
-#| with a cost above 0; the performer of the execution's `block-started`).
+#| each event `{at, cost, performer, account}` (`block-finished` and
+#| `turn` waits with a cost above 0; the performer of the execution's
+#| `block-started`; api.md §45.6: the account of its `block-started`, a
+#| chat turn's of its turn-starting event, else the run's, else `default`).
 sub spend-facts(@events --> Hash) is export {
-    my (%performer, %execs, @order, @times, $first, $zone);
+    my (%performer, %execs, @order, @times, $first, $zone, %account);
+    my $run-account = 'default';
     my $imported = False;
     for @events -> %e {
         my $at = posix-of(%e<time>) // next;
@@ -51,14 +54,22 @@ sub spend-facts(@events --> Hash) is export {
         ($first, $zone) = $at, DateTime.new(%e<time>).timezone unless $first.defined && $first <= $at;
         my $k = "{%e<block> // ''}\0{%e<exec> // 0}";
         given %e<type> {
-            when 'run-started'   { $imported = so %e<imported> }
-            when 'block-started' { %performer{$k} = %e<performer> if %e<performer> ~~ Str && %e<performer>.chars }
+            when 'run-started'   {
+                $imported = so %e<imported>;
+                $run-account = %e<account><id> if %e<account> ~~ Associative && %e<account><id> ~~ Str;
+            }
+            when 'block-started' {
+                %performer{$k} = %e<performer> if %e<performer> ~~ Str && %e<performer>.chars;
+                %account{$k} = %e<account> // $run-account;
+            }
+            when 'block-continued' { %account{$k} = %e<account> if %e<account> ~~ Str && (%e<turn>:exists) }
             when 'block-finished' | 'block-waiting' {
                 next if %e<type> eq 'block-waiting' && (%e<reason> // '') ne 'turn';
                 next unless %e<cost> ~~ Real && %e<cost> > 0;
                 @order.push: $k unless %execs{$k}:exists;
                 %execs{$k} //= %( block => %e<block> // '', exec => %e<exec> // 0, events => [] );
-                %execs{$k}<events>.push: %( :$at, cost => %e<cost>, performer => %performer{$k} // 'unknown' );
+                %execs{$k}<events>.push: %( :$at, cost => %e<cost>, performer => %performer{$k} // 'unknown',
+                                             account => %account{$k} // $run-account );
             }
         }
     }
@@ -129,8 +140,11 @@ sub stretches(@events, @segments --> List) is export {
 #| `{project, name, dir, facts}` per run; `segments`: a stream file's
 #| segments, or Nil when it is missing (only called for executions in
 #| range); `factor` as spend-factor; `reading`: the newest reading.
-sub spend-answer(%range, :@runs, :&segments!, :%factor, :$reading, :$tz = $*TZ --> Hash) is export {
+#| `account` (api.md §45.6): only events on that account count; `factor`
+#| and `reading` are its own.
+sub spend-answer(%range, :@runs, :&segments!, :%factor, :$reading, :$tz = $*TZ, Str :$account = 'default' --> Hash) is export {
     my ($from, $to) = %range<from>, %range<to>;
+    my &on = -> %e { (%e<account> // 'default') eq $account };
     my &in = -> $at { $from <= $at < $to };
     my (%projects, %imported, %unsplit);
     for @runs -> %r {
@@ -140,7 +154,7 @@ sub spend-answer(%range, :@runs, :&segments!, :%factor, :$reading, :$tz = $*TZ -
             next;
         }
         for %f<execs>.list -> %x {
-            my @events = %x<events>.list;
+            my @events = %x<events>.list.grep(&on);
             next unless @events.first({ in(.<at>) });
             my $file = %r<dir>.add("blocks/{%x<block>.subst('/', '--', :g)}.{%x<exec>}.stream.jsonl");
             my $segs = segments($file);
@@ -198,21 +212,21 @@ sub spend-answer(%range, :@runs, :&segments!, :%factor, :$reading, :$tz = $*TZ -
                     windows => %factor<windows> // 0, spread => %factor<spread> ),
        tako => %( cost => cents($total), share => mills($tako-share) ),
        :$window, :$outside, :@projects,
-       gaps => %( imported => %imported.elems, unsplit => %unsplit.elems ) )
+       gaps => %( imported => %imported.elems, unsplit => %unsplit.elems ), :$account )
 }
 
 # --- The memos ----------------------------------------------------------------------
 
-#| E74 for the range NAME at NOW over the projects at PATHS.
-method spend(Str $name, @paths, DateTime :$now = DateTime.now --> Hash) {
+#| E74 for the range NAME at NOW over the projects at PATHS, on ACCOUNT.
+method spend(Str $name, @paths, DateTime :$now = DateTime.now, Str :$account = 'default' --> Hash) {
     $!lock.protect: {
         my @runs = self!runs(@paths);
-        my %h = self!history;
-        my $reading = self!reading // %h<last>;
+        my %h = self!history($account);
+        my $reading = self!reading($account) // %h<last>;
         my $first = @runs.map(*<facts>).grep(*<first>.defined).min(*<first>);
         my %range = spend-range($name, $now, :$reading, |%(first => $first<first>, zone => $first<zone> if $first ~~ Associative));
         spend-answer(%range, :@runs, segments => { self!segments($_) }, factor => %h<factor>,
-                     :$reading, tz => $now.timezone)
+                     :$reading, tz => $now.timezone, :$account)
     }
 }
 
@@ -240,28 +254,30 @@ method !runs(@paths --> List) {
     @out.List
 }
 
-#| The factor and the newest reading of `~/.tako/usage.jsonl`.
-method !history(--> Hash) {
-    my $file = history-file($!home);
+#| The factor and the newest reading of ACCOUNT's `usage.jsonl`.
+method !history(Str $account --> Hash) {
+    my $file = history-file($!home, $account);
     my ($size, $modified) = (try $file.s), (try $file.modified);
     return %( factor => spend-factor(()), last => Any ) without $modified;
-    return $!history<facts> if $!history && $!history<size> == $size && $!history<modified> == $modified;
-    my @lines = read-history(:$!home);
+    my $h = %!history{$account};
+    return $h<facts> if $h && $h<size> == $size && $h<modified> == $modified;
+    my @lines = read-history(:$!home, :$account);
     $!reads⚛++;
     my $last = @lines.reverse.first({ .<seven_day> ~~ Associative && .<seven_day><resets_at>.defined });
-    $!history = %( :$size, :$modified, facts => %( factor => spend-factor(@lines), last => $last ) );
-    $!history<facts>
+    %!history{$account} = %( :$size, :$modified, facts => %( factor => spend-factor(@lines), last => $last ) );
+    %!history{$account}<facts>
 }
 
-#| The reading in `~/.tako/usage.json`, or Nil.
-method !reading() {
-    my $file = usage-file($!home);
+#| The reading in ACCOUNT's `usage.json`, or Nil.
+method !reading(Str $account) {
+    my $file = usage-file($!home, $account);
     my ($size, $modified) = (try $file.s), (try $file.modified);
     return Nil without $modified;
-    return $!reading<value> if $!reading && $!reading<size> == $size && $!reading<modified> == $modified;
-    my $value = read-usage(:$!home);
+    my $r = %!reading{$account};
+    return $r<value> if $r && $r<size> == $size && $r<modified> == $modified;
+    my $value = read-usage(:$!home, :$account);
     $!reads⚛++;
-    $!reading = %( :$size, :$modified, value => $value );
+    %!reading{$account} = %( :$size, :$modified, :$value );
     $value
 }
 

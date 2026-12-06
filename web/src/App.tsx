@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
-  AllRunsProject, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
+  Account, AccountReading, AccountUsage, AllRunsProject, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
   RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates, Resume, StatusListBody, StatusLists, Schedule,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
@@ -52,6 +52,11 @@ import type { OpenLiveText } from './ChatView';
 import { RunTicket, SmallTicket } from './LinearTicket';
 import { foldTicket } from './linear';
 import { RunModel } from './RunModel';
+import { AccountsContext } from './AccountPicker';
+import { AccountsPanel } from './AccountsPanel';
+import {
+  DEFAULT_ACCOUNT, accountLabel, frozenAccount, headerAccount, launchAccount, manyAccounts, presetAccount, runAccount, type Preset,
+} from './accounts';
 import { runModelWords } from './models';
 import { StageStrip, leafBlocks } from './StageStrip';
 import { useSubagentLines } from './useSubagentLines';
@@ -185,6 +190,16 @@ export function App({
   const showUsage = useCallback((u: ClaudeUsage | null) => setUsage((prev) => newerUsage(prev, u)), []);
   /** E33's `daily_budget` (api.md §32.4), or E55's answer. */
   const [dailyBudget, setDailyBudget] = useState<DailyBudget | null>(null);
+  /** E80 (api.md §45.7): read on connect and after each change in Accounts…; null from a server before it. */
+  const [accounts, setAccounts] = useState<Account[] | null>(null);
+  /** E33 `accounts` (api.md §45.5), each reading replaced by a newer E35 answer for that account. */
+  const [accountUsage, setAccountUsage] = useState<AccountUsage[] | null>(null);
+  const showAccountReading = useCallback((r: AccountReading) => setAccountUsage((list) =>
+    list === null ? list : list.map((a) => (a.id === r.account ? { ...a, usage: newerUsage(a.usage, r.usage) } : a))), []);
+  /** Accounts… (api.md §45.11): from the usage line's ⋯ and New run's project settings. */
+  const [accountsOpen, setAccountsOpen] = useState(false);
+  /** E15's saved account of a ready run's pipeline, for Start's preset (api.md §45.2); by project and pipeline. */
+  const [startAccount, setStartAccount] = useState<{ key: string; account: string | null } | null>(null);
   /** The new-run panel: its project and the template it opens with (Run in the builder or a pipeline row). `opened`: a new
    *  panel each time it opens; `pick`: Run in the builder while it is open on that project, which only chooses the pipe.
    *  `hidden`: put away for the builder (Edit / Copy and edit), the draft kept until New run or Run shows it again. */
@@ -394,6 +409,11 @@ export function App({
       setAllRuns(all.projects);
       showUsage(all.usage);
       setDailyBudget(all.dailyBudget);
+      // api.md §45.5: a newer E35 answer for an account is kept over an older E33 reading.
+      setAccountUsage((was) => all.accounts?.map((a) => {
+        const before = was?.find((b) => b.id === a.id);
+        return before ? { ...a, usage: newerUsage(before.usage, a.usage) } : a;
+      }) ?? null);
       nameWaiting(srv, all.projects);
     }, () => {});
   }, [nameWaiting, showUsage]);
@@ -494,6 +514,8 @@ export function App({
         setServer(srv);
         setProjects(list);
         setWs(w);
+        // E80 (api.md §45.7): a server before it has none, and nothing about accounts shows.
+        Promise.resolve().then(() => srv.accounts.list()).then((l) => live && setAccounts(l), () => {});
       })
       .catch((err: unknown) => live && setError(message(err)));
     return () => {
@@ -536,11 +558,14 @@ export function App({
       if (asking || document.visibilityState !== 'visible') return;
       asking = true;
       last = Date.now();
-      server.refreshUsage(USAGE_MAX_AGE)
-        .then((u) => live && showUsage(u), () => {})
-        .finally(() => {
-          asking = false;
-        });
+      // api.md §45.11: each logged-in account is polled; `default`'s reading stays E35 without `account`.
+      const others = manyAccounts(accountsRef.current) ? (accountsRef.current ?? []).filter((a) => a.loggedIn && a.id !== DEFAULT_ACCOUNT) : [];
+      Promise.all([
+        server.refreshUsage(USAGE_MAX_AGE).then((u) => live && showUsage(u), () => {}),
+        ...others.map((a) => server.refreshAccountUsage(a.id, USAGE_MAX_AGE).then((r) => live && showAccountReading(r), () => {})),
+      ]).finally(() => {
+        asking = false;
+      });
     };
     const shown = () => {
       if (Date.now() - last >= Math.min(60_000, usagePollMs)) poll();
@@ -553,7 +578,10 @@ export function App({
       clearInterval(timer);
       document.removeEventListener('visibilitychange', shown);
     };
-  }, [server, usagePollMs, showUsage]);
+  }, [server, usagePollMs, showUsage, showAccountReading]);
+  /** The accounts for the poll above, read when it fires: a new list does not restart its timer. */
+  const accountsRef = useRef(accounts);
+  accountsRef.current = accounts;
 
   // ---- The active run ----
 
@@ -754,7 +782,7 @@ export function App({
     if (active === null || active === document.body) setFocusStart((n) => n + 1);
     setStartOpen(true);
   }, [ready, foldedId, scheduleOpen]);
-  const showStart = ready && startOpen && selected === null && !scheduleOpen;
+  const showStart = ready && startOpen && selected === null && !scheduleOpen && !accountsOpen;
 
   const select = useCallback((id: string | null, byKey = false) => {
     focusWhenOpen.current = null;
@@ -796,7 +824,7 @@ export function App({
   }, [unmerged, foldedId, newRunOpen, scheduleOpen, select]);
   /** Every repository's end is committed (or settled): the results can be shown. */
   const resultsIn = worktrees.length > 0 && worktrees.every((w) => w.state !== 'open');
-  const showResult = resultOpen && resultsIn && selected === null && !newRunOpen && !scheduleOpen && !showStart;
+  const showResult = resultOpen && resultsIn && selected === null && !newRunOpen && !scheduleOpen && !showStart && !accountsOpen;
   const openResult = useCallback(() => {
     select(null);
     setNewRun(null);
@@ -919,6 +947,27 @@ export function App({
     await setFramework(server, newRun.project, framework);
   }, [server, newRun, setFramework]);
 
+  /** E83 from New run (api.md §45.7): the project's own account, as the server answers it. */
+  const setProjectAccount = useCallback(async (id: string, account: string | null) => {
+    if (!server) return;
+    const changed = await server.accounts.setProject(id, account);
+    setProjects((have) => have.map((p) => (p.id === changed.id ? withReadiness(changed, p) : p)));
+  }, [server]);
+  /** E84 saved (api.md §45.7), from a pipeline row or from "Save for this pipeline…": an open New run's and Start's
+   *  presets follow it, else they name another account than the server then resolves (§45.2); the rows read again. */
+  const pipelineAccountSaved = useCallback((project: string, name: string, account: string | null) => {
+    setTemplates((t) => (t?.project === project && t.list !== null
+      ? { ...t, list: { ...t.list, templates: t.list.templates.map((x) => (x.name === name ? { ...x, account } : x)) } } : t));
+    setStartAccount((s) => (s?.key === `${project}\u0000${name}` ? { ...s, account } : s));
+  }, []);
+  /** "Save for this pipeline…" in New run and Start (api.md §45.11): E84 for any pipeline, built-in ones too. */
+  const savePipelineAccount = useCallback(async (project: string, name: string, account: string | null) => {
+    if (!server) return;
+    const saved = await server.accounts.setPipeline(project, name, account);
+    pipelineAccountSaved(project, saved.pipeline, saved.account);
+    setPipelinesAgain((n) => n + 1);
+  }, [server, pipelineAccountSaved]);
+
   /** E14, one path or several (api.md §35.3), then E13 again for the list in the server's order. The projects added, as
    *  E13 lists them now. */
   const addListed = useCallback(async (paths: string[], by: AddedBy): Promise<Project[]> => {
@@ -995,11 +1044,11 @@ export function App({
   const focus = block !== null && !newRunOpen && !scheduleOpen && (expanded ?? (chatLike || single?.id === block.id));
 
   /** The Rules panel shows beside a focused chat, else in place of a block's panel; a run's only on its own tab. */
-  const showRules = rulesFor !== null && !newRunOpen && !scheduleOpen && !showStart && !showResult && (selected === null || focus)
+  const showRules = rulesFor !== null && !newRunOpen && !scheduleOpen && !accountsOpen && !showStart && !showResult && (selected === null || focus)
     && (rulesFor.run === null || (rulesFor.run === runId && rulesFor.project === project));
   /** Schedule… (api.md §44.11) takes the panel's place as New run does; New run, a block, Start, Result or Rules opened by
    *  hand close it. */
-  const scheduleShown = scheduleOpen && !newRunOpen;
+  const scheduleShown = scheduleOpen && !newRunOpen && !accountsOpen;
   useEffect(() => {
     if (newRunOpen) setScheduling(null);
   }, [newRunOpen]);
@@ -1050,9 +1099,14 @@ export function App({
 
   // Escape goes back from the focused stage to the pipeline, else closes the detail panel.
   useEffect(() => {
-    if (selected === null && !showStart && !newRunOpen && !showResult && !showRules && !scheduleShown) return;
+    if (selected === null && !showStart && !newRunOpen && !showResult && !showRules && !scheduleShown && !accountsOpen) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape') return;
+      // Accounts… is on top of everything else: it closes first.
+      if (accountsOpen) {
+        setAccountsOpen(false);
+        return;
+      }
       // In the focused stage, Escape in a text box only leaves the box; the next one goes back to the pipeline.
       const t = ev.target;
       if (focus && (t instanceof HTMLTextAreaElement || (t instanceof HTMLInputElement && t.type === 'text'))) {
@@ -1066,7 +1120,7 @@ export function App({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [selected, showStart, newRunOpen, showResult, showRules, scheduleShown, closeRules, close, focus]);
+  }, [selected, showStart, newRunOpen, showResult, showRules, scheduleShown, closeRules, close, focus, accountsOpen]);
 
   /** The active run tab is kept: any POST from it, and anything typed in it (api.md §18.6). */
   const keepRun = useCallback(() => {
@@ -1432,12 +1486,15 @@ export function App({
   const fullProblem = frameworks.list?.find((f) => f.name === 'full')?.problem ?? null;
 
   /** A conflict handed to Claude: Just Claude in that repository's main folder (E11, template solo), then that chat
-   *  opens. `repo`: another project's handle (api.md §19.12), its E13 project found by the folder run-started froze. */
+   *  opens. `repo`: another project's handle (api.md §19.12), its E13 project found by the folder run-started froze.
+   *  The chat runs on the source run's frozen account (api.md §45.2, §45.6): a private run's work never moves to the
+   *  work seat by itself. A run from before §45 names none; the server then resolves it. */
   const askClaude = useCallback(
     async (task: string, repo: string | null = null) => {
       const where = repo === null ? project : handleProject(repo, events, projects)?.id ?? null;
       if (where === null) throw new Error(`Tako no longer lists the project ${repo ?? ''}.`);
-      await createRun(where, { template: 'solo', parameters: { task }, skipped: [] });
+      const account = runAccount(events)?.id;
+      await createRun(where, { template: 'solo', parameters: { task }, skipped: [], ...(account === undefined ? {} : { account }) });
     },
     [project, createRun, events, projects],
   );
@@ -1699,7 +1756,8 @@ export function App({
     onSend: sendToStage,
     handle: (p) => p ?? (loadedProject === null ? '' : homeHandle(loadedProject)),
   };
-  const panel = !newRunOpen && !scheduleOpen && !building && block && blockView && graph && loaded && (
+  // Accounts… takes the panel's place while open (api.md §45.11), as New run and Schedule… do.
+  const panel = !newRunOpen && !scheduleOpen && !accountsOpen && !building && block && blockView && graph && loaded && (
     <DetailPanel
       key={block.id}
       block={block}
@@ -1830,6 +1888,38 @@ export function App({
     />
   );
 
+  // ---- Claude accounts (api.md §45.11) ----
+
+  /** The run header's "Account: Private" or "mixed"; null with one account, or for a run that names none. */
+  const accountWords = manyAccounts(accounts) && graph ? headerAccount(accounts ?? [], graph, events) : null;
+  /** A stage's account on its card, by name, when it differs from the run's (api.md §45.11); with two or more accounts. */
+  const cardAccount = useCallback((block: string): string | null => {
+    if (!manyAccounts(accounts)) return null;
+    const run = runAccount(events)?.id;
+    const own = launchAccount(events, block) ?? frozenAccount(events, block)?.id;
+    return run !== undefined && own !== undefined && own !== run ? accountLabel(accounts ?? [], own) : null;
+  }, [accounts, events]);
+  /** The account the active tab uses (E1/E33 row `account`): its usage block comes first. */
+  const inUseAccount = runTab ? rowsOf(runTab.project).find((r) => r.summary.id === runTab.run)?.summary.account ?? null : null;
+  /** Start's preset (api.md §45.2): the pipeline's saved account from E15, else the project's, else `default`. */
+  const startKey = project !== null && pipeline !== null ? `${project}\u0000${pipeline}` : null;
+  useEffect(() => {
+    if (!server || !showStart || startKey === null || project === null || !manyAccounts(accounts)) return;
+    let live = true;
+    server.templates(project, 'full').then(
+      (list) => {
+        const t = list.templates.find((x) => x.name === pipeline);
+        if (live) setStartAccount({ key: startKey, account: t?.account ?? null });
+      },
+      () => live && setStartAccount({ key: startKey, account: null }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [server, showStart, startKey, project, pipeline, accounts]);
+  const startPreset: Preset | null = startAccount !== null && startAccount.key === startKey
+    ? presetAccount(startAccount.account, projectOf(project)?.account ?? null) : null;
+
   const runsView = (
     <>
       {/* Your own status (api.md §42.8): one choice at a time. Filtered, every group head stays with its `! N`, and a run
@@ -1929,6 +2019,10 @@ export function App({
                             </>
                           )}
                           {r.imported !== null && 'imported · '}
+                          {/* api.md §45.11: the account in use on the status line, only when not the default, so it stands out. */}
+                          {manyAccounts(accounts) && r.account !== null && r.account !== DEFAULT_ACCOUNT && (
+                            <span className={styles.rowAccount} data-row-account>{accountLabel(accounts ?? [], r.account)} · </span>
+                          )}
                           {/* A scheduled run (api.md §44.11): a clock mark and its words, muted. */}
                           {r.schedule && (
                             <span className={scheduleStyles.scheduled}><span aria-hidden="true">{CLOCK}</span> {scheduledWords(r.schedule)} · </span>
@@ -2047,6 +2141,8 @@ export function App({
           onRun={(name) => openNewRun(p.id, name)}
           onSchedule={(name) => openSchedule(p.id, name, null)}
           scheduled={(name) => pipelineScheduled(schedules.list, p.id, name)}
+          onAccount={(name, account) => pipelineAccountSaved(p.id, name, account)}
+          projectAccount={projectOf(p.id)?.account ?? null}
           onArchived={(gone) => {
             // A builder tab showing it closes (api.md §17.7); the lists are read again.
             closeWhere((t) => t.kind === 'pipeline' && t.project === p.id && gone.names.includes(t.name));
@@ -2149,7 +2245,8 @@ export function App({
     () => (server ? { api: server.snippets, project, run: runId, projectName: projectLabel, last: lastSnippetBox, boxes: snippetBoxes, saved: savedSnippet } : null),
     [server, project, runId, projectLabel, savedSnippet],
   );
-  const withPanel = building ? newRunOpen || scheduleShown : (block && !focus) || showStart || newRunOpen || showResult || showRules || scheduleShown;
+  const withPanel = accountsOpen
+    || (building ? newRunOpen || scheduleShown : (block && !focus) || showStart || newRunOpen || showResult || showRules || scheduleShown);
   const builderInitial = building ? initials.current.get(tabKey(building)) ?? null : null;
   // E26's answer is only where the builder starts: a later visit to the tab reads E27.
   const buildingKey = building ? tabKey(building) : null;
@@ -2160,6 +2257,7 @@ export function App({
   return (
     <BackContext.Provider value={back}>
     <SnippetsContext.Provider value={snippetHub}>
+    <AccountsContext.Provider value={accounts}>
     {stopped && (
       <p className={styles.stoppedLine} role="status">
         <strong>{STOPPED}</strong> Open Tako.app, or run <code>tako serve</code> in a terminal. This page reconnects by itself.
@@ -2201,14 +2299,27 @@ export function App({
             refresh={() => server.refreshUsage()}
             onUsage={showUsage}
             dailyBudget={dailyBudget}
-            onSaveDailyBudget={async (b) => {
-              setDailyBudget(await server.saveDailyBudget(b));
+            onSaveDailyBudget={async (b, account) => {
+              const saved = await server.saveDailyBudget(b, account);
+              if (account === undefined) setDailyBudget(saved);
               // The pace follows the days: E33 answers it anew.
               void refreshRuns();
             }}
             onSpend={() => {
               setSpendOpened((n) => n + 1);
               setView('spend');
+            }}
+            accounts={accountUsage?.map((a) => (a.id === DEFAULT_ACCOUNT ? { ...a, usage: newerUsage(a.usage, usage) } : a)) ?? null}
+            inUse={inUseAccount}
+            refreshAccount={(id) => server.refreshAccountUsage(id)}
+            onAccountUsage={(r) => {
+              showAccountReading(r);
+              if (r.account === DEFAULT_ACCOUNT) showUsage(r.usage);
+            }}
+            onAccounts={() => {
+              // The block panel comes back when Accounts… closes without taking the focus from ⋯.
+              setFocusPanel(0);
+              setAccountsOpen(true);
             }}
           />
         )}
@@ -2399,6 +2510,9 @@ export function App({
                 }}
               />
             )}
+            {accountWords && (
+              <span className={styles.runAccount} title={accountWords.title ?? undefined} data-run-account>{accountWords.text}</span>
+            )}
             {modelWords && (
               <RunModel
                 text={modelWords.text}
@@ -2567,6 +2681,7 @@ export function App({
               key={loaded?.id}
               graph={pipelineGraph}
               run={shownRun}
+              accountOf={cardAccount}
               values={values}
               projectName={repoName}
               selectedId={selected}
@@ -2622,7 +2737,7 @@ export function App({
           onDiscard={() => setNewRun((n) => (n === null ? n : { project: n.project, preferred: null, opened: ++opens.current, pick: null, hidden: false }))}
           preferred={newRun.preferred}
           pick={newRun.pick}
-          hidden={newRun.hidden}
+          hidden={newRun.hidden || accountsOpen}
           // The builder opens with the room New run had; New run is put away with what was typed, for New run or Run.
           onEdit={async (t) => {
             if (builderHeld.current) return;
@@ -2632,6 +2747,10 @@ export function App({
           estimate={server ? (body) => server.estimate(newRun.project, body) : undefined}
           usage={usage}
           tickets={server ?? undefined}
+          projectAccount={newRunProject.account}
+          usageOf={(id) => accountUsage?.find((a) => a.id === id)?.usage ?? null}
+          onProjectAccount={(account) => setProjectAccount(newRun.project, account)}
+          onPipelineAccount={(name, account) => savePipelineAccount(newRun.project, name, account)}
         >
           {server && (
             <NewRunRules
@@ -2671,6 +2790,11 @@ export function App({
           tickets={server ?? undefined}
           focusModel={focusModel}
           usage={usage}
+          accountPreset={startPreset}
+          usageOf={(id) => accountUsage?.find((a) => a.id === id)?.usage ?? null}
+          onPipelineAccount={project !== null && pipeline !== null ? (account) => savePipelineAccount(project, pipeline, account) : undefined}
+          onProjectAccount={project !== null ? (account) => setProjectAccount(project, account) : undefined}
+          projectAccount={projectOf(project)?.account ?? null}
         />
       )}
       {!building && showResult && loaded && project !== null && (
@@ -2719,7 +2843,10 @@ export function App({
           load={() => server.templates(scheduling.project, projectOf(scheduling.project)?.framework ?? 'full')}
           estimate={(body) => server.estimate(scheduling.project, body)}
           usage={usage}
+          projectAccount={projectOf(scheduling.project)?.account ?? null}
+          usageOf={(id) => accountUsage?.find((a) => a.id === id)?.usage ?? null}
           dailyPause={dailyBudget?.mode === 'pause'}
+          dailyBudgetOf={(id) => (id === DEFAULT_ACCOUNT ? dailyBudget : accountUsage?.find((a) => a.id === id)?.dailyBudget ?? null)}
           save={(body) => server.schedules.save(body)}
           switchOn={(id) => server.schedules.switch(id, true)}
           kept={scheduleDrafts.current.get(scheduleKey(scheduling)) ?? null}
@@ -2732,8 +2859,12 @@ export function App({
           onClose={() => setScheduling(null)}
         />
       )}
+      {accountsOpen && server && (
+        <AccountsPanel api={server.accounts} onChange={setAccounts} onClose={() => setAccountsOpen(false)} />
+      )}
       {!focus && panel}
     </div>
+    </AccountsContext.Provider>
     </SnippetsContext.Provider>
     </BackContext.Provider>
   );

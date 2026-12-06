@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"5e1c0a77-2b1d-4c3e-9f4a-0b7d1e2c3a01","cwd":"/Users/you/dev/notes","message":{"role":"user","content":"Why does the export time out?"}}
+{"type":"assistant","sessionId":"5e1c0a77-2b1d-4c3e-9f4a-0b7d1e2c3a01","message":{"role":"assistant","content":[{"type":"text","text":"It scans the whole table."}]}}

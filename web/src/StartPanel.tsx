@@ -10,6 +10,8 @@ import { TicketField, useCursorAtEnd, useTicketTask, type TicketApi } from './Li
 import { DailyStartGuard } from './BudgetPauseCard';
 import { ConductorChoice } from './ConductorChoice';
 import { conductRefusal } from './conduct';
+import { SaveAccount, useAccounts } from './AccountPicker';
+import { DEFAULT_ACCOUNT, defaultChoice, otherAccount, projectChoice, workSeatLine, type Preset } from './accounts';
 import styles from './DetailPanel.module.css';
 
 export interface StartPanelProps {
@@ -34,10 +36,29 @@ export interface StartPanelProps {
   focusModel?: number;
   /** E33's reading (api.md §32.4), for the words of a daily budget refusal. */
   usage?: ClaudeUsage | null;
+  /** Where the run's account comes from (api.md §45.2): the pipeline's saved one (E15), the project's (E13), or
+   *  `default`; null while E15 is read. */
+  accountPreset?: Preset | null;
+  /** The work-seat line's "Save for this pipeline…" (api.md §45.11): E84, any pipeline; null clears. Rejects with the
+   *  server's words. Absent, no such button. */
+  onPipelineAccount?: (account: string | null) => Promise<void>;
+  /** "Set for this project…": E83; null clears. Absent, no such button. */
+  onProjectAccount?: (account: string | null) => Promise<void>;
+  /** The project's own account (E13), what "Set for this project…" shows first. */
+  projectAccount?: string | null;
+  /** An account's reading (api.md §45.6): a daily budget refusal's words for a run on another account than `default`. */
+  usageOf?: (account: string) => ClaudeUsage | null;
 }
 
 /** A ready run (api.md E4): its parameters, a switch per optional block, and Start. No structure editing. */
-export function StartPanel({ graph, draft, onChange, sending, error, focusFirst, onClose, onStart, estimate, tickets, focusModel = 0, usage = null }: StartPanelProps) {
+export function StartPanel({
+  graph, draft, onChange, sending, error, focusFirst, onClose, onStart, estimate, tickets, focusModel = 0, usage = null, accountPreset = null, onPipelineAccount, usageOf, onProjectAccount, projectAccount = null,
+}: StartPanelProps) {
+  const accounts = useAccounts();
+  const seat = accounts && accountPreset ? workSeatLine([...accounts], accountPreset, draft.account) : null;
+  const other = accounts && accountPreset ? otherAccount([...accounts], accountPreset.id) : null;
+  const runAccountId = draft.account ?? accountPreset?.id ?? 'default';
+  const runUsage = accounts && runAccountId !== 'default' && usageOf ? usageOf(runAccountId) : usage;
   const start = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (focusFirst > 0) start.current?.focus();
@@ -158,12 +179,39 @@ export function StartPanel({ graph, draft, onChange, sending, error, focusFirst,
           general={draft.general ?? {}}
           onGeneral={(general) => onChange({ ...draft, general })}
           focusGeneral={focusModel}
+          account={accounts && accountPreset ? {
+            accounts, preset: accountPreset, value: draft.account,
+            onChange: (account) => {
+              const { account: _was, ...rest } = draft;
+              onChange(account === undefined ? rest : { ...rest, account });
+            },
+          } : undefined}
         />
         <BudgetFields draft={budgetDraft} onChange={(budget) => onChange({ ...draft, budget })} problem={budgetOf(budgetDraft).problem} />
         {error && error.field === null && !error.anyway && <p role="alert" className={styles.error}>{error.message}</p>}
         <button ref={start} type="submit" className={styles.start} disabled={sending || budgetProblem !== null}>Start</button>
+        {seat !== null && (
+          <p className={styles.workSeat} data-work-seat>
+            <span>{seat}</span>
+            {other && <button type="button" onClick={() => onChange({ ...draft, account: other.id })}>Use {other.name}</button>}
+            {accounts && onPipelineAccount && (
+              <SaveAccount
+                opener="Save for this pipeline…" label={`Saved account of ${graph.pipeline}`} accounts={accounts}
+                value={accountPreset?.from === 'pipeline' ? accountPreset.id : undefined} onSave={onPipelineAccount}
+                inherit={projectChoice(accounts, projectAccount)} inheritId={projectAccount ?? DEFAULT_ACCOUNT}
+              />
+            )}
+            {accounts && onProjectAccount && (
+              <SaveAccount
+                opener="Set for this project…" label="Account for the project" accounts={accounts} value={projectAccount ?? undefined}
+                inherit={defaultChoice(accounts)} inheritId={DEFAULT_ACCOUNT}
+                onSave={onProjectAccount}
+              />
+            )}
+          </p>
+        )}
         {error?.anyway && (
-          <DailyStartGuard usage={usage} refusal={error.message} disabled={sending || budgetProblem !== null} onAnyway={() => onStart(true)} />
+          <DailyStartGuard usage={runUsage} refusal={error.message} disabled={sending || budgetProblem !== null} onAnyway={() => onStart(true)} />
         )}
       </form>
     </aside>

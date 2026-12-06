@@ -416,7 +416,8 @@ subtest 'E11 with a five_hour budget: paused before b, needs you in E1 and E33' 
     is-deeply events-of($run-id).head<budget>, { five_hour => 0.7 }, 'run-started carries the budget';
     my %row = e1-row($run-id);
     is-deeply %row<pause>, { reason => 'budget', reached => { five_hour => 0.72, seen_at => %row<pause><reached><seen_at> },
-                             budget => { five_hour => 0.7 }, resumes_at => DateTime.new($resets, timezone => $*TZ).later(:1minute).Str },
+                             budget => { five_hour => 0.7 }, resumes_at => DateTime.new($resets, timezone => $*TZ).later(:1minute).Str,
+                             account => 'default' },      # api.md §45.4: whose reading reached it
         'E1 row: pause';
     is get('/api/runs')<json><runs>[0]<id>, $run-id, 'E1: needs you, so first';
     my $p = get('/api/all-runs')<json><projects>.first(*<id> eq $pid);

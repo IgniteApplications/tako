@@ -13,7 +13,7 @@ use Tako::Usage;
 has IO::Path $.home is required;    #= where ~/.tako lives
 has Lock $!lock = Lock.new;
 has %!runs;                         # path of events.jsonl -> {size, modified, facts}
-has $!history;                      # {size, modified, per-dollar} of ~/.tako/usage.jsonl
+has %!history;                      # account id -> {size, modified, per-dollar} of its usage.jsonl
 has $!projects;                     # {stamp, paths}: E13's list, hidden projects included
 has atomicint $.folds = 0;          #= logs read and folded so far (tests)
 
@@ -98,8 +98,14 @@ sub ids-in(%node --> List) {
 #| Tako::Usage computes it (Nil: unknown yet); `template`: the template's name;
 #| `defaults`: performer -> `{model, effort}`, what the agent file or the
 #| fallback gives (api.md §24.1 rows 4 and 5); each stage row carries them.
+#| `account` (api.md §45.6): the run's account; `stage-accounts`: block id
+#| -> the account a `stages` choice gives it; each stage row carries its
+#| account. `five_hour` and `per_dollar` count the stages on the run's
+#| account (with `per-dollar`, its factor); `other_accounts` the others,
+#| each with its factor from `per-dollar-of`.
 sub estimate(%graph, :%parameters, :@skipped, :@runs, Str :$here!, :%handles,
-             :$per-dollar, Str :$template!, :&defaults --> Hash) is export {
+             :$per-dollar, Str :$template!, :&defaults, Str :$account = 'default',
+             :%stage-accounts, :&per-dollar-of --> Hash) is export {
     my %values = |(%graph<parameters> // []).grep({ .<default>.defined }).map({ .<name> => .<default> }),
                  |%parameters;
     # The samples, by project and bare name, by bare name, and all of them.
@@ -124,7 +130,7 @@ sub estimate(%graph, :%parameters, :@skipped, :@runs, Str :$here!, :%handles,
         %( low => GUESS-LOW, high => GUESS-HIGH, from => 'guess' )
     }
     my @mine = @runs.grep({ ($_<facts><pipeline> // '') eq $template });
-    my (@stages, @loops);
+    my (@stages, @loops, %sums, @order);
     my ($low, $high) = 0, 0;
     my sub walk(@nodes, $ml, $mh, Bool $maybe) {
         for @nodes -> %n {
@@ -145,27 +151,40 @@ sub estimate(%graph, :%parameters, :@skipped, :@runs, Str :$here!, :%handles,
                     my $performer = performer-of(%n, %values);
                     my %c = cost-of($performer);
                     my %d = &defaults ?? defaults($performer) !! {};
+                    my $on = %stage-accounts{%n<id>} // $account;
                     @stages.push: %( block => %n<id>, performer => $performer || Any,
                                      model => %d<model> // Any, effort => %d<effort> // Any,
                                      low => cents(%c<low>), high => cents(%c<high>),
-                                     from => %c<from>, chat => so %n<interactive> );
+                                     from => %c<from>, chat => so %n<interactive>, account => $on );
+                    my $sum := %sums{$on} //= do { @order.push: $on; %( low => 0, high => 0 ) };
                     $low  += $ml * %c<low> unless $m;
                     $high += $mh * %c<high>;
+                    $sum<low>  += $ml * %c<low> unless $m;
+                    $sum<high> += $mh * %c<high>;
                 }
             }
         }
     }
     walk(%graph<blocks> // [], 1, 1, False);
     my $guesses = @stages.grep(*<from> eq 'guess').elems;
-    my $five = $per-dollar.defined
-        ?? %( low  => min(1, floor($low * $per-dollar * 100 + 1e-9) / 100),
-              high => min(1, ceiling($high * $per-dollar * 100 - 1e-9) / 100) )
-        !! Any;
+    my sub five($l, $h, $pd) {
+        $pd.defined ?? %( low  => min(1, floor($l * $pd * 100 + 1e-9) / 100),
+                          high => min(1, ceiling($h * $pd * 100 - 1e-9) / 100) ) !! Any
+    }
+    my sub factor($pd) { $pd.defined ?? ($pd * 10_000).round / 10_000 !! Any }
+    my %mine = %sums{$account} // %( low => 0, high => 0 );
+    # Without other accounts the run's share is the whole run, as before §45.
+    %mine = %( :$low, :$high ) if %sums.keys.grep(* ne $account) == 0;
+    my @other = @order.grep(* ne $account).map(-> $a {
+        my $pd = &per-dollar-of ?? per-dollar-of($a) !! Any;
+        %( account => $a, cost => %( low => cents(%sums{$a}<low>), high => cents(%sums{$a}<high>) ),
+           five_hour => five(%sums{$a}<low>, %sums{$a}<high>, $pd), per_dollar => factor($pd) )
+    });
     %( cost => %( low => cents($low), high => cents($high) ),
-       five_hour => $five,
-       per_dollar => $per-dollar.defined ?? ($per-dollar * 10_000).round / 10_000 !! Any,
+       five_hour => five(%mine<low>, %mine<high>, $per-dollar),
+       per_dollar => factor($per-dollar),
        basis => !$guesses ?? 'history' !! $guesses == @stages ?? 'guess' !! 'partly-guess',
-       stages => @stages, loops => @loops )
+       stages => @stages, loops => @loops, account => $account, other_accounts => @other.Array )
 }
 
 # --- The memos ----------------------------------------------------------------------
@@ -205,16 +224,18 @@ method runs(@paths --> List) {
     }
 }
 
-#| `per_dollar` from `~/.tako/usage.jsonl`, folded again only when the
-#| file's size or modified time differs; Nil without a kept window.
-method per-dollar() {
-    my $file = history-file($!home);
+#| `per_dollar` of ACCOUNT from its `usage.jsonl` (api.md §45.5), folded
+#| again only when the file's size or modified time differs; Nil without
+#| a kept window.
+method per-dollar(Str $account = 'default') {
+    my $file = history-file($!home, $account);
     my ($size, $modified) = (try $file.s), (try $file.modified);
     return Nil without $modified;
     $!lock.protect: {
-        return $!history<value> if $!history && $!history<size> == $size && $!history<modified> == $modified;
-        my $value = per-dollar(read-history(:$!home));
-        $!history = %( :$size, :$modified, value => $value.defined ?? $value !! Nil );
-        $!history<value>
+        my $h = %!history{$account};
+        return $h<value> if $h && $h<size> == $size && $h<modified> == $modified;
+        my $value = per-dollar(read-history(:$!home, :$account));
+        %!history{$account} = %( :$size, :$modified, value => $value.defined ?? $value !! Nil );
+        %!history{$account}<value>
     }
 }

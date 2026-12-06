@@ -1,0 +1,61 @@
+{
+ "runs": [
+  {
+   "id": "account-switch",
+   "pipeline": "solo",
+   "state": "waiting",
+   "waits": [
+    {
+     "block": "work",
+     "reason": "turn",
+     "tool": null
+    }
+   ],
+   "started": "2026-12-06T09:20:00+01:00",
+   "updated": "2026-12-06T09:28:10+01:00",
+   "cost": 0.44,
+   "problems": 0,
+   "imported": null,
+   "worktree": null,
+   "archived": null,
+   "account": "private"
+  },
+  {
+   "id": "account-switch-lost",
+   "pipeline": "solo",
+   "state": "waiting",
+   "waits": [
+    {
+     "block": "work",
+     "reason": "turn",
+     "tool": null
+    }
+   ],
+   "started": "2026-12-06T09:20:00+01:00",
+   "updated": "2026-12-06T09:28:10+01:00",
+   "cost": 0.44,
+   "problems": 0,
+   "imported": null,
+   "worktree": null,
+   "archived": null,
+   "account": "private"
+  },
+  {
+   "id": "mixed-accounts",
+   "pipeline": "bugfix",
+   "state": "running",
+   "waits": [],
+   "started": "2026-12-06T10:02:00+01:00",
+   "updated": "2026-12-06T10:04:31+01:00",
+   "cost": 0.62,
+   "problems": null,
+   "imported": null,
+   "worktree": {
+    "branch": "tako/mixed-accounts",
+    "state": "open"
+   },
+   "archived": null,
+   "account": "default"
+  }
+ ]
+}

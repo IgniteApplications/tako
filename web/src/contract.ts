@@ -53,11 +53,15 @@ interface AskedFields { modelRequested?: string; effortRequested?: string | null
 
 /** One block's choice for this run (api.md §24.2 `stages`), keys as on the wire. A key left out: from the agent file.
  *  `effort` null: none, even if the agent file has one. */
-export interface StageChoice { model?: string; effort?: string | null }
+export interface StageChoice { model?: string; effort?: string | null; /** api.md §45.2: the block's account id. */ account?: string }
 
 /** Chat fields (api.md §10.1), on the events that begin a turn or answer in one. `attachments`: file names in
  *  the run's attachments/ folder (E18). */
 interface ChatFields { turn?: number; mode?: ChatMode; stream?: number; attachments?: string[] }
+
+/** api.md §45.4: the account id a launch uses, on `block-started` and a chat's turn-starting `block-continued`; absent on
+ *  runs from before (they ran on `default`). */
+interface AccountFields { account?: string }
 
 /** Chat waits (api.md §10.1): `turn` ends a turn with its `cost` and `duration`; `verdicts` when the pipeline tests the
  *  block. `tool` asks to use `tool` with `input`; `text` is Claude's description (the plan, for ExitPlanMode).
@@ -75,6 +79,8 @@ export type HumanAnsweredEvent = EventBase & {
   attachments?: string[]; mode?: ChatMode; verdict?: string; answers?: Answers;
   /** As E5 sent them (api.md §24.3); absent when not sent. */
   model?: string; effort?: string | null;
+  /** api.md §45.4: as E5 sent it; absent when not sent. */
+  account?: string;
 };
 /** The user pressed Stop in a chat (E17). The block stays running until its turn wait. */
 export type BlockInterruptedEvent = EventBase & { type: 'block-interrupted'; block: string };
@@ -90,12 +96,16 @@ export type LoopRoundEvent = EventBase & { type: 'loop-round'; block: string; ro
 /** `tree`: the snapshot of the worktree before the stage (api.md §30.3); absent in the main tree and on older runs. */
 /** `message`: an imported stage's prompt, as the session sent it (api.md §8.1). */
 /** `project`: the handle of the other project the stage works in (api.md §19.11); absent: the home tree. */
-export type BlockStartedEvent = EventBase & ChatFields & AskedFields & {
+export type BlockStartedEvent = EventBase & ChatFields & AskedFields & AccountFields & {
   type: 'block-started'; block: string; performer?: string; command?: string; round?: number; message?: string; project?: string;
   tree?: string;
 };
 /** In a chat: `reason` `answer` or `chat` begins turn `turn` with the user's `message`; `allow`, `always`, `deny` go on after a tool answer. */
-export type BlockContinuedEvent = EventBase & ChatFields & AskedFields & { type: 'block-continued'; block: string; reason?: string; message?: string };
+/** api.md §45.4, §45.8: a turn on another account than the chat's last names the old one in `accountFrom`, with
+ *  `transcript` `copy`; reason `session-lost` with `detail` when that copy failed. */
+export type BlockContinuedEvent = EventBase & ChatFields & AskedFields & AccountFields & {
+  type: 'block-continued'; block: string; reason?: string; message?: string; accountFrom?: string; transcript?: string; detail?: string;
+};
 export type BlockFailedEvent = EventBase & { type: 'block-failed'; block: string; class?: string; detail?: string };
 export type BlockSkippedEvent = EventBase & { type: 'block-skipped'; block: string; reason?: string };
 /** `until`: when the usage limit resets, as the runner writes it (Runner.rakumod: local time, ISO 8601). */
@@ -117,7 +127,14 @@ export type RunStartedEvent = EventBase & {
   conductor?: Conductor; conductorPrompt?: { file: string; hash: string };
   /** api.md §44.5: the schedule that started it, written only by E79; absent: started by hand. */
   schedule?: RunSchedule;
+  /** api.md §45.2: the run's account, resolved once at start, and which source gave it; absent: `default` (from before). */
+  account?: RunAccount;
 };
+/** Where a run's account came from (api.md §45.2): the body at New run or Start, the pipeline's saved one (E84), the
+ *  project's (E83), or the fallback. */
+export const ACCOUNT_FROM = ['run', 'pipeline', 'project', 'default'] as const;
+export type AccountFrom = (typeof ACCOUNT_FROM)[number];
+export interface RunAccount { id: string; from: AccountFrom }
 /** Who conducts a run (api.md §34.4): Tako's runner, or one Claude session. */
 export type Conductor = 'tako' | 'session';
 /** The trackers a ticket comes from (api.md §28.1). */
@@ -161,6 +178,8 @@ export interface BudgetReached { fiveHour?: number; seenAt?: string; cost?: numb
  *  stage that did not start, and when a `five_hour` pause resumes by itself (null for `cost`). */
 export type RunPausedEvent = EventBase & {
   type: 'run-paused'; block?: string; reason?: string; budget?: Budget; reached?: BudgetReached; next?: string; resumesAt?: string | null;
+  /** api.md §45.4: whose reading reached the budget. */
+  account?: string;
 };
 /** `budget`: the new budget, null for none; absent: unchanged. `reason` `window reset`: the server resumed it (§23.4). */
 export type RunResumedEvent = EventBase & { type: 'run-resumed'; block?: string; reason?: string; budget?: Budget | null };
@@ -292,6 +311,8 @@ export interface RunSummary {
   resume: Resume | null;
   /** api.md §44.10: the run's `run-started.schedule`; null when started by hand, and from a server before it. */
   schedule: RunSchedule | null;
+  /** api.md §45.5: the account in use; null from a server before it. */
+  account: string | null;
 }
 
 /** Why a run is paused (api.md §23.4): `you` pressed Pause (E6), or it reached its `budget`. `next`: the stage that did not
@@ -341,7 +362,17 @@ export interface DailyBudget { days: Weekday[]; mode: DailyBudgetMode }
 
 /** E33 (api.md §18.1): the projects, the newest usage reading (null before Tako's first reading), and the daily share
  *  setting (§32.4; null from a server before it). */
-export interface AllRuns { projects: AllRunsProject[]; usage: ClaudeUsage | null; dailyBudget: DailyBudget | null }
+export interface AllRuns {
+  projects: AllRunsProject[]; usage: ClaudeUsage | null; dailyBudget: DailyBudget | null;
+  /** api.md §45.5: one entry per account, in registry order; null from a server before it. */
+  accounts: AccountUsage[] | null;
+}
+
+/** E33 `accounts`, one entry (api.md §45.5): the account's newest reading (null before its first), its pace inside it,
+ *  and its daily share setting. */
+export interface AccountUsage {
+  id: string; name: string; plan: string | null; managed: boolean; loggedIn: boolean; usage: ClaudeUsage | null; dailyBudget: DailyBudget | null;
+}
 
 /** `line`: null when the problem is about the whole file. */
 export interface Problem { check: string; file: string; line: number | null; block: string | null; message: string }
@@ -376,6 +407,8 @@ export interface StartBody {
   conductor?: Conductor;
   /** api.md §34.4: a conducted run's one model and effort (its one session); absent: Claude Code's default. */
   model?: string; effort?: string | null;
+  /** api.md §45.7: a change at Start, for this run only; absent: the pipeline's, else the project's, else `default`. */
+  account?: string;
 }
 
 /** E7 body (api.md §23.4, §32.6): `budget` the new one, null for none; absent on a pause from E6. `daily_budget: false`:
@@ -394,6 +427,8 @@ export interface Attachment { name: string; type: string; data: string }
  *  (api.md §24.2; effort null: back to none). */
 export interface AnswerMore {
   text?: string; attachments?: Attachment[]; mode?: ChatMode; verdict?: string; answers?: Answers; model?: string; effort?: string | null;
+  /** api.md §45.7, §45.8: a chat's next turn on another account (`answer` on a turn wait only). */
+  account?: string;
 }
 
 /** E5 `answers` on an `AskUserQuestion` wait (api.md §10.7): each question's text to the chosen label, the labels of a
@@ -409,7 +444,7 @@ export interface Question {
 export type AnswerBody = AnswerMore & { waiting: number; choice: Choice };
 
 /** E16 body: continue a finished stage as a chat. */
-export interface ChatBody { text: string; attachments?: Attachment[]; mode?: ChatMode; model?: string; effort?: string | null }
+export interface ChatBody { text: string; attachments?: Attachment[]; mode?: ChatMode; model?: string; effort?: string | null; account?: string }
 
 /** E20: whether E21 would merge now (api.md §11.4). Asked from git on every call, never in the log.
  *  `into`: the main tree's branch (null on a detached or unborn HEAD); `run`: a run working in the main tree. */
@@ -445,6 +480,8 @@ export interface Project {
   framework: string;
   /** Whether it is framework ready (api.md §14.2); null from a server before readiness. */
   readiness: Readiness | null;
+  /** Its own account (api.md §45.7 E83), an id; null when none is set, and from a server before it. */
+  account: string | null;
 }
 /** E56 (api.md §35.2), one subfolder: `git` when it has a `.git` folder; `listed` its E13 id when listed, else null. */
 export interface Folder { name: string; path: string; git: boolean; listed: string | null }
@@ -480,6 +517,8 @@ export interface Template {
   name: string; source: (typeof TEMPLATE_SOURCES)[number]; purpose: string; parameters: TemplateParameter[];
   optional: OptionalBlock[]; task: string | null; context: string | null; tree: (typeof TEMPLATE_TREES)[number];
   problem: string | null;
+  /** The pipeline's saved account (api.md §45.7 E84), an id; null when none is saved, and from a server before it. */
+  account: string | null;
 }
 /** One pipeline in History (api.md §17.6): `name` is where Restore puts it, `file` its path in `.tako/archive/`. */
 export interface ArchivedTemplate { name: string; file: string; purpose: string }
@@ -507,6 +546,8 @@ export interface NewRunBody {
   conductor?: Conductor;
   /** api.md §34.4: a conducted run's one model and effort (its one session); absent: Claude Code's default. */
   model?: string; effort?: string | null;
+  /** api.md §45.7: a change at New run, for this run only; absent: the pipeline's, else the project's, else `default`. */
+  account?: string;
 }
 
 // ---- Tickets: Linear and Jira (api.md §26, §28) ----
@@ -527,8 +568,9 @@ export interface JiraKey { credentials: boolean; site: string; name: string | nu
 
 // ---- Usage estimate (api.md §23.3) ----
 
-/** E38 body: E11's; only agent parameters and `skipped` change the answer. */
-export type EstimateBody = Pick<NewRunBody, 'template' | 'parameters' | 'skipped'>;
+/** E38 body: E11's; only agent parameters, `skipped` and the accounts change the answer. `account` and `stages`
+ *  (api.md §45.6): the run's account change and each stage's own account, as E11 takes them. */
+export type EstimateBody = Pick<NewRunBody, 'template' | 'parameters' | 'skipped'> & { account?: string; stages?: Record<string, StageChoice> };
 export interface Range { low: number; high: number }
 export const ESTIMATE_BASES = ['history', 'guess', 'partly-guess'] as const;
 export const ESTIMATE_FROM = ['project', 'all', 'guess'] as const;
@@ -538,14 +580,23 @@ export const ESTIMATE_FROM = ['project', 'all', 'guess'] as const;
 export interface EstimateStage {
   block: string; performer: string | null; low: number; high: number; from: (typeof ESTIMATE_FROM)[number]; chat: boolean;
   model: string | null; effort: string | null;
+  /** api.md §45.6: the account the stage runs on; null from a server before it. */
+  account: string | null;
 }
 /** A loop's rounds and the `runs` of history behind them (0: the defaults). */
 export interface EstimateLoop { block: string; low: number; high: number; max: number; runs: number }
-/** E38's 200. `cost` in dollars; `fiveHour` the run's share of the window, 0 to 1, null while `perDollar` is unknown. */
+/** E38's 200. `cost` in dollars, all stages; `fiveHour` the run's share of its account's window, 0 to 1, null while
+ *  `perDollar` is unknown. With stages on other accounts (api.md §45.6), `fiveHour` and `perDollar` count the run's
+ *  account's stages only, and `otherAccounts` the others, each with its own window share. */
 export interface Estimate {
   cost: Range; fiveHour: Range | null; perDollar: number | null; basis: (typeof ESTIMATE_BASES)[number];
   stages: EstimateStage[]; loops: EstimateLoop[];
+  /** The run's account; null from a server before §45. */
+  account: string | null;
+  otherAccounts: OtherAccountEstimate[];
 }
+/** E38 `other_accounts`, one entry (api.md §45.6). */
+export interface OtherAccountEstimate { account: string; cost: Range; fiveHour: Range | null; perDollar: number | null }
 
 // ---- Frameworks (api.md §12) ----
 
@@ -770,6 +821,8 @@ export interface RuleRow {
 }
 /** E66's 200. `frozen`: the run's own recorded rules (false without `run`, and for a run from before §40). */
 export interface RulesAnswer {
+  /** api.md §45.9: the run's account (with `run`), else the project's resolved one; null from a server before it. */
+  account: RulesAccount | null;
   switches: RuleSwitches;
   /** `switches.sandbox.caveat_on` (api.md §41.7): the caveat the sandbox row has when on, shown before turning it on. */
   sandboxCaveatOn: string;
@@ -781,6 +834,8 @@ export interface RulesAnswer {
   cut: boolean;
   problem: string | null;
 }
+/** E66 `account` (api.md §45.9). */
+export interface RulesAccount { id: string; name: string; plan: string | null; org: string | null; managed: boolean }
 /** E67's body: one or more switches, `null` removes the key from that file. */
 export type RuleValues = Partial<Record<RuleSwitchName, boolean | null>>;
 export type RulesBody = ({ scope: 'mine' } | { scope: 'project'; project: string }) & RuleValues;
@@ -824,6 +879,8 @@ export interface Spend {
   outside: { share: number; why: null } | { share: null; why: 'above' } | null;
   projects: SpendProject[];
   gaps: { imported: number; unsplit: number };
+  /** api.md §45.6: the account it counts; null from a server before it (then `default`). */
+  account: string | null;
 }
 
 // ---- Scheduled runs (api.md §44, ADR-043) ----
@@ -874,3 +931,16 @@ export interface ScheduleSaved { id: string; installed: boolean; error: string |
 
 /** E77's 200 (api.md §44.8); `error` when switching on could not load the LaunchAgent. */
 export interface ScheduleSwitched { on: boolean; installed: boolean; error: string | null }
+
+// ---- Claude accounts (api.md §45, ADR-044) ----
+
+/** One account of E80 (api.md §45.7). `dir`: null for `default`, Claude Code's own login. `email`, `org`, `plan`,
+ *  `checked`: from the last E82, null before. `managed`: a Team or Enterprise seat. `login`: the one terminal command
+ *  that logs it in. `problem`: E82 found Claude Code reading another folder, in the server's words; else null. */
+export interface Account {
+  id: string; name: string; dir: string | null; email: string | null; org: string | null; plan: string | null;
+  loggedIn: boolean; managed: boolean; checked: string | null; login: string; problem: string | null;
+}
+
+/** E35's 200 (api.md §45.5): the account it answers for and its reading. */
+export interface AccountReading { account: string; usage: ClaudeUsage | null }

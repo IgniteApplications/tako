@@ -13,7 +13,7 @@ import { ev, recorded } from './fixtures.test-util';
 import type { EstimateStage } from './contract';
 
 const row = (block: string, model: string | null = 'sonnet', effort: string | null = 'high'): EstimateStage =>
-  ({ block, performer: 'backend-engineer', low: 0, high: 1, from: 'guess', chat: false, model, effort });
+  ({ block, performer: 'backend-engineer', low: 0, high: 1, from: 'guess', chat: false, model, effort, account: null });
 
 describe('the contract (api.md §24.2, §24.3)', () => {
   it('reads the asked and the real model, and keeps an effort of null apart from none sent', () => {

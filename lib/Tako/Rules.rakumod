@@ -1080,7 +1080,8 @@ sub suggest-input(Str $text --> Str) {
 #| none}`, `{template: co-author}` or `{template: commit-guard}` with `why`; Claude Code missing, a
 #| failed or unusable call `suggestion: Nil` with `why` in plain words.
 #| The cost goes to usage.jsonl.
-sub suggest-must(@claude, Str $text, IO::Path :$home!, :%settings --> Hash) is export {
+#| `account` (`{id, dir}`, api.md §45.2): the project's account; none is `default`.
+sub suggest-must(@claude, Str $text, IO::Path :$home!, :%settings, :%account --> Hash) is export {
     return %( suggestion => Nil, cost => 0,
               why => "Claude Code not found (\"{@claude.join(' ')}\"). Pick a template yourself." )
         unless @claude && command-found(@claude[0]);
@@ -1089,12 +1090,12 @@ sub suggest-must(@claude, Str $text, IO::Path :$home!, :%settings --> Hash) is e
     my $stream = $cwd.add("stream-{$*PID}-{(^1_000_000_000).pick}.jsonl");
     my @args = |refresh-args(SUGGEST-PROMPT), '--json-schema', suggest-schema(),
                |(('--settings', to-json(%settings, :!pretty, :sorted-keys)) if %settings);
-    my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home, input => suggest-input($text), :stoppable);
+    my %call = invoke(@claude, @args, :$cwd, :$stream, :no-progress(60), :$home, input => suggest-input($text), :stoppable, :%account);
     try $stream.unlink;
     return %( suggestion => Nil, cost => 0, why => "Claude Code did not start: {%call<spawn-error>} Pick a template yourself." )
         if %call<spawn-error>;
     my $cost = (try exec-totals(%call<lines>)<cost>) // 0;     # a cost that is no number: 0, never a 500
-    record-cost($cost, :$home);
+    record-cost($cost, :$home, account => %account<id>);
     $cost = ($cost * 1_000_000).round / 1_000_000;
     my $result = %call<lines>.grep({ $_ ~~ Associative && ($_<type> // '') eq 'result' }).tail;
     my $so = $result && !$result<is_error> ?? $result<structured_output> !! Nil;

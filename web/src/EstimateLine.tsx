@@ -46,7 +46,10 @@ export function useEstimate(
 
 /** New run's one line under Start (api.md §23.5): what a run would roughly use. The tooltip says what each number is
  *  based on. Nothing without an answer: the line is a guide, never a reason not to start. */
-export function EstimateLine({ estimate, usage, budget }: { estimate: Estimate | null; usage: ClaudeUsage | null; budget: Budget | null }) {
+/** `nameOf`: an account's name, for a run with stages on several accounts (api.md §45.6). */
+export function EstimateLine({ estimate, usage, budget, nameOf }: {
+  estimate: Estimate | null; usage: ClaudeUsage | null; budget: Budget | null; nameOf?: (id: string) => string;
+}) {
   if (estimate === null) return null;
-  return <p className={styles.hint} title={estimateBasis(estimate)}>{estimateLine(estimate, usage, budget)}</p>;
+  return <p className={styles.hint} title={estimateBasis(estimate, nameOf)}>{estimateLine(estimate, usage, budget, nameOf)}</p>;
 }

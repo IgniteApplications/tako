@@ -7,7 +7,14 @@ unit module Tako::Usage;
 
 use JSON::Fast;
 
-sub usage-file(IO::Path $home --> IO::Path) is export { $home.add('.tako/usage.json') }
+#| Where the readings of ACCOUNT live (api.md §45.5): `~/.tako` for
+#| `default` (or none), `~/.tako/usage/<id>/` for any other. Each reading
+#| is filed under the account Tako started the process with.
+sub usage-root(IO::Path $home, $account? --> IO::Path) is export {
+    ($account // 'default') eq 'default' ?? $home.add('.tako') !! $home.add(".tako/usage/$account")
+}
+
+sub usage-file(IO::Path $home, $account? --> IO::Path) is export { usage-root($home, $account).add('usage.json') }
 
 #| Unix seconds as ISO 8601 with the local offset; Nil when not a number.
 sub iso-of($seconds --> Str) {
@@ -69,9 +76,9 @@ sub usage-of($line, Str :$seen = DateTime.now.truncated-to('second').Str --> Has
 #| the reading, or Nil. A failed write is noted, never thrown: a stage
 #| must not fail over a usage number. The reading is also appended to
 #| `~/.tako/usage.jsonl` (api.md §23.2).
-sub record-usage($line, IO::Path :$home! --> Hash) is export {
+sub record-usage($line, IO::Path :$home!, :$account --> Hash) is export {
     my %u = usage-of($line) // return Hash;
-    my $file = usage-file($home);
+    my $file = usage-file($home, $account);
     my $tmp = $file.parent.add("usage.json.{$*PID}-{(^1_000_000_000).pick}.tmp");
     {
         $file.parent.mkdir;
@@ -79,18 +86,18 @@ sub record-usage($line, IO::Path :$home! --> Hash) is export {
         $tmp.rename($file);
         CATCH { default { try $tmp.unlink; note "Tako: cannot write {$file.Str}: {.message}" } }
     }
-    append-history(%( at => %u<seen_at>, five_hour => %u<five_hour>, seven_day => %u<seven_day> ), :$home);
+    append-history(%( at => %u<seen_at>, five_hour => %u<five_hour>, seven_day => %u<seven_day> ), :$home, :$account);
     %u
 }
 
 # --- The usage history (api.md §23.2) -------------------------------------------
 
-sub history-file(IO::Path $home --> IO::Path) is export { $home.add('.tako/usage.jsonl') }
+sub history-file(IO::Path $home, $account? --> IO::Path) is export { usage-root($home, $account).add('usage.jsonl') }
 
 #| Appends one line to `~/.tako/usage.jsonl`: open, write, close. Never
 #| rewritten. A failed append is noted, never thrown.
-sub append-history(%line, IO::Path :$home! --> Bool) {
-    my $file = history-file($home);
+sub append-history(%line, IO::Path :$home!, :$account --> Bool) {
+    my $file = history-file($home, $account);
     {
         $file.parent.mkdir;
         my $fh = $file.open(:a);
@@ -103,15 +110,15 @@ sub append-history(%line, IO::Path :$home! --> Bool) {
 
 #| Appends the cost line of one Tako call (a stage execution's call, a chat
 #| turn, a usage refresh): `{at, cost}`. A call that cost nothing is left out.
-sub record-cost($cost, IO::Path :$home! --> Bool) is export {
+sub record-cost($cost, IO::Path :$home!, :$account --> Bool) is export {
     return False unless $cost ~~ Real && $cost > 0;
     append-history(%( at => DateTime.now.truncated-to('second').Str,
-                      cost => ($cost * 1_000_000).round / 1_000_000 ), :$home)
+                      cost => ($cost * 1_000_000).round / 1_000_000 ), :$home, :$account)
 }
 
 #| Every complete line of `~/.tako/usage.jsonl`, in order; () without one.
-sub read-history(IO::Path :$home! --> List) is export {
-    my $file = history-file($home);
+sub read-history(IO::Path :$home!, :$account --> List) is export {
+    my $file = history-file($home, $account);
     return () unless $file.f;
     ((try $file.slurp(:enc<utf8-c8>)) // '').lines.map({ try from-json($_) }).grep(Associative).List
 }
@@ -189,8 +196,8 @@ sub week-factor(@lines --> Real) is export {
 
 #| The reading in `~/.tako/usage.json`, or Nil when there is none or it
 #| cannot be read.
-sub read-usage(IO::Path :$home! --> Hash) is export {
-    my $file = usage-file($home);
+sub read-usage(IO::Path :$home!, :$account --> Hash) is export {
+    my $file = usage-file($home, $account);
     return Hash unless $file.f;
     my $j = try from-json($file.slurp);
     $j ~~ Associative ?? $j.Hash !! Hash
@@ -304,23 +311,36 @@ sub daily-budget-of($b --> Hash) {
 }
 
 #| The setting in `~/.tako/daily-budget.json`: `{days, mode}`; the default
-#| when the file is missing, unreadable or not a daily budget.
-sub read-daily-budget(IO::Path :$home! --> Hash) is export {
+#| when the file is missing, unreadable or not a daily budget. The top
+#| level is `default`'s; another ACCOUNT reads `accounts.<id>` (api.md
+#| §45.6) and gets the default setting when it has no entry.
+sub read-daily-budget(IO::Path :$home!, :$account --> Hash) is export {
     my $file = daily-budget-file($home);
     my $j = $file.f ?? (try from-json($file.slurp)) !! Any;
+    if ($account // 'default') ne 'default' {
+        $j = $j ~~ Associative && $j<accounts> ~~ Associative ?? $j<accounts>{$account} !! Any;
+    }
     ($j ~~ Associative && !daily-budget-problem($j)) ?? daily-budget-of($j) !! daily-budget-default()
 }
 
 #| E55: writes the setting (checked first by `daily-budget-problem`) with
 #| `saved`, a temp file then rename; returns `{days, mode}`. Dies when the
-#| file cannot be written.
-sub save-daily-budget($b, IO::Path :$home!, Str :$saved = DateTime.now.truncated-to('second').Str --> Hash) is export {
+#| file cannot be written. `default`'s goes to the top level, another
+#| ACCOUNT's to `accounts.<id>`; the rest of the file is kept.
+sub save-daily-budget($b, IO::Path :$home!, :$account, Str :$saved = DateTime.now.truncated-to('second').Str --> Hash) is export {
     my %b = daily-budget-of($b);
     my $file = daily-budget-file($home);
+    my $old = $file.f ?? (try from-json($file.slurp)) !! Any;
+    my %others = $old ~~ Associative && $old<accounts> ~~ Associative ?? $old<accounts>.Hash !! %();
+    my %top = $old ~~ Associative && !daily-budget-problem($old) ?? %( |daily-budget-of($old), saved => $old<saved> // $saved ) !! %();
+    if ($account // 'default') eq 'default' { %top = %( |%b, :$saved ) }
+    else { %others{$account} = %( |%b, :$saved ) }
+    my %all = %top;
+    %all<accounts> = %others if %others;
     my $tmp = $file.parent.add("daily-budget.json.{$*PID}-{(^1_000_000_000).pick}.tmp");
     $file.parent.mkdir;
     {
-        $tmp.spurt(to-json(%( |%b, :$saved ), :sorted-keys) ~ "\n");
+        $tmp.spurt(to-json(%all, :sorted-keys) ~ "\n");
         $tmp.rename($file);
         CATCH { default { try $tmp.unlink; .rethrow } }
     }

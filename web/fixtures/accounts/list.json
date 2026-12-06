@@ -1,0 +1,40 @@
+{
+  "accounts": [
+    {
+      "checked": "2026-12-06T09:37:13+01:00",
+      "dir": null,
+      "email": "you@corp.example",
+      "id": "default",
+      "logged_in": true,
+      "login": "claude auth login",
+      "managed": true,
+      "name": "Work",
+      "org": "Corp",
+      "plan": "team"
+    },
+    {
+      "checked": "2026-12-06T09:37:14+01:00",
+      "dir": "/Users/you/.tako/accounts/private",
+      "email": "you@example.com",
+      "id": "private",
+      "logged_in": true,
+      "login": "CLAUDE_CONFIG_DIR='/Users/you/.tako/accounts/private' claude auth login",
+      "managed": false,
+      "name": "Private",
+      "org": null,
+      "plan": "max"
+    },
+    {
+      "checked": null,
+      "dir": "/Users/you/.tako/accounts/spare",
+      "email": null,
+      "id": "spare",
+      "logged_in": false,
+      "login": "CLAUDE_CONFIG_DIR='/Users/you/.tako/accounts/spare' claude auth login",
+      "managed": false,
+      "name": "Spare",
+      "org": null,
+      "plan": null
+    }
+  ]
+}

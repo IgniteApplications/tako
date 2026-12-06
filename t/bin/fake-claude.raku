@@ -68,9 +68,25 @@
 # TAKO_FAKE_USAGE (a recorded reply, web/fixtures/usage-report.jsonl) line by
 # line. Without TAKO_FAKE_USAGE it answers as a Claude Code without
 # `usage_report` (an init and a result at no cost), so E35 falls back.
+#
+# Accounts (api.md §45.13): every call appends its CLAUDE_CONFIG_DIR (or
+# null when unset) to TAKO_FAKE_LOG.config as {"args", "config_dir"}.
+# `auth status --json` never takes a CALL: it prints the file
+# `fake-auth.json` of its config folder (CLAUDE_CONFIG_DIR, else
+# $HOME/.claude) as it is, or a logged-out reply naming that folder. No
+# keychain, no login file is ever read.
 use JSON::Fast;
 
 my @args = @*ARGS;
+"{%*ENV<TAKO_FAKE_LOG>}.config".IO.spurt(to-json({ args => @args, config_dir => %*ENV<CLAUDE_CONFIG_DIR> // Any },
+                                                 :!pretty) ~ "\n", :append) if %*ENV<TAKO_FAKE_LOG>;
+if @args.elems >= 2 && @args[0] eq 'auth' && @args[1] eq 'status' {
+    my $dir = %*ENV<CLAUDE_CONFIG_DIR> // "{%*ENV<HOME>}/.claude";
+    my $reply = "$dir/fake-auth.json".IO;
+    if $reply.f { print $reply.slurp }
+    else { put to-json({ loggedIn => False, authMethod => 'none', configDirectory => $dir }, :!pretty) }
+    exit 0;
+}
 if @args.elems >= 2 && @args[0] eq '-p' && @args[1] eq '/usage' {
     "{%*ENV<TAKO_FAKE_LOG>}.usage".IO.spurt(to-json(@args, :!pretty) ~ "\n", :append) if %*ENV<TAKO_FAKE_LOG>;
     with %*ENV<TAKO_FAKE_USAGE> -> $f { put $_ for $f.IO.lines }

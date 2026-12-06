@@ -140,12 +140,27 @@ export function chooseStage(
   return Object.keys(next).length > 0 ? { ...rest, [stage.block]: next } : rest;
 }
 
+/** A stage's own account after its picker changed (api.md §45.11 "Per stage…"); `undefined`: as for the run. */
+export function chooseStageAccount(choices: Readonly<Record<string, StageChoice>>, block: string, account: string | undefined): Record<string, StageChoice> {
+  const { account: _was, ...rest } = choices[block] ?? {};
+  const next: StageChoice = account === undefined ? rest : { ...rest, account };
+  const others = Object.fromEntries(Object.entries(choices).filter(([b]) => b !== block));
+  return Object.keys(next).length > 0 ? { ...others, [block]: next } : others;
+}
+
+/** E38's `stages` (api.md §45.6): only each stage's own account, which is all the estimate reads of them; none, no field. */
+export function stageAccountsField(choices: Readonly<Record<string, StageChoice>>): { stages?: Record<string, StageChoice> } {
+  const kept = Object.entries(choices).flatMap(([block, c]) => (c.account === undefined ? [] : [[block, { account: c.account }] as const]));
+  return kept.length > 0 ? { stages: Object.fromEntries(kept) } : {};
+}
+
 /** E11's and E4's `stages`: the rows that differ, a model typed in "Other…" only when it has the server's form; none,
  *  no field. */
 export function stagesField(choices: Readonly<Record<string, StageChoice>>): { stages?: Record<string, StageChoice> } {
   const kept = Object.entries(choices).flatMap(([block, c]) => {
     const model = c.model !== undefined && modelForm(c.model) ? { model: c.model } : {};
-    const v: StageChoice = { ...model, ...('effort' in c ? { effort: c.effort ?? null } : {}) };
+    // api.md §45.2: a stage's own account is one more key.
+    const v: StageChoice = { ...model, ...('effort' in c ? { effort: c.effort ?? null } : {}), ...(c.account !== undefined ? { account: c.account } : {}) };
     return Object.keys(v).length > 0 ? [[block, v] as const] : [];
   });
   return kept.length > 0 ? { stages: Object.fromEntries(kept) } : {};

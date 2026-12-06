@@ -29,6 +29,7 @@ use Tako::Statuses;
 use Tako::Spend;
 use Tako::Schedule;
 use Tako::App;
+use Tako::Accounts;
 
 #| The local HTTP API (docs/api.md, ADR-004): plain Raku on
 #| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
@@ -70,8 +71,10 @@ has Promise $!stopped = Promise.new; # kept, with the line that says why, when t
 has atomicint $!ending = 0;          # 1 once `!end` began: it runs once
 has %!armed;                        # "project id\0run id" -> seq of the run-paused whose reset timer has not fired
 has Tako::Attention $!attention;    # E33's memos
-has atomicint $!refreshing = 0;     # 1 while E35's call runs
-has $!backoff;                      # api.md §31.2: no poll calls before this Instant (memory only)
+has %!refreshing;                   # account id -> True while E35's call runs for it (api.md §45.5)
+has %!backoff;                      # account id -> no poll calls before this Instant (api.md §31.2; memory only)
+has Lock $!refresh-lock = Lock.new; # guards the two hashes above
+has Lock $!accounts-lock = Lock.new; # one write of accounts.json at a time (E81, E82); never taken inside $!lock
 has Tako::Estimate $!estimate;      # E38's memos
 has Tako::Spend $!spend;            # E74's memos (api.md §43.5)
 has %!resets;                       # "project id\0run id" -> seq of the run-paused a reset timer is armed for
@@ -629,7 +632,8 @@ method !route(%req --> Hash) {
         # api.md §26.7: a ticket's title and state from E39's memo; the memo's rows stay as they are.
         %all<projects> = %all<projects>.map({ %( |$_, runs => .<runs>.map({ self!ticket-row($_) }).Array ) }).Array;
         return json(200, %( |%all, usage => self!paced($!attention.usage),
-                            daily_budget => read-daily-budget(home => self!home) ));
+                            daily_budget => read-daily-budget(home => self!home),
+                            accounts => self!account-usage ));
     }
     if @p[0] eq 'linear' {
         if @p.elems == 1 { return $method eq 'GET' ?? self!linear($query) !! error(405, 'Use GET.') }
@@ -695,6 +699,19 @@ method !route(%req --> Hash) {
     }
     # api.md §44: E75 to E79.
     return self!schedule-route(@p, %req) if @p[0] eq 'schedules';
+    # api.md §45.7: E80 to E82, E85.
+    if @p[0] eq 'accounts' {
+        if @p.elems == 1 {
+            return self!accounts if $method eq 'GET';
+            return self!save-account(%req) if $method eq 'POST';
+            return error(405, 'Use GET or POST.');
+        }
+        if @p.elems == 3 && @p[2] eq 'remove' {
+            return $method eq 'POST' ?? self!remove-account(@p[1], %req) !! error(405, 'Use POST.');
+        }
+        return error(404, 'No such endpoint.') unless @p.elems == 2 && @p[1] eq 'check';
+        return $method eq 'POST' ?? self!check-accounts(%req) !! error(405, 'Use POST.');
+    }
     # api.md §43.6: E74.
     if @p[0] eq 'spend' {
         return error(404, 'No such endpoint.') unless @p.elems == 1;
@@ -706,8 +723,17 @@ method !route(%req --> Hash) {
         return self!add-project(%req) if $method eq 'POST';
         return error(405, 'Use GET or POST.');
     }
-    return error(404, 'No such endpoint.') unless @p.elems >= 3 && @p[2] eq any <runs templates framework agents archive hide sessions estimate git>;
+    return error(404, 'No such endpoint.') unless @p.elems >= 3 && @p[2] eq any <runs templates framework agents archive hide sessions estimate git account pipelines>;
     my %proj = self!project(@p[1]) // return error(404, "There is no project {@p[1]}.");
+    # api.md §45.7: E83 and E84.
+    if @p[2] eq 'account' {
+        return error(404, 'No such endpoint.') unless @p.elems == 3;
+        return $method eq 'POST' ?? self!set-project-account(%proj, %req) !! error(405, 'Use POST.');
+    }
+    if @p[2] eq 'pipelines' {
+        return error(404, 'No such endpoint.') unless @p.elems == 5 && @p[4] eq 'account';
+        return $method eq 'POST' ?? self!set-pipeline-account(%proj, @p[3], %req) !! error(405, 'Use POST.');
+    }
     return self!git-route(%proj, @p[3..*].List, %req, $query) if @p[2] eq 'git';
     if @p[2] eq 'estimate' {
         return error(404, 'No such endpoint.') unless @p.elems == 3;
@@ -966,6 +992,163 @@ method !frameworks(--> Hash) {
 
 method !home(--> IO::Path) { ($!home // $*HOME).IO }
 
+# --- Accounts (api.md §45, ADR-044) --------------------------------------------------
+
+#| E80 (api.md §45.7): the registry with `managed` and `login`.
+method !accounts(--> Hash) {
+    my %reg = read-accounts(home => self!home);
+    return error(409, %reg<problem>) if %reg<problem>;
+    json(200, { accounts => %reg<accounts>.map({ account-row($_) }).Array })
+}
+
+#| E81: adds an account (its folder, mode 0700, then the file) or, with
+#| `id`, renames one. Never logs in: that needs a browser and a person.
+method !save-account(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    with name-problem($body<name>) { return error(400, $_) }
+    my $name = $body<name>.trim;
+    my $home = self!home;
+    $!accounts-lock.protect: {
+        my %reg = read-accounts(:$home);
+        return error(409, %reg<problem>) if %reg<problem>;
+        my @all = %reg<accounts>.list;
+        with $body<id> -> $id {
+            return error(400, 'id must be the id of an account, like "private".') unless $id ~~ Str;
+            my $i = @all.first({ .<id> eq $id }, :k) // return error(404, no-account($id));
+            @all[$i] = %( |@all[$i], :$name );
+            write-accounts(@all, :$home);
+            return json(200, { account => account-row(@all[$i]) });
+            CATCH { default { return error(500, "Cannot write {accounts-file($home).Str}: {.message}") } }
+        }
+        my $id = account-id-from($name, @all».<id>);
+        my $dir = account-home($home, $id);
+        {
+            $dir.mkdir;
+            $dir.chmod(0o700) unless $*DISTRO.is-win;
+            CATCH { default { return error(500, "Cannot make {$dir.Str}: {.message}") } }
+        }
+        my %a = |default-account(), :$id, :$name, dir => $dir.absolute, logged_in => False;
+        {
+            write-accounts((|@all, %a), :$home);
+            CATCH { default { return error(500, "Cannot write {accounts-file($home).Str}: {.message}") } }
+        }
+        json(200, { account => account-row(%a) })
+    }
+}
+
+#| E85 (api.md §45.7): removes an account's entry from the registry. Its
+#| folder (the login) and its usage files stay; projects and pipelines that
+#| saved its id keep it, so their runs fail `cannot-start` until it is set
+#| again. `default` is Claude Code's own login and is never removed.
+method !remove-account(Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'default is Claude Code\'s own login; it cannot be removed.') if $id eq 'default';
+    my $home = self!home;
+    $!accounts-lock.protect: {
+        my %reg = read-accounts(:$home);
+        return error(409, %reg<problem>) if %reg<problem>;
+        return error(404, no-account($id)) unless find-account(%reg, $id);
+        my @all = %reg<accounts>.grep(*<id> ne $id);
+        write-accounts(@all, :$home);
+        CATCH { default { return error(500, "Cannot write {accounts-file($home).Str}: {.message}") } }
+        json(200, { removed => $id, accounts => @all.map({ account-row($_) }).Array })
+    }
+}
+
+#| E82: `claude auth status --json` for one account or all, at once, each
+#| with its own environment; stores what it says, then answers as E80.
+#| A folder Claude Code did not read is `problem` in the answer only.
+method !check-accounts(%req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my $home = self!home;
+    my %reg = read-accounts(:$home);
+    return error(409, %reg<problem>) if %reg<problem>;
+    my $only = $body<id>;
+    if $only.defined {
+        return error(400, 'id must be the id of an account, like "private".') unless $only ~~ Str;
+        return error(404, no-account($only)) unless find-account(%reg, $only);
+    }
+    my @which = %reg<accounts>.grep({ !$only.defined || .<id> eq $only });
+    my %replies = @which.map({ .<id> => start run-auth-status($_, @!claude, :$home) });
+    %replies{$_} = await %replies{$_} for %replies.keys;
+    my %problems;
+    $!accounts-lock.protect: {
+        my %now = read-accounts(:$home);
+        return error(409, %now<problem>) if %now<problem>;
+        my $at = DateTime.now.truncated-to('second').Str;
+        my @all = %now<accounts>.map(-> %a {
+            with %replies{%a<id>} -> %r {
+                %problems{%a<id>} = $_ with folder-problem(%a, %r, :$home);
+                checked-account(%a, %r, now => $at)
+            }
+            else { %a }
+        });
+        write-accounts(@all, :$home);
+        CATCH { default { return error(500, "Cannot write {accounts-file($home).Str}: {.message}") } }
+        json(200, { accounts => @all.map({ account-row($_, problem => %problems{.<id>}) }).Array })
+    }
+}
+
+#| An account id a body or query names (api.md §45.7): Nil when none is
+#| given, the id when it is set up, else an error answer (a 400 for an
+#| unknown id, a 409 for a broken registry).
+method !body-account($id) {
+    return Nil without $id;
+    return error(400, 'account: the id of an account, like "private".') unless $id ~~ Str && $id.chars;
+    return $id if $id eq 'default';
+    my %reg = read-accounts(home => self!home);
+    return error(409, %reg<problem>) if %reg<problem>;
+    find-account(%reg, $id) ?? $id !! error(400, no-account($id))
+}
+
+#| The `stages.<block>.account` of a body checked as `body-account` does;
+#| an error answer, or Nil.
+method !stage-account-refusal($stages) {
+    return Nil unless $stages ~~ Associative;
+    for $stages.values.grep({ $_ ~~ Associative && (.<account>:exists) && .<account> ~~ Str }) {
+        my $a = self!body-account(.<account>);
+        return $a if $a ~~ Associative;
+    }
+    Nil
+}
+
+#| api.md §45.2: the account a run of PIPELINE in project PROJ resolves to
+#| at start, `{id, from}`: GIVEN, the pipeline's, the project's, default.
+method !resolve-run-account(%proj, Str $pipeline, $given --> Hash) {
+    resolve-account(:$given, pipeline => pipeline-account(%proj<path>.Str, $pipeline, home => self!home),
+                    project => project-account(%proj<path>.Str, home => self!home))
+}
+
+#| The project's own account (E83), else `default`.
+method !project-account-id(%proj --> Str) { project-account(%proj<path>.Str, home => self!home) // 'default' }
+
+#| What Tako's own small calls in PROJ run on (api.md §45.2): `{id, dir}`
+#| of the project's account, or `{error}`.
+method !project-launch(%proj --> Hash) { launch-account(self!project-account-id(%proj), home => self!home) }
+
+#| E33 `accounts` (api.md §45.5): each account in registry order with its
+#| reading, pace and daily budget; only `default` while the file is broken.
+method !account-usage(--> Array) {
+    my %reg = read-accounts(home => self!home);
+    my @list = %reg<problem> ?? (default-account(),) !! %reg<accounts>.list;
+    @list.map(-> %a {
+        my $usage = self!paced($!attention.usage(%a<id>), %a<id>);
+        %( id => %a<id>, name => %a<name>, plan => %a<plan> // Any, managed => is-managed(%a),
+           logged_in => so(%a<logged_in>), :$usage, pace => ($usage ?? $usage<pace> !! Any),
+           daily_budget => read-daily-budget(home => self!home, account => %a<id>) )
+    }).Array
+}
+
+#| E66 `account` (api.md §45.9): `{id, name, plan, org, managed}` of ID.
+method !rules-account(Str $id --> Hash) {
+    my %reg = read-accounts(home => self!home);
+    my %a = find-account(%reg, $id) // %( |default-account(), :$id, name => $id );
+    %( id => %a<id>, name => %a<name>, plan => %a<plan> // Any, org => %a<org> // Any, managed => is-managed(%a) )
+}
+
 # --- Rules (api.md §40, ADR-039) ------------------------------------------------------
 
 #| E66: what is in force. Without `run`: the switches a new run in
@@ -990,8 +1173,10 @@ method !rules(Str $query --> Hash) {
         my @musts = %proj ?? %live<musts>.list !! ();
         my ($rows, $cut) = cut-rows(rule-rows(switches => %live<switches>, :@read, files => Nil, :$home, :$main,
                                               perl => perl-found(), :@musts, allow => %live<allow>));
+        # api.md §45.9: the project's resolved account, and its managed row.
+        my %acct = self!rules-account(%proj ?? self!project-account-id(%proj) !! 'default');
         return json(200, { switches => with-caveat-on(%live<switches>, %live<allow>), frozen => False, stage_count => Any,
-                           rules => $rows, :$cut,
+                           rules => [|managed-rows((%acct,), {}), |$rows], :$cut, account => %acct,
                            not_in_force => not-in-force(Nil).Array, problem => %live<problem> });
     }
     my %run = self!load(%proj, $id) // return no-run($id);
@@ -1014,8 +1199,12 @@ method !rules(Str $query --> Hash) {
                                           perl => !($frozen && ($frozen<perl> // True) === False), :@musts, :$allow,
                                           context => run-context(%run<graph> // {}, @events)));
     # caveat_on: the run's own lists when it ran with the sandbox, else what turning it on gives now.
-    json(200, { switches => with-caveat-on(%switches, $allow // %live<allow>), frozen => so($frozen),
-                stage_count => stage-count(%run<graph> // {}, @events), rules => $rows,
+    # api.md §45.9: the run's account, and one managed row per managed account it uses.
+    my %acct = self!rules-account((%started<account> // {})<id> // 'default');
+    my %uses = run-accounts(%run<graph> // {}, %started, blocks => (%run<state><blocks> // {}));
+    my @accts = %uses.keys.sort.map({ $_ eq %acct<id> ?? %acct !! self!rules-account($_) });
+    json(200, { switches => with-caveat-on(%switches, $allow // %live<allow>), frozen => so($frozen), account => %acct,
+                stage_count => stage-count(%run<graph> // {}, @events), rules => [|managed-rows(@accts, %uses), |$rows],
                 cut => so($cut || ($frozen && $frozen<cut>)),
                 not_in_force => not-in-force(%started<framework>).Array, problem => %live<problem> })
 }
@@ -1091,7 +1280,10 @@ method !suggest-must(%req --> Hash) {
     }
     my $home = self!home;
     my %settings = attribution-settings(resolve-switches(main => (%proj ?? %proj<path>.IO !! IO::Path), :$home)<switches>);
-    json(200, suggest-must(@!claude, $text.trim, :$home, :%settings))
+    # api.md §45.2: the project's account, else default.
+    my %account = %proj ?? self!project-launch(%proj) !! %( id => 'default' );
+    return error(409, %account<error>) if %account<error>;
+    json(200, suggest-must(@!claude, $text.trim, :$home, :%settings, :%account))
 }
 
 my constant MUST-KEYS = <scope project template value from dry_run>;
@@ -1361,49 +1553,63 @@ method !commands(Str $query --> Hash) {
 method !refresh-usage(%req --> Hash) {
     my $body = json-body(%req);
     return $body if $body<bytes>:exists;
-    return self!refresh-call unless $body ~~ Associative && ($body<max_age>:exists);
+    # api.md §45.5: E35 answers for one account; absent: default.
+    my $given = self!body-account($body<account>);
+    return $given if $given ~~ Associative;
+    my $id = $given // 'default';
+    my %a = launch-account($id, home => self!home);
+    return error(409, %a<error>) if %a<error>;
+    return self!refresh-call(%a) unless $body<max_age>:exists;
     my $age = $body<max_age>;
     return error(400, 'max_age: seconds between 60 and 3600, e.g. 300.')
         unless $age ~~ Int && $age !~~ Bool && 60 <= $age <= 3600;
-    my &kept = -> $why, *%more { json(200, %( usage => self!paced(read-usage(home => self!home)),
+    my &kept = -> $why, *%more { json(200, %( account => $id, usage => self!paced(read-usage(home => self!home, account => $id), $id),
                                                refreshed => False, :$why, |%more )) };
-    with read-usage(home => self!home) -> $u {
+    with read-usage(home => self!home, account => $id) -> $u {
         my $seen = try DateTime.new($u<seen_at> // '');
         return kept('fresh') if $seen && now - $seen.Instant < $age;
     }
-    with $!backoff -> $until {
+    with $!refresh-lock.protect({ %!backoff{$id} }) -> $until {
         return kept('backoff', retry_at => DateTime.new($until, timezone => $*TZ).truncated-to('second').Str)
             if now < $until;
     }
-    return kept('busy') unless cas($!refreshing, 0, 1) == 0;
+    return kept('busy') unless self!take-refresh($id);
     # A LEAVE fires on every exit of its block, reached or not: in the
     # method it would drop another request's flag on a fresh/busy return.
-    my %r = do { LEAVE { $!refreshing ⚛= 0 }; usage-refresh(@!claude, home => self!home, :!fallback) };
+    my %r = do { LEAVE { self!give-refresh($id) }; usage-refresh(@!claude, home => self!home, :!fallback, account => %a) };
     return error(500, %r<error>) if %r<missing>;
     if %r<error> {
-        $!backoff = now + 1800;
+        $!refresh-lock.protect({ %!backoff{$id} = now + 1800 });
         return kept('failed');
     }
-    $!backoff = Nil;
-    json(200, { usage => self!paced(%r<usage>), :refreshed })
+    $!refresh-lock.protect({ %!backoff{$id}:delete });
+    json(200, { account => $id, usage => self!paced(%r<usage>, $id), :refreshed })
 }
 
-#| E35's button: 409 while a refresh runs; else takes the flag and gives
-#| it back however the call ends.
-method !refresh-call(--> Hash) {
+#| E35's flag for one account (api.md §31.2, §45.5): True when taken.
+method !take-refresh(Str $id --> Bool) {
+    $!refresh-lock.protect: { return False if %!refreshing{$id}; %!refreshing{$id} = True }
+}
+
+method !give-refresh(Str $id) { $!refresh-lock.protect({ %!refreshing{$id}:delete }) }
+
+#| E35's button: 409 while a refresh runs for the account; else takes the
+#| flag and gives it back however the call ends.
+method !refresh-call(%a --> Hash) {
+    my $id = %a<id>;
     return error(409, 'A usage refresh is already running. Wait for it to finish.')
-        unless cas($!refreshing, 0, 1) == 0;
-    my %r = do { LEAVE { $!refreshing ⚛= 0 }; usage-refresh(@!claude, home => self!home) };
+        unless self!take-refresh($id);
+    my %r = do { LEAVE { self!give-refresh($id) }; usage-refresh(@!claude, home => self!home, account => %a) };
     return error(500, %r<error>) if %r<error>;
-    $!backoff = Nil;                # api.md §31.2: numbers again, polls may read again
-    json(200, { usage => self!paced(%r<usage>), :refreshed })
+    $!refresh-lock.protect({ %!backoff{$id}:delete });    # api.md §31.2: numbers again, polls may read again
+    json(200, { account => $id, usage => self!paced(%r<usage>, $id), :refreshed })
 }
 
 #| A reading with its `pace` (api.md §32.4) at the clock's now, from the
 #| daily budget's days; Nil stays Nil. The reading itself is not changed.
-method !paced($u) {
+method !paced($u, $account? ) {
     return Nil unless $u.defined && $u ~~ Associative;
-    %( |$u, pace => pace($u, read-daily-budget(home => self!home)<days>.list, &!clock()) )
+    %( |$u, pace => pace($u, read-daily-budget(home => self!home, :$account)<days>.list, &!clock()) )
 }
 
 #| E55 (api.md §32.4): saves `~/.tako/daily-budget.json`; both keys
@@ -1411,28 +1617,31 @@ method !paced($u) {
 method !daily-budget(%req --> Hash) {
     my $body = json-body(%req);
     return $body if $body<bytes>:exists;
+    # api.md §45.6: one setting per account; absent: default.
+    my $account = self!body-account($body<account>);
+    return $account if $account ~~ Associative;
     with daily-budget-problem($body) { return error(400, $_) }
-    my %b = try save-daily-budget($body, home => self!home);
+    my %b = try save-daily-budget($body, home => self!home, :$account);
     return error(500, "Cannot save {daily-budget-file(self!home).Str}: {$!.message}") unless %b;
-    json(200, { daily_budget => %b })
+    json(200, { daily_budget => %b, |(:$account with $account) })
 }
 
 #| The 409 of E11 and E4 while the week is ahead of its pace in `pause`
 #| mode (api.md §32.5), or Nil: never for a body with `daily_budget:
 #| false`, never for a pipeline of chats only (`solo`). The reading as it
 #| is: no call in a request.
-method !daily-refusal(%graph, $body --> Hash) {
+method !daily-refusal(%graph, $body, Str $account = 'default' --> Hash) {
     return Nil if ($body<daily_budget> // True) === False || chats-only(%graph);
-    with self!daily-words -> $error { return json(409, { :$error, code => 'daily_budget' }) }
+    with self!daily-words($account) -> $error { return json(409, { :$error, code => 'daily_budget' }) }
     Nil
 }
 
 #| The text of that 409 while the daily budget pauses new runs, else Nil
 #| (E79 skips a fire with it, api.md §44.4).
-method !daily-words(--> Str) {
-    my %b = read-daily-budget(home => self!home);
+method !daily-words(Str $account = 'default' --> Str) {
+    my %b = read-daily-budget(home => self!home, :$account);
     return Nil unless %b<mode> eq 'pause';
-    my $u = read-usage(home => self!home);
+    my $u = read-usage(home => self!home, :$account);
     my $now = &!clock();
     my $pace = pace($u, %b<days>.list, $now);
     return Nil unless pace-ahead($u, $pace);
@@ -1475,13 +1684,26 @@ method !estimate(%proj, %req --> Hash) {
     # The blocks E11 would freeze: the template and every pipeline it uses.
     my $p = parse-text($t.text, file => $t.file, known => %(), library => @templates».pipeline).pipeline($name);
     my %graph = ($p // $t.pipeline).data;
+    # api.md §45.6: the run's account as E11 would resolve it, and `stages` accounts.
+    my $given = self!body-account($body<account>);
+    return $given if $given ~~ Associative;
+    my $stages = $body<stages>;
+    if $stages.defined { with stages-problem(%graph, $stages) { return error(400, $_) } }
+    my %stage-accounts;
+    for ($stages // {}).pairs.grep({ .value ~~ Associative && (.value<account>:exists) }) {
+        my $a = self!body-account(.value<account>);
+        return $a if $a ~~ Associative;
+        %stage-accounts{.key} = $a;
+    }
+    my $account = self!resolve-run-account(%proj, $name, $given)<id>;
     my $stamp = $!attention.stamp<text>;
     my @paths = $!estimate.projects($stamp, { list-projects(serve => $!repo, :$!home, :brief, :hidden) });
     json(200, estimate(%graph, parameters => ($body<parameters> // {}).Hash,
                        skipped => ($body<skipped> // []).list, runs => $!estimate.runs(@paths),
                        here => $repo.Str, handles => self!handles,
-                       per-dollar => $!estimate.per-dollar, template => $name,
-                       defaults => self!stage-defaults($repo)))
+                       per-dollar => $!estimate.per-dollar($account), template => $name,
+                       defaults => self!stage-defaults($repo), :$account, :%stage-accounts,
+                       per-dollar-of => -> $a { $!estimate.per-dollar($a) }))
 }
 
 #| E74 (api.md §43.6): Tako's spend per project and per agent in `range`
@@ -1490,9 +1712,12 @@ method !estimate(%proj, %req --> Hash) {
 method !spend(Str $query --> Hash) {
     my $range = query-param($query, 'range') // 'week';
     return error(400, 'range: one of week, today, 30d, all.') unless $range ∈ @Tako::Spend::RANGES;
+    # api.md §45.6: one account's spend; absent: default.
+    my $account = self!body-account(query-param($query, 'account'));
+    return $account if $account ~~ Associative;
     my $stamp = $!attention.stamp<text>;
     my @paths = $!estimate.projects($stamp, { list-projects(serve => $!repo, :$!home, :brief, :hidden) });
-    json(200, $!spend.spend($range, @paths, now => &!clock()))
+    json(200, $!spend.spend($range, @paths, now => &!clock(), account => $account // 'default'))
 }
 
 #| api.md §24.2: what rows 4 and 5 of §24.1 give a performer, for E38's
@@ -1527,6 +1752,41 @@ method !set-framework(%proj, %req --> Hash) {
     }
 }
 
+#| E83 (api.md §45.7): the project's own account in ~/.tako/projects.json;
+#| `null` clears it. Answers the project as E13 lists it.
+method !set-project-account(%proj, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'account: the id of an account, or null to clear it, like {"account": "private"}.')
+        unless $body<account>:exists;
+    my $id = self!body-account($body<account>);
+    return $id if $id ~~ Associative;
+    $!lock.protect: {
+        with set-project-account(%proj<path>.Str, $id, :$!home) { return error(500, $_) }
+        my %p = list-projects(serve => $!repo, :$!home).first(*<id> eq %proj<id>)
+            // return error(404, "There is no project {%proj<id>}.");
+        json(200, { project => %p })
+    }
+}
+
+#| E84 (api.md §45.7): a pipeline's saved account in ~/.tako/projects.json
+#| `pipeline_accounts`; `null` clears it. NAME is any pipeline the project
+#| can list, shipped ones included.
+method !set-pipeline-account(%proj, Str $name, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    return error(400, 'account: the id of an account, or null to clear it, like {"account": "default"}.')
+        unless $body<account>:exists;
+    my $id = self!body-account($body<account>);
+    return $id if $id ~~ Associative;
+    return error(404, "There is no pipeline \"$name\" in {%proj<name>}.")
+        unless template-infos(repo => %proj<path>, :$!home).first(*<name> eq $name);
+    $!lock.protect: {
+        with set-pipeline-account(%proj<path>.Str, $name, $id, :$!home) { return error(500, $_) }
+        json(200, { pipeline => $name, account => $id // Any })
+    }
+}
+
 #| The framework of a new run (E11, E4): the body's `framework`, else the
 #| project's default (E13). An error response (it has `bytes`) when it is
 #| unknown, `legacy`, or has a problem (api.md §12.4).
@@ -1551,6 +1811,7 @@ method !templates(%proj, Str $query = '' --> Hash) {
     # `tree`: where a run of it works (api.md §11.1), by the runner's rule.
     my %shape;
     %shape{.pipeline.name} //= .pipeline.data for templates(repo => %proj<path>, :$!home);
+    my %saved = pipeline-accounts(%proj<path>.Str, :$!home);
     my @templates = template-infos(repo => %proj<path>, :$!home)
                     .grep({ offers-template(%fw, .<name>) }).map(-> %t {
         my @params = %t<parameters>.list;
@@ -1559,7 +1820,9 @@ method !templates(%proj, Str $query = '' --> Hash) {
            parameters => @params.Array, optional => %t<optional>.Array,
            task => (@params.first({ .<kind> eq 'text' && !.<default>.defined }) // {})<name> // Any,
            context => (@params.first({ .<kind> eq 'text' && .<name> eq 'context' }) ?? 'context' !! Any),
-           problem => %t<problem> // Any )
+           problem => %t<problem> // Any,
+           # api.md §45.7: the pipeline's saved account, null when none.
+           account => %saved{%t<name>} // Any )
     });
     json(200, { templates => @templates.Array, agents => agent-names(repo => %proj<path>, :$!home).Array,
                 archived => archived-templates(repo => %proj<path>).Array })
@@ -1994,6 +2257,9 @@ method !rename-template(%proj, Str $name, %req --> Hash) {
         return error(409, "The file %t<file> is the contracts file; its pipelines are not renamed here.")
             if $path.basename eq 'agents.tako';
         return error(409, "The file %t<file> does not parse — fix the text first.") if %t<problem>.defined;
+        # api.md §45.7: the saved account must go with the name; a broken
+        # projects.json refuses the rename rather than dropping it.
+        with projects-problem(:$!home) { return error(409, $_) }
         # Step 2: the new name, free in every source.
         my %v = self!template-view(%proj, $name) // return error(404, "There is no template \"$name\".");
         return json(200, %( |view-json(%v), still_named => self!still-named(%proj, $name) )) if $new eq $name;
@@ -2017,6 +2283,9 @@ method !rename-template(%proj, Str $name, %req --> Hash) {
             return json(409, %( error => 'The file changed on disk; nothing was renamed.', |view-json(%now) ));
         }
         my $at = $own-file ?? ".tako/$new.tako" !! %t<file>;
+        # api.md §45.7: the pipeline's saved account goes to the new name and
+        # stays under the old one, for ready runs that still name it.
+        with set-pipeline-account($repo.Str, $name, Nil, :$!home, copy-to => $new) { note "Tako: $_" }
         my %after = self!template-view(%proj, $new, :$at) // return error(500, "The template \"$new\" was written to $at but cannot be read back.");
         json(200, %( |view-json(%after), still_named => self!still-named(%proj, $name) ))
     }
@@ -2322,7 +2591,7 @@ sub attachment-problem(Str $name, Str $type, Int $size --> Str) is export {
 #| The `model` and `effort` keys a chat message's body sent (api.md §24.2),
 #| as sent: a key with null stays, so the runner can tell null from absent.
 sub body-asked($body --> Hash) {
-    %( <model effort>.grep({ $body{$_}:exists }).map({ $_ => $body{$_} }) )
+    %( <model effort account>.grep({ $body{$_}:exists }).map({ $_ => $body{$_} }) )
 }
 
 #| A 400 when the body's `mode` is not a chat mode, else Nil.
@@ -2370,6 +2639,11 @@ method !start-run(%proj, %run is copy, $body, :%projects, :%schedule) {
     }
     my $ticket = self!body-ticket($body);
     return $ticket if $ticket && ($ticket<bytes>:exists);
+    # api.md §45.7: a change at Start, for this run only.
+    my $account = self!body-account($body<account>);
+    return $account if $account ~~ Associative;
+    # api.md §45.2: an unreadable projects.json never falls to default.
+    with projects-problem(:$!home) { return error(409, $_) }
     return error(409, 'Run is already running.') unless %run<state><run> eq 'ready';
     # A run that gets a worktree is never refused for a busy tree: its tree is new.
     if !%run<graph> || !wants-worktree(%run<graph>) {
@@ -2386,7 +2660,8 @@ method !start-run(%proj, %run is copy, $body, :%projects, :%schedule) {
     with session-choice-refusal($conductor, %session-choice) { return error(400, $_) }
     # api.md §24.2: checked against the pipeline that is frozen, before run.tako is written.
     if $stages { with stages-problem(%run<graph>, $stages) { return error(400, $_) } }
-    with self!daily-refusal(%run<graph>, $body) { return $_ }
+    with self!stage-account-refusal($stages) { return $_ }
+    with self!daily-refusal(%run<graph>, $body, self!resolve-run-account(%proj, %run<graph><pipeline> // '', $account)<id>) { return $_ }
     my $frozen = frozen-text(%run, repo => %proj<path>, :$!home);
     if $frozen ne (try %run<dir>.add('run.tako').slurp) {
         %run<dir>.add('run.tako').spurt($frozen);
@@ -2400,7 +2675,7 @@ method !start-run(%proj, %run is copy, $body, :%projects, :%schedule) {
     my %e = $runner.start(:%parameters, skip => %run<start>.skip».name,
                           :$conductor, :%session-choice, :%framework, :%projects, handles => self!handles,
                           budget => ($budget // {}).Hash, stages => ($stages // {}).Hash,
-                          ticket => ($ticket // {}).Hash, :%schedule,
+                          ticket => ($ticket // {}).Hash, :%schedule, :$account,
                           |(daily-budget => False if ($body<daily_budget> // True) === False));
     CATCH {
         when X::Tako::Conflict { return error(409, .message) }
@@ -2440,6 +2715,11 @@ method !create-run(%proj, $body, :%schedule, Bool :$scheduled, Bool :$check) {
     with daily-flag-problem($body) { return error(400, $_) }
     my $stages = $body<stages>;
     return error(400, stages-problem({}, $stages)) if $stages.defined && $stages !~~ Associative;
+    my $account = self!body-account($body<account>);
+    return $account if $account ~~ Associative;
+    with self!stage-account-refusal($stages) { return $_ }
+    # api.md §45.2: an unreadable projects.json never falls to default.
+    with projects-problem(:$!home) { return error(409, $_) unless $check }
     # api.md §26.5, §28.7: step 1, never a call to Linear or Jira.
     my $ticket = self!body-ticket($body);
     return $ticket if $ticket && ($ticket<bytes>:exists);
@@ -2517,7 +2797,7 @@ method !create-run(%proj, $body, :%schedule, Bool :$scheduled, Bool :$check) {
         with session-choice-refusal($body<conductor> // %run<start>.conductor, body-choice($body)) { return error(400, $_) }
         return Nil if $check;
         # api.md §32.5: ahead of the week's pace in `pause` mode, nothing is written.
-        with self!daily-refusal(%run<graph>, $body) { return $_ }
+        with self!daily-refusal(%run<graph>, $body, self!resolve-run-account(%proj, $name, $account)<id>) { return $_ }
 
         ignore-runs($repo);
         runs-dir($repo).mkdir;
@@ -2532,6 +2812,7 @@ method !create-run(%proj, $body, :%schedule, Bool :$scheduled, Bool :$check) {
         my $r = self!start-run(%proj, self!load(%proj, $id), { framework => %framework<name>,
                                                                |(budget => $budget if $budget.defined),
                                                                |(stages => $stages if $stages),
+                                                               |(account => $account with $account),
                                                                |(conductor => $body<conductor> if $body<conductor>.defined),
                                                                |body-choice($body),
                                                                |(daily_budget => False if ($body<daily_budget> // True) === False),
@@ -2909,7 +3190,10 @@ method !git-drafting(%proj --> Hash) {
     my %env = panel-env(%proj<path>);
     # api.md §40.1: the live `no_coauthor` of the project's main folder.
     my %settings = attribution-settings(resolve-switches(main => %proj<path>.IO, home => self!home)<switches>);
-    my %r = draft-message(@!claude, %proj<path>, %env, git-status(%proj<path>, %env), home => self!home, :%settings);
+    # api.md §45.2: Tako's own small calls run on the project's account.
+    my %account = self!project-launch(%proj);
+    return error(409, %account<error>) if %account<error>;
+    my %r = draft-message(@!claude, %proj<path>, %env, git-status(%proj<path>, %env), home => self!home, :%settings, :%account);
     %r<error> ?? error(500, %r<error>) !! json(200, %r)
 }
 
@@ -3169,6 +3453,8 @@ method !schedules(--> Hash) {
             $last = %( |$last, facts => shown-facts(@mine.first(*<id> eq $last<run>)<facts>) );
         }
         %( |(%s<id pipeline parameters skipped days time budget on>:p), project => %p<id>,
+           # api.md §45.6: the account its fires use, as E79 resolves it.
+           account => (projects-problem(home => self!home) ?? Any !! self!resolve-run-account(%p, %s<pipeline>, Nil)<id>),
            installed => plist-path(self!agents, %s<id>).e,
            next => do { my $n = next-fire(%s, &!clock()); $n ?? $n.Str !! Any },
            last => $last // Any, history => @history.head(10).Array, sort => (%p<name>, %s<time>) )
@@ -3279,7 +3565,11 @@ method !fire-outcome(%s --> Hash) {
     with @mine.sort({ (try DateTime.new(.<facts><started>).Instant) // 0 }).tail {
         return %( outcome => 'skipped', why => 'open', run => .<id>, project => %proj<id> ) if run-open(.<facts>);
     }
-    with self!daily-words { return %( outcome => 'skipped', why => 'daily-budget', error => $_ ) }
+    # api.md §45.2: the saved account cannot be read: failed, never default.
+    with projects-problem(home => self!home) { return %( outcome => 'failed', error => $_ ) }
+    with self!daily-words(self!resolve-run-account(%proj, %s<pipeline>, Nil)<id>) {
+        return %( outcome => 'skipped', why => 'daily-budget', error => $_ );
+    }
     my %body = template => %s<pipeline>, parameters => (%s<parameters> // {}).Hash,
                skipped => (%s<skipped> // []).Array, budget => (%s<budget> // {}).Hash, conductor => 'tako';
     my ($status, $json) = answer-of(self!create-run(%proj, %body, :scheduled,
@@ -3293,4 +3583,38 @@ method !fire-outcome(%s --> Hash) {
 sub answer-of(%r --> List) {
     my ($head, $body) = %r<bytes>.decode('utf8').split("\r\n\r\n", 2);
     (+$head.lines[0].words[1], (try from-json($body)) // {})
+}
+
+#| E66's rows of api.md §45.9: one per `managed` account in ACCOUNTS
+#| (`{id, name, plan, org, managed}`); `uses`: account id -> the stages on
+#| it, listed in `where` (block ids, as every E66 row, §40.5) when not
+#| every stage is.
+sub managed-rows(@accounts, %uses --> List) is export {
+    my $all = %uses.values.map(*.elems).sum;
+    @accounts.grep(*<managed>).map(-> %a {
+        my @on = (%uses{%a<id>} // []).list;
+        %( force => 'enforced', kind => 'managed',
+           text => "{%a<org> // 'The organization'}'s managed settings may apply to runs on {%a<name>} "
+                 ~ "({(%a<plan> // '').tc}). Tako cannot list them.",
+           where => (@on && @on.elems < $all ?? @on.sort.Array !! Any), source => "account %a<id>" )
+    }).List
+}
+
+#| The accounts a run uses (api.md §45.9): id -> its stages. A stage that
+#| has launched counts on its current account (`blocks`, the fold: a chat
+#| on the account of its last turn); one that has not, on the frozen
+#| `run-started` (`stages.<block>.account`, else `account`).
+sub run-accounts(%graph, %started, :%blocks --> Hash) is export {
+    my $run = (%started<account> // {})<id> // 'default';
+    my %by;
+    my %stages = %started<stages> ~~ Associative ?? %started<stages> !! {};
+    my %ids = graph-index(%graph).grep({ .value<node><kind> eq 'stage' }).map({ .key => True });
+    %ids{$_} = True for %blocks.keys.grep({ %blocks{$_}<account> ~~ Str });   # a conducted run's chat
+    for %ids.keys.sort -> $id {
+        my $s = %stages{$id};
+        my $now = (%blocks{$id} // {})<account>;
+        %by{$now ~~ Str ?? $now !! $s ~~ Associative && $s<account> ~~ Str ?? $s<account> !! $run}.push: $id;
+    }
+    %by{$run} //= [] unless %by;      # a run with no stage at all: its own account
+    %by
 }

@@ -434,6 +434,54 @@ you · budget reached`. A window budget resumes by itself one minute after
 the window resets; a dollar budget never does. You can always **Raise …
 and resume**, **Resume without budget** or **Stop**.
 
+### Claude accounts
+
+With two Claude subscriptions (say a work seat and a private plan), pick
+which one runs each pipeline, chat and stage, so each window pays for its
+own work. With one account nothing changes on screen.
+
+- **Add one**: **Accounts…** (the usage line's ⋯, or the project's
+  settings) → **Add account…**. Tako makes the folder
+  `~/.tako/accounts/<id>/` and shows one command to run once in a terminal,
+  e.g. `CLAUDE_CONFIG_DIR='/Users/you/.tako/accounts/private' claude auth login`
+  (on Windows, PowerShell: `$env:CLAUDE_CONFIG_DIR='<folder>'; claude auth login`); then
+  press **Check**. Tako never logs in for you and never reads a login: each
+  account is only a different `CLAUDE_CONFIG_DIR`. The first account,
+  **default**, is Claude Code's own login (VS Code's) and runs with
+  `CLAUDE_CONFIG_DIR` unset.
+- **Which account runs**: the stage's choice ("Per stage…"), then the one
+  picked at New run or Start (this run only), then the pipeline's own
+  (**Account…** on its row in Pipelines; its schedules use it too), then the
+  project's (its settings), then default. A run keeps the account it
+  started with, through retries, recovery and run again.
+- **A chat can switch** in its header. Tako copies the conversation into
+  the other account's folder and resumes it there; the first turn there costs
+  more (no shared prompt cache). If the copy fails, the chat starts fresh
+  with a recap, and says so.
+- **Usage, budgets and Spend count per account**: the usage line shows one
+  block per account, each with its own daily budget; a budget pause checks
+  the account the next stage runs on; Spend has an account switch. Tako never
+  moves work to another account by itself.
+- **A Team or Enterprise seat** shows that its organization's managed
+  settings may apply (Rules panel, New run); Tako cannot list them. Skills
+  and MCP server settings stay shared across accounts, but a remote MCP
+  server that signs in (OAuth) needs one sign-in per account.
+- **Limits.** Xcode's Claude login is not reused: the private account logs
+  in once in the folder Tako makes. `tako run` has no `--account` (it uses
+  the pipeline's, project's or default account). Session import and "last
+  used" read only the default account's history. Tako's own small calls
+  (the commit message draft, the rule suggestion) use the project's
+  account, not the pipeline's. A `~/.tako/projects.json` that does not parse
+  stops starts and scheduled runs until you fix it, so nothing falls to the
+  default account by mistake.
+- **Not logged in**: the stage stops at once with the command that logs it in.
+- **Remove an account**: **Remove** in **Accounts…** takes it off the list
+  (not default). Its folder and login stay on disk, and its readings too;
+  a pipeline or project that saved it then stops with "not set up" until
+  you pick another account.
+- **Files**: `~/.tako/accounts.json` (the list), readings in `~/.tako/usage/<id>/`, saved accounts of projects and
+  pipelines in `~/.tako/projects.json`.
+
 ### Worktrees and results
 
 - **A pipeline works in its own git worktree**, in

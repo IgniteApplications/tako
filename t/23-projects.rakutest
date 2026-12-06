@@ -295,7 +295,7 @@ subtest 'E15 templates and agents' => {
     is $r<status>, 200, '200';
     my @t = $r<json><templates>.list;
     is @t[0]<name>, 'mini', 'the project\'s templates first';
-    is-deeply @t[0], { name => 'mini', source => 'repository', purpose => 'build, then approve.',
+    is-deeply @t[0], { name => 'mini', source => 'repository', purpose => 'build, then approve.', account => Any,
                        parameters => [{ name => 'task', kind => 'text', default => Any },
                                       { name => 'context', kind => 'text', default => '' },
                                       { name => 'builder', kind => 'agent', default => 'builder' }],

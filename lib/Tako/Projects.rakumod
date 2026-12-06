@@ -92,6 +92,105 @@ sub set-project-framework(Str $path, Str $name, :$home! --> Str) is export {
     write-projects($file, %j)
 }
 
+# --- Accounts of projects and pipelines (api.md §45.7, E83, E84) ---------------------
+
+#| The keys PATH may be stored under: as given, and its real path.
+sub path-keys(Str $path --> List) { ($path, |((try $path.IO.resolve.Str) // ())).unique.List }
+
+#| E13 `account`: the account id stored for the project at PATH in
+#| `~/.tako/projects.json` `accounts`, or Nil.
+sub project-account(Str $path, :$home! --> Str) is export {
+    my $map = projects-json($home)<accounts>;
+    return Str unless $map ~~ Associative;
+    path-keys($path).map({ $map{$_} }).first(Str) // Str
+}
+
+#| E15 `account`: the account id saved for pipeline NAME of the project at
+#| PATH (`pipeline_accounts`), or Nil.
+sub pipeline-account(Str $path, Str $name, :$home! --> Str) is export {
+    my $map = projects-json($home)<pipeline_accounts>;
+    return Str unless $map ~~ Associative;
+    for path-keys($path) -> $k {
+        my $p = $map{$k};
+        return $p{$name} if $p ~~ Associative && $p{$name} ~~ Str;
+    }
+    Str
+}
+
+#| Every pipeline account of the project at PATH: name -> id.
+sub pipeline-accounts(Str $path, :$home! --> Hash) is export {
+    my $map = projects-json($home)<pipeline_accounts>;
+    return {} unless $map ~~ Associative;
+    my %out;
+    for path-keys($path).reverse -> $k {
+        my $p = $map{$k};
+        %out{.key} = .value for ($p ~~ Associative ?? $p.pairs.grep({ .value ~~ Str }) !! ());
+    }
+    %out
+}
+
+#| `projects.json` as a hash to change, or why it cannot be (as E23).
+sub projects-for-write(IO::Path $file --> Any) {
+    return %() unless $file.e;
+    my $j = try from-json($file.slurp);
+    return "{$file.Str} cannot be read as a JSON object; fix or remove it." unless $j ~~ Associative;
+    $j.Hash
+}
+
+#| E83: stores ID (Nil clears it) as the project's own account, keyed by
+#| its real path PATH. The caller checks the id. Nil, or why it could not write.
+sub set-project-account(Str $path, $id, :$home! --> Str) is export {
+    my $file = projects-file($home);
+    my $j = projects-for-write($file);
+    return $j if $j ~~ Str;
+    my %j = $j;
+    return "{$file.Str}: \"accounts\" is not an object; fix or remove it."
+        if %j<accounts>.defined && %j<accounts> !~~ Associative;
+    my %m = (%j<accounts> // {}).Hash;
+    if $id.defined { %m{$path} = $id } else { %m{$path}:delete }
+    %j<accounts> = %m;
+    write-projects($file, %j)
+}
+
+#| Why `~/.tako/projects.json` cannot be read for accounts, or Nil:
+#| "<path> is not valid JSON; fix or delete it first" (api.md §45.2,
+#| §45.7). An unreadable file is never "no saved account": E43 refuses a
+#| rename, and a start or a schedule fire refuses rather than fall to
+#| `default`. A missing file is fine.
+sub projects-problem(:$home! --> Str) is export {
+    my $file = projects-file($home);
+    return Nil unless $file.e;
+    my $j = $file.f ?? (try from-json($file.slurp)) !! Nil;
+    $j ~~ Associative && (!$j<pipeline_accounts>.defined || $j<pipeline_accounts> ~~ Associative)
+                      && (!$j<accounts>.defined || $j<accounts> ~~ Associative)
+        ?? Nil !! "{$file.Str} is not valid JSON; fix or delete it first"
+}
+
+#| E84: saves ID (Nil clears it) as pipeline NAME's account in the project
+#| at real path PATH. With `copy-to` (E43), NAME's entry is copied to that
+#| name instead and kept under NAME too (api.md §45.7: a ready run that
+#| still names the old pipeline resolves as before). Nil, or why it could
+#| not write.
+sub set-pipeline-account(Str $path, Str $name, $id, :$home!, Str :$copy-to --> Str) is export {
+    my $file = projects-file($home);
+    my $j = projects-for-write($file);
+    return $j if $j ~~ Str;
+    my %j = $j;
+    return "{$file.Str}: \"pipeline_accounts\" is not an object; fix or remove it."
+        if %j<pipeline_accounts>.defined && %j<pipeline_accounts> !~~ Associative;
+    my %all = (%j<pipeline_accounts> // {}).Hash;
+    my %p = (%all{$path} ~~ Associative ?? %all{$path} !! {}).Hash;
+    with $copy-to {
+        return Nil unless %p{$name}:exists;
+        %p{$_} = %p{$name};
+    }
+    elsif $id.defined { %p{$name} = $id }
+    else { %p{$name}:delete }
+    if %p { %all{$path} = %p } else { %all{$path}:delete }
+    %j<pipeline_accounts> = %all;
+    write-projects($file, %j)
+}
+
 #| Writes `~/.tako/projects.json`: a temporary file, then rename. Nil, or
 #| why it could not.
 sub write-projects(IO::Path $file, %j --> Str) {
@@ -174,6 +273,8 @@ sub entry(IO::Path $real, Str $source, $home, $used?, Bool :$brief --> Hash) {
     return %e if $brief;
     %( |%e,
        framework => project-framework($real.Str, :$home),
+       # api.md §45.7: the project's own account, null when none.
+       account => project-account($real.Str, :$home) // Any,
        worktrees => worktree-count($real, home => $home.IO), orphans => orphans($real, home => $home.IO) )
 }
 

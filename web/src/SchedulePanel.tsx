@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { ClaudeUsage, Estimate, EstimateBody, Schedule, ScheduleBody, ScheduleSaved, ScheduleSwitched, Template, Templates } from './contract';
+import type { ClaudeUsage, DailyBudget, Estimate, EstimateBody, Schedule, ScheduleBody, ScheduleSaved, ScheduleSwitched, Template, Templates } from './contract';
 import { Badge } from './Badge';
+import { useAccounts } from './AccountPicker';
+import { DEFAULT_ACCOUNT, accountName, presetAccount, presetWords, workSeatLine } from './accounts';
 import { agentChoices, estimateBody, fieldLabel, newRunDraft, otherParameters, type NewRunDraft } from './newRun';
 import { NO_BUDGET, budgetOf, type BudgetDraft } from './budget';
 import { EstimateLine, useEstimate } from './EstimateLine';
@@ -28,8 +30,15 @@ export interface ScheduleFormDraft { typed: NewRunDraft | null; when: ScheduleDr
  *  and the time, a required budget with E38's estimate, and Save schedule (E76). `editing`: Edit, the form filled in and
  *  saved with its id. A 200 with `installed: false` shows launchctl's words and Try again (E77 on). */
 export function SchedulePanel({
-  project, projectName, pipeline, editing, load, estimate, usage, dailyPause, save, switchOn, onSaved, onClose, kept = null, onDraft,
+  project, projectName, pipeline, editing, load, estimate, usage, dailyPause, save, switchOn, onSaved, onClose, kept = null, onDraft, projectAccount = null, usageOf, dailyBudgetOf,
 }: {
+  /** An account's daily share setting (api.md §45.6): with two or more accounts, the line about a paused day follows the
+   *  setting of the account the schedule's runs use, not `dailyPause`. */
+  dailyBudgetOf?: (account: string) => DailyBudget | null;
+  /** An account's reading (api.md §45.5): the estimate's "now" when the schedule's runs use another account than `default`. */
+  usageOf?: (account: string) => ClaudeUsage | null;
+  /** The project's own account (E13, api.md §45.7): a schedule's runs use the pipeline's, else this, else `default`. */
+  projectAccount?: string | null;
   /** The draft kept from the last time it closed; null: none. */
   kept?: ScheduleFormDraft | null;
   /** Each change once something was typed or changed: the draft to keep. */
@@ -53,6 +62,7 @@ export function SchedulePanel({
   onClose: () => void;
 }) {
   const [templates, setTemplates] = useState<{ list: Templates | null; error: string | null }>({ list: null, error: null });
+  const accounts = useAccounts();
   useEffect(() => {
     let live = true;
     load().then((list) => live && setTemplates({ list, error: null }), (err: unknown) => live && setTemplates({ list: null, error: message(err) }));
@@ -62,6 +72,9 @@ export function SchedulePanel({
     // Read once: a new opening is a new panel (its `key`).
   }, []);
   const t: Template | null = templates.list?.templates.find((x) => x.name === pipeline) ?? null;
+  /** Whether the runs' account pauses new runs on a day ahead of its pace (api.md §45.6). */
+  const runsOn = t === null ? null : presetAccount(t.account, projectAccount).id;
+  const pausing = accounts && dailyBudgetOf && runsOn !== null ? dailyBudgetOf(runsOn)?.mode === 'pause' : dailyPause;
   const agents = templates.list?.agents ?? [];
   /** The fields as typed; made once the template is known, from the schedule when editing. */
   const [typed, setTyped] = useState<NewRunDraft | null>(kept?.typed ?? null);
@@ -191,6 +204,15 @@ export function SchedulePanel({
           </details>
         )}
         {t !== null && otherParameters(t).map(parameterField)}
+        {/* api.md §45.11: a schedule has no account of its own; its runs use the pipeline's, shown as text. */}
+        {t !== null && accounts && (
+          <p className={styles.hint} data-account>
+            Account: {presetWords([...accounts], presetAccount(t.account, projectAccount))}. Change it on the pipeline row.
+          </p>
+        )}
+        {t !== null && accounts && workSeatLine([...accounts], presetAccount(t.account, projectAccount), undefined) !== null && (
+          <p className={styles.workSeat} data-work-seat>{workSeatLine([...accounts], presetAccount(t.account, projectAccount), undefined)}</p>
+        )}
         {t !== null && t.optional.length > 0 && (
           <>
             <h3>Optional blocks</h3>
@@ -235,9 +257,15 @@ export function SchedulePanel({
           </label>
           {budget.problem !== null && <p role="alert" className={styles.error}>{budget.problem}</p>}
         </fieldset>
-        <EstimateLine estimate={estimated} usage={usage} budget={budget.budget} />
+        <EstimateLine
+          estimate={estimated}
+          // The run's account's level only (api.md §45.6): `usage` is `default`'s.
+          usage={estimated?.account && estimated.account !== DEFAULT_ACCOUNT ? usageOf?.(estimated.account) ?? null : usage}
+          budget={budget.budget}
+          nameOf={accounts ? (id) => accountName([...accounts], id) : undefined}
+        />
         <div className={own.lines}>
-          {scheduleLines(when.time || '…', dailyPause).map((line) => <p key={line} className={styles.hint}>{line}</p>)}
+          {scheduleLines(when.time || '…', pausing).map((line) => <p key={line} className={styles.hint}>{line}</p>)}
         </div>
         <div className={styles.footer}>
           {refused !== null && <p role="alert" className={styles.error}>{refused}</p>}

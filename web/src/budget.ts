@@ -45,11 +45,21 @@ function mayPause(e: Estimate, usage: ClaudeUsage | null, budget: Budget | null)
   return window || (budget.cost !== undefined && e.cost.high >= budget.cost);
 }
 
-/** New run's estimate line (api.md §23.5): the window share with today's level, the dollars, and what to know about them. */
-export function estimateLine(e: Estimate, usage: ClaudeUsage | null, budget: Budget | null = null): string {
+/** New run's estimate line (api.md §23.5): the window share with today's level, the dollars, and what to know about them.
+ *  `usage`: the run's account's reading. With stages on other accounts (api.md §45.6), each account's window share is
+ *  said by its name (`nameOf`, given with two or more accounts); the dollars stay the whole run's. */
+export function estimateLine(e: Estimate, usage: ClaudeUsage | null, budget: Budget | null = null, nameOf?: (id: string) => string): string {
   const dollars = `about ${money(e.cost)}`;
   const level = usage?.fiveHour ? ` (now ${percent(usage.fiveHour.used)}%)` : '';
-  const parts = e.fiveHour === null ? [dollars, 'window % unknown yet'] : [`≈ ${share(e.fiveHour)} of your 5-hour window${level}`, dollars];
+  // With two or more accounts (`nameOf`), the window is named by its account: "Private's 5-hour window" (api.md §45.6).
+  const named = nameOf !== undefined && (e.account !== null || e.otherAccounts.length > 0);
+  const whose = (id: string | null) => (named ? `${nameOf(id ?? 'default')}'s` : 'your');
+  const others = named
+    ? e.otherAccounts.map((o) => (o.fiveHour === null ? `${whose(o.account)} window % unknown yet` : `≈ ${share(o.fiveHour)} of ${whose(o.account)} 5-hour window`))
+    : [];
+  const parts = e.fiveHour === null
+    ? [dollars, `${named ? `${whose(e.account)} ` : ''}window % unknown yet`, ...others]
+    : [`≈ ${share(e.fiveHour)} of ${whose(e.account)} 5-hour window${level}`, ...others, dollars];
   if (e.basis === 'partly-guess') {
     const guessed = [...new Set(e.stages.filter((s) => s.from === 'guess').map((s) => s.performer ?? s.block))];
     parts.push(`partly a guess: no past runs of ${guessed.join(', ')}`);
@@ -63,9 +73,11 @@ export function estimateLine(e: Estimate, usage: ClaudeUsage | null, budget: Bud
 const FROM_WORDS = { project: 'past runs in this project', all: 'past runs in all projects', guess: 'a guess' } as const;
 
 /** The line's tooltip: what each stage's and loop's number is based on. */
-export function estimateBasis(e: Estimate): string {
+export function estimateBasis(e: Estimate, nameOf?: (id: string) => string): string {
+  /** With stages on other accounts (api.md §45.6), each stage names its account. */
+  const on = (s: Estimate['stages'][number]) => (nameOf && e.otherAccounts.length > 0 && s.account !== null ? `, on ${nameOf(s.account)}` : '');
   return [
-    ...e.stages.map((s) => `${s.block}${s.performer === null ? '' : ` (${s.performer})`}: ${money(s)}, ${FROM_WORDS[s.from]}`),
+    ...e.stages.map((s) => `${s.block}${s.performer === null ? '' : ` (${s.performer})`}: ${money(s)}, ${FROM_WORDS[s.from]}${on(s)}`),
     ...e.loops.map((l) => `${l.block}: ${l.low === l.high ? l.low : `${l.low}–${l.high}`} rounds, ${l.runs > 0 ? `from ${l.runs} past runs` : 'no past runs'}`),
   ].join('\n');
 }

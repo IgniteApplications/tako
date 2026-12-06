@@ -10,10 +10,11 @@ import { sessionChoice, stagesField, withGeneral } from './models';
 /** `stages`: the model and effort chosen per stage, only those that differ from the agent file (api.md §24.6). */
 /** `ticket`: a Linear or Jira URL or id picked in the panel (api.md §26.5, §28.7); absent: none. `general`: the one model and effort
  *  for every stage, which `stages` override per stage; absent: none. */
-/** `conductor`: who conducts (api.md §34.4); absent: Tako, as the run file says. */
+/** `conductor`: who conducts (api.md §34.4); absent: Tako, as the run file says. `account`: the run's account changed at
+ *  Start (api.md §45.7), for this run only; absent: the pipeline's, else the project's, else `default`. */
 export interface StartDraft {
   values: Record<string, string>; skipped: string[]; budget?: BudgetDraft; stages?: Record<string, StageChoice>; ticket?: string;
-  general?: StageChoice; conductor?: Conductor;
+  general?: StageChoice; conductor?: Conductor; account?: string;
 }
 
 /** The optional blocks a `start` can switch off: in this pipeline, inside loops and parallels, not inside a `use`. */
@@ -60,6 +61,7 @@ export function startBody(graph: Graph, draft: StartDraft): StartBody {
     // api.md §34.4: sent once chosen; Claude conducting switches the optional interactive stages off.
     ...(draft.conductor ? { conductor: draft.conductor } : {}),
     ...(draft.conductor === 'session' ? { skipped: [...new Set([...draft.skipped, ...optionalInteractive(graph)])] } : {}),
+    ...(draft.account !== undefined ? { account: draft.account } : {}),
   };
 }
 

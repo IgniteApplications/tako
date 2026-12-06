@@ -1,0 +1,934 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use TakoFixtures;
+use JSON::Fast;
+use Tako::Accounts;
+use Tako::Claude;
+use Tako::Usage;
+use Tako::Runner;
+use Tako::Server;
+use Tako::EventLog;
+use Tako::Projects;
+
+# Claude accounts per run, chat and stage (docs/api.md §45, ADR-044): the
+# registry, the resolution order frozen in `run-started`, `claude-env`,
+# usage per account and its consumers, E80 to E84, the chat switch and
+# "not logged in". HOME is TakoTest's scratch folder; every config folder
+# is a scratch one; Claude is the fake, which answers `auth status --json`
+# from a `fake-auth.json` in its config folder and logs CLAUDE_CONFIG_DIR
+# per call. No test reads a keychain, a login file, ~/.claude, ~/.tako or
+# port 8256, and none logs in. TAKO_RECORD_FIXTURES=1 records
+# web/fixtures/accounts/list.json, templates-with-accounts.json,
+# all-runs-two-accounts.json, account-switch/, account-switch-lost/ and
+# mixed-accounts/ (api.md §45.12).
+
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $root   = $*PROGRAM.parent.parent.absolute.IO;
+my $fx     = $root.add('t/fixtures/accounts');
+my $record = so %*ENV<TAKO_RECORD_FIXTURES>;
+my $win    = $*DISTRO.is-win;
+my $S      = '5e1c0a77-2b1d-4c3e-9f4a-0b7d1e2c3a01';     # the session id of the fixture transcripts
+
+sub copy-tree(IO::Path $from, IO::Path $to) {
+    $to.mkdir;
+    for $from.dir -> $f { $f.d ?? copy-tree($f, $to.add($f.basename)) !! $f.copy($to.add($f.basename)) }
+}
+
+#| The fake's CLAUDE_CONFIG_DIR log, one entry per call: `{args, config_dir}`.
+sub config-log(IO::Path $log --> List) {
+    my $f = "$log.config".IO;
+    $f.e ?? $f.lines.map({ try from-json($_) }).grep(*.defined).List !! ()
+}
+
+#| The config folders the fake's calls ran with, `unset` for none.
+sub dirs(IO::Path $log, &which = { True } --> Str) {
+    config-log($log).grep(&which).map({ $_<config_dir> // 'unset' }).join(',')
+}
+
+#| A registry with `default` (Work) and the accounts IDS, each folder made.
+sub put-registry(IO::Path $home, @ids = ('private',)) {
+    for @ids { account-home($home, $_).mkdir }
+    write-accounts((%( id => 'default', name => 'Work', dir => Any ),
+                    |@ids.map({ %( id => $_, name => .tc, dir => account-home($home, $_).absolute ) })), :$home);
+}
+
+#| The login command shown for folder DIR on this system (api.md §45.7).
+sub login-shown(Str $dir --> Str) {
+    $win ?? "\$env:CLAUDE_CONFIG_DIR='$dir'; claude auth login" !! "CLAUDE_CONFIG_DIR='$dir' claude auth login"
+}
+
+#| An auth reply fixture with its folder pointed at DIR.
+sub auth-reply(Str $name, IO::Path $dir --> Str) {
+    $fx.add("$name.json").slurp.subst(/ '/Users/you/' [ '.tako/accounts/' <[\w-]>+ | '.claude' ] /, $dir.absolute, :g)
+}
+
+# --- The pure parts ---------------------------------------------------------------------
+
+subtest 'claude-env: default unsets CLAUDE_CONFIG_DIR, another account sets it (§45.3)' => {
+    my %base = PATH => '/usr/bin', CLAUDE_CONFIG_DIR => '/somewhere/else';
+    my %d = claude-env(%base);
+    nok %d<CLAUDE_CONFIG_DIR>:exists, 'default: removed, even when the base has it';
+    is %d<CLAUDE_CODE_DISABLE_BACKGROUND_TASKS>, '1', 'background tasks stay off';
+    is %d<PATH>, '/usr/bin', 'the rest is kept';
+    nok claude-env(%base, account => %( id => 'default', dir => Any ))<CLAUDE_CONFIG_DIR>:exists, 'default by name: removed';
+    is claude-env(%base, account => %( id => 'private', dir => '/x/private' ))<CLAUDE_CONFIG_DIR>, '/x/private',
+        'another account: its folder';
+    is %base<CLAUDE_CONFIG_DIR>, '/somewhere/else', 'the base itself is not changed';
+}
+
+subtest 'the registry: ids, names, a missing file, each bad file (§45.1)' => {
+    is account-id-from('Private', ('default',)), 'private', 'lower-case';
+    is account-id-from('Default', ('default',)), 'default-2', 'a clash: -2';
+    is account-id-from('Default', <default default-2>), 'default-3', 'and -3';
+    is account-id-from('My Work Seat!', ()), 'my-work-seat', 'other characters become -';
+    is account-id-from('2nd', ()), 'nd', 'starts with a letter';
+    is account-id-from('x' x 40, ()).chars, 24, 'at most 24 characters';
+    ok account-id-ok('private'), 'an id';
+    nok account-id-ok($_), "not an id: {$_.raku}" for 'Private', '1a', 'a' x 25, '', 'a b';
+    nok name-problem('Private').defined, 'a name';
+    is name-problem($_), 'name: 1 to 40 characters.', "not a name: {$_.raku}" for '', '   ', 'x' x 41;
+    my $home = temp-home();
+    my %r = read-accounts(:$home);
+    ok %r<missing>, 'no file: missing';
+    is %r<accounts>.map(*<id>).join(','), 'default', 'one account, default';
+    nok %r<accounts>[0]<checked>.defined, 'never checked';
+    accounts-file($home).parent.mkdir;
+    $fx.add('accounts.json').copy(accounts-file($home));
+    %r = read-accounts(:$home);
+    is %r<accounts>.map(*<id>).join(','), 'default,private', 'the good file';
+    is %r<accounts>[0]<name>, 'Work', 'its names';
+    for <bad-not-json bad-not-an-object bad-id bad-second-null bad-relative-dir> -> $bad {
+        $fx.add("$bad.json").copy(accounts-file($home));
+        my $p = read-accounts(:$home)<problem>;
+        ok $p && $p.starts-with(accounts-file($home).Str ~ ': ') && $p.ends-with('; fix or delete it first.'),
+            "$bad: <path>: <what is wrong>; fix or delete it first." or diag $p;
+    }
+    # Not a plain file: a folder, or a FIFO (whose read would block every launch).
+    accounts-file($home).unlink;
+    accounts-file($home).mkdir;
+    like read-accounts(:$home)<problem>, /'it is not a plain file'/, 'a folder: a problem';
+    is launch-account('default', :$home)<id>, 'default', 'default still launches';
+    accounts-file($home).rmdir;
+    if !$win && run('mkfifo', accounts-file($home).Str, :!out, :!err) {
+        my $p = start read-accounts(:$home)<problem>;
+        await Promise.anyof($p, Promise.in(10));
+        ok $p && $p.result ~~ /'it is not a plain file'/, 'a FIFO: a problem, never a blocked read';
+        my $l = start launch-account('default', :$home);
+        await Promise.anyof($l, Promise.in(10));
+        ok $l && $l.result<id> eq 'default', 'a FIFO: default still launches';
+        # A blocked reader would hang the test's exit; open the FIFO for it.
+        unless $p && $l { my $w = accounts-file($home).open(:w); $w.close }
+        accounts-file($home).unlink;
+    }
+}
+
+subtest 'the resolution order (§45.2)' => {
+    is-deeply resolve-account(given => 'a', pipeline => 'b', project => 'c'), %( id => 'a', from => 'run' ), 'run beats pipeline';
+    is-deeply resolve-account(pipeline => 'b', project => 'c'), %( id => 'b', from => 'pipeline' ), 'pipeline beats project';
+    is-deeply resolve-account(project => 'c'), %( id => 'c', from => 'project' ), 'project beats default';
+    is-deeply resolve-account(), %( id => 'default', from => 'default' ), 'then default';
+}
+
+subtest 'the check: logged in, logged out, the wrong folder (§45.7)' => {
+    my $home = temp-home();
+    my %private = id => 'private', name => 'Private', dir => '/Users/you/.tako/accounts/private',
+                  email => 'old@example.com', org => Any, plan => 'pro', logged_in => True, checked => Any;
+    my %in = parse-auth-status($fx.add('auth-logged-in.json').slurp);
+    ok %in<logged_in>, 'loggedIn';
+    is %in<email>, 'you@example.com', 'email';
+    is %in<plan>, 'max', 'subscriptionType as plan';
+    nok %in<org>.defined, 'orgName null';
+    my %c = checked-account(%private, %in, now => 'T1');
+    is (%c<email>, %c<plan>, %c<checked>).join(' '), 'you@example.com max T1', 'stored: email, plan, checked';
+    ok %c<logged_in>, 'logged in';
+    nok folder-problem(%private, %in, :$home).defined, 'the folder it should read: no problem';
+    my %o = checked-account(%private, parse-auth-status($fx.add('auth-logged-out.json').slurp), now => 'T2');
+    nok %o<logged_in>, 'logged out';
+    is (%o<email>, %o<plan>).join(' '), 'old@example.com pro', 'keeps its last email and plan';
+    my %f = checked-account(%private, %( error => 'exit 1' ), now => 'T3');
+    nok %f<logged_in>, 'a failed call: not logged in';
+    is %f<checked>, 'T3', 'checked all the same';
+    is folder-problem(%private, parse-auth-status($fx.add('auth-wrong-dir.json').slurp), :$home),
+        'Claude Code reads /Users/you/.claude instead of /Users/you/.tako/accounts/private for this account.',
+        'the wrong folder, in words';
+    nok parse-auth-status('Not JSON').defined, 'no JSON: Nil';
+    ok says-not-logged-in($_), "not logged in: $_" for 'Not logged in · Please run /login', 'Please run /login';
+    nok says-not-logged-in('All done.'), 'any other text';
+    is login-words(%private, :!windows),
+        "Private is not logged in. Run in a terminal: CLAUDE_CONFIG_DIR='/Users/you/.tako/accounts/private' claude auth login",
+        'the words of §45.10, the folder quoted';
+    is login-command(%( id => 'default', dir => Any )), 'claude auth login', 'default: the plain command';
+    is login-command(%( id => 'x', dir => "/Users/you/it's here" ), :!windows),
+        q{CLAUDE_CONFIG_DIR='/Users/you/it'\''s here' claude auth login}, 'a quote in the folder: POSIX quoting';
+    is login-command(%( id => 'private', dir => 'C:\\Users\\you\\.tako\\accounts\\private' ), :windows),
+        q{$env:CLAUDE_CONFIG_DIR='C:\Users\you\.tako\accounts\private'; claude auth login}, 'Windows: the PowerShell form';
+    is login-command(%( id => 'x', dir => "C:\\it's" ), :windows), q{$env:CLAUDE_CONFIG_DIR='C:\it''s'; claude auth login},
+        'PowerShell doubles a quote';
+    # A command that cannot start (a moved --claude, or `claude` that is
+    # claude.cmd on Windows) quits the output supplies: it must be an
+    # answer, never an unhandled quit that ends Tako.
+    my $gone = $home.add('no-such-claude').absolute;
+    my $p = start run-auth-status(%private, [$gone], :$home);
+    await Promise.anyof($p, Promise.in(30));
+    sleep 0.5;                                  # an unhandled quit would end this process here
+    ok $p && $p.status ~~ Kept && ($p.result<error> // '').starts-with("Cannot start $gone"),
+        'a command that cannot start: an error answer' or diag ($p.status ~~ Broken ?? $p.cause.message !! $p.result.raku);
+}
+
+subtest 'the transcript copy replaces a stale target and keeps the source (§45.8 step 4)' => {
+    my $tmp = temp-dir('tako-acct-copy');
+    copy-tree($fx.add('config-work'), $tmp.add('work'));
+    copy-tree($fx.add('config-private'), $tmp.add('private'));
+    my $src = $tmp.add("work/projects/-Users-you-dev-notes/$S.jsonl");
+    my $dst = $tmp.add("private/projects/-Users-you-dev-notes/$S.jsonl");
+    ok $dst.slurp.contains('stale'), 'a stale copy from an earlier switch';
+    nok copy-transcript($S, $tmp.add('work'), $tmp.add('private')).defined, 'copied';
+    is $dst.slurp, $src.slurp, 'the stale copy is replaced';
+    ok $src.f, 'the source stays';
+    is $tmp.add("private/projects/-Users-you-dev-notes/$S/subagents/agent-1.jsonl").slurp,
+       $tmp.add("work/projects/-Users-you-dev-notes/$S/subagents/agent-1.jsonl").slurp, 'and the folder beside it';
+    nok $dst.parent.dir.first(*.basename.ends-with('.tmp')), 'no temp file is left';
+    like copy-transcript('no-such-session', $tmp.add('work'), $tmp.add('private')),
+        /'no conversation no-such-session.jsonl under '/, 'no source: why';
+}
+
+subtest 'usage, cost and the daily budget per account (§45.5, §45.6)' => {
+    my $home = temp-home();
+    record-usage(rate-limit-line(five => 0.3, week => 0.4), :$home, account => 'private');
+    ok $home.add('.tako/usage/private/usage.json').f, 'private: ~/.tako/usage/private/usage.json';
+    ok $home.add('.tako/usage/private/usage.jsonl').f, 'and its own usage.jsonl';
+    nok usage-file($home).e, 'never ~/.tako/usage.json';
+    nok history-file($home).e, 'nor ~/.tako/usage.jsonl';
+    record-cost(1.5, :$home, account => 'private');
+    is read-history(:$home, account => 'private').tail<cost>, 1.5, 'a cost line under the account';
+    is read-usage(:$home, account => 'private')<five_hour><used>, 0.3, 'its reading';
+    record-usage(rate-limit-line(five => 0.2), :$home);
+    ok usage-file($home).f, 'default: ~/.tako/usage.json, as today';
+    is-deeply read-daily-budget(:$home, account => 'private'), daily-budget-default(), 'no entry: the default setting';
+    save-daily-budget({ days => [<sat sun>], mode => 'pause' }, :$home, account => 'private');
+    save-daily-budget({ days => [<mon tue>], mode => 'warn' }, :$home);
+    is-deeply read-daily-budget(:$home, account => 'private'), %( days => [<sat sun>], mode => 'pause' ), 'private keeps its own';
+    is-deeply read-daily-budget(:$home), %( days => [<mon tue>], mode => 'warn' ), 'default at the top level';
+    my %file = from-json(daily-budget-file($home).slurp);
+    is (%file<mode>, %file<accounts><private><mode>).join(' '), 'warn pause', 'top-level keys for default, accounts for the rest';
+}
+
+subtest 'usage-refresh: two accounts at once, one account once (§45.5)' => {
+    my $dir = temp-dir('tako-acct-slow');
+    my $slow = $dir.add('slow-claude.raku');
+    my $times = $dir.add('times.jsonl');
+    $slow.spurt(q:to/END/);
+        use JSON::Fast;
+        my $log = %*ENV<TAKO_SLOW_LOG>.IO;
+        my $d = %*ENV<CLAUDE_CONFIG_DIR> // 'unset';
+        $log.spurt(to-json({ dir => $d, at => 'start', t => now.Num }, :!pretty) ~ "\n", :append);
+        sleep 3;
+        put to-json({ type => 'assistant', usage_report => { rate_limits => { limits => [
+            { kind => 'session', percent => 40, resets_at => '2030-01-01T00:00:00Z' },] } } }, :!pretty);
+        put to-json({ type => 'result', subtype => 'success', is_error => False, total_cost_usd => 0 }, :!pretty);
+        $log.spurt(to-json({ dir => $d, at => 'end', t => now.Num }, :!pretty) ~ "\n", :append);
+        END
+    %*ENV<TAKO_SLOW_LOG> = $times.absolute;
+    LEAVE { %*ENV<TAKO_SLOW_LOG>:delete }
+    my @cmd = $*EXECUTABLE.absolute, $slow.absolute;
+    my $home = temp-home();
+    my %p = id => 'private', dir => account-home($home, 'private').absolute;
+    my @r = await start { usage-refresh(@cmd, :$home) },
+                  start { usage-refresh(@cmd, :$home, account => %p) },
+                  start { usage-refresh(@cmd, :$home, account => %p) };
+    is @r.grep({ .<usage>.defined }).elems, 3, 'every caller got the reading' or diag @r.raku;
+    my @t = $times.lines.map({ from-json($_) });
+    is @t.grep(*<at> eq 'start').map(*<dir>).sort.join(','), "{%p<dir>},unset".split(',').sort.join(','),
+        'one process per account: default unset, private its folder';
+    my %start = @t.grep(*<at> eq 'start').map({ .<dir> => .<t> });
+    my %end   = @t.grep(*<at> eq 'end').map({ .<dir> => .<t> });
+    ok %start.values.max < %end.values.min, 'the two accounts read at the same time';
+    is read-usage(:$home, account => 'private')<five_hour><used>, 0.4, 'filed under private';
+    ok usage-file($home).f, 'and default under ~/.tako';
+}
+
+# --- The runner ---------------------------------------------------------------------------
+
+subtest 'the runner: run-started.account, per stage, frozen, not set up, not logged in (§45.2, §45.4, §45.10)' => {
+    my $repo = make-repo();
+    my $home = temp-home();
+    put-registry($home);
+    my $priv = account-home($home, 'private').absolute;
+    my $real = $repo.resolve.Str;
+    my %g = graph(stage('a', 'builder'), stage('b', 'builder'));
+    my sub go(*%start) {
+        my $log = fake-calls([ok-call('A'), ok-call('B')]);
+        my $r = fake-runner($repo, %g, :$home);
+        $r.start(|%start);
+        $r.run;
+        ($r, $log)
+    }
+    my ($r, $log) = go();
+    is-deeply $r.log.events.head<account>, %( id => 'default', from => 'default' ), 'always written: default';
+    is $r.log.events.grep(*<type> eq 'block-started').map(*<account>).join(','), 'default,default',
+        'each block-started names its account';
+    is dirs($log), 'unset,unset', 'default runs with CLAUDE_CONFIG_DIR unset';
+
+    set-project-account($real, 'private', :$home);
+    ($r, $log) = go();
+    is-deeply $r.log.events.head<account>, %( id => 'private', from => 'project' ), "the project's own account";
+    is dirs($log), "$priv,$priv", 'CLAUDE_CONFIG_DIR is its folder';
+
+    set-pipeline-account($real, 'test', 'default', :$home);
+    ($r, $log) = go();
+    is-deeply $r.log.events.head<account>, %( id => 'default', from => 'pipeline' ), 'the pipeline beats the project';
+
+    ($r, $log) = go(account => 'private');
+    is-deeply $r.log.events.head<account>, %( id => 'private', from => 'run' ), 'Start beats the pipeline';
+
+    ($r, $log) = go(stages => { b => { account => 'private' } });
+    is $r.log.events.grep(*<type> eq 'block-started').map(*<account>).join(','), 'default,private', 'a stage on its own account';
+    is-deeply $r.log.events.head<stages>, { b => { account => 'private' } }, 'frozen in run-started.stages';
+    is dirs($log), "unset,$priv", 'each process with its account';
+
+    # Frozen: E84 and E83 change after the start; Tako stops while a runs.
+    set-pipeline-account($real, 'test', 'private', :$home);
+    $log = fake-calls([ok-call('A'), ok-call('B')]);
+    $r = fake-runner($repo, %g, :$home);
+    $r.start;
+    is-deeply $r.log.events.head<account>, %( id => 'private', from => 'pipeline' ), 'started on the saved account';
+    set-pipeline-account($real, 'test', Nil, :$home);
+    set-project-account($real, Nil, :$home);
+    $r.log.append(%( type => 'block-started', block => 'a', exec => 1, performer => 'builder',
+                     session => new-session-id(), inputs => [], account => 'private' ));
+    $r.release;
+    my $r2 = Tako::Runner.new(dir => $r.dir, :$repo, graph => %g, claude => fake-command(), sleep => -> $ { }, :$home);
+    $r2.recover;
+    is $r2.run, 'finished', 'recovered and finished';
+    is dirs($log), "$priv,$priv", 'recovery and the next stage keep the frozen account';
+    is $r2.log.events.grep(*<type> eq 'block-started').tail<account>, 'private', 'b on it too';
+    # Run again (§30): the rewound stage starts on run-started's account.
+    $r2.log.append(%( type => 'run-rewound', from => 'b', blocks => ['b'] ));
+    $log = fake-calls([ok-call('B again')]);
+    is $r2.run, 'finished', 'ran again';
+    is $r2.log.events.grep(*<type> eq 'block-started').tail<account>, 'private', 'run again keeps it';
+    is dirs($log), $priv, 'in its folder';
+    # E16: the finished stage as a chat goes on in its account; a switch copies.
+    $log = fake-calls([{ chat => [] }, { chat => [] }]);
+    my %e = $r2.continue-chat('b', text => 'More, please.');
+    is %e<account>, 'private', 'E16: the stage\'s account';
+    nok %e<transcript>:exists, 'the same account: no copy';
+    $r2.run;
+    is dirs($log), $priv, 'resumed in its folder';
+    ok config-log($log).head<args>.first('--resume'), 'with --resume';
+    my %w = $r2.log.events.tail;
+    $r2.answer(waiting => %w<seq>, choice => 'answer', text => 'Now on work.', asked => { account => 'default' });
+    is $r2.log.events.tail<account>, 'default', 'human-answered names the account as sent';
+    $r2.run;
+    my @e = $r2.log.events;
+    my $c = @e.first({ .<type> eq 'block-continued' && .<transcript> });
+    is ($c<account>, $c<account_from>, $c<transcript>).join(','), 'default,private,copy', 'the switch on its turn event';
+    my $lost = @e.first({ .<type> eq 'block-continued' && (.<reason> // '') eq 'session-lost' });
+    ok $lost && $lost<seq> > $c<seq>, 'no transcript in the private folder: session-lost after it';
+    like $lost<detail>, /^ 'copying the conversation to default failed: no conversation ' .+ '; started fresh with a recap' $/,
+        'its detail';
+    is dirs($log).split(',').tail, 'unset', 'the new process runs on default';
+    ok @e.tail<fresh>, 'the turn says the conversation started fresh';
+    $r2.close-chats;
+
+    throws-like { fake-runner($repo, %g, :$home).start(conductor => 'session', stages => { a => { account => 'private' } }) },
+        X::Tako::Invalid, message => 'A run conducted by Claude runs in one session, so on one account.',
+        'a conducted run refuses stages.account';
+    throws-like { fake-runner($repo, %g, :$home).start(account => 'privat') },
+        X::Tako::Invalid, message => 'There is no account "privat".', 'an unknown id: nothing written';
+
+    # The frozen id is gone from the registry: cannot-start.
+    $log = fake-calls([ok-call('A')]);
+    $r = fake-runner($repo, %g, :$home);
+    $r.start(account => 'private');
+    write-accounts((%( id => 'default', name => 'Work', dir => Any ),), :$home);
+    $r.run;
+    my $f = $r.log.events.first(*<type> eq 'block-failed');
+    is ($f<class>, $f<detail>).join(' | '), 'cannot-start | The account private is no longer set up in ~/.tako/accounts.json.',
+        'a missing id is cannot-start';
+    is fake-args($log).elems, 0, 'no process started';
+    is $r.log.events.tail<reason>, 'failure', 'the human decides';
+
+    # Not logged in: cannot-start at once, the login command in the detail.
+    put-registry($home);
+    $log = fake-calls([{ lines => [init-line(), result-line(is-error => True, cost => 0,
+                                                              text => 'Not logged in · Please run /login')] },
+                       ok-call('never')]);
+    $r = fake-runner($repo, %g, :$home);
+    $r.start(account => 'private');
+    $r.run;
+    $f = $r.log.events.first(*<type> eq 'block-failed');
+    is $f<class>, 'cannot-start', 'not logged in: cannot-start';
+    is $f<detail>, "Private is not logged in. Run in a terminal: {login-shown($priv)}", 'the command in detail';
+    is fake-args($log).elems, 1, 'never retried';
+    is $r.log.events.tail<reason>, 'failure', 'it waits for the human';
+}
+
+subtest 'a switch that has not resumed survives a retry of its round (§45.8)' => {
+    my $repo = make-repo();
+    my $home = temp-home();
+    put-registry($home);
+    my $priv = account-home($home, 'private');
+    my %g = graph(stage('work', 'claude', interactive => True));
+    my $log = fake-calls([{ chat => [] },]);
+    my $r = fake-runner($repo, %g, :$home);
+    $r.start;
+    my $session = new-session-id();
+    my $src = $home.add(".claude/projects/-x/$session.jsonl");
+    $src.parent.mkdir;
+    $src.spurt("\{\"type\":\"user\"\}\n");
+    $r.dir.add('blocks/work.1.stream.jsonl').spurt('');      # turns 1 and 2 wrote it
+    my %m = model_requested => 'sonnet', effort_requested => Any;
+    $r.log.append(%( type => 'block-started', block => 'work', exec => 1, performer => 'claude', :$session, inputs => [],
+                     account => 'default', turn => 1, mode => 'manual', stream => 0, message => 'Hi.', |%m ));
+    $r.log.append(%( type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1, choices => [<answer accept>] ));
+    $r.log.append(%( type => 'block-continued', block => 'work', exec => 1, reason => 'answer', turn => 2, mode => 'manual',
+                     message => 'Go on.', stream => 0, account => 'private', account_from => 'default', transcript => 'copy', |%m ));
+    $r.log.append(%( type => 'block-failed', block => 'work', exec => 1, class => 'cannot-start', detail => 'no tree' ));
+    my %w = $r.log.append(%( type => 'block-waiting', block => 'work', exec => 1, reason => 'failure', text => 'no tree',
+                              choices => ['retry'] ));
+    $r.answer(waiting => %w<seq>, choice => 'retry');
+    $r.run;
+    my $retry = $r.log.events.first({ .<type> eq 'block-continued' && (.<reason> // '') eq 'retry' });
+    is ($retry<account>, $retry<account_from>, $retry<transcript>).join(','), 'private,default,copy', 'the retry still copies';
+    is $priv.add("projects/-x/$session.jsonl").slurp, $src.slurp, 'the conversation is in the private folder';
+    nok $r.log.events.first({ (.<reason> // '') eq 'session-lost' }), 'nothing lost';
+    is dirs($log), $priv.absolute, 'resumed on private';
+    $r.close-chats;
+}
+
+subtest 'a five_hour budget and the daily pause check the stage\'s account (§45.6)' => {
+    my $repo = make-repo();
+    my $home = temp-home();
+    put-registry($home);
+    my %g = graph(stage('a', 'builder'), stage('b', 'builder'));
+    my $soon = DateTime.new(time + 3600, timezone => $*TZ).truncated-to('second').Str;
+    my $week = DateTime.new(time + 6 * 86400, timezone => $*TZ).truncated-to('second').Str;
+    my $now = DateTime.now.truncated-to('second').Str;
+    my sub reading($five, $seven) { %( five_hour => { used => $five, resets_at => $soon },
+                                       seven_day => { used => $seven, resets_at => $week }, seen_at => $now ) }
+    for ('default', 0.1), ('private', 0.9) -> ($a, $x) {
+        usage-file($home, $a).parent.mkdir;
+        usage-file($home, $a).spurt(to-json(reading($x, $x)));
+    }
+    my $log = fake-calls([ok-call('A'), ok-call('B')]);
+    my $r = fake-runner($repo, %g, :$home);
+    $r.start(budget => { five_hour => 0.7 }, stages => { b => { account => 'private' } });
+    $r.run;
+    my $p = $r.log.events.first(*<type> eq 'run-paused');
+    is ($p<reason>, $p<next>).join(' '), 'budget b', 'a ran on default at 10%; b waits';
+    is $p<account>, 'private', 'run-paused names whose reading reached it';
+    is $p<resumes_at>, DateTime.new($soon).later(:1minute).Str, "that account's reset";
+    is fake-args($log).elems, 1, 'one stage ran';
+    is $r.state<pause><account>, 'private', 'the fold shows it';
+
+    save-daily-budget({ days => [@WEEKDAYS], mode => 'pause' }, :$home, account => 'private');
+    $log = fake-calls([ok-call('A'), ok-call('B')]);
+    $r = fake-runner($repo, %g, :$home);
+    $r.start(stages => { b => { account => 'private' } });
+    $r.run;
+    $p = $r.log.events.first(*<type> eq 'run-paused');
+    is ($p<reason>, $p<next>, $p<account>).join(' '), 'daily-budget b private',
+        "default's budget warns only; b's account pauses";
+}
+
+# --- The server ------------------------------------------------------------------------------
+
+# The server's home is this process's HOME (TakoTest's scratch one): the
+# fake reads the default account's `~/.claude` from HOME, as Claude Code does.
+my $home = $*HOME;
+my $repo = make-repo();
+$repo.add('.claude/agents/backend-engineer.md').spurt("---\nname: backend-engineer\ndescription: Backend\n---\nYou build.\n");
+$repo.add('.claude/agents/qa-engineer.md').spurt("---\nname: qa-engineer\ndescription: QA\n---\nYou test.\n");
+$repo.add('.tako').mkdir;
+$repo.add('.tako/two.tako').spurt(q:to/END/);
+    pipeline two(task: text) {
+      stage a: builder <- task
+      stage b: builder <- task
+    }
+    END
+fake-calls([{ chat => [] },]);
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2,
+                              dist => temp-dir('tako-dist'), timer => -> $s, &then { Nil }).start;
+my $port = $server.port;
+END { $server.stop if $server }
+my $real = $repo.resolve.Str;
+my $pid  = project-id($real);
+my $priv = account-home($home, 'private');
+
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub post(Str $path, $body = {}) { http-request($port, 'POST', $path, :$body) }
+sub run-events(Str $id --> List) { read-events($repo.add(".tako/runs/$id/events.jsonl")).List }
+sub wait-for(&cond, Int :$tries = 600) { for ^$tries { return True if quietly cond(); sleep 0.1 }; False }
+sub wait-until(Str $id, Str $reason) {
+    wait-for({ my $l = run-events($id).tail; $l && $l<type> eq 'block-waiting' && $l<reason> eq $reason });
+    run-events($id).tail
+}
+sub finished(Str $id) { wait-for({ run-events($id).first(*<type> eq 'run-finished') }) }
+#| A run's E1 row; a finished run is in History (api.md §17.1).
+sub row(Str $id) { (|get('/api/runs')<json><runs>, |get('/api/runs?archived=1')<json><runs>).first(*<id> eq $id) }
+sub all-rows(--> List) { (|get('/api/runs')<json><runs>, |get('/api/runs?archived=1')<json><runs>).List }
+sub template-row(Str $name) { get("/api/projects/$pid/templates")<json><templates>.first(*<name> eq $name) }
+
+subtest 'E80, E81, E82: list, add, rename, check (§45.7)' => {
+    my $r = get('/api/accounts');
+    is $r<status>, 200, 'E80: 200';
+    is $r<json><accounts>.map(*<id>).join(','), 'default', 'no file: one account, default';
+    is $r<json><accounts>[0]<login>, 'claude auth login', 'its login command';
+    nok $r<json><accounts>[0]<checked>.defined, 'never checked';
+    nok accounts-file($home).e, 'a GET writes nothing';
+
+    my $a = post('/api/accounts', { name => 'Private' });
+    is $a<status>, 200, 'E81: 200';
+    is $a<json><account><id>, 'private', 'the id from the name';
+    is $a<json><account><dir>, $priv.absolute, '~/.tako/accounts/<id>';
+    ok $priv.d, 'the folder is made';
+    is $priv.mode.Str, '0700', 'mode 0700' unless $win;
+    is $a<json><account><login>, login-shown($priv.absolute), 'the one terminal command, the folder quoted';
+    nok $a<json><account><logged_in>, 'not logged in yet';
+    nok $priv.dir.elems, 'Tako puts nothing inside it';
+    is post('/api/accounts', { name => 'Default' })<json><account><id>, 'default-2', 'a clash: default-2';
+    my $bad = post('/api/accounts', { name => '' });
+    is ($bad<status>, $bad<json><error>).join(' '), '400 name: 1 to 40 characters.', 'an empty name: 400';
+    is post('/api/accounts', { name => 'x' x 41 })<status>, 400, 'too long: 400';
+    is post('/api/accounts', { id => 'default', name => 'Work' })<json><account><name>, 'Work', 'rename: only the name';
+    my $no = post('/api/accounts', { id => 'privat', name => 'X' });
+    is ($no<status>, $no<json><error>).join(' '), '404 There is no account "privat".', 'rename an unknown id: 404';
+
+    my $log = fake-calls([{ chat => [] },]);
+    $home.add('.claude/fake-auth.json').spurt(auth-reply('auth-logged-in-work', $home.add('.claude')));
+    $priv.add('fake-auth.json').spurt(auth-reply('auth-logged-in', $priv));
+    account-home($home, 'default-2').add('fake-auth.json').spurt(auth-reply('auth-wrong-dir', $home.add('.claude')));
+    my $c = post('/api/accounts/check', {});
+    is $c<status>, 200, 'E82: 200';
+    my %by = $c<json><accounts>.map({ .<id> => $_ });
+    is (%by<default><email>, %by<default><org>, %by<default><plan>).join(' '), 'you@corp.example Corp team', 'default labelled';
+    ok %by<default><managed>, 'team: managed';
+    ok %by<default><logged_in>, 'logged in';
+    is (%by<private><email>, %by<private><plan>).join(' '), 'you@example.com max', 'private labelled';
+    nok %by<private><managed>, 'max: not managed';
+    nok %by<private><problem>:exists, 'the folder it should read';
+    is %by<default-2><problem>,
+        "Claude Code reads {$home.add('.claude').absolute} instead of {account-home($home, 'default-2').absolute} for this account.",
+        'another folder: problem';
+    nok from-json(accounts-file($home).slurp)<accounts>.first(*<problem>:exists), 'the file never stores a problem';
+    is dirs($log, { .<args>[0] eq 'auth' }).split(',').sort.join(','),
+       ('unset', $priv.absolute, account-home($home, 'default-2').absolute).sort.join(','), 'each call with its own folder';
+    $priv.add('fake-auth.json').unlink;
+    my %p = post('/api/accounts/check', { id => 'private' })<json><accounts>.first(*<id> eq 'private');
+    nok %p<logged_in>, 'logged out now';
+    is (%p<email>, %p<plan>).join(' '), 'you@example.com max', 'it keeps its last email and plan';
+    is post('/api/accounts/check', { id => 'nope' })<status>, 404, 'an unknown id: 404';
+    $priv.add('fake-auth.json').spurt(auth-reply('auth-logged-in', $priv));
+    post('/api/accounts/check', { id => 'private' });
+
+    # E85: remove an account; Spare is never checked.
+    my $d2 = account-home($home, 'default-2');
+    my $rm = post('/api/accounts/default-2/remove');
+    is $rm<status>, 200, 'E85: 200';
+    is $rm<json><removed>, 'default-2', 'names what it removed';
+    is $rm<json><accounts>.map(*<id>).join(','), 'default,private', 'answers as E80';
+    ok $d2.d && $d2.add('fake-auth.json').f, 'its folder (the login) stays';
+    my $nd = post('/api/accounts/default/remove');
+    is ($nd<status>, $nd<json><error>).join(' '), "400 default is Claude Code's own login; it cannot be removed.", 'default: 400';
+    is post('/api/accounts/nope/remove')<status>, 404, 'an unknown id: 404';
+    is get('/api/accounts/private/remove')<status>, 405, 'GET: 405';
+    is post('/api/accounts', { name => 'Spare' })<json><account><id>, 'spare', 'Spare added';
+    my %list = get('/api/accounts')<json>;
+    is %list<accounts>.map(*<id>).join(','), 'default,private,spare', 'registry order';
+    if $record {
+        my $dir = fixtures-dir().add('accounts');
+        $dir.mkdir;
+        $dir.add('list.json').spurt(scrub(to-json(%list, :sorted-keys) ~ "\n", :$repo, :$home, id => 'none', name => 'none'));
+    }
+}
+
+subtest 'a bad accounts.json: 409 from E80 to E84, never overwritten (§45.1)' => {
+    my $good = accounts-file($home).slurp;
+    my @calls = ('GET', '/api/accounts', Any), ('POST', '/api/accounts', { name => 'New' }),
+                ('POST', '/api/accounts', { id => 'default', name => 'W' }), ('POST', '/api/accounts/check', {}),
+                ('POST', "/api/projects/$pid/account", { account => 'private' }),
+                ('POST', "/api/projects/$pid/pipelines/two/account", { account => 'private' });
+    for <bad-not-json bad-not-an-object bad-id bad-second-null bad-relative-dir> -> $bad {
+        my $text = $fx.add("$bad.json").slurp;
+        accounts-file($home).spurt($text);
+        for @calls -> ($m, $path, $body) {
+            my $r = http-request($port, $m, $path, |(:$body with $body));
+            ok $r<status> == 409 && $r<json><error>.ends-with('fix or delete it first.'), "$bad: $m $path is a 409"
+                or diag $r<body>;
+        }
+        is accounts-file($home).slurp, $text, "$bad: never overwritten";
+    }
+    accounts-file($home).spurt($good);
+}
+
+subtest 'E83, E84: set and clear; E13 and E15 rows; E43 rename; archive and restore (§45.7)' => {
+    my $r = post("/api/projects/$pid/account", { account => 'private' });
+    is $r<status>, 200, 'E83: 200';
+    is $r<json><project><account>, 'private', 'the project row';
+    is get('/api/projects')<json><projects>.first(*<id> eq $pid)<account>, 'private', 'E13 row';
+    is from-json(projects-file($home).slurp)<accounts>{$real}, 'private', 'keyed by the real path';
+    is post("/api/projects/$pid/account", { account => 'privat' })<json><error>, 'There is no account "privat".', 'unknown: 400';
+    is post("/api/projects/$pid/account", {})<status>, 400, 'no account key: 400';
+    nok post("/api/projects/$pid/account", { account => Any })<json><project><account>.defined, 'null clears it';
+
+    $r = post("/api/projects/$pid/pipelines/two/account", { account => 'default' });
+    is-deeply $r<json>, { pipeline => 'two', account => 'default' }, 'E84 saves';
+    is template-row('two')<account>, 'default', 'E15 row';
+    nok template-row('solo')<account>.defined, 'the rest null';
+    is post("/api/projects/$pid/pipelines/solo/account", { account => 'private' })<status>, 200, 'a shipped pipeline too';
+    my $no = post("/api/projects/$pid/pipelines/relase/account", { account => 'default' });
+    is ($no<status>, $no<json><error>).join(' '), "404 There is no pipeline \"relase\" in {$repo.basename}.", 'unknown pipeline: 404';
+    is post("/api/projects/$pid/pipelines/two/account", { account => 'privat' })<status>, 400, 'unknown account: 400';
+    is-deeply post("/api/projects/$pid/pipelines/solo/account", { account => Any })<json>, { pipeline => 'solo', account => Any },
+        'null clears it';
+    nok template-row('solo')<account>.defined, 'cleared';
+    post("/api/projects/$pid/pipelines/solo/account", { account => 'private' });
+    if $record {
+        fixtures-dir().add('templates-with-accounts.json').spurt(
+            scrub(to-json(get("/api/projects/$pid/templates")<json>, :sorted-keys) ~ "\n", :$repo, :$home, id => 'none', name => 'none'));
+    }
+    post("/api/projects/$pid/pipelines/solo/account", { account => Any });
+
+    my $v = get("/api/projects/$pid/templates/two")<json><version>;
+    is post("/api/projects/$pid/templates/two/rename", { version => $v, name => 'pair' })<status>, 200, 'E43 renames';
+    is pipeline-account($real, 'pair', :$home), 'default', 'the new name has the account';
+    is pipeline-account($real, 'two', :$home), 'default', 'and the old name keeps it, for a ready run that names it';
+    $v = get("/api/projects/$pid/templates/pair")<json><version>;
+    post("/api/projects/$pid/templates/pair/rename", { version => $v, name => 'two' });
+    is pipeline-account($real, 'two', :$home), 'default', 'and back';
+    # A broken projects.json: the rename is refused, never done without the account.
+    my $saved = projects-file($home).slurp;
+    projects-file($home).spurt('{ broken');
+    $v = get("/api/projects/$pid/templates/two")<json><version>;
+    my $refused = post("/api/projects/$pid/templates/two/rename", { version => $v, name => 'pair2' });
+    is ($refused<status>, $refused<json><error>).join(' '),
+        "409 {projects-file($home).Str} is not valid JSON; fix or delete it first", 'a broken projects.json: 409';
+    ok $repo.add('.tako/two.tako').f && !$repo.add('.tako/pair2.tako').e, 'nothing renamed';
+    is projects-file($home).slurp, '{ broken', 'the file untouched';
+    projects-file($home).spurt($saved);
+    my $arch = post("/api/projects/$pid/templates/two/archive");
+    is $arch<status>, 200, 'archived';
+    is pipeline-account($real, 'two', :$home), 'default', 'archive keeps the entry';
+    is post("/api/projects/$pid/archive/two.tako/restore")<status>, 200, 'restored';
+    is template-row('two')<account>, 'default', 'the restored pipeline has it again';
+    post("/api/projects/$pid/pipelines/two/account", { account => Any });
+}
+
+my %runs;       # name -> run id, for the later subtests
+
+subtest 'E11 resolves and freezes it; E1 rows; the fake saw each folder (§45.2, §45.5)' => {
+    post("/api/projects/$pid/account", { account => 'private' });
+    my sub begin-run(*%body) {
+        my $log = fake-calls([ok-call('A'), ok-call('B')]);
+        my $r = post('/api/runs', { template => 'two', parameters => { task => 'x' }, |%body });
+        is $r<status>, 200, "E11: 200 {%body.raku}" or diag $r<body>;
+        my $id = $r<json><id>;
+        ok finished($id), 'it runs to its end';
+        ($id, $log)
+    }
+    my ($id, $log) = begin-run();
+    %runs<project> = $id;
+    is-deeply run-events($id).head<account>, { id => 'private', from => 'project' }, 'from project';
+    is dirs($log), "{$priv.absolute},{$priv.absolute}", 'both stages in the private folder';
+    is row($id)<account>, 'private', 'E1 row: the account in use';
+
+    post("/api/projects/$pid/pipelines/two/account", { account => 'default' });
+    ($id, $log) = begin-run();
+    is-deeply run-events($id).head<account>, { id => 'default', from => 'pipeline' }, 'from pipeline';
+    is dirs($log), 'unset,unset', 'default: unset';
+
+    ($id, $log) = begin-run(account => 'private');
+    is-deeply run-events($id).head<account>, { id => 'private', from => 'run' }, 'from run (Start)';
+    is pipeline-account($real, 'two', :$home), 'default', 'a change at Start is never saved';
+
+    ($id, $log) = begin-run(stages => { b => { account => 'private' } });
+    %runs<mixed> = $id;
+    is run-events($id).grep(*<type> eq 'block-started').map(*<account>).join(','), 'default,private', 'per stage';
+    is dirs($log), "unset,{$priv.absolute}", 'each process with its account';
+
+    is post('/api/runs', { template => 'two', parameters => { task => 'x' }, account => 'privat' })<json><error>,
+        'There is no account "privat".', 'an unknown id: 400';
+    is post('/api/runs', { template => 'two', parameters => { task => 'x' }, stages => { b => { account => 'privat' } } })<status>,
+        400, 'an unknown stage account: 400';
+    my $s = post('/api/runs', { template => 'two', parameters => { task => 'x' }, conductor => 'session',
+                                stages => { a => { account => 'private' } } });
+    is ($s<status>, $s<json><error>).join(' '), '400 A run conducted by Claude runs in one session, so on one account.',
+        'a conducted run: one account';
+}
+
+subtest 'E33, E35, E55 per account (§45.5, §45.6)' => {
+    my $now = DateTime.now.truncated-to('second').Str;
+    my $week = DateTime.new(time + 5 * 86400, timezone => $*TZ).truncated-to('second').Str;
+    for ('default', 0.42, 0.61), ('private', 0.03, 0.12) -> ($a, $five, $seven) {
+        usage-file($home, $a).parent.mkdir;
+        usage-file($home, $a).spurt(to-json(%( five_hour => { used => $five, resets_at => $week },
+                                                seven_day => { used => $seven, resets_at => $week }, seen_at => $now )));
+    }
+    my $r = post('/api/usage/daily-budget', { days => [<sat sun>], mode => 'warn', account => 'private' });
+    is-deeply $r<json>, { daily_budget => { days => [<sat sun>], mode => 'warn' }, account => 'private' }, 'E55 for private';
+    is post('/api/usage/daily-budget', { days => ['mon'], mode => 'warn', account => 'privat' })<status>, 400, 'unknown: 400';
+    post('/api/usage/daily-budget', { days => [<mon tue wed thu fri>], mode => 'pause' });
+    my %a = get('/api/all-runs')<json>;
+    is %a<accounts>.map(*<id>).join(','), 'default,private,spare', 'E33 accounts in registry order';
+    my %by = %a<accounts>.map({ .<id> => $_ });
+    is (%by<default><usage><five_hour><used>, %by<private><usage><five_hour><used>).join(' '), '0.42 0.03', 'each its own reading';
+    is %by<private><daily_budget><days>.join(','), 'sat,sun', 'each its own daily budget';
+    is %by<default><daily_budget><mode>, 'pause', "default's";
+    ok %by<default><pace>.defined && %by<private><pace>.defined, 'and its own pace';
+    is %a<usage><five_hour><used>, 0.42, 'the old usage key stays default\'s';
+    ok %by<default><managed> && !%by<private><managed>, 'managed per account';
+    post('/api/usage/daily-budget', { days => [<mon tue wed thu fri>], mode => 'warn' });
+
+    %*ENV<TAKO_FAKE_USAGE> = $root.add('web/fixtures/usage-report.jsonl').absolute;
+    LEAVE { %*ENV<TAKO_FAKE_USAGE>:delete }
+    my $log = fake-calls([{ chat => [] },]);
+    $r = post('/api/usage/refresh', { account => 'private' });
+    is $r<status>, 200, 'E35 for private: 200' or diag $r<body>;
+    is $r<json><account>, 'private', 'it answers for that account';
+    is $r<json><usage><five_hour><used>, 0.31, 'the new reading';
+    is read-usage(:$home, account => 'private')<five_hour><used>, 0.31, 'filed under private';
+    is read-usage(:$home)<five_hour><used>, 0.42, 'default untouched';
+    is dirs($log, { .<args>[1] eq '/usage' }), $priv.absolute, '/usage ran with its folder';
+    is post('/api/usage/refresh', { account => 'privat' })<json><error>, 'There is no account "privat".', 'unknown: 400';
+    my $kept = post('/api/usage/refresh', { account => 'private', max_age => 300 });
+    is ($kept<json><account>, $kept<json><why>).join(' '), 'private fresh', 'a poll per account';
+}
+
+subtest 'E38 and E74 per account (§45.6)' => {
+    my $r = post("/api/projects/$pid/estimate", { template => 'two', parameters => { task => 'x' }, account => 'private',
+                                                  stages => { b => { account => 'default' } } });
+    is $r<status>, 200, 'E38: 200' or diag $r<body>;
+    is $r<json><account>, 'private', "the run's account";
+    is $r<json><stages>.map(*<account>).join(','), 'private,default', 'each stage row';
+    is $r<json><other_accounts>.map(*<account>).join(','), 'default', 'the other account';
+    ok $r<json><other_accounts>[0]<cost><high> > 0, 'with its cost';
+    my $plain = post("/api/projects/$pid/estimate", { template => 'two', parameters => { task => 'x' } })<json>;
+    is $plain<account>, 'default', 'resolved as E11 would (the pipeline\'s)';
+    is $plain<other_accounts>.elems, 0, 'one account: no others';
+    is post("/api/projects/$pid/estimate", { template => 'two', account => 'privat' })<status>, 400, 'unknown: 400';
+
+    my %p = get('/api/spend?range=all&account=private')<json>;
+    my %d = get('/api/spend?range=all')<json>;
+    is (%p<account>, %d<account>).join(' '), 'private default', 'E74 names its account';
+    ok %p<tako><cost> > 0 && %d<tako><cost> > 0, 'each has spend';
+    my $all = [+] all-rows().map({ .<cost> // 0 });
+    is-approx %p<tako><cost> + %d<tako><cost>, $all, 'together, every run\'s cost, each once';
+    is get('/api/spend?account=privat')<status>, 400, 'unknown: 400';
+}
+
+subtest 'E66: the account and its managed row (§45.9)' => {
+    post("/api/projects/$pid/account", { account => Any });
+    my %r = get("/api/rules?project=$pid")<json>;
+    is-deeply %r<account>, { id => 'default', name => 'Work', plan => 'team', org => 'Corp', managed => True },
+        "the project's resolved account";
+    my @m = %r<rules>.grep({ (.<source> // '').starts-with('account ') });
+    is @m.elems, 1, 'one managed row';
+    is-deeply @m[0], { force => 'enforced', kind => 'managed', where => Any, source => 'account default',
+                       text => "Corp's managed settings may apply to runs on Work (Team). Tako cannot list them." },
+        'in words: may apply, until the seat value is checked by hand (§45.14)';
+    my %m = get("/api/rules?project=$pid&run={%runs<mixed>}")<json>;
+    is %m<account><id>, 'default', "the run's account";
+    is-deeply %m<rules>.first({ (.<source> // '') eq 'account default' })<where>, ['a'], 'only some stages on it: listed';
+    my %p = get("/api/rules?project=$pid&run={%runs<project>}")<json>;
+    is %p<account><id>, 'private', 'a run on private';
+    nok %p<rules>.first({ (.<source> // '').starts-with('account ') }), 'no managed row';
+}
+
+subtest 'an unreadable projects.json: New run, Start and a fire refuse, never default (§45.2)' => {
+    post("/api/projects/$pid/pipelines/two/account", { account => 'private' });
+    my $s = post('/api/schedules', { project => $pid, pipeline => 'two', days => 'daily', time => '06:00',
+                                     budget => { cost => 5 }, parameters => { task => 'early' } });
+    is $s<status>, 200, 'a schedule (saved while the file is good)' or diag $s<body>;
+    my $sid = $s<json><id>;
+    # A ready run to Start: a run folder with its frozen run.tako and no log.
+    my $ready = $repo.add('.tako/runs/2026-12-06-two-ready');
+    $ready.mkdir;
+    $repo.add(".tako/runs/{%runs<project>}/run.tako").copy($ready.add('run.tako'));
+    my $saved = projects-file($home).slurp;
+    projects-file($home).spurt('{ broken');
+    my $why = "{projects-file($home).Str} is not valid JSON; fix or delete it first";
+    my @before = $repo.add('.tako/runs').dir.map(*.basename).sort;
+    my $r = post('/api/runs', { template => 'two', parameters => { task => 'x' } });
+    is ($r<status>, $r<json><error>).join(' '), "409 $why", 'New run (E11): 409';
+    is post('/api/runs', { template => 'solo', parameters => { task => 'Hi' } })<json><error>, $why, 'a chat too';
+    is post('/api/runs', { template => 'two', parameters => { task => 'x' }, account => 'private' })<status>, 409,
+        'even with an account chosen: the stages\' saved ones cannot be read';
+    is $repo.add('.tako/runs').dir.map(*.basename).sort.join(','), @before.join(','), 'nothing written';
+    my $st = post("/api/runs/{$ready.basename}/start", {});
+    is ($st<status>, $st<json><error>).join(' '), "409 $why", 'Start (E4): 409';
+    nok $ready.add('events.jsonl').e, 'the ready run stays ready';
+    my $f = post("/api/schedules/$sid/fire");
+    is-deeply ($f<json><outcome>, $f<json><error>), ('failed', $why), 'a fire fails, in words';
+    my %row = get('/api/schedules')<json><schedules>.first(*<id> eq $sid);
+    is (%row<last><outcome>, %row<last><error>).join(' | '), "failed | $why", 'its row says why';
+    nok %row<account>.defined, 'the row names no account it cannot read';
+    is projects-file($home).slurp, '{ broken', 'the file untouched';
+    throws-like { Tako::Runner.new(dir => temp-dir('tako-acct-cli').add('run'), :$repo, graph => graph(stage('a', 'builder')),
+                                   claude => fake-command(), :$home).start },
+        X::Tako::Conflict, message => $why, 'tako run (the runner itself) refuses too';
+    projects-file($home).spurt($saved);
+    post("/api/schedules/$sid/delete");
+    post("/api/projects/$pid/pipelines/two/account", { account => Any });
+}
+
+subtest "a schedule's fire uses the pipeline's saved account (E75, E79)" => {
+    post("/api/projects/$pid/pipelines/two/account", { account => 'private' });
+    my $s = post('/api/schedules', { project => $pid, pipeline => 'two', days => 'daily', time => '07:00',
+                                     budget => { cost => 5 }, parameters => { task => 'nightly' } });
+    is $s<status>, 200, 'E76: 200' or diag $s<body>;
+    my $sid = $s<json><id>;
+    is get('/api/schedules')<json><schedules>.first(*<id> eq $sid)<account>, 'private', 'E75 row: that account';
+    fake-calls([ok-call('A'), ok-call('B')]);
+    my $f = post("/api/schedules/$sid/fire");
+    is $f<json><outcome>, 'fired', 'E79 fired' or diag $f<body>;
+    ok finished($f<json><run>), 'it runs';
+    is-deeply run-events($f<json><run>).head<account>, { id => 'private', from => 'pipeline' }, 'from: pipeline';
+    post("/api/schedules/$sid/delete");
+    post("/api/projects/$pid/pipelines/two/account", { account => Any });
+}
+
+subtest 'built-in pipelines save an account; a removed account fails its runs (§45.7)' => {
+    for <bugfix quick solo> -> $name {
+        is-deeply post("/api/projects/$pid/pipelines/$name/account", { account => 'private' })<json>,
+            { pipeline => $name, account => 'private' }, "E84 saves the built-in $name";
+        is template-row($name)<account>, 'private', "E15 shows it for $name" if template-row($name);
+    }
+    my $log = fake-calls([{ chat => [] },]);
+    my $id = post('/api/runs', { template => 'solo', parameters => { task => 'Hi' } })<json><id>;
+    ok wait-for({ run-events($id).first(*<type> eq 'block-waiting') }), 'solo runs';
+    is-deeply run-events($id).head<account>, { id => 'private', from => 'pipeline' }, 'a run of a built-in resolves it';
+    is dirs($log), $priv.absolute, 'on its folder';
+    post("/api/runs/$id/stop");
+    post("/api/projects/$pid/pipelines/$_/account", { account => Any }) for <bugfix quick solo>;
+
+    # Removed: the saved id stays, its readings stay, its runs cannot start.
+    my $gone = post('/api/accounts', { name => 'Gone' })<json><account><id>;
+    usage-file($home, $gone).parent.mkdir;
+    usage-file($home, $gone).spurt('{}');
+    post("/api/projects/$pid/pipelines/two/account", { account => $gone });
+    is post("/api/accounts/$gone/remove")<status>, 200, 'removed';
+    ok usage-file($home, $gone).f, 'its usage files stay';
+    ok account-home($home, $gone).d, 'its folder stays';
+    is pipeline-account($real, 'two', :$home), $gone, 'the pipeline keeps the id';
+    $log = fake-calls([ok-call('A')]);
+    my $r = post('/api/runs', { template => 'two', parameters => { task => 'x' } });
+    is $r<status>, 200, 'the run starts' or diag $r<body>;
+    ok wait-until($r<json><id>, 'failure'), 'and waits for you';
+    my $f = run-events($r<json><id>).first(*<type> eq 'block-failed');
+    is ($f<class>, $f<detail>).join(' | '), "cannot-start | The account $gone is no longer set up in ~/.tako/accounts.json.",
+        'cannot-start, in words';
+    is fake-args($log).elems, 0, 'no Claude process';
+    post("/api/runs/{$r<json><id>}/stop");
+    post("/api/projects/$pid/pipelines/two/account", { account => Any });
+}
+
+subtest 'a chat switches account: write first, copy, resume (§45.8)' => {
+    my $log = fake-calls([{ chat => [] },]);
+    my $r = post('/api/runs', { template => 'solo', parameters => { task => 'Why does the export time out?' } });
+    is $r<status>, 200, 'solo starts' or diag $r<body>;
+    my $id = $r<json><id>;
+    my %w = wait-until($id, 'turn');
+    my $session = run-events($id).first(*<type> eq 'block-started')<session>;
+    # What Claude Code wrote under ~/.claude, and a stale copy in the private folder.
+    my $slug = project-id($real);
+    my $src = $home.add(".claude/projects/$slug/$session.jsonl");
+    $src.parent.mkdir;
+    $src.spurt($fx.add("config-work/projects/-Users-you-dev-notes/$S.jsonl").slurp.subst($S, $session, :g));
+    $src.parent.add("$session/subagents").mkdir;
+    $src.parent.add("$session/subagents/agent-1.jsonl").spurt("\{\"type\":\"assistant\"\}\n");
+    my $dst = $priv.add("projects/$slug/$session.jsonl");
+    $dst.parent.mkdir;
+    $dst.spurt("stale\n");
+    post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'Show me the query it runs.' });
+    %w = wait-until($id, 'turn');
+    my &seat-row = { get("/api/rules?project=$pid&run=$id")<json><rules>.first({ (.<source> // '') eq 'account default' }) };
+    my $row = seat-row();
+    ok $row && !$row<where>.defined, 'E66: the chat on the seat has the managed row';
+    post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'Go on with the index idea.', account => 'private' });
+    %w = wait-until($id, 'turn');
+    nok seat-row(), 'switched to private: no managed row';
+    my @e = run-events($id);
+    my $h = @e.first({ .<type> eq 'human-answered' && .<account> });
+    is $h<account>, 'private', 'human-answered: the account as sent';
+    my $c = @e.first({ .<type> eq 'block-continued' && .<transcript> });
+    is ($c<account>, $c<account_from>, $c<transcript>).join(','), 'private,default,copy', 'block-continued names the switch';
+    ok $c<seq> == $h<seq> + 1, 'written right after the answer, before the copy';
+    is $dst.slurp, $src.slurp, 'the copy replaced the stale one';
+    ok $src.f, 'the source stays';
+    ok $priv.add("projects/$slug/$session/subagents/agent-1.jsonl").f, 'and the folder beside it';
+    my @chat = config-log($log).grep({ .<args>.first('--input-format') });
+    is @chat.map({ $_<config_dir> // 'unset' }).join(','), "unset,{$priv.absolute}", 'the resume ran with the new folder';
+    ok @chat.tail<args>.first('--resume'), 'with --resume';
+    nok @e.first({ (.<reason> // '') eq 'session-lost' }), 'nothing lost';
+    post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'Write the migration.' });
+    %w = wait-until($id, 'turn');
+    my $last = run-events($id).grep(*<type> eq 'block-continued').tail;
+    is $last<account>, 'private', 'the next turn: the chat\'s account';
+    nok $last<transcript>:exists, 'no second copy';
+    is row($id)<account>, 'private', 'E1 row';
+    my %a = get('/api/all-runs')<json>;
+    is %a<projects>.first(*<id> eq $pid)<runs>.first(*<id> eq $id)<account>, 'private', 'E33 row: the account in use';
+    if $record {
+        record($repo, $home, $id, $port, 'account-switch');
+        my %two = %a;
+        %two<accounts> = %a<accounts>.grep(*<id> ne 'spare').Array;
+        fixtures-dir().add('all-runs-two-accounts.json').spurt(
+            scrub(to-json(%two, :sorted-keys) ~ "\n", :$repo, :$home, id => $id, name => 'account-switch'));
+    }
+    post("/api/runs/$id/stop");
+}
+
+subtest 'the copy fails: session-lost with the detail and a recap (§45.8 step 6)' => {
+    my $log = fake-calls([{ chat => [] },]);
+    my $id = post('/api/runs', { template => 'solo', parameters => { task => 'Why does the export time out?' } })<json><id>;
+    my %w = wait-until($id, 'turn');
+    my $session = run-events($id).first(*<type> eq 'block-started')<session>;
+    post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'Show me the query it runs.' });
+    %w = wait-until($id, 'turn');
+    post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'Go on with the index idea.', account => 'private' });
+    %w = wait-until($id, 'turn');
+    my @e = run-events($id);
+    my $c = @e.first({ .<type> eq 'block-continued' && .<transcript> });
+    my $lost = @e.first({ (.<reason> // '') eq 'session-lost' });
+    ok $c && $lost && $lost<seq> == $c<seq> + 1, 'session-lost right after the switch';
+    is $lost<detail>, "copying the conversation to private failed: no conversation $session.jsonl under "
+                    ~ "{$home.add('.claude/projects').Str}; started fresh with a recap", 'its detail';
+    ok %w<fresh>, 'the turn says it started fresh';
+    ok "$log.stdin".IO.slurp.contains("Tako could not resume this chat's earlier conversation"), 'the recap is sent';
+    my @chat = config-log($log).grep({ .<args>.first('--input-format') });
+    is @chat.tail<config_dir>, $priv.absolute, 'the fresh session on private';
+    ok @chat.tail<args>.first('--session-id'), 'a fresh session';
+    post("/api/runs/$id/answer", { waiting => %w<seq>, choice => 'answer', text => 'Write the migration.' });
+    wait-until($id, 'turn');
+    if $record {
+        my $dir = record($repo, $home, $id, $port, 'account-switch-lost');
+        $dir.add($_).unlink for <run.tako graph.json start.json>;
+    }
+    post("/api/runs/$id/stop");
+}
+
+if $record {
+    subtest 'recording mixed-accounts: bugfix from the project, review on default (§45.12)' => {
+        post("/api/projects/$pid/account", { account => 'private' });
+        $repo.add('.tako/agents.tako').spurt("skill /walkthrough \{\n  task \"Walk through the change.\"\n\}\n");
+        fake-calls([ok-call('Fixed the last row.'), ok-call('Reviewing.', sleep => 20)]);
+        my $r = post('/api/runs', { template => 'bugfix', parameters => { ticket => 'TKT-1320: CSV export drops the last row',
+                                                                         builder => 'backend-engineer' },
+                                    skipped => ['explain'], stages => { review => { account => 'default' } } });
+        is $r<status>, 200, 'bugfix starts' or diag $r<body>;
+        my $id = $r<json><id>;
+        ok wait-for({ run-events($id).first({ .<type> eq 'block-started' && .<block> eq 'review' }) }), 'review works';
+        is-deeply run-events($id).head<account>, { id => 'private', from => 'project' }, 'from project';
+        my $dir = record($repo, $home, $id, $port, 'mixed-accounts');
+        my %rules = get("/api/rules?project=$pid&run=$id")<json>;
+        is-deeply %rules<rules>.first({ (.<source> // '') eq 'account default' })<where>, ['review'], 'E66: the seat row lists review';
+        $dir.add('rules.json').spurt(scrub(to-json(%rules, :sorted-keys) ~ "\n", :$repo, :$home, :$id, name => 'mixed-accounts'));
+        post("/api/runs/$id/stop");
+        post("/api/projects/$pid/account", { account => Any });
+    }
+}
+
+done-testing;

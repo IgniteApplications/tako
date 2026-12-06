@@ -49,7 +49,8 @@ function line(block: Block, e: TakoEvent): string {
       return `${who ? `started · ${who}` : 'started'}${asked}`;
     }
     case 'block-continued':
-      return 'continued';
+      // api.md §45.8: a lost conversation started fresh; its detail names an account id, so it is not shown here.
+      return e.reason === 'session-lost' ? 'started fresh with a recap' : 'continued';
     case 'block-interrupted':
       return 'you stopped Claude';
     case 'block-failed': {

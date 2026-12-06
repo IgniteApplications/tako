@@ -27,6 +27,8 @@ type NodeData = {
   flow: PlacedFlow | null; onFlow: ((open: boolean) => void) | null; inferred: Inferred | null;
   /** A conducted run's waiting gate: Approve and Reject on its card answer the conductor's question (api.md §34.6). */
   onGate: ((label: GateLabel) => void) | null; gateSent: boolean;
+  /** The stage's account when it is not the run's (api.md §45.11); null: the run's. */
+  account: string | null;
 };
 export type GateLabel = 'Approve' | 'Reject';
 /** The Approve / Reject row on a conducted run's waiting gate. Matches Canvas.module.css `.gateActions`. */
@@ -147,7 +149,7 @@ function ChildStrip({ block, cards, onChild, held }: {
 /** A card says; it does not act. Its choices are in the detail panel, next to what they decide on.
  *  A running card keeps its own clock, so a tick redraws that card and not the canvas. */
 function BlockCard({ data }: NodeProps<BlockNode>) {
-  const { block, view, worker, repo, selected, subagents, cardHeight: height, onChild, flow, onFlow, inferred, onGate, gateSent } = data;
+  const { block, view, worker, repo, selected, subagents, cardHeight: height, onChild, flow, onFlow, inferred, onGate, gateSent, account } = data;
   const limit = limitWaiting(view);
   const text = cardText(view, worker, useNow(view.status === 'running' && !limit && !view.held), repo?.handle ?? null);
   const card = (
@@ -169,7 +171,8 @@ function BlockCard({ data }: NodeProps<BlockNode>) {
       )}
       {text.repo && <div className={styles.meta}>worktree · {text.repo}</div>}
       {text.time && <div className={styles.meta}>{text.time}</div>}
-      {text.model && <div className={styles.meta} data-model>{text.model}</div>}
+      {/* The account after the model, on its line (no extra line): only a stage on another account than the run's. */}
+      {text.model && <div className={styles.meta} data-model>{text.model}{account !== null && <span data-card-account> · {account}</span>}</div>}
       {text.question && <div className={styles.question}>{text.question}</div>}
       {text.answered && <div className={styles.meta}>{text.answered}</div>}
       {text.chat && <div className={styles.question}>{text.chat}</div>}
@@ -262,6 +265,8 @@ function workerOf(block: Block, run: RunView, values: ReadonlyMap<string, string
 export interface CanvasProps {
   graph: Graph;
   run: RunView;
+  /** A stage's account by name when it differs from the run's (api.md §45.11), else null: shown after its model. */
+  accountOf?: (block: string) => string | null;
   /** Parameter values of this run, to name the agent a parameter stands for. */
   values: ReadonlyMap<string, string>;
   /** Another project's E13 name, by its handle, for its badge (api.md §19.9); the handle itself when not given. */
@@ -413,7 +418,7 @@ const EXACT: ReadonlyMap<string, Inferred> = new Map();
 
 export function Canvas({
   graph, run, values, projectName = sameName, selectedId, panel = selectedId, onSelect, subagents = NONE, onChild, flows = CLOSED, onFlow,
-  inferred = EXACT, onGate, sentFor = null,
+  inferred = EXACT, onGate, sentFor = null, accountOf,
 }: CanvasProps) {
   const box = useRef<HTMLDivElement>(null);
   // The full canvas width: a side panel lies over the canvas and never makes the rows wrap again.
@@ -470,9 +475,10 @@ export function Canvas({
           inferred: inferred.get(n.id) ?? null,
           onGate: onGate && inferred.get(n.id)?.ask ? (label: GateLabel) => onGate(n.id, label) : null,
           gateSent: sentFor !== null && inferred.get(n.id)?.ask?.wait.seq === sentFor,
+          account: isContainer(n.block) ? null : accountOf?.(n.id) ?? null,
         },
       })),
-    [placed, run, values, projectName, selectedId, subagents, ownHeight, onChild, placedFlows, onFlow, inferred, onGate, sentFor],
+    [placed, run, values, projectName, selectedId, subagents, ownHeight, onChild, placedFlows, onFlow, inferred, onGate, sentFor, accountOf],
   );
 
   const edges = useMemo(

@@ -303,6 +303,8 @@ sub run-summary(%run --> Hash) is export {
        ticket   => %s<ticket> // Any,
        # api.md §44.10: the schedule that started it, {id, when}; null when none.
        schedule => %s<schedule> // Any,
+       # api.md §45.5: the account in use (the newest launch's, else the run's).
+       account  => %s<account-in-use> // 'default',
        # api.md §42.6: the run's own status, null when none; `resume` is
        # filled in by the caller that knows the folders (with-resume).
        status   => %s<status> // Any,

@@ -7,7 +7,7 @@ import type {
   GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
   ClaudeCommand, NewSnippet, Snippet, SnippetList, SnippetScope, SnippetText,
   RuleSwitches, RulesAnswer, RulesBody, MustBody, MustPreview, MustSuggest, RuleScope, StatusListBody, StatusLists,
-  Spend, SpendRange, Schedule, ScheduleBody, ScheduleSaved, ScheduleSwitched,
+  Spend, SpendRange, Schedule, ScheduleBody, ScheduleSaved, ScheduleSwitched, Account, AccountReading,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -20,6 +20,7 @@ import {
   parseCommands, parseDeletedSnippet, parseSnippet, parseSnippetList, parseStaleSnippet,
   parseRules, parseRuleSet, parseMustSuggest, parseMustPreview, parseMustDeleted, parseStatusLists, parseStatusSet, parseSpend,
   parseSchedules, parseScheduleSaved, parseScheduleSwitched, parseScheduleDeleted,
+  parseAccounts, parseAccountSaved, parseAccountReading, parseProjectAccount, parsePipelineAccount,
 } from './parse';
 import { STOPPED, holdPresence, type ReachSignal } from './presence';
 
@@ -143,6 +144,24 @@ export interface SchedulesApi {
   remove(id: string): Promise<void>;
 }
 
+/** E80 to E84 (api.md §45.7): Claude accounts, `~/.tako/accounts.json`, and the project's and pipeline's saved account.
+ *  Refused, each throws a `Refused` with the server's words (400, 404, 409 a bad file). */
+export interface AccountsApi {
+  /** E80: every account, in registry order, with its login command. */
+  list(): Promise<Account[]>;
+  /** E81: without `id` adds an account named `name`; with `id` renames it. */
+  save(body: { name: string; id?: string }): Promise<Account>;
+  /** E82: `claude auth status` for one account, or all; answers as E80. */
+  check(id?: string): Promise<Account[]>;
+  /** E83: the project's own account; null clears it. Answers the E13 row. */
+  setProject(project: string, account: string | null): Promise<Project>;
+  /** E85: the account's entry leaves the registry (its folder and usage stay); answers the list as E80. `default` is
+   *  refused (400). */
+  remove(id: string): Promise<Account[]>;
+  /** E84: the pipeline's saved account; null clears it. */
+  setPipeline(project: string, pipeline: string, account: string | null): Promise<{ pipeline: string; account: string | null }>;
+}
+
 /** The server: its projects (E13 to E15), a new run (E11), and each project's runs. */
 export interface Server {
   kind: 'live' | 'fixtures';
@@ -171,8 +190,13 @@ export interface Server {
    *  calls only when its reading is older, and answers 200 even when busy or backing off. Without, the button: refused
    *  (409 busy, 500), it throws a `Refused`. */
   refreshUsage(maxAge?: number): Promise<ClaudeUsage | null>;
-  /** E55 (api.md §32.4): saves the daily share setting; answers it as saved. Refused (400), it throws a `Refused`. */
-  saveDailyBudget(budget: DailyBudget): Promise<DailyBudget>;
+  /** E35 for one account (api.md §45.5): as `refreshUsage`, with `account` in the body; answers which account it read. */
+  refreshAccountUsage(account: string, maxAge?: number): Promise<AccountReading>;
+  /** E55 (api.md §32.4): saves the daily share setting; answers it as saved. Refused (400), it throws a `Refused`.
+   *  `account` (api.md §45.6): another account's setting; absent, `default`'s. */
+  saveDailyBudget(budget: DailyBudget, account?: string): Promise<DailyBudget>;
+  /** E80 to E84 (api.md §45). */
+  accounts: AccountsApi;
   /** E25: every agent the project can run, with its details, and other projects' agents (api.md §19.9). */
   agents(project: string): Promise<Agents>;
   /** E26: a new template in the project's `.tako/`, empty or as a copy. Refused, it throws a `Refused`. */
@@ -218,7 +242,7 @@ export interface Server {
   /** E72 and E73 (api.md §42.5). */
   statuses: StatusesApi;
   /** E74 (api.md §43.6): spend per project and per agent over `range`. Refused (400), it throws a `Refused`. */
-  spend(range: SpendRange): Promise<Spend>;
+  spend(range: SpendRange, account?: string): Promise<Spend>;
   /** E75 to E78 (api.md §44). */
   schedules: SchedulesApi;
   /** E57 (api.md §37.4): `force` quits even while Claude works. 202 also tells `watch` (`quit`); a 409 answers the work.
@@ -334,7 +358,8 @@ export function connectTimeout(dev: boolean): number {
 export async function connect(fetchImpl: Fetch = defaultFetch, fixtures = true): Promise<Server> {
   const fallback = async (): Promise<Server> => {
     // `import.meta.env.DEV` first: a production build drops this branch and the fixtures with it.
-    if (import.meta.env.DEV && fixtures) return (await import('./fixtureSource')).fixtureServer();
+    // The dev app shows the recorded accounts (api.md §45.12); tests build their own servers.
+    if (import.meta.env.DEV && fixtures) return (await import('./fixtureSource')).fixtureServer({ accounts: true });
     throw new Error(SERVER_DOWN);
   };
   let res: Response;
@@ -467,18 +492,12 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
     allRuns: async () =>
       parseAllRuns(await getJson(fetchImpl, '/api/all-runs', { signal: AbortSignal.timeout(connectTimeout(import.meta.env.DEV)) })),
     async refreshUsage(maxAge) {
-      // `{}`: the button (api.md §20); `{"max_age": …}`: a poll (§31.2). Always a JSON body (§37.4). A poll gives up after
-      // one turn, so a hung one (a laptop asleep mid-request) cannot keep the next ones from being asked.
-      const res = await fetchImpl('/api/usage/refresh', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        ...(maxAge === undefined ? { body: '{}' } : { body: JSON.stringify({ max_age: maxAge }), signal: AbortSignal.timeout(USAGE_POLL_MS) }),
-      });
-      const answer: unknown = await res.json().catch(() => null);
-      if (!res.ok) throw new Refused(res.status, parseErrorBody(answer) ?? `The usage refresh failed: HTTP ${res.status}`);
-      return parseUsageAnswer(answer);
+      return parseUsageAnswer(await usageRefresh(fetchImpl, maxAge, {}));
     },
-    saveDailyBudget: async (budget) =>
-      parseDailyBudgetAnswer(await postJson(fetchImpl, '/api/usage/daily-budget', budget, 'Saving the daily budget refused')),
+    refreshAccountUsage: async (account, maxAge) => parseAccountReading(await usageRefresh(fetchImpl, maxAge, { account })),
+    saveDailyBudget: async (budget, account) =>
+      parseDailyBudgetAnswer(await postJson(fetchImpl, '/api/usage/daily-budget', account === undefined ? budget : { ...budget, account }, 'Saving the daily budget refused')),
+    accounts: liveAccounts(fetchImpl),
     agents: async (project) => parseAgents(await getJson(fetchImpl, `${projectPath(project)}/agents`)),
     createTemplate: async (project, body) =>
       parseTemplateFile(await postJson(fetchImpl, `${projectPath(project)}/templates`, body, 'New pipeline refused')),
@@ -539,8 +558,38 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
       read: async () => parseStatusLists(await getJson(fetchImpl, '/api/statuses')),
       save: async (body) => parseStatusLists(await postJson(fetchImpl, '/api/statuses', body, 'Saving the statuses refused')),
     },
-    spend: async (range) => parseSpend(await getJson(fetchImpl, `/api/spend?${new URLSearchParams({ range })}`)),
+    // api.md §45.6: `account` absent counts `default`.
+    spend: async (range, account) =>
+      parseSpend(await getJson(fetchImpl, `/api/spend?${new URLSearchParams({ range, ...(account === undefined ? {} : { account }) })}`)),
     schedules: liveSchedules(fetchImpl),
+  };
+}
+
+/** E35's POST. `{}`: the button (api.md §20); `{"max_age": …}`: a poll (§31.2); `account` (§45.5) for one account. Always
+ *  a JSON body (§37.4). A poll gives up after one turn, so a hung one (a laptop asleep mid-request) cannot keep the next
+ *  ones from being asked. */
+async function usageRefresh(fetchImpl: Fetch, maxAge: number | undefined, more: { account?: string }): Promise<unknown> {
+  const res = await fetchImpl('/api/usage/refresh', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    ...(maxAge === undefined ? { body: JSON.stringify(more) } : { body: JSON.stringify({ max_age: maxAge, ...more }), signal: AbortSignal.timeout(USAGE_POLL_MS) }),
+  });
+  const answer: unknown = await res.json().catch(() => null);
+  if (!res.ok) throw new Refused(res.status, parseErrorBody(answer) ?? `The usage refresh failed: HTTP ${res.status}`);
+  return answer;
+}
+
+export function liveAccounts(fetchImpl: Fetch = defaultFetch): AccountsApi {
+  return {
+    list: async () => parseAccounts(await getJson(fetchImpl, '/api/accounts')),
+    save: async (body) => parseAccountSaved(await postJson(fetchImpl, '/api/accounts', body, 'Saving the account refused')),
+    check: async (id) => parseAccounts(await postJson(fetchImpl, '/api/accounts/check', id === undefined ? {} : { id }, 'Check refused'), 'check response'),
+    remove: async (id) => parseAccounts(await postJson(fetchImpl, `/api/accounts/${encodeURIComponent(id)}/remove`, {}, 'Remove refused'), 'remove response'),
+    setProject: async (project, account) =>
+      parseProjectAccount(await postJson(fetchImpl, `${projectPath(project)}/account`, { account }, "Setting the project's account refused")),
+    setPipeline: async (project, pipeline, account) =>
+      parsePipelineAccount(await postJson(
+        fetchImpl, `${projectPath(project)}/pipelines/${encodeURIComponent(pipeline)}/account`, { account }, "Saving the pipeline's account refused",
+      )),
   };
 }
 

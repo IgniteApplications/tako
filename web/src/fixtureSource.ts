@@ -6,7 +6,7 @@ import type {
 } from './contract';
 import { DAILY_BUDGET_MODES, WEEKDAYS } from './contract';
 import { COMMAND_EVENT, commandRefusal } from './controls';
-import { Refused, localIsoTime, type Server, type Source } from './data';
+import { Refused, localIsoTime, type RulesApi, type Server, type Source } from './data';
 import { fold, foldName, foldStatus, foldUpdated, movesRun } from './fold';
 import { archiveRefusal, foldArchived } from './archive';
 import { foldedWaits, needsYou } from './status';
@@ -42,10 +42,13 @@ import { CONDUCTOR, conductRefusal, isConducted, withConductor } from './conduct
 import { fileOf, fixtureStatuses, listInForce, type StatusFile } from './fixtureStatuses';
 import { parseSpend, parseStatusLists } from './parse';
 import { fixtureSpend } from './fixtureSpend';
-import type { Resume } from './contract';
+import type { AccountFrom, Resume, RuleRow } from './contract';
+import { DEFAULT_ACCOUNT, launchAccount, runAccount } from './accounts';
 import { fixtureSchedules } from './fixtureSchedules';
 import { parseSchedules } from './parse';
 import { scheduleOf } from './schedule';
+import { fixtureAccounts } from './fixtureAccounts';
+import { parseAccounts } from './parse';
 
 const files = import.meta.glob('../fixtures/**/*.{json,jsonl,tako,md,diff}', { query: '?raw', import: 'default', eager: true });
 /** Recorded attachments (E18), served by Vite from the fixtures folder. */
@@ -60,8 +63,22 @@ export const fixtureRerun = { handEdits: new Map<string, string[]>(), goneTrees:
  *  Tests may change it. */
 export const fixtureRound = { treeFails: new Map<string, string>() };
 
+/** `~/.tako/projects.json` as the recorded server meets it (api.md §45.2): null, it reads; a text, the refusal E4, E11 and
+ *  E43 answer (409) rather than fall to `default`. Tests set it. */
+export const fixtureProjectsFile: { broken: string | null } = { broken: null };
+const projectsReadable = () => {
+  if (fixtureProjectsFile.broken !== null) throw new Refused(409, fixtureProjectsFile.broken);
+};
+
+/** The weekly level of an account other than `default` on the recorded server, by id (api.md §45.6); absent: 12%.
+ *  Tests set it to put that account ahead of its pace; a new server reads it. */
+export const fixtureAccountWeek = new Map<string, number>();
+
 /** How long the recorded server's Claude takes to answer a chat message. Tests may change it. */
 export const fixtureReply = { ms: 1500 };
+
+/** Recordings of events.jsonl alone (api.md §45.12): the run whose graph, start and run file they share. */
+const SAME_SHAPE: Readonly<Record<string, string>> = { 'account-switch-lost': 'account-switch' };
 
 /** A recorded run's folder: fixtures/<id>/, or fixtures/statuses/<id>/ (api.md §42.9). */
 function runDir(id: string): string {
@@ -78,8 +95,12 @@ function fixtureFile(path: string): string {
 const foldRun = (r: { graph: Graph; events: TakoEvent[] }) => fold(isConducted(r.events) ? withConductor(r.graph) : r.graph, r.events);
 
 /** E4's and E11's checks for Claude conducting (api.md §34.4); null: none, or Tako conducts. */
-function conductorRefusal(graph: Graph, body: { conductor?: string; stages?: unknown; budget?: unknown }, fromFile: Start['conductor']): string | null {
+function conductorRefusal(
+  graph: Graph, body: { conductor?: string; stages?: Readonly<Record<string, StageChoice>>; budget?: unknown }, fromFile: Start['conductor'],
+): string | null {
   if ((body.conductor ?? fromFile) !== 'session') return null;
+  // api.md §45.2: one session, so one account.
+  if (Object.values(body.stages ?? {}).some((c) => c.account !== undefined)) return 'A run conducted by Claude runs in one session, so on one account.';
   return conductRefusal(graph, { stages: body.stages !== undefined, budget: body.budget !== undefined });
 }
 
@@ -138,7 +159,10 @@ function recordedLive(
 /** One project's runs, and a new run added to them (E11 after its checks). */
 type FixtureSource = Source & {
   /** E4's daily budget check (api.md §32.5), set by the recorded server: the 409's words while ahead, else null. */
-  dailyCheck: (() => string | null) | null;
+  dailyCheck: ((account: string) => string | null) | null;
+  /** The recorded server's accounts (api.md §45.2), set by it: E4's and E11's resolution for a pipeline (the body's
+   *  `account` beats it), and the ids the registry knows. Null: run-started gets no `account`. */
+  accounts: { resolve: (pipeline: string) => { id: string; from: AccountFrom }; known: (id: string) => boolean } | null;
   add(summary: RunSummary, run: FixtureRun, body: StartBody, attachments?: Attachment[], framework?: Framework): Promise<void>;
   /** The run whose turn holds the working tree (api.md §10.1): a block works, or a chat waits on a tool. */
   working(): string | null;
@@ -184,10 +208,12 @@ const byE1 = (a: RunSummary, b: RunSummary) => e1Rank(a) - e1Rank(b);
 /** The recorded runs listed in `list` (runs.json: the first project's) and in its History (runs.archived.json, E1
  *  `?archived=1`). Each call starts from the files again; answers live in memory only. `project`: its E13 id, for the
  *  `run_project` of a busy answer (api.md §11.2); null when not served as a project. */
-export function fixtureSource(list = 'runs.json', project: string | null = null, also: readonly string[] = []): FixtureSource {
+/** `more`: other run lists listed here too (the dev app's Tako lists accounts/runs.json with its accounts, api.md §45.12). */
+export function fixtureSource(list = 'runs.json', project: string | null = null, also: readonly string[] = [], more: readonly string[] = []): FixtureSource {
   const history = list.replace(/\.json$/, '.archived.json');
   const summaries = [
     ...parseRunList(JSON.parse(fixtureFile(list))).runs,
+    ...more.flatMap((m) => parseRunList(JSON.parse(fixtureFile(m))).runs),
     // `also`: runs of fixtures/statuses/ listed here too (the dev app's Tako lists round-two-changed, api.md §42.9).
     ...(also.length === 0 ? [] : parseRunList(JSON.parse(fixtureFile('statuses/runs.json'))).runs.filter((r) => also.includes(r.id))),
     ...(files[`../fixtures/${history}`] === undefined ? [] : parseRunList(JSON.parse(fixtureFile(history))).runs),
@@ -204,10 +230,12 @@ export function fixtureSource(list = 'runs.json', project: string | null = null,
       continue;
     }
     const events = parseEventLines(fixtureFile(`${dir}/events.jsonl`));
+    // A recording of only events.jsonl takes its drawing and run file from the run it repeats (SAME_SHAPE).
+    const shape = files[`../fixtures/${dir}/graph.json`] === undefined && SAME_SHAPE[id] !== undefined ? runDir(SAME_SHAPE[id]) : dir;
     runs.set(id, {
-      graph: parseGraph(JSON.parse(fixtureFile(`${dir}/graph.json`)), `${dir}/graph.json`),
-      start: parseStart(JSON.parse(fixtureFile(`${dir}/start.json`)), `${dir}/start.json`),
-      source: fixtureFile(`${dir}/run.tako`),
+      graph: parseGraph(JSON.parse(fixtureFile(`${shape}/graph.json`)), `${shape}/graph.json`),
+      start: parseStart(JSON.parse(fixtureFile(`${shape}/start.json`)), `${shape}/start.json`),
+      source: fixtureFile(`${shape}/run.tako`),
       events,
       recordedSeq: events.at(-1)?.seq ?? 0,
       listeners: new Set(),
@@ -289,6 +317,18 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     };
   };
   const openChat = (r: FixtureRun) => [...foldRun(r).blocks.values()].some((b) => b.chat);
+  /** An unknown account id is a 400 everywhere (api.md §45.7). */
+  const accountRefusal = (id: string | undefined) => {
+    if (id !== undefined && source.accounts !== null && !source.accounts.known(id)) throw new Refused(400, `There is no account "${id}".`);
+  };
+  /** A turn's `account` (api.md §45.4): the one asked for, else the chat's last; a switch names the old one and the copy
+   *  (§45.8). Nothing in a run without an account. */
+  const turnAccount = (r: FixtureRun, block: string, asked: string | undefined) => {
+    const was = launchAccount(r.events, block) ?? runAccount(r.events)?.id ?? null;
+    const now = asked ?? was;
+    if (now === null) return {};
+    return was !== null && now !== was ? { account: now, account_from: was, transcript: 'copy' } : { account: now };
+  };
   /** A new round for `block`'s tree when it was merged and removed (api.md §42.7): worktree-created at the same path and
    *  branch, then `git worktree add`. The reason that cannot be made (fixtureRound), else null. */
   const roundFails = (r: FixtureRun): string | null => {
@@ -350,14 +390,16 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
   /** E5 on a chat wait (api.md §10.3). */
   const answerChat = (r: FixtureRun, wait: BlockWaitingEvent, body: {
     choice: string; text?: string; attachments?: Attachment[]; mode?: ChatMode; verdict?: string; answers?: Answers; model?: string; effort?: string | null;
+    account?: string;
   }) => {
     const exec = wait.exec ?? 1;
     const base = { block: wait.block, exec };
-    // api.md §24.2: model and effort go only with a message on a turn wait.
-    const choosing = body.model !== undefined || body.effort !== undefined;
+    // api.md §24.2: model and effort go only with a message on a turn wait; an account too (§45.7).
+    const choosing = body.model !== undefined || body.effort !== undefined || body.account !== undefined;
     if (choosing && (body.choice !== 'answer' || wait.reason !== 'turn')) {
       throw new Refused(400, 'model and effort go with a message: choice answer on a turn wait, or E16.');
     }
+    accountRefusal(body.account);
     const badChoice = choiceRefusal(body);
     if (badChoice) throw new Refused(400, badChoice);
     // As the runner: files go only with a message on a turn wait (api.md E5, "a chat adds attachments").
@@ -381,12 +423,14 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       ...(body.text ? { text: body.text } : {}), ...(names.length ? { attachments: names } : {}), ...(mode ? { mode } : {}),
       ...(body.answers ? { answers: body.answers } : {}),
       ...(body.model !== undefined ? { model: body.model } : {}), ...(body.effort !== undefined ? { effort: body.effort } : {}),
+      ...(body.account !== undefined ? { account: body.account } : {}),
     });
     if (body.choice === 'answer') {
       const turn = lastTurn(r, wait.block) + 1;
       write(r, {
         type: 'block-continued', ...base, reason: 'answer', turn, mode: mode ?? modeOf(r, wait.block), stream: 0, ...askedFor(r, wait.block, body),
         ...(body.text ? { message: body.text } : {}), ...(names.length ? { attachments: names } : {}),
+        ...turnAccount(r, wait.block, body.account),
       });
       reply(r, wait.block, exec, turn);
       return;
@@ -411,8 +455,11 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     const defaults = Object.fromEntries(r.graph.parameters.flatMap((p) => (p.default === null ? [] : [[p.name, p.default]])));
     const parameters = { ...defaults, ...body.parameters };
     const conductor = body.conductor ?? r.start.conductor;
+    // api.md §45.2: resolved once, at start; the body's `account` is a change for this run.
+    const account = source.accounts === null ? null : body.account !== undefined ? { id: body.account, from: 'run' } : source.accounts.resolve(r.graph.pipeline);
     write(r, {
       type: 'run-started', pipeline: r.graph.pipeline, parameters, skipped: body.skipped, conductor,
+      ...(account === null ? {} : { account }),
       // api.md §34.4: conductor.md is written next to run.tako; the recorded server writes no file, so the hash is made up.
       ...(conductor === 'session' ? { conductor_prompt: { file: 'conductor.md', hash: 'sha256:4be1c0de' } } : {}),
       ...(body.budget ? { budget: body.budget } : {}),
@@ -433,6 +480,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     write(r, {
       type: 'block-started', block: CONDUCTOR, exec: 1, performer: 'claude', turn: 1, mode: 'manual', stream: 0, prompt_file: 'conductor.md',
       model_requested: body.model ?? 'sonnet', effort_requested: body.effort ?? null,
+      ...(account === null ? {} : { account: account.id }),
     });
     reply(r, CONDUCTOR, 1, 1);
   };
@@ -457,6 +505,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       resume: resumeOf(r, s),
       // api.md §44.10: the log's `run-started.schedule`.
       schedule: scheduleOf(r.events),
+      account: rowAccount(r.events),
     };
   };
   /** E31 on a run archived by hand: only Discard and Clean up still apply (api.md §17.2). */
@@ -486,6 +535,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
   const source: FixtureSource = {
     kind: 'fixtures',
     dailyCheck: null,
+    accounts: null,
     pipelineRenamed(from, to) {
       for (const s of summaries) {
         const r = runs.get(s.id);
@@ -573,9 +623,14 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         if (badStages) throw new Refused(400, badStages);
         const badConductor = conductorRefusal(r.graph, body, r.start.conductor) ?? runChoiceRefusal(body, r.start.conductor);
         if (badConductor) throw new Refused(400, badConductor);
+        accountRefusal(body.account);
+        for (const c of Object.values(body.stages ?? {})) accountRefusal(c.account);
+        projectsReadable(); // api.md §45.2: an unreadable store refuses rather than fall to `default`
         if (body.ticket !== undefined) freezeTicket(body.ticket); // api.md §26.5: 400 before anything is written
         // api.md §32.5: ahead of the week's pace in `pause` mode, unless "anyway"; Just Claude is never refused.
-        const ahead = r.graph.pipeline === 'solo' || body.daily_budget === false ? null : source.dailyCheck?.() ?? null;
+        // api.md §45.6: the run's account's daily budget and pace.
+        const account = body.account ?? source.accounts?.resolve(r.graph.pipeline).id ?? 'default';
+        const ahead = r.graph.pipeline === 'solo' || body.daily_budget === false ? null : source.dailyCheck?.(account) ?? null;
         if (ahead) throw new Refused(409, ahead, null, null, null, 'daily_budget');
         begin(id, r, body);
       }),
@@ -665,6 +720,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         if (w?.state === 'merged' && !w.removed) throw new Refused(409, 'Tako is still cleaning up the first round. Try again in a moment.');
         const badChoice = choiceRefusal(body);
         if (badChoice) throw new Refused(400, badChoice);
+        accountRefusal(body.account);
         const noTree = newRound(r, block);
         const names = save(r, body.attachments);
         const turn = Math.max(lastTurn(r, block), 1) + 1;
@@ -672,6 +728,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
           type: 'block-continued', block, exec, reason: 'chat', message: body.text, turn, mode: body.mode ?? 'manual', stream: 0,
           ...askedFor(r, block, body),
           ...(names.length ? { attachments: names } : {}),
+          ...turnAccount(r, block, body.account),
         });
         if (noTree !== null) {
           heldTurn.set(r, { block, message: body.text, mode: body.mode ?? 'manual' });
@@ -858,15 +915,27 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
         const names = save(run, attachments);
         // api.md §24.1: this run's choice for the stage, else the fallback (`claude` has no agent file).
         const choice = body.stages?.[first.id];
+        // api.md §45.4: the account this launch uses, always set once the run has one.
+        const account = choice?.account ?? runAccount(run.events)?.id;
         write(run, {
           type: 'block-started', block: first.id, exec: 1, performer: 'claude', turn: 1, mode: 'manual', stream: 0,
           model_requested: choice?.model ?? 'sonnet', effort_requested: choice?.effort ?? null,
           ...(names.length ? { attachments: names } : {}),
+          ...(account === undefined ? {} : { account }),
         });
         reply(run, first.id, 1, 1);
       }),
   };
   return source;
+}
+
+/** E1's and E33's row `account` (api.md §45.5): the newest launch's, else run-started's, else `default`. */
+function rowAccount(events: readonly TakoEvent[]): string {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if ((e.type === 'block-started' || (e.type === 'block-continued' && (e.reason === 'answer' || e.reason === 'chat'))) && e.account !== undefined) return e.account;
+  }
+  return runAccount(events)?.id ?? DEFAULT_ACCOUNT;
 }
 
 /** run-started's `framework` as the server freezes it (api.md §12.3); the recorded server copies no file, so the hash is made up. */
@@ -939,8 +1008,10 @@ export const busyText = (project: string, run: string) =>
   `Claude is working in ${project}'s main tree (${run}). Wait for its turn to end, or press Stop.`;
 
 /** The recorded server: projects.json, templates.json for every project, and the recorded runs in
- *  the first project (and in notes). A new run (E11) is checked as the server checks it, then started as E4 starts one. */
-export function fixtureServer(): Server {
+ *  the first project (and in notes). A new run (E11) is checked as the server checks it, then started as E4 starts one.
+ *  `accounts` (api.md §45.12): the three accounts of accounts/list.json and the pipeline accounts of
+ *  templates-with-accounts.json; without, one account, as with no ~/.tako/accounts.json. */
+export function fixtureServer({ accounts: withAccounts = false }: { accounts?: boolean } = {}): Server {
   tickets = recordedTickets(); // each server starts from ticket.json
   statusFile = recordedStatuses(); // and from statuses/statuses.json
   const projects = parseProjects(JSON.parse(fixtureFile('projects.json')), 'projects.json');
@@ -949,7 +1020,7 @@ export function fixtureServer(): Server {
   const frameworks = parseFrameworks(JSON.parse(fixtureFile('frameworks.json')), 'frameworks.json');
   // The first project has runs.json; another has <name>.runs.json if recorded (notes: a chat with Claude's questions).
   const sources = new Map<string, FixtureSource>(projects.map((p, i) => [
-    p.id, i === 0 ? fixtureSource('runs.json', p.id, DEV_STATUS_RUNS) : files[`../fixtures/${p.name}.runs.json`] !== undefined ? fixtureSource(`${p.name}.runs.json`, p.id) : emptySource(p.id),
+    p.id, i === 0 ? fixtureSource('runs.json', p.id, DEV_STATUS_RUNS, withAccounts ? ['accounts/runs.json'] : []) : files[`../fixtures/${p.name}.runs.json`] !== undefined ? fixtureSource(`${p.name}.runs.json`, p.id) : emptySource(p.id),
   ]));
   /** E33's `usage` (api.md §20), a sample timed from now: the 5-hour window resets later today, the week on another day,
    *  and the week at 80% or more. E35 reads it anew: as of now, and the call itself counts toward the 5-hour window. */
@@ -963,14 +1034,40 @@ export function fixtureServer(): Server {
   let dailyBudget: DailyBudget = { days: ['mon', 'tue', 'wed', 'thu', 'fri'], mode: 'warn' };
   /** The reading with its pace, as E33 and E35 answer it (api.md §32.4). */
   const paced = (): ClaudeUsage => ({ ...usage, pace: fixturePace(usage.sevenDay, dailyBudget, new Date()) });
-  /** E11's 409 while the week is ahead of its pace in `pause` mode (api.md §32.5); null when it may start. */
-  const aheadOfPace = (): string | null => {
-    const u = paced();
-    if (dailyBudget.mode !== 'pause' || !u.pace || !u.sevenDay || u.sevenDay.used < u.pace.allowed) return null;
+  /** E11's 409 while the week is ahead of its pace in `pause` mode (api.md §32.5); null when it may start. `account`
+   *  (api.md §45.6): the run's account, with its own setting and reading. */
+  const aheadOfPace = (account = 'default'): string | null => {
+    const u = account === 'default' ? paced() : pacedFor(account);
+    const mode = account === 'default' ? dailyBudget.mode : acc.dailyBudget(account).mode;
+    if (mode !== 'pause' || !u || !u.pace || !u.sevenDay || u.sevenDay.used < u.pace.allowed) return null;
     const resumes = dailyResumesAt(u.pace.next);
     return `${dailyWords(u.sevenDay.used, u.pace.allowed)} Start anyway, or wait until ${(resumes && localWhen(resumes, new Date())) ?? u.pace.next}.`;
   };
   for (const s of sources.values()) s.dailyCheck = aheadOfPace;
+  /** A second account's sample reading: early in both of its windows, unless a test sets its week (fixtureAccountWeek). */
+  const otherUsage = (id: string): ClaudeUsage => ({
+    fiveHour: { used: 0.03, resetsAt: minutes(200) }, sevenDay: { used: fixtureAccountWeek.get(id) ?? 0.12, resetsAt: minutes(5 * 24 * 60) },
+    seenAt: minutes(-20),
+  });
+  const recordedAccounts = withAccounts ? parseAccounts(JSON.parse(fixtureFile('accounts/list.json')), 'accounts/list.json') : null;
+  const acc = fixtureAccounts(recordedAccounts, {
+    project: (id) => project(id),
+    pipelines: (id) => offeredIn(id).map((t) => t.name),
+    saved: withAccounts
+      ? Object.fromEntries(parseTemplates(JSON.parse(fixtureFile('templates-with-accounts.json')), 'templates-with-accounts.json').templates
+        .flatMap((t) => (t.account === null ? [] : [[t.name, t.account]])))
+      : {},
+    // An account never logged in has no reading yet.
+    usage: (id) => (id === 'default' ? usage : recordedAccounts?.find((a) => a.id === id)?.loggedIn ? otherUsage(id) : null),
+  });
+  /** A reading with its account's pace (api.md §45.5). */
+  const pacedFor = (id: string): ClaudeUsage | null => {
+    if (id === 'default') return paced();
+    const u = acc.usage(id);
+    return u && { ...u, pace: fixturePace(u.sevenDay, acc.dailyBudget(id), new Date()) };
+  };
+  const accountsOf = (projectId: string) => ({ resolve: (pipeline: string) => acc.resolve(projectId, pipeline), known: acc.known });
+  for (const [id, s] of sources) s.accounts = accountsOf(id);
   /** Removed from the list (E34, api.md §9.1): left out of E13 and E33, not a project for the other endpoints, until E14. */
   const hidden = new Set<string>();
   const listed = () => projects.filter((p) => !hidden.has(p.id));
@@ -999,7 +1096,7 @@ export function fixtureServer(): Server {
       const p: Project = {
         id: projectId(real), name, label: name, path: real, source: 'added', used: null,
         handle: /^[a-z]/.test(handle) && !projects.some((q) => q.handle === handle) ? handle : null,
-        orphans: { count: 0, folders: [], branches: [], pins: [] }, framework: 'full', readiness: null,
+        orphans: { count: 0, folders: [], branches: [], pins: [] }, framework: 'full', readiness: null, account: null,
       };
       projects.push(p);
       builders.set(p.id, fixtureTemplates(agentsOf(p), () => templates.templates, graphOf, recordedText, [], []));
@@ -1079,15 +1176,18 @@ export function fixtureServer(): Server {
     renameTemplate: (id, name, body) =>
       Promise.resolve().then(async () => {
         // E43 (api.md §27.4): the file renamed, then what still names the old name: ready runs whose start names it.
+        projectsReadable(); // api.md §45.7: the saved account must move with it
         const { file, templates: uses } = await builder(id).rename(name, body.version, body.name);
         const runs = sources.get(id);
         const ready = file.name === name || !runs ? [] : (await runs.listRuns()).runs.filter((r) => r.state === 'ready' && r.pipeline === name).map((r) => r.id).sort();
         // A shipped or home pipe of the old name is listed again: the start still names a pipe.
         if (file.name !== name && !offeredIn(id).some((t) => t.name === name)) runs?.pipelineRenamed(name, file.name);
+        // api.md §45.7: the saved account moves to the new name in the same write.
+        if (file.name !== name) acc.renamed(id, name, file.name);
         return { ...file, stillNamed: { runs: ready, templates: uses } };
       }),
     restoreTemplate: (id, file) => Promise.resolve().then(() => builder(id).restore(file)),
-    listProjects: () => Promise.resolve().then(() => listed().map(readNow)),
+    listProjects: () => Promise.resolve().then(() => listed().map((p) => ({ ...readNow(p), account: acc.projectAccount(p.id) }))),
     addProject: (path) => Promise.resolve().then(() => addPaths([path])[0]),
     addProjects: (paths) =>
       Promise.resolve().then(() => {
@@ -1102,7 +1202,11 @@ export function fixtureServer(): Server {
         const f = frameworks.find((x) => x.name === want && want !== 'legacy');
         if (!f) throw new Refused(400, `There is no framework "${want}".`);
         // `archived` is not filtered by framework (api.md §17.6).
-        return { ...templates, templates: offeredIn(id).filter((t) => offers(f, t)), archived: builder(id).archived() };
+        return {
+          ...templates, archived: builder(id).archived(),
+          // api.md §45.7: each row's saved account.
+          templates: offeredIn(id).filter((t) => offers(f, t)).map((t) => ({ ...t, account: acc.pipelineAccount(id, t.name) })),
+        };
       }),
     frameworks: () => Promise.resolve().then(() => [...frameworks]),
     setFramework: (id, name) =>
@@ -1114,7 +1218,7 @@ export function fixtureServer(): Server {
         const changed = { ...p, framework: name };
         projects.splice(projects.indexOf(p), 1, changed);
         // As E23 answers (api.md §12.2): the project without `readiness`; E13 reads it again.
-        return { ...changed, readiness: null };
+        return { ...changed, readiness: null, account: acc.projectAccount(p.id) };
       }),
     async createRun(id, body) {
       // api.md §9.3, in its order: body, framework and template, the task, another run running, the checks.
@@ -1136,7 +1240,7 @@ export function fixtureServer(): Server {
       const badBudget = budgetRefusal(body.budget);
       if (badBudget) throw new Refused(400, badBudget);
       // api.md §32.5: ahead of the week's pace in `pause` mode, unless "anyway"; Just Claude is never refused.
-      const ahead = t.name === 'solo' || body.daily_budget === false ? null : aheadOfPace();
+      const ahead = t.name === 'solo' || body.daily_budget === false ? null : aheadOfPace(body.account ?? acc.resolve(p.id, t.name).id);
       if (ahead) throw new Refused(409, ahead, null, null, null, 'daily_budget');
       const runs = sources.get(p.id) ?? emptySource();
       const own = t.source === 'repository' ? await builders.get(p.id)?.read(t.name).catch(() => null) : null;
@@ -1179,6 +1283,11 @@ export function fixtureServer(): Server {
       if (badStages) throw new Refused(400, badStages);
       const badConductor = conductorRefusal(graph, body, 'tako') ?? runChoiceRefusal(body, 'tako');
       if (badConductor) throw new Refused(400, badConductor);
+      // api.md §45.7: an unknown account is a 400 everywhere.
+      for (const a of [body.account, ...Object.values(body.stages ?? {}).map((c) => c.account)]) {
+        if (a !== undefined && !acc.known(a)) throw new Refused(400, `There is no account "${a}".`);
+      }
+      projectsReadable(); // api.md §45.2
       const taken = new Set((await runs.listRuns()).runs.map((r) => r.id));
       const newId = runId(localIsoTime(new Date()).slice(0, 10), t.name, body.parameters[t.task ?? ''] ?? '', taken, ticket);
       const file = `.tako/runs/${newId}/run.tako`;
@@ -1187,7 +1296,7 @@ export function fixtureServer(): Server {
       await runs.add(
         {
           id: newId, pipeline: t.name, state: 'ready', waits: [], started: null, updated: null, cost: 0, problems: 0, imported: null, worktrees: [], archived: null,
-          projects: body.projects ?? [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null,
+          projects: body.projects ?? [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null, account: null,
         },
         {
           graph: { ...graph, file }, start, source: lines.join('\n'), events: [], listeners: new Set(),
@@ -1199,6 +1308,7 @@ export function fixtureServer(): Server {
           ...(body.daily_budget === false ? { daily_budget: false as const } : {}),
           ...(body.conductor !== undefined ? { conductor: body.conductor } : {}),
           ...(body.model !== undefined ? { model: body.model } : {}), ...(body.effort !== undefined ? { effort: body.effort } : {}),
+          ...(body.account !== undefined ? { account: body.account } : {}),
         },
         body.attachments,
         f,
@@ -1211,13 +1321,16 @@ export function fixtureServer(): Server {
         const p = project(id);
         const t = offeredIn(p.id).find((x) => x.name === body.template);
         if (!t) throw new Refused(400, `There is no template "${body.template}" in ${p.name}.`);
-        return parseEstimate(fixtureEstimate(t, body, agentsOf(p).agents), 'fixture estimate');
+        // api.md §45.6: the run's account as E11 resolves it; the other accounts' factor is a sample.
+        const run = body.account ?? acc.resolve(p.id, t.name).id;
+        return parseEstimate(fixtureEstimate(t, body, agentsOf(p).agents, { run, perDollar: (id) => (acc.known(id) ? 0.02 : null) }), 'fixture estimate');
       }),
     runs(id) {
       let s = sources.get(id);
       if (!s) {
         sources.set(id, (s = emptySource(id)));
         s.dailyCheck = aheadOfPace;
+        s.accounts = accountsOf(id);
       }
       return s;
     },
@@ -1294,7 +1407,14 @@ export function fixtureServer(): Server {
         const runs = list.runs.map((r) => (r.state === 'ready' ? r : { ...r, problems: null }));
         return { id: p.id, name: p.name, path: p.path, history: { runs: list.archived, pipelines }, runs, unreadable: list.unreadable };
       }));
-      return { projects: all.filter((p) => p !== null), usage: paced(), dailyBudget };
+      return {
+        projects: all.filter((p) => p !== null), usage: paced(), dailyBudget,
+        // api.md §45.5: one entry per account, in registry order.
+        accounts: acc.list().map((a) => ({
+          id: a.id, name: a.name, plan: a.plan, managed: a.managed, loggedIn: a.loggedIn, usage: pacedFor(a.id),
+          dailyBudget: a.id === 'default' ? dailyBudget : acc.dailyBudget(a.id),
+        })),
+      };
     },
     async refreshUsage(maxAge) {
       // A poll (api.md §31.5): `refreshed: false`, `why: "fresh"`, at once, so the suite never waits on a timer.
@@ -1308,16 +1428,35 @@ export function fixtureServer(): Server {
       usage = { ...usage, fiveHour: five && { ...five, used: Math.min(1, Math.round(five.used * 100 + 1) / 100) }, seenAt: minutes(0) };
       return paced();
     },
-    saveDailyBudget: (body) =>
+    async refreshAccountUsage(account, maxAge) {
+      // E35 with `account` (api.md §45.5): `default` as before; another account's reading, its own call.
+      if (!acc.known(account)) throw new Refused(400, `There is no account "${account}".`);
+      if (account === 'default') return { account, usage: await this.refreshUsage(maxAge) };
+      if (maxAge === undefined) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const u = acc.usage(account);
+        acc.setUsage(account, u && { ...u, seenAt: minutes(0) });
+      }
+      return { account, usage: pacedFor(account) };
+    },
+    saveDailyBudget: (body, account) =>
       Promise.resolve().then(() => {
-        // E55 (api.md §32.4): both keys, checked as the server checks them.
+        // E55 (api.md §32.4): both keys, checked as the server checks them; `account` (§45.6) another account's.
         if (body.days.length === 0 || body.days.some((d) => !WEEKDAYS.includes(d))) {
           throw new Refused(400, 'days: pick at least one of mon, tue, wed, thu, fri, sat, sun.');
         }
         if (!DAILY_BUDGET_MODES.includes(body.mode)) throw new Refused(400, 'mode: one of warn, pause, off.');
-        dailyBudget = { days: WEEKDAYS.filter((d) => body.days.includes(d)), mode: body.mode };
+        if (account !== undefined && !acc.known(account)) throw new Refused(400, `There is no account "${account}".`);
+        const saved = { days: WEEKDAYS.filter((d) => body.days.includes(d)), mode: body.mode };
+        if (account !== undefined && account !== 'default') {
+          acc.setDailyBudget(account, saved);
+          return saved;
+        }
+        dailyBudget = saved;
         return dailyBudget;
       }),
+    // E80 to E84 (api.md §45.12): accounts/list.json, changed in memory.
+    accounts: acc.api,
     ticketSetup: () => Promise.resolve().then(() => ticketSetup()),
     ticket: (ref) => Promise.resolve().then(() => askTicket(ref)),
     saveLinearKey: (key) => Promise.resolve().then(() => saveLinearKey(key)),
@@ -1352,7 +1491,7 @@ export function fixtureServer(): Server {
     // E72 and E73 (api.md §42.9): statuses/statuses.json, changed in memory.
     statuses: fixtureStatuses(statusFile, (id) => listed().some((p) => p.id === id)),
     // E74 (api.md §43.8): spend/<range>.json by `range`.
-    spend: fixtureSpend((range) => parseSpend(JSON.parse(fixtureFile(`spend/${range}.json`)), `spend/${range}.json`)),
+    spend: fixtureSpend((range) => parseSpend(JSON.parse(fixtureFile(`spend/${range}.json`)), `spend/${range}.json`), { known: acc.known, usage: pacedFor }),
     // E75 to E78 (api.md §44.12): schedules/list.json, changed in memory.
     schedules: fixtureSchedules(parseSchedules(JSON.parse(fixtureFile('schedules/list.json')), 'schedules/list.json'), {
       project,
@@ -1377,7 +1516,21 @@ export function fixtureServer(): Server {
         return null;
       },
     }),
-    rules: fixtureRules(
+    rules: withAccountRows(acc, async (id, run) => {
+      // E66's account (api.md §45.9): the run's, else the project's resolved one; with a run, each account its stages use.
+      if (run === null) return { account: acc.projectAccount(id) ?? 'default', uses: new Map() };
+      const s = sources.get(project(id).id);
+      const detail = s ? await s.loadRun(run).catch(() => null) : null;
+      const events = detail?.events ?? [];
+      const runId = runAccount(events)?.id ?? 'default';
+      const started = events.find((e) => e.type === 'run-started');
+      const uses = new Map<string, string[]>();
+      for (const b of detail?.graph ? stageBlocks(detail.graph) : []) {
+        const on = (started?.type === 'run-started' ? started.stages?.[b.id]?.account : undefined) ?? runId;
+        uses.set(on, [...(uses.get(on) ?? []), b.id]);
+      }
+      return { account: runId, uses };
+    }, fixtureRules(
       {
         run: rulesFixture('rules/run.json'), guardOff: rulesFixture('rules/guard-off.json'),
         fresh: rulesFixture('rules/new.json'), none: rulesFixture('rules/none.json'),
@@ -1390,7 +1543,49 @@ export function fixtureServer(): Server {
         if (!s) return false;
         return [...(await s.listRuns()).runs, ...(await s.listArchived()).runs].some((r) => r.id === run);
       },
-    ),
+    )),
+  };
+}
+
+/** E66 with `account` and, for a managed account, its row (api.md §45.9). Only with two or more accounts: one account
+ *  answers as before. */
+function withAccountRows(
+  acc: ReturnType<typeof fixtureAccounts>,
+  accountOf: (project: string, run: string | null) => Promise<{ account: string; uses: ReadonlyMap<string, string[]> }>,
+  rules: RulesApi,
+): RulesApi {
+  return {
+    ...rules,
+    async read(project, run) {
+      // A run recorded with its own E66 answer (mixed-accounts/rules.json) is answered with it, unchanged.
+      const own = run === null ? undefined : files[`../fixtures/${runDir(run)}/rules.json`];
+      if (typeof own === 'string' && acc.list().length >= 2) return parseRules(JSON.parse(own), `${run}/rules.json`);
+      const answer = await rules.read(project, run);
+      if (project === null || acc.list().length < 2) return answer;
+      const { account: id, uses } = await accountOf(project, run);
+      const it = acc.list().find((x) => x.id === id);
+      if (!it) return answer;
+      // As Server.rakumod managed-rows: one row per managed account the run uses (a new run: its account), `where` the
+      // stages on it when not every stage is.
+      const all = [...uses.values()].reduce((n, l) => n + l.length, 0);
+      const used = uses.size === 0 ? [it] : acc.list().filter((a) => uses.has(a.id));
+      const rows: RuleRow[] = used.filter((a) => a.managed).map((a) => {
+        const on = uses.get(a.id) ?? [];
+        const plan = a.plan === null ? '' : ` (${a.plan[0].toUpperCase()}${a.plan.slice(1)})`;
+        return {
+          force: 'enforced', kind: 'managed', name: null, effect: null,
+          // The server's words (Server.rakumod managed-rows): they may apply; Tako cannot list them.
+          text: `${a.org ?? 'The organization'}'s managed settings may apply to runs on ${a.name}${plan}. Tako cannot list them.`,
+          caveat: null, where: on.length > 0 && on.length < all ? [...on].sort() : null, source: `account ${a.id}`,
+          changed: null, detail: null, must: null, madeMust: null, canMust: false,
+        };
+      });
+      return {
+        ...answer,
+        account: { id: it.id, name: it.name, plan: it.plan, org: it.org, managed: it.managed },
+        rules: [...answer.rules, ...rows],
+      };
+    },
   };
 }
 

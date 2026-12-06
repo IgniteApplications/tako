@@ -160,6 +160,12 @@ sub run-ending(@events --> Str) is export {
 #|
 #| `schedule` (api.md §44.5): `run-started.schedule` (`{id, when}`), else Nil.
 #|
+#| `account` (api.md §45.2): `run-started.account` (`{id, from}`), else Nil
+#| (a run from before ran on `default`). A block's `account` is the id of
+#| its last `block-started` or turn-starting `block-continued` that names
+#| one. `account-in-use` (§45.5): the newest of those, else the run's,
+#| else `default`.
+#|
 #| `name` (api.md §27.1): the last `run-renamed`'s name (null goes back to
 #| the default), else Nil. It changes no state and does not set
 #| `updated` (a rename is not activity).
@@ -188,6 +194,7 @@ sub fold(%graph, @events --> Hash) is export {
     my (%wts, @wt-order, %phase, %committed-at, %last-block, %where);
     # History (api.md §17.1): the last run-archived / run-restored, if any.
     my ($marked, $mark) = False, Nil;
+    my $in-use = Str;                   # api.md §45.5: the account of the newest launch
 
     for @events.kv -> $i, %e {
         my $id = %e<block>;
@@ -220,6 +227,8 @@ sub fold(%graph, @events --> Hash) is export {
                 %out<ticket>     = %e<ticket> ~~ Associative ?? %e<ticket> !! Nil;
                 # api.md §44.5: the schedule that started the run, {id, when}; absent: none.
                 %out<schedule>   = %e<schedule> ~~ Associative ?? %e<schedule> !! Nil;
+                # api.md §45.2: the run's account, frozen; absent: default.
+                %out<account>    = %e<account> ~~ Associative ?? %e<account> !! Nil;
             }
             when 'block-started' {
                 $b<state>    = 'running';
@@ -236,6 +245,8 @@ sub fold(%graph, @events --> Hash) is export {
                 $b<always> = [];
                 $b<turn>:delete; $b<mode>:delete; $b<interrupted>:delete;
                 choice-from(%e, $b);
+                $b<account> = %e<account> // Nil;
+                $in-use = $_ with %e<account>;
                 # A loop's round is 1 from its first start on (fold.ts does the same).
                 for ancestors(%index, $id).grep({ %index{$_}<node><kind> eq 'loop' }) -> $loop {
                     %blocks{$loop}<round> //= 1;
@@ -255,6 +266,7 @@ sub fold(%graph, @events --> Hash) is export {
                     $b<turn> = %e<turn>; $b<turn-start> = %e; $b<interrupted>:delete;
                     $b<session-lost>:delete;
                     if %e<model_requested>:exists { choice-from(%e, $b) } else { $b<model>:delete }
+                    with %e<account> { $b<account> = $_; $in-use = $_ }
                 }
                 $b<mode> = %e<mode> if %e<mode>:exists;
                 # The session could not be resumed and started fresh (this turn).
@@ -427,6 +439,7 @@ sub fold(%graph, @events --> Hash) is export {
            subagent_type => $tool ?? %blocks{$id}<wait><subagent_type> // Any !! Any )
     }).Array;
     %out<cost> = [+] %blocks.values.map(*<cost>);
+    %out<account-in-use> = $in-use // (%out<account> // {})<id> // 'default';
     # api.md §23.4: why a paused run is paused, from its last `run-paused`.
     %out<pause> = Nil;
     if %out<run> eq 'paused' {
@@ -434,10 +447,11 @@ sub fold(%graph, @events --> Hash) is export {
         %out<pause> = do given %p<reason> // '' {
             when 'budget' {
                 %( reason => 'budget', reached => %p<reached> // Any, budget => %p<budget> // Any,
-                   resumes_at => %p<resumes_at> // Any )
+                   resumes_at => %p<resumes_at> // Any, |(account => $_ with %p<account>) )
             }
             # api.md §32.5: the week ahead of its pace.
-            when 'daily-budget' { %( reason => 'daily-budget', reached => %p<reached> // Any, resumes_at => %p<resumes_at> // Any ) }
+            when 'daily-budget' { %( reason => 'daily-budget', reached => %p<reached> // Any, resumes_at => %p<resumes_at> // Any,
+                                     |(account => $_ with %p<account>) ) }
             default { %( reason => 'you' ) }
         };
         %out<pause-seq> = %p<seq>;
@@ -495,7 +509,7 @@ sub resume-target(%state, @events --> Hash) is export {
     })<block>;
     return Nil without $id;
     my $b = %blocks{$id};
-    %( block => $id, session => $b<session>, project => $b<project> // Nil )
+    %( block => $id, session => $b<session>, project => $b<project> // Nil, |(account => $_ with $b<account>) )
 }
 
 sub settled($w, Str $run --> Bool) {

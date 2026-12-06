@@ -16,6 +16,7 @@ import {
   SPEND_RANGES, type Spend, type SpendAgent, type SpendProject,
   SCHEDULE_DAYS, SKIP_REASONS, type RunSchedule, type Schedule, type ScheduleEntry, type ScheduleFacts, type ScheduleLast, type ScheduleSaved,
   type ScheduleSwitched,
+  ACCOUNT_FROM, type Account, type AccountReading, type AccountUsage, type RulesAccount, type RunAccount,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -96,10 +97,23 @@ const realModel = (o: Obj, path: string): { model?: string | null } =>
 function stageChoice(v: unknown, path: string): StageChoice {
   const c = obj(v, path);
   const model = optional(c, 'model', path, str);
+  const account = optional(c, 'account', path, str);
   return {
     ...(model === undefined ? {} : { model }),
     ...(c.effort === undefined ? {} : { effort: nullable(c, 'effort', path, str) }),
+    // api.md §45.2: one more key.
+    ...(account === undefined ? {} : { account }),
   };
+}
+
+/** api.md §45.4: the account a launch uses; absent on runs from before. */
+const launchAccount = (o: Obj, path: string): { account?: string } =>
+  o.account === undefined ? {} : { account: str(o, 'account', path) };
+
+/** run-started `account` (api.md §45.2): `{id, from}`. */
+function runAccount(o: Obj, k: string, path: string): RunAccount {
+  const a = object(o, k, path);
+  return { id: str(a, 'id', `${path}.${k}`), from: oneOf(a, 'from', ACCOUNT_FROM, `${path}.${k}`) };
 }
 
 /** run-started `stages` (api.md §24.2): block id -> its choice. */
@@ -248,6 +262,7 @@ export function parseEvent(v: unknown, path = 'event'): TakoEvent {
         answers: optional(o, 'answers', path, answers),
         model: optional(o, 'model', path, str),
         ...(o.effort === undefined ? {} : { effort: nullable(o, 'effort', path, str) }),
+        ...launchAccount(o, path),
       };
     case 'block-finished':
       return {
@@ -273,11 +288,17 @@ export function parseEvent(v: unknown, path = 'event'): TakoEvent {
         tree: optional(o, 'tree', path, str),
         ...chatFields(o, path),
         ...asked(o, path),
+        ...launchAccount(o, path),
       };
     case 'block-continued':
       return {
         ...base, type, block: str(o, 'block', path), reason: optional(o, 'reason', path, str),
         message: optional(o, 'message', path, str), ...chatFields(o, path), ...asked(o, path),
+        // api.md §45.4, §45.8: a switch of account names the old one; a failed copy says why in `detail`.
+        ...launchAccount(o, path),
+        ...(o.account_from === undefined ? {} : { accountFrom: str(o, 'account_from', path) }),
+        ...(o.transcript === undefined ? {} : { transcript: str(o, 'transcript', path) }),
+        ...(o.detail === undefined ? {} : { detail: str(o, 'detail', path) }),
       };
     case 'block-interrupted':
       return { ...base, type, block: str(o, 'block', path) };
@@ -303,6 +324,7 @@ export function parseEvent(v: unknown, path = 'event'): TakoEvent {
           return { file: str(c, 'file', `${p}.${k}`), hash: str(c, 'hash', `${p}.${k}`) };
         }),
         schedule: optional(o, 'schedule', path, runSchedule),
+        account: optional(o, 'account', path, runAccount),
       };
     // api.md §26.6: null unpins.
     case 'run-ticket':
@@ -336,6 +358,7 @@ export function parseEvent(v: unknown, path = 'event'): TakoEvent {
         reached: byBudget ? reached(o, 'reached', path) : daily ? { used: daily.used, allowed: daily.allowed, ...(daily.seenAt === null ? {} : { seenAt: daily.seenAt }) } : undefined,
         next: optional(o, 'next', path, str),
         resumesAt: o.resumes_at === undefined ? undefined : nullable(o, 'resumes_at', path, str),
+        ...launchAccount(o, path),
       };
     }
     case 'run-resumed':
@@ -493,6 +516,8 @@ function runSummary(v: unknown, path: string): RunSummary {
     resume: nullable(o, 'resume', path, resume),
     // Absent from a server before api.md §44: started by hand.
     schedule: nullable(o, 'schedule', path, runSchedule),
+    // Absent from a server before api.md §45: not known.
+    account: nullable(o, 'account', path, str),
   };
 }
 
@@ -580,11 +605,19 @@ export function parseEstimate(v: unknown, path = 'estimate response'): Estimate 
         from: oneOf(s, 'from', ESTIMATE_FROM, p), chat: s.chat === undefined ? false : bool(s, 'chat', p),
         // api.md §24.2; absent from a server before it.
         model: nullable(s, 'model', p, str), effort: nullable(s, 'effort', p, str),
+        // api.md §45.6; absent from a server before it.
+        account: nullable(s, 'account', p, str),
       };
     }),
     loops: list(o, 'loops', path, (x, p) => {
       const l = obj(x, p);
       return { block: str(l, 'block', p), low: num(l, 'low', p), high: num(l, 'high', p), max: num(l, 'max', p), runs: num(l, 'runs', p) };
+    }),
+    // api.md §45.6; absent from a server before it.
+    account: nullable(o, 'account', path, str),
+    otherAccounts: o.other_accounts === undefined ? [] : list(o, 'other_accounts', path, (x, p) => {
+      const a = obj(x, p);
+      return { account: str(a, 'account', p), cost: range(a, 'cost', p), fiveHour: nullable(a, 'five_hour', p, range), perDollar: nullable(a, 'per_dollar', p, num) };
     }),
   };
 }
@@ -642,7 +675,27 @@ export function parseAllRuns(v: unknown, path = 'all-runs response'): AllRuns {
       ...runRows(o, pp),
     };
   });
-  return { projects, usage: unlessBroken(() => claudeUsage(top, `${path}.usage`)), dailyBudget: unlessBroken(() => nullable(top, 'daily_budget', path, dailyBudget)) };
+  return {
+    projects, usage: unlessBroken(() => claudeUsage(top, `${path}.usage`)), dailyBudget: unlessBroken(() => nullable(top, 'daily_budget', path, dailyBudget)),
+    // api.md §45.5: absent from a server before it.
+    accounts: unlessBroken(() => (top.accounts === undefined || top.accounts === null ? null : list(top, 'accounts', path, accountUsage))),
+  };
+}
+
+/** E33 `accounts`, one entry (api.md §45.5). A `pace` beside `usage` (as §45.5's example writes it) is read into it. */
+function accountUsage(v: unknown, path: string): AccountUsage {
+  const o = obj(v, path);
+  const read = claudeUsage(o, `${path}.usage`);
+  const outer = o.pace === undefined || o.pace === null ? null : pace(o, 'pace', path);
+  return {
+    id: str(o, 'id', path),
+    name: str(o, 'name', path),
+    plan: nullable(o, 'plan', path, str),
+    managed: o.managed === undefined ? false : bool(o, 'managed', path),
+    loggedIn: o.logged_in === undefined ? false : bool(o, 'logged_in', path),
+    usage: read === null ? null : { ...read, pace: read.pace ?? outer },
+    dailyBudget: nullable(o, 'daily_budget', path, dailyBudget),
+  };
 }
 
 /** A part of E33 that must never hide the runs: unreadable, it reads as null. */
@@ -696,6 +749,12 @@ function claudeUsage(o: Obj, path: string): ClaudeUsage | null {
 /** E35's 200 (api.md §20, §31.2): `{"usage": …}`; a poll's `refreshed` and `why` are not shown. */
 export function parseUsageAnswer(v: unknown, path = 'usage refresh response'): ClaudeUsage | null {
   return claudeUsage(obj(v, path), `${path}.usage`);
+}
+
+/** E35's 200 with its `account` (api.md §45.5); absent from a server before it: `default`. */
+export function parseAccountReading(v: unknown, path = 'usage refresh response'): AccountReading {
+  const o = obj(v, path);
+  return { account: o.account === undefined ? 'default' : str(o, 'account', path), usage: claudeUsage(o, `${path}.usage`) };
 }
 
 function problem(v: unknown, path: string): Problem {
@@ -864,6 +923,8 @@ function project(v: unknown, path: string): Project {
     framework: o.framework === undefined ? 'full' : str(o, 'framework', path),
     // Absent from a server before readiness (api.md §14.2): unknown, and nothing is shown.
     readiness: o.readiness === undefined ? null : readiness(obj(o.readiness, `${path}.readiness`), `${path}.readiness`),
+    // Absent from a server before api.md §45: none set.
+    account: nullable(o, 'account', path, str),
   };
 }
 
@@ -997,6 +1058,8 @@ function template(v: unknown, path: string): Template {
     tree: oneOf(o, 'tree', TEMPLATE_TREES, path),
     // Absent from a server before api.md §16: no problem.
     problem: o.problem === undefined ? null : nullable(o, 'problem', path, str),
+    // Absent from a server before api.md §45: none saved.
+    account: nullable(o, 'account', path, str),
   };
 }
 
@@ -1351,7 +1414,9 @@ function mustOfRow(o: Obj, path: string): MustOfRow | null {
 
 function ruleRow(v: unknown, path: string): RuleRow {
   const o = obj(v, path);
-  const where = o.where === null || o.where === undefined ? null : strings(o, 'where', path);
+  // Block ids; the managed row of api.md §45.9 sends them joined by ", " (Server.rakumod managed-rows): read as the list.
+  const where = o.where === null || o.where === undefined ? null
+    : typeof o.where === 'string' ? o.where.split(', ').filter((w) => w !== '') : strings(o, 'where', path);
   return {
     force: oneOf(o, 'force', RULE_FORCES, path),
     kind: str(o, 'kind', path),
@@ -1373,6 +1438,8 @@ function ruleRow(v: unknown, path: string): RuleRow {
 export function parseRules(v: unknown, path = 'rules response'): RulesAnswer {
   const o = obj(v, path);
   return {
+    // Absent from a server before api.md §45.9.
+    account: nullable(o, 'account', path, rulesAccount),
     switches: parseRuleSwitches(o.switches, `${path}.switches`),
     sandboxCaveatOn: str(obj(obj(o.switches, `${path}.switches`).sandbox, `${path}.switches.sandbox`), 'caveat_on', `${path}.switches.sandbox`),
     frozen: bool(o, 'frozen', path),
@@ -1382,6 +1449,13 @@ export function parseRules(v: unknown, path = 'rules response'): RulesAnswer {
     cut: o.cut === undefined ? false : bool(o, 'cut', path),
     problem: nullable(o, 'problem', path, str),
   };
+}
+
+/** E66 `account` (api.md §45.9). */
+function rulesAccount(o: Obj, k: string, path: string): RulesAccount {
+  const a = object(o, k, path);
+  const p = `${path}.${k}`;
+  return { id: str(a, 'id', p), name: str(a, 'name', p), plan: nullable(a, 'plan', p, str), org: nullable(a, 'org', p, str), managed: bool(a, 'managed', p) };
 }
 
 /** E67's 200: the switches as they now resolve. */
@@ -1477,6 +1551,8 @@ export function parseSpend(v: unknown, path = 'spend response'): Spend {
     outside: spendOutside(o, 'outside', path),
     projects: list(o, 'projects', path, spendProject),
     gaps: { imported: num(g, 'imported', `${path}.gaps`), unsplit: num(g, 'unsplit', `${path}.gaps`) },
+    // api.md §45.6; absent from a server before it.
+    account: nullable(o, 'account', path, str),
   };
 }
 
@@ -1547,4 +1623,45 @@ export function parseScheduleSwitched(v: unknown, path = 'switch response'): Sch
 /** E78's 200 (api.md §44.8): the id deleted. */
 export function parseScheduleDeleted(v: unknown, path = 'delete response'): string {
   return str(obj(v, path), 'deleted', path);
+}
+
+// ---- Claude accounts (api.md §45) ----
+
+/** One account of E80, E81 or E82 (api.md §45.7). E81's answer leaves out what no check has read yet: null, not managed. */
+function account(v: unknown, path: string): Account {
+  const o = obj(v, path);
+  return {
+    id: str(o, 'id', path),
+    name: str(o, 'name', path),
+    dir: nullable(o, 'dir', path, str),
+    email: nullable(o, 'email', path, str),
+    org: nullable(o, 'org', path, str),
+    plan: nullable(o, 'plan', path, str),
+    loggedIn: o.logged_in === undefined ? false : bool(o, 'logged_in', path),
+    managed: o.managed === undefined ? false : bool(o, 'managed', path),
+    checked: nullable(o, 'checked', path, str),
+    login: str(o, 'login', path),
+    problem: nullable(o, 'problem', path, str),
+  };
+}
+
+/** E80's and E82's 200: `{"accounts": [...]}`, in registry order. */
+export function parseAccounts(v: unknown, path = 'accounts response'): Account[] {
+  return list(obj(v, path), 'accounts', path, account);
+}
+
+/** E81's 200: `{"account": {...}}`. */
+export function parseAccountSaved(v: unknown, path = 'account response'): Account {
+  return account(obj(v, path).account, `${path}.account`);
+}
+
+/** E83's 200: `{"project": {...}}`, an E13 row. */
+export function parseProjectAccount(v: unknown, path = 'project account response'): Project {
+  return project(obj(v, path).project, `${path}.project`);
+}
+
+/** E84's 200: `{"pipeline": "release", "account": "default"}`; `account` null when cleared. */
+export function parsePipelineAccount(v: unknown, path = 'pipeline account response'): { pipeline: string; account: string | null } {
+  const o = obj(v, path);
+  return { pipeline: str(o, 'pipeline', path), account: nullable(o, 'account', path, str) };
 }

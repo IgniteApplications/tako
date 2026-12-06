@@ -73,6 +73,9 @@ sub conductor-problem(%graph, @skip, :$stages, :$budget --> Str) is export {
         }
         %by-name{$name} = $b<id>;
     }
+    # api.md §45.2: every stage runs in the conductor's one session.
+    return 'A run conducted by Claude runs in one session, so on one account.'
+        if $stages ~~ Associative && $stages.values.first({ $_ ~~ Associative && ($_<account>:exists) });
     return 'Claude conducts one session: pick one model and effort for the run.'
         if $stages ~~ Associative && $stages.elems;
     return 'A budget needs Tako as conductor; the session\'s cost shows live.'
