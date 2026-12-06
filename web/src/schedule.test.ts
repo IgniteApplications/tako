@@ -215,6 +215,19 @@ describe('the recorded server (api.md §44.12)', () => {
     }
   });
 
+  it('the dev server\'s `budget_pauses` (E33 and E75) follows the daily budget\'s mode: pause true, warn false (api.md §46.2)', async () => {
+    const server = fixtureServer();
+    const pauses = async () => [
+      ...(await server.allRuns()).schedules.map((s) => s.budgetPauses), ...(await server.schedules.list()).map((s) => s.budgetPauses),
+    ];
+    const days = ['mon', 'tue', 'wed', 'thu', 'fri'] as const;
+    expect(new Set(await pauses())).toEqual(new Set([false]));
+    await server.saveDailyBudget({ days: [...days], mode: 'pause' });
+    expect(new Set(await pauses())).toEqual(new Set([true]));
+    await server.saveDailyBudget({ days: [...days], mode: 'off' });
+    expect(new Set(await pauses())).toEqual(new Set([false]));
+  });
+
   it('the dev server lists the scheduled run with its mark, and E75 words its last as its row reads now', async () => {
     const server = fixtureServer();
     const row = (await server.runs(NOTES).listRuns()).runs.find((r) => r.id === 'scheduled-run');

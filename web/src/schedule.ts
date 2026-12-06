@@ -1,7 +1,7 @@
 // Scheduled runs (api.md §44.11): a schedule's row, its last result and history in words, and the form's body. Pure; no
 // React. The server decides every outcome; these only word what E75 says.
-import type { Budget, RunSchedule, Schedule, ScheduleBody, ScheduleDays, ScheduleEntry, ScheduleLast, TakoEvent, Template } from './contract';
-import { runStatus, type RunStatusView } from './status';
+import type { AllRunsSchedule, Budget, RunSchedule, Schedule, ScheduleBody, ScheduleDays, ScheduleEntry, ScheduleLast, TakoEvent, Template } from './contract';
+import { NEEDS_YOU, runStatus, type RunStatusView } from './status';
 import { localWhen, percent } from './usage';
 import { newRunBody, type NewRunDraft } from './newRun';
 
@@ -58,6 +58,20 @@ export function lastStatus(last: ScheduleLast, now: Date = new Date()): RunStatu
   if (last.outcome !== 'fired' || last.facts === null) return null;
   return runStatus({ ...last.facts, problems: null }, (id) => id, now);
 }
+
+/** The line atop the Runs list for a schedule that needs you (api.md §46.3), as a run row's status: "waiting for you ·
+ *  schedule update-docs · shop · failed Wed 07:00: …", "… · skipped Wed 07:00: daily budget reached", "… · not installed".
+ *  Only for a schedule `scheduleNeedsYou` counts; `project`: the project's name. */
+export function scheduleNeedsStatus(s: AllRunsSchedule, project: string, now: Date = new Date()): RunStatusView {
+  const at = (iso: string) => localWhen(iso, now) ?? iso;
+  const why = !s.installed || s.last === null ? 'not installed'
+    : s.last.outcome === 'failed' ? `failed ${at(s.last.time)}: ${s.last.error}`
+    : `skipped ${at(s.last.time)}: daily budget reached`;
+  return { icon: '!', words: `${NEEDS_YOU} · schedule ${s.pipeline} · ${project} · ${why}`, needsYou: true, problem: false };
+}
+
+/** The one line for a `schedules.json` that does not read (api.md §46.3): no schedule can fire. */
+export const scheduleFileStatus = (error: string): RunStatusView => ({ icon: '!', words: `${NEEDS_YOU} · schedules: ${error}`, needsYou: true, problem: false });
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;

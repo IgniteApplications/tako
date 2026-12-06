@@ -1,6 +1,6 @@
 // A run's status in words (api.md §15.1): the server sends facts, this turns them into words and "needs you".
 // One function for E1 and E33 rows and the open run's live fold. Nothing here is stored.
-import type { Graph, RunPause, RunStatus, Wait, WorktreeState } from './contract';
+import type { Graph, RunPause, RunStatus, ScheduleEntry, Wait, WorktreeState } from './contract';
 import { isBudgetPause, isDailyPause, pauseWords } from './budget';
 import { findBlock } from './graph';
 import type { RunView } from './fold';
@@ -42,6 +42,15 @@ export const TURN_ICON = '›';
  *  merge in any repository. */
 export function needsYou(f: Pick<RunFacts, 'state' | 'waits' | 'worktrees' | 'pause'>): boolean {
   return f.worktrees.some(toMerge) || budgetPaused(f) || (f.state !== 'paused' && f.waits.some((w) => w.reason !== 'turn'));
+}
+
+/** api.md §46.1, ADR-045: a schedule that is on needs you when it is not installed (it will never fire), its last fire
+ *  failed, or the daily budget skipped its last fire while that budget still pauses (`budgetPauses`; warn or off clear
+ *  it). Off, never. Facts of E33 or E75; a broken `schedules.json` counts once, beside this. */
+export function scheduleNeedsYou(s: { on: boolean; installed: boolean; budgetPauses: boolean; last: ScheduleEntry | null }): boolean {
+  if (!s.on) return false;
+  if (!s.installed) return true;
+  return s.last?.outcome === 'failed' || (s.last?.outcome === 'skipped' && s.last.why === 'daily-budget' && s.budgetPauses);
 }
 
 /** A `paused` run that reached its budget or the daily budget (api.md §23.4, §32.5): it needs you, unlike a pause you

@@ -330,7 +330,7 @@ describe('the Schedules group (the backend\'s recorded list)', () => {
     openApp();
     await pipelinesOf('Tako');
     const r = await row(/^other · notes · weekdays 08:00$/);
-    expect(said(r.getByText(/not installed/))).toBe('not installed · Install again');
+    expect(said(r.getByText(/not installed/))).toBe('! waiting for you · not installed · Install again');
     const again = r.getByRole('button', { name: 'Install again' });
     again.focus();
     fireEvent.click(again);
@@ -347,7 +347,7 @@ describe('the Schedules group (the backend\'s recorded list)', () => {
     const r = await row(/^other · notes · weekdays 08:00$/);
     fireEvent.click(r.getByRole('button', { name: 'Install again' }));
     expect((await r.findByRole('alert')).textContent).toBe('launchctl bootstrap: 5: Input/output error');
-    expect(said(r.getByText(/not installed/))).toBe('not installed · Install again');
+    expect(said(r.getByText(/not installed/))).toBe('! waiting for you · not installed · Install again');
   });
 
   it('Delete asks first; Cancel keeps it, Delete removes it', async () => {
@@ -396,7 +396,8 @@ describe('the Schedules group (the backend\'s recorded list)', () => {
     openApp();
     await pipelinesOf('Tako');
     const g = await group();
-    expect((await g.findByRole('alert')).textContent).toBe('/Users/you/.tako/schedules.json is not valid JSON; fix or delete it first.');
+    // Its 409 words after the `!` and the bold words (api.md §46.3).
+    expect((await g.findByRole('alert')).textContent).toBe('! waiting for you · /Users/you/.tako/schedules.json is not valid JSON; fix or delete it first.');
     expect(g.queryAllByRole('listitem')).toHaveLength(0);
   });
 

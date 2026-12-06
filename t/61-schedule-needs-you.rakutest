@@ -1,0 +1,366 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use TakoFixtures;
+use JSON::Fast;
+use Tako::Schedule;
+use Tako::Server;
+use Tako::Usage;
+use Tako::Projects;
+
+# A schedule that needs you shows from anywhere (docs/api.md §46, ADR-045):
+# E33 carries every schedule's facts (`schedules`, `last` without `facts`)
+# and `schedules_error`; E33 and E75 share one fold for `last`; the UI's
+# rule `scheduleNeedsYou` (status.ts) counts over them. Here the facts of
+# every row of §46.1's table, the rule over web/fixtures/all-runs-schedules.json,
+# a broken schedules.json, and that E33 never fails because of schedules.
+# HOME is TakoTest's scratch folder, launchctl its stub, Claude the fake.
+# TAKO_RECORD_FIXTURES=1 records web/fixtures/all-runs-schedules.json and
+# web/fixtures/all-runs-schedules-error.json.
+
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $record = so %*ENV<TAKO_RECORD_FIXTURES>;
+my $home   = $*HOME;                                   # TakoTest's scratch HOME
+my $agents = $home.add('Library/LaunchAgents');
+
+sub git(IO::Path $dir, *@args) {
+    my $p = run 'git', |@args, :cwd($dir), :out, :err;
+    $p.out.slurp(:close); my $err = $p.err.slurp(:close);
+    die "git {@args}: $err" unless $p.exitcode == 0;
+}
+
+#| §46.1's rule as the UI holds it (status.ts `scheduleNeedsYou`), over
+#| E33's facts: on, and not installed, or the last fire failed, or the
+#| daily budget skipped it and that budget still pauses (`budget_pauses`,
+#| maintainer 2026-12-06).
+sub needs-you(%s --> Bool) {
+    return False unless %s<on>;
+    return True unless %s<installed>;
+    my %l = %s<last> // return False;
+    so %l<outcome> eq 'failed'
+       || (%l<outcome> eq 'skipped' && (%l<why> // '') eq 'daily-budget' && %s<budget_pauses>)
+}
+#| The `! N` of §46.3 for schedules: each one that needs you, plus one for a broken file.
+sub schedule-count(%a --> Int) { %a<schedules>.grep({ needs-you($_) }).elems + (%a<schedules_error> ?? 1 !! 0) }
+
+# --- A project, a server ------------------------------------------------------------------
+
+my $repo = make-repo();
+$repo.add('.tako').mkdir;
+$repo.add('.tako/update-docs.tako').spurt("pipeline update-docs(task: text) \{\n  stage write: builder <- task\n}\n");
+$repo.add('docs').mkdir;
+$repo.add('docs/api.md').spurt("# API\n");
+git($repo, 'add', '-A');
+git($repo, 'commit', '-q', '-m', 'templates and docs');
+my $name = $repo.resolve.basename;
+my $pid  = project-id($repo.resolve.Str);
+
+# A Monday afternoon: in pause mode a reading of 21% is ahead of the 20% allowed.
+my $now = DateTime.new('2027-01-04T16:20:00+01:00');
+$home.add('.tako').mkdir;
+usage-file($home).spurt(to-json(%( seven_day => { used => 0.21, resets_at => '2027-01-09T22:00:00+01:00' },
+                                   five_hour => { used => 0.1, resets_at => DateTime.new(time + 3600).Str },
+                                   seen_at => DateTime.now.truncated-to('second').Str )));
+# The update-docs schedules run on account `private` (its own reading, the same 21%), the rest on `default`.
+usage-file($home, 'private').parent.mkdir;
+usage-file($home, 'private').spurt(usage-file($home).slurp);
+sub daily(Str $mode, Str $account = 'default') {
+    save-daily-budget({ days => [<mon tue wed thu fri>], :$mode }, :$home, :$account)
+}
+daily('warn');
+
+my $server = Tako::Server.new(:$repo, port => 0, :$home, claude => fake-command(), poll => 0.2,
+                              dist => temp-dir('tako-dist'), clock => { $now },
+                              timer => -> $s, &then { Nil }).start;
+my $port = $server.port;
+END { $server.stop if $server }
+sub post(Str $path, $body = {}) { http-request($port, 'POST', $path, :$body) }
+sub get(Str $path) { http-request($port, 'GET', $path) }
+sub all-runs(--> Hash) { get('/api/all-runs')<json> }
+sub wait-for(&cond, Int :$tries = 600) { for ^$tries { return True if quietly cond(); sleep 0.1 }; False }
+sub row(Str $id) { get("/api/projects/$pid/runs")<json><runs>.first(*<id> eq $id) }
+sub fire(Str $id --> Hash) { post("/api/schedules/$id/fire")<json> }
+sub on(Str $id, Bool $on = True --> Hash) { post("/api/schedules/$id/switch", { :$on })<json> }
+sub finished(Str $run) { ok wait-for({ (row($run) // {})<state> eq 'finished' }), "$run runs to its end" }
+sub brief(Str $id --> Hash) { all-runs()<schedules>.first(*<id> eq $id) }
+
+subtest 'no schedules.json: [] and null' => {
+    my %a = all-runs();
+    is-deeply (%a<schedules>, %a<schedules_error>), ([], Any), 'schedules [], schedules_error null';
+}
+
+# One schedule per case of §46.1 and §46.4. The ids are the fixture's.
+sub entry(Str $id, Str $pipeline, Str $time, Bool $on = True --> Hash) {
+    %( :$id, project => $repo.resolve.Str, :$pipeline, parameters => { task => 'Bring docs/ in line.' },
+       skipped => [], days => 'weekdays', :$time, budget => { cost => 3.0 }, on => False,
+       created => '2026-12-04T16:10:00+01:00', want => $on )
+}
+my @cases = entry('notes-gone-0600', 'gone', '06:00', False),          # off, last failed
+            entry('notes-update-docs-0700', 'update-docs', '07:00'),   # last skipped open
+            entry('notes-update-docs-0730', 'update-docs', '07:30'),   # last skipped daily-budget, still pause
+            entry('notes-changelog-0745', 'changelog', '07:45'),       # last skipped daily-budget, now warn
+            entry('notes-changelog-0800', 'changelog', '08:00'),       # failed, then fired
+            entry('notes-gone-0900', 'gone', '09:00'),                 # last failed
+            entry('notes-update-docs-1000', 'update-docs', '10:00'),   # on, not installed
+            entry('notes-update-docs-1100', 'update-docs', '11:00'),   # on, last skipped off
+            entry('notes-update-docs-1200', 'update-docs', '12:00');   # on, not run yet
+write-schedules(@cases.map({ my %e = $_; %e<want>:delete; %e }), :$home);
+
+subtest 'the cases, built through E77 and E79 as a LaunchAgent would' => {
+    # Off at its fire: skipped off; then switched on.
+    is-deeply fire('notes-update-docs-1100'), { outcome => 'skipped', why => 'off' }, '11:00 off: skipped off';
+    for @cases.grep({ .<want> && .<id> ne 'notes-update-docs-1000' }) {
+        is on(.<id>)<installed>, True, "{.<id>}: installed";
+    }
+    %*ENV<TAKO_FAKE_LAUNCHCTL_FAIL> = 'bootstrap';
+    nok on('notes-update-docs-1000')<installed>, '10:00: bootstrap fails, not installed';
+    %*ENV<TAKO_FAKE_LAUNCHCTL_FAIL>:delete;
+
+    on('notes-gone-0600');
+    is fire('notes-gone-0600')<outcome>, 'failed', '06:00: failed';
+    on('notes-gone-0600', False);
+    is fire('notes-gone-0900')<error>, "There is no template \"gone\" in $name.", '09:00: failed, E11\'s text';
+    is fire('notes-changelog-0800')<outcome>, 'failed', '08:00: failed first';
+
+    fake-calls([ok-call('Docs updated.', write => { 'docs/api.md' => "# API\n\nNew.\n" }),
+                ok-call('Changelog written.', write => { 'CHANGELOG.md' => "# Changes\n" }),]);
+    my $open = fire('notes-update-docs-0700')<run>;
+    ok $open, '07:00: fired';
+    finished($open);
+    $repo.add('.tako/changelog.tako').spurt("pipeline changelog(task: text) \{\n  stage write: builder <- task\n}\n");
+    sleep 1.1;          # the log and the run start count whole seconds: each next fact comes a second later
+    my $fixed = fire('notes-changelog-0800')<run>;
+    ok $fixed, '08:00: fired once its template is back';
+    finished($fixed);
+    is-deeply fire('notes-update-docs-0700'), { outcome => 'skipped', why => 'open', run => $open, project => $pid },
+        '07:00 again: skipped open';
+    daily('pause');
+    is fire('notes-changelog-0745')<why>, 'daily-budget', '07:45: skipped for the daily budget';
+    daily('warn');
+    is set-pipeline-account($repo.resolve.Str, 'update-docs', 'private', :$home), Nil, 'update-docs runs on private';
+    daily('pause', 'private');
+    is fire('notes-update-docs-0730')<why>, 'daily-budget', '07:30: skipped for private\'s daily budget, which stays pause';
+}
+
+my %recorded;
+subtest 'web/fixtures/all-runs-schedules.json' => {
+    my %a = all-runs();
+    if $record {
+        my $clean = scrub(to-json(%a, :sorted-keys), :$repo, :$home, id => $name, name => 'notes');
+        fixtures-dir().add('all-runs-schedules.json').spurt($clean ~ "\n");
+        is leaks($clean).elems, 0, 'no machine path';
+        diag 'recorded web/fixtures/all-runs-schedules.json';
+    }
+    %recorded = from-json(fixtures-dir().add('all-runs-schedules.json').slurp);
+    my @ids = @cases».<id>;
+    is-deeply %a<schedules>».<id>.Array, @ids.Array, 'live: every schedule, by project, then time';
+    is-deeply %recorded<schedules>».<id>.Array, @ids.Array, 'the fixture: the same schedules';
+    is-deeply %recorded<schedules>.map(*.keys.sort.join(' ')).unique.Array,
+        ['budget_pauses days id installed last on pipeline project time'],
+        'the fixture: E75\'s fields, no next, no history, no account';
+    ok %recorded<schedules>.grep(*<last>).map({ .<last><facts>:exists }).none, 'last without facts';
+    is %recorded<schedules_error>, Any, 'schedules_error null';
+    ok %recorded<projects>.first(*<id> eq '-Users-you-dev-notes'), 'the project, scrubbed';
+}
+
+# §46.1, one row each, on the live server and in the fixture alike.
+my @table =
+    'notes-gone-0900'        => [ True,  'on, last failed (E79 refused it)',
+                                  { on => True, installed => True, outcome => 'failed', pauses => False } ],
+    'notes-update-docs-1000' => [ True,  'on, not installed: it will never fire',
+                                  { on => True, installed => False, outcome => Any, pauses => True } ],
+    'notes-update-docs-0730' => [ True,  'on, skipped for the daily budget, which still pauses',
+                                  { on => True, installed => True, outcome => 'skipped', why => 'daily-budget', pauses => True } ],
+    'notes-changelog-0745'   => [ False, 'on, skipped for the daily budget, which is now warn',
+                                  { on => True, installed => True, outcome => 'skipped', why => 'daily-budget', pauses => False } ],
+    'notes-changelog-0800'   => [ False, 'on, last fired (after a failure): the run\'s row counts',
+                                  { on => True, installed => True, outcome => 'fired', pauses => False } ],
+    'notes-update-docs-0700' => [ False, 'on, skipped open: the open run is a row',
+                                  { on => True, installed => True, outcome => 'skipped', why => 'open', pauses => True } ],
+    'notes-update-docs-1100' => [ False, 'on, skipped off (a plist left over)',
+                                  { on => True, installed => True, outcome => 'skipped', why => 'off', pauses => True } ],
+    'notes-update-docs-1200' => [ False, 'on, not run yet',
+                                  { on => True, installed => True, outcome => Any, pauses => True } ],
+    'notes-gone-0600'        => [ False, 'off, whatever last says (failed)',
+                                  { on => False, installed => False, outcome => 'failed', pauses => False } ];
+
+sub facts(%s --> Hash) {
+    %( on => %s<on>, installed => %s<installed>, outcome => (%s<last> // {})<outcome>,
+       |(why => $_ with (%s<last> // {})<why>), pauses => %s<budget_pauses> )
+}
+
+subtest '§46.1: each row, its facts and the rule' => {
+    my %live = all-runs();
+    for @table -> (:key($id), :value([$needs, $what, %facts])) {
+        my %s = %live<schedules>.first(*<id> eq $id);
+        is-deeply facts(%s), %facts, "live: $what";
+        is-deeply facts(%recorded<schedules>.first(*<id> eq $id)), %facts, "fixture: $what";
+        is needs-you(%s), $needs, $needs ?? "needs you: $what" !! "does not count: $what";
+    }
+    is schedule-count(%live), 3, 'three need you (live)';
+    is schedule-count(%recorded), 3, 'three need you (the fixture)';
+    is-deeply %recorded<schedules>.grep({ needs-you($_) })».<id>.sort.Array,
+        [<notes-gone-0900 notes-update-docs-0730 notes-update-docs-1000>], 'the three';
+    my %f = %live<schedules>.first(*<id> eq 'notes-gone-0900')<last>;
+    is %f<error>, "There is no template \"gone\" in $name.", 'failed: its error';
+    is %live<schedules>.first(*<id> eq 'notes-update-docs-0730')<last><error>,
+        'The week is at 21%; the daily budget allows 20% by tonight. New runs wait until Tue 00:01, or start anyway.',
+        'daily budget: E11\'s text';
+    ok %live<schedules>.first(*<id> eq 'notes-update-docs-0700')<last><run>, 'skipped open: the run';
+}
+
+subtest 'E33\'s schedules are E75\'s, last without facts (one fold)' => {
+    my @e33 = all-runs()<schedules>.list;
+    my @e75 = get('/api/schedules')<json><schedules>.list;
+    is-deeply @e33».<id>.Array, @e75».<id>.Array, 'the same order';
+    for @e33 Z @e75 -> ($a, $b) {
+        my %l = ($b<last> // {}).grep(*.key ne 'facts');
+        is-deeply $a, %( |($b<id project pipeline days time on installed budget_pauses>:p), last => ($b<last> ?? %l !! Any) ),
+            "{$a<id>}: the same facts";
+    }
+    ok @e75.first(*<id> eq 'notes-changelog-0800')<last><facts>, 'E75 keeps facts for fired';
+}
+
+subtest 'schedules.json and the schedule log: read again only when they change' => {
+    my $m = $server.attention-memo;
+    all-runs();
+    my $reads = $m.file-reads;
+    all-runs() for ^3;
+    is $m.file-reads, $reads, 'three polls, no read';
+    log-schedule(%( schedule => 'notes-update-docs-1200', outcome => 'skipped', why => 'off' ), :$home);
+    is brief('notes-update-docs-1200')<last><why>, 'off', 'a new log line shows at the next poll';
+    is $m.file-reads, $reads + 1, 'the log read again, schedules.json not';
+}
+
+subtest 'it clears only by facts (§46.3, §46.6 #1)' => {
+    ok !needs-you(brief('notes-changelog-0800')), 'a newer fire that did not fail clears a failure';
+    is on('notes-update-docs-1000')<installed>, True, 'Install again';
+    nok needs-you(brief('notes-update-docs-1000')), 'installed: cleared';
+    on('notes-update-docs-0730', False);
+    nok needs-you(brief('notes-update-docs-0730')), 'Off: cleared';
+    post('/api/schedules/notes-gone-0900/delete');
+    nok brief('notes-gone-0900'), 'Delete: gone';
+    is schedule-count(all-runs()), 0, 'nothing needs you';
+    is-deeply on('notes-update-docs-0730'), { on => True, installed => True }, 'on again';
+    ok needs-you(brief('notes-update-docs-0730')), 'its daily-budget skip counts again: nothing was dismissed';
+}
+
+subtest 'a daily-budget skip needs you only while that budget pauses (maintainer 2026-12-06)' => {
+    my $m = $server.attention-memo;
+    my $reads = $m.file-reads;
+    daily('warn', 'private');
+    nok brief('notes-update-docs-0730')<budget_pauses>, 'private set to warn: budget_pauses false at the next poll';
+    nok needs-you(brief('notes-update-docs-0730')), 'warn: cleared';
+    is $m.file-reads, $reads + 1, 'daily-budget.json read again, nothing else';
+    is schedule-count(all-runs()), 0, 'nothing needs you';
+    daily('off', 'private');
+    nok needs-you(brief('notes-update-docs-0730')), 'off: cleared too';
+    daily('pause', 'private');
+    ok brief('notes-update-docs-0730')<budget_pauses>, 'back to pause: budget_pauses true';
+    ok needs-you(brief('notes-update-docs-0730')), 'pause again: flagged again, its last fire is still that skip';
+    nok brief('notes-changelog-0745')<budget_pauses>, 'default\'s budget is still warn: 07:45 does not count';
+    is-deeply get('/api/schedules')<json><schedules>.first(*<id> eq 'notes-update-docs-0730')<budget_pauses>, True,
+        'E75 says the same';
+}
+
+my $good = schedules-file($home).slurp;
+
+subtest 'a broken schedules.json counts once; E33 still answers' => {
+    for '{"version": 1, "schedules": [', 'not a file (a folder)',
+        '{"version": 1, "schedules": [7]}',
+        '{"version": 1, "schedules": [{"id": "../x"}]}' -> $text {
+        if $text.starts-with('not a file') { schedules-file($home).unlink; schedules-file($home).mkdir }
+        else { schedules-file($home).spurt($text) }
+        my $r = get('/api/all-runs');
+        is $r<status>, 200, "$text: E33 200";
+        my $e75 = get('/api/schedules');
+        is $e75<status>, 409, 'E75 409';
+        is-deeply ($r<json><schedules>, $r<json><schedules_error>), ([], $e75<json><error>),
+            'schedules [], schedules_error E75\'s text';
+        ok $r<json><projects>.first(*<id> eq $pid), 'the runs are still there';
+        is schedule-count($r<json>), 1, 'counts once';
+        schedules-file($home).rmdir if schedules-file($home).d;
+    }
+    schedules-file($home).spurt('{"version": 1, "schedules": [');
+    if $record {
+        my $clean = scrub(to-json(all-runs(), :sorted-keys), :$repo, :$home, id => $name, name => 'notes');
+        fixtures-dir().add('all-runs-schedules-error.json').spurt($clean ~ "\n");
+        is leaks($clean).elems, 0, 'all-runs-schedules-error.json: no machine path';
+        diag 'recorded web/fixtures/all-runs-schedules-error.json';
+    }
+    my %err = from-json(fixtures-dir().add('all-runs-schedules-error.json').slurp);
+    is-deeply %err<schedules>, [], 'the error fixture: no schedules';
+    ok %err<schedules_error>.ends-with('is not valid JSON; fix or delete it first.'), 'the error fixture: E75\'s words';
+    schedules-file($home).spurt($good);
+    is all-runs()<schedules>.elems, @cases.elems - 1, 'fixed by hand: the schedules are back';
+}
+
+subtest 'E33 never fails because of a schedule' => {
+    my @s = read-schedules(:$home);
+    write-schedules((|@s, %( id => 'gone-folder-0700', project => '/nowhere/gone', pipeline => 'update-docs',
+                             days => 'daily', time => '07:00', on => True )), :$home);
+    my $r = get('/api/all-runs');
+    is $r<status>, 200, 'a project folder gone: 200';
+    is-deeply $r<json><schedules>.first(*<id> eq 'gone-folder-0700')<installed last>:p.Hash,
+        { installed => False, last => Any }, 'its facts: not installed, not run';
+    schedules-file($home).spurt($good);
+}
+
+#| What the server writes to stderr (warnings too) while `code` runs.
+my class Stderr is IO::Handle {
+    has Str $.got is rw = '';
+    submethod TWEAK { self.encoding: 'utf8' }
+    method WRITE(IO::Handle:D: Blob:D \data --> True) { $!got ~= data.decode }
+}
+sub stderr-of(&code --> Str) {
+    my $was = $PROCESS::ERR;
+    my $h = Stderr.new;
+    $PROCESS::ERR = $h;
+    LEAVE $PROCESS::ERR = $was;
+    code();
+    $h.got
+}
+
+subtest 'an entry without project, pipeline or time: E75 409, E33 its text, no warning' => {
+    my @s = read-schedules(:$home);
+    for <project pipeline time> -> $field {
+        my %e = @s.head; %e<id> = "no-$field-0700"; %e{$field}:delete;
+        write-schedules((|@s, %e), :$home);
+        my ($r, $e75);
+        my $err = stderr-of({ $e75 = get('/api/schedules'); $r = get('/api/all-runs'); get('/api/all-runs') });
+        is $e75<status>, 409, "no $field: E75 409";
+        is $e75<json><error>, "{schedules-file($home).absolute}: schedule {@s.elems + 1} has no $field; fix or delete it first.",
+            "no $field: E75 names the entry and the field";
+        is $r<status>, 200, "no $field: E33 200";
+        is-deeply ($r<json><schedules>, $r<json><schedules_error>), ([], $e75<json><error>),
+            "no $field: schedules [], schedules_error E75's text";
+        ok $r<json><projects>.first(*<id> eq $pid), "no $field: the runs are still there";
+        is $err, '', "no $field: nothing on stderr";
+    }
+    schedules-file($home).spurt($good);
+}
+
+# A chmod leaves size and modified time alone: the memo keys on the changed
+# time too, so E33 says what E75 says at the next poll, both ways.
+subtest 'a chmod shows at the next poll: E33 agrees with E75' => {
+    my $f = schedules-file($home);
+    all-runs();
+    $f.chmod(0o000);
+    LEAVE $f.chmod(0o644);
+    if $*DISTRO.is-win || (try $f.slurp).defined {
+        skip 'a chmod does not make the file unreadable here (Windows, or root)', 5;
+    }
+    else {
+        my $e75 = get('/api/schedules');
+        is $e75<status>, 409, 'unreadable: E75 409';
+        is $e75<json><error>, "{$f.absolute} cannot be read; fix or delete it first.", 'unreadable: says so, not "not valid JSON"';
+        my %a = all-runs();
+        is-deeply (%a<schedules>, %a<schedules_error>), ([], $e75<json><error>), 'unreadable: E33 has E75\'s text';
+        $f.chmod(0o644);
+        is get('/api/schedules')<status>, 200, 'readable again: E75 200';
+        is all-runs()<schedules>.elems, @cases.elems - 1, 'readable again: E33 has the schedules';
+    }
+}
+
+done-testing;

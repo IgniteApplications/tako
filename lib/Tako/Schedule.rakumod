@@ -21,15 +21,18 @@ sub fire-log-file(IO() $home --> IO::Path) is export { $home.add('.tako/fire.log
 
 #| Every schedule in `~/.tako/schedules.json` (§44.1), in file order; ()
 #| when there is no file. Dies with "<path>: <what is wrong>; fix or delete
-#| it first." when the file does not parse, is no plain file (a FIFO is
-#| never opened), an entry is no object, or an entry's `id` is not one
-#| `schedule-id` could make (`../x`, a slash): E75 to E79 answer 409 with
-#| it, and the file is never replaced.
+#| it first." when the file cannot be read, does not parse, is no plain file
+#| (a FIFO is never opened), an entry is no object, an entry's `id` is not
+#| one `schedule-id` could make (`../x`, a slash), or an entry's `project`,
+#| `pipeline` or `time` is no string: E75 to E79 answer 409 with it, E33
+#| shows it as `schedules_error`, and the file is never replaced.
 sub read-schedules(IO() :$home! --> List) is export {
     my $file = schedules-file($home);
     return () unless $file.e;
     die "{$file.absolute} is not a file; fix or delete it first." unless $file.f;
-    my $j = try from-json($file.slurp);
+    my $bytes = try $file.slurp(:bin);
+    die "{$file.absolute} cannot be read; fix or delete it first." without $bytes;
+    my $j = try from-json($bytes.decode);
     die "{$file.absolute} is not valid JSON; fix or delete it first."
         unless $j ~~ Associative && ($j<schedules> // []) ~~ Positional;
     with ($j<schedules> // []).first({ $_ !~~ Associative }, :k) {
@@ -38,6 +41,11 @@ sub read-schedules(IO() :$home! --> List) is export {
     with ($j<schedules> // []).first({ !schedule-id-ok(.<id>) }) {
         die "{$file.absolute}: the schedule id {(.<id> // Any).raku} is not a schedule id (a-z, 0-9 and -); "
           ~ "fix or delete it first.";
+    }
+    for ($j<schedules> // []).kv -> $n, %s {
+        with <project pipeline time>.first({ %s{$_} !~~ Str }) {
+            die "{$file.absolute}: schedule {$n + 1} has no $_; fix or delete it first.";
+        }
     }
     ($j<schedules> // []).map(*.Hash).List
 }

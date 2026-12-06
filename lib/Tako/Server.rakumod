@@ -633,7 +633,7 @@ method !route(%req --> Hash) {
         %all<projects> = %all<projects>.map({ %( |$_, runs => .<runs>.map({ self!ticket-row($_) }).Array ) }).Array;
         return json(200, %( |%all, usage => self!paced($!attention.usage),
                             daily_budget => read-daily-budget(home => self!home),
-                            accounts => self!account-usage ));
+                            accounts => self!account-usage, |self!schedule-brief ));
     }
     if @p[0] eq 'linear' {
         if @p.elems == 1 { return $method eq 'GET' ?? self!linear($query) !! error(405, 'Use GET.') }
@@ -3437,29 +3437,71 @@ sub schedule-project(%s --> Hash) {
 #| A run's facts as E75's `last` shows them (§15.1): the E33 row.
 sub shown-facts(%f --> Hash) { my %x = %f; %x<resume-of>:delete; %x }
 
-#| E75 (api.md §44.6).
-method !schedules(--> Hash) {
-    my $all = self!read-schedules;
-    return $all if $all ~~ Associative;
-    my @log = read-schedule-log(home => self!home);
+#| What E75 and E33 both show of each schedule (api.md §44.6, §46.2), in
+#| E75's order (project name, then time): `{s, p, installed, history,
+#| last, budget_pauses}`. `last` is the newest history entry, with `facts`
+#| (§15.1) for `fired`. `budget_pauses`: the daily budget of the account
+#| its fires use (E79's, §45.2) is in `pause` mode (§46.1). projects.json
+#| and daily-budget.json are read again only when they change. One fold
+#| for both endpoints, so the two never disagree.
+method !schedule-facts(@all, @log --> List) {
+    my $home = self!home;
+    my $projects = $!attention.file-memo(projects-file($home), { projects-json($home) });
+    my $budgets  = $!attention.file-memo(daily-budget-file($home), { daily-budget-json($home) });
     my %runs;
-    my @out = $all.list.map(-> %s {
+    @all.map(-> %s {
         my %p = schedule-project(%s);
         %runs{%s<project>} //= (%p<path>.d ?? $!attention.started-runs(%p<path>) !! ()).List;
         my @mine = %runs{%s<project>}.grep({ ((.<facts><schedule> // {})<id> // '') eq %s<id> });
         my @history = schedule-history(@mine, @log.grep({ (.<schedule> // '') eq %s<id> }));
         my $last = @history.head;
-        if $last && $last<outcome> eq 'fired' {
-            $last = %( |$last, facts => shown-facts(@mine.first(*<id> eq $last<run>)<facts>) );
-        }
+        $last = %( |$last, facts => shown-facts(@mine.first(*<id> eq $last<run>)<facts>) )
+            if $last && $last<outcome> eq 'fired';
+        my $path = %p<path>.Str;
+        my $account = resolve-account(pipeline => pipeline-account($path, %s<pipeline>, :$home, json => $projects),
+                                      project => project-account($path, :$home, json => $projects))<id>;
+        %( :%s, :%p, :@history, last => $last // Any, installed => plist-path(self!agents, %s<id>).e,
+           budget_pauses => read-daily-budget(:$home, :$account, json => $budgets)<mode> eq 'pause' )
+    }).sort({ .<p><name>, .<s><time> }).List
+}
+
+#| E75 (api.md §44.6).
+method !schedules(--> Hash) {
+    my $all = self!read-schedules;
+    return $all if $all ~~ Associative;
+    my @out = self!schedule-facts($all.list, read-schedule-log(home => self!home)).map(-> %r {
+        my %s = %r<s>;
+        my %p = %r<p>;
         %( |(%s<id pipeline parameters skipped days time budget on>:p), project => %p<id>,
            # api.md §45.6: the account its fires use, as E79 resolves it.
            account => (projects-problem(home => self!home) ?? Any !! self!resolve-run-account(%p, %s<pipeline>, Nil)<id>),
-           installed => plist-path(self!agents, %s<id>).e,
+           installed => %r<installed>, budget_pauses => %r<budget_pauses>,
            next => do { my $n = next-fire(%s, &!clock()); $n ?? $n.Str !! Any },
-           last => $last // Any, history => @history.head(10).Array, sort => (%p<name>, %s<time>) )
-    }).sort({ .<sort>[0], .<sort>[1] }).map({ my %x = $_; %x<sort>:delete; %x });
+           last => %r<last>, history => %r<history>.head(10).Array )
+    });
     json(200, { schedules => @out.Array })
+}
+
+#| E33's `schedules` and `schedules_error` (api.md §46.2): each schedule's
+#| facts as E75 has them, `last` without `facts`. A schedules.json that
+#| does not read gives E75's 409 text and no schedules. The files are
+#| read again only when their size, modified or changed time changes. E33 never
+#| fails for a schedule.
+method !schedule-brief(--> Hash) {
+    my $home = self!home;
+    my %f = $!attention.file-memo(schedules-file($home), {
+        my $s = try read-schedules(:$home);
+        $s.defined ?? %( schedules => $s ) !! %( error => $!.message )
+    });
+    return %( schedules => [], schedules_error => %f<error> ) with %f<error>;
+    my @log = $!attention.file-memo(schedule-log-file($home), { read-schedule-log(:$home) }).list;
+    my @rows = self!schedule-facts(%f<schedules>.list, @log).map(-> %r {
+        %( |(%r<s><id pipeline days time on>:p), project => %r<p><id>, installed => %r<installed>,
+           budget_pauses => %r<budget_pauses>,
+           last => (%r<last> ?? %r<last>.grep(*.key ne 'facts').Hash !! Any) )
+    });
+    CATCH { default { return %( schedules => [], schedules_error => "The schedules cannot be read: {.message}" ) } }
+    %( schedules => @rows.Array, schedules_error => Any )
 }
 
 #| E76 (api.md §44.7): checks the body as E11 steps 1 and 3 would, writes

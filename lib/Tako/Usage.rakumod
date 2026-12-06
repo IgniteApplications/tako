@@ -310,13 +310,19 @@ sub daily-budget-of($b --> Hash) {
     %( days => @WEEKDAYS.grep(* ∈ $given).Array, mode => $b<mode> )
 }
 
+#| `~/.tako/daily-budget.json` as read, or Any when missing or not JSON.
+sub daily-budget-json(IO::Path $home) is export {
+    my $file = daily-budget-file($home);
+    $file.f ?? (try from-json($file.slurp)) !! Any
+}
+
 #| The setting in `~/.tako/daily-budget.json`: `{days, mode}`; the default
 #| when the file is missing, unreadable or not a daily budget. The top
 #| level is `default`'s; another ACCOUNT reads `accounts.<id>` (api.md
-#| §45.6) and gets the default setting when it has no entry.
-sub read-daily-budget(IO::Path :$home!, :$account --> Hash) is export {
-    my $file = daily-budget-file($home);
-    my $j = $file.f ?? (try from-json($file.slurp)) !! Any;
+#| §45.6) and gets the default setting when it has no entry. JSON: the
+#| file as `daily-budget-json` read it (E33 passes its memo, api.md §46.2).
+sub read-daily-budget(IO::Path :$home!, :$account, :$json = daily-budget-json($home) --> Hash) is export {
+    my $j = $json;
     if ($account // 'default') ne 'default' {
         $j = $j ~~ Associative && $j<accounts> ~~ Associative ?? $j<accounts>{$account} !! Any;
     }

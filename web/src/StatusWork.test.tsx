@@ -142,7 +142,7 @@ describe('one list for every project (api.md §18.4, E33)', () => {
     id, name, path: `/Users/you/dev/${name}`, history: { runs: 0, pipelines: 0 }, runs, unreadable: [],
   });
   const withAllRuns = (list: () => AllRunsProject[], onRead = () => {}): Server => ({
-    ...fixtureServer(), allRuns: async () => { onRead(); return { projects: list(), usage: null, dailyBudget: null, accounts: null }; },
+    ...fixtureServer(), allRuns: async () => { onRead(); return { projects: list(), usage: null, dailyBudget: null, accounts: null, schedules: [], schedulesError: null }; },
   });
 
   it('every project with runs is a group: badge, name, count and "! N" when runs need you; those that need you come first', async () => {
@@ -221,9 +221,9 @@ describe('one list for every project (api.md §18.4, E33)', () => {
     const rail = within(screen.getByRole('navigation', { name: 'Views' }));
     expect(rail.getByRole('button', { name: 'Runs' }).getAttribute('aria-pressed')).toBe('true');
     fireEvent.click(rail.getByRole('button', { name: 'History' }));
-    // Tako: two gates, a budget pause and a result to merge; shop: results to merge in two repositories; notes: two scheduled runs' results to merge, a question, a subagent's request and a conducted run's gate; blog: a gate and a daily budget pause.
-    expect(rail.getByRole('button', { name: 'Runs, 12 waiting for you' }).textContent).toBe('! 12');
-    fireEvent.click(rail.getByRole('button', { name: 'Runs, 12 waiting for you' }));
+    // Tako: two gates, a budget pause and a result to merge; shop: results to merge in two repositories; notes: two scheduled runs' results to merge, a question, a subagent's request and a conducted run's gate; blog: a gate and a daily budget pause; and notes' schedule `other`, on and not installed (api.md §46.3).
+    expect(rail.getByRole('button', { name: 'Runs, 13 waiting for you' }).textContent).toBe('! 13');
+    fireEvent.click(rail.getByRole('button', { name: 'Runs, 13 waiting for you' }));
     expect(rail.getByRole('button', { name: 'Runs' }).textContent).toBe('');
   });
 });

@@ -10,7 +10,8 @@
 #| `~/.tako/projects.json` differs (E13 also replaces it). Neither is
 #| written to disk; after a restart both refill on the first call. E33's
 #| `usage` (§20) is a third: `~/.tako/usage.json`, read again when its size
-#| or modified time differs. Only
+#| or modified time differs; `file-memo` does the same, changed time
+#| included, for E33's schedules (§46.2). Only
 #| `holders` serves a POST: the busy check of api.md §19.5.
 unit class Tako::Attention;
 
@@ -34,6 +35,8 @@ has atomicint $.folds = 0;          #= logs read and folded so far (tests)
 has atomicint $.listings = 0;       #= project lists built so far (tests)
 has %!usage;                        # account id -> {size, modified, usage} of its usage.json
 has atomicint $.usage-reads = 0;    #= times usage.json was read (tests)
+has %!files;                        # absolute path -> {size, modified, value} (`file-memo`)
+has atomicint $.file-reads = 0;     #= times `file-memo` read a file (tests)
 
 #| Taken before a list is read: `text`, the modified times the list
 #| depends on; `at`, a ticket, so a read that started earlier never
@@ -185,6 +188,25 @@ method usage(Str $account = 'default') {
         %!usage{$account} = %( :$size, :$modified, usage => read-usage(:$!home, :$account) );
         $!usage-reads⚛++;
         %!usage{$account}<usage>
+    }
+}
+
+#| What `read` makes of `file`, read again only when the file's size,
+#| modified or changed time differs (api.md §46.2: schedules.json and the
+#| schedule log); read every time while the file is absent. Stat first,
+#| then read. The changed time catches what leaves size and modified time
+#| alone: a chmod (an unreadable file made readable again, or the other
+#| way), a copy that keeps the old modified time.
+method file-memo(IO::Path $file, &read) {
+    my ($size, $modified, $changed) = (try $file.s), (try $file.modified), (try $file.changed);
+    return read() without $modified;
+    $!lock.protect: {
+        my $m = %!files{$file.absolute};
+        return $m<value> if $m && $m<size> == $size && $m<modified> == $modified && $m<changed> == $changed;
+        my $value = read();
+        $!file-reads⚛++;
+        %!files{$file.absolute} = %( :$size, :$modified, :$changed, :$value );
+        $value
     }
 }
 

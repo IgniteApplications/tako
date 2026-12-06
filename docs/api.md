@@ -8871,3 +8871,141 @@ than `default`; Xcode's login folder; session import, project discovery and
 only); `tako run --account`; listing an organization's managed settings;
 a per-project rule "never on account X"; `--fork-session` on a switch;
 personal commands in Tako's plugin (ideas.md:28).
+
+## 46. A schedule that needs you shows from anywhere
+
+**Accepted 2026-12-06** ([ADR-045](decisions/ADR-045-schedule-needs-you.md)). The idea
+(ideas.md:34): a schedule that failed or is not installed shows only in
+the Pipelines view's Schedules list, read only while that view shows
+(App.tsx:453-456). It joins the one "needs you" count. No new endpoint,
+no new event, nothing new on disk: E33 gains one field, the UI one rule.
+
+### 46.1 The rule: which schedules need you
+
+Facts from the server, the rule in `status.ts` (`scheduleNeedsYou`), as §15.1.
+
+| Schedule (E75's own fields) | Needs you |
+|---|---|
+| `on`, `installed` `false` (it will never fire) | **yes** |
+| `on`, `last.outcome` `failed` (E79 refused it, or `tako fire` found no Tako) | **yes** |
+| `on`, `last` `fired` | no: the run's own row counts if it needs you (§15.1) |
+| `on`, `last` `skipped` `open` | no: the open run is already a row |
+| `on`, `last` `skipped` `daily-budget`, `budget_pauses` `true` (that budget still pauses) | **yes** (46.6 #3) |
+| `on`, `last` `skipped` `daily-budget`, `budget_pauses` `false` (that budget is now `warn` or `off`) | no (46.6 #6) |
+| `on`, `last` `skipped` `off` (a plist left over) | no |
+| `on`, `last` `null` (not run yet) | no |
+| `on` `false` | never, whatever `last` says |
+| `schedules.json` does not read (§44.1's `409`) | **yes, once**: no schedule can fire |
+
+**Missed fires do not count:** nothing records them. launchd fires once at
+the next wake and never after a Mac that was off (§44.2); `schedule-history`
+folds only runs and log lines (Schedule.rakumod:280-285).
+
+### 46.2 E33 gains `schedules` and `schedules_error`
+
+```json
+GET /api/all-runs
+200 {"projects": [...], "usage": {...},
+     "schedules": [
+       {"id": "shop-update-docs-0700", "project": "-Users-you-dev-shop", "pipeline": "update-docs",
+        "days": "weekdays", "time": "07:00", "on": true, "installed": true, "budget_pauses": false,
+        "last": {"time": "2026-12-10T07:00:05+01:00", "outcome": "failed",
+                 "error": "There is no template \"update-docs\" in shop."}}],
+     "schedules_error": null}
+```
+
+- `schedules`: every schedule, E75's order. Fields as E75; `last` without
+  `facts` (`time`, `outcome`, and `why`, `run`, `error` when set).
+- `budget_pauses` (E33 and E75): `true` when the daily budget of the account the schedule's
+  fires use (E79's: pipeline, project, `default`, §45.2) is in `pause` mode; `warn` and `off` give `false`.
+- **One fold for `last`:** E75's (Server.rakumod:3446-3454) moves into one
+  sub that E33 and E75 both call, so the two never disagree.
+- `schedules_error`: E75's `409` text when `schedules.json` does not read,
+  then `schedules: []`. E33 itself never fails for it. No file: `[]`, `null`.
+- **Cheap at 5 s:** `schedules.json` and `schedule-log.jsonl` are read again
+  only when their size, modified or changed time changes (as `usage`, §20), and so are
+  `projects.json` and `daily-budget.json` for `budget_pauses`; one stat
+  per plist; runs from the run memo (§15.4). No `next`, no `history`, no account.
+
+### 46.3 What the UI shows
+
+| Where | Shows |
+|---|---|
+| Rail, Runs item | `! N` counts runs **and** schedules that need you; the label stays "Runs, N waiting for you" |
+| Top of the Runs list | One line per schedule that needs you, above the groups (words below) |
+| Schedules list (Pipelines) | Such a row gets §15.1's marks: `!`, "waiting for you" in bold, the double left border |
+
+| Case | The line (readable without colour: `!` and bold words) |
+|---|---|
+| failed | `! waiting for you · schedule update-docs · shop · failed Wed 07:00: There is no template "update-docs" in shop.` |
+| skipped, daily budget | `! waiting for you · schedule update-docs · shop · skipped Wed 07:00: daily budget reached` |
+| not installed | `! waiting for you · schedule update-docs · shop · not installed` |
+| file | `! waiting for you · schedules: <schedules_error>` |
+
+A schedule both not installed and failed says "not installed": Install again is the fix that comes first, and the
+Schedules row puts the marks on its "not installed" line, not on "last:".
+Install again on such a schedule does not clear it: the line turns into its
+"failed …" words until a newer fire.
+
+**A click** opens the Pipelines view, reads E75, scrolls to that schedule's
+row and focuses it: the `focus` that a save uses today (ScheduleList.tsx:93-101).
+The fix is there: Install again (E77 on), Edit (E76), Off, Delete. The file
+line opens the view, which shows E75's `409` words.
+
+**It clears** only when the facts change, at the next E33 tick (46.6 #1):
+installed again, switched off, deleted, or a newer fire that neither failed
+nor was skipped for the daily budget. A daily-budget skip also clears when that
+budget is set to `warn` or `off` (`budget_pauses` `false`), and shows again if it goes
+back to `pause` while that skip is still the last fire (46.6 #6). A fix by Edit stays
+flagged until the next fire. Nothing is dismissed or stored.
+
+### 46.4 Fixtures and tests
+
+- `web/fixtures/all-runs-schedules.json`, recorded by
+  `t/61-schedule-needs-you.rakutest` with `TAKO_RECORD_FIXTURES=1`:
+  `failed`; `on` not installed; `failed` then `fired`; `skipped`
+  `daily-budget` (its budget still `pause`); `skipped` `daily-budget` (its
+  budget now `warn`); `skipped` `open`; off with `last` `failed`. Three need
+  you. A second file, `web/fixtures/all-runs-schedules-error.json`, with
+  `schedules_error` (a `schedules.json` that is not valid JSON).
+- **Decided (2026-12-06):** a schedule that `schedules.json` reads but E33
+  cannot show (an entry without `project`) gives `schedules: []` and
+  `schedules_error` "The schedules cannot be read: <message>"; E33 still
+  answers `200`.
+- Raku checks the facts of each case and that E33's `last` equals E75's;
+  TypeScript checks `scheduleNeedsYou` over the same file, then the rail
+  count, the line's words, the click, and that Install again clears it.
+- `fixtureServer().allRuns()` reads the schedules from `fixtureSchedules`'
+  memory, so E77 in recorded mode clears the line.
+
+### 46.5 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The logs are the only truth; no "seen" flag is stored | law | overview.md, runner.md §1 |
+| The server sends facts, the UI words them | decided | §15.1 |
+| The UI builds against recorded fixtures | law | overview.md:65-67 |
+| launchd tells no one a job failed or was unloaded; `installed` is a live stat of the plist file, not of the loaded job | platform | §44.2; Server.rakumod:3458 |
+| A LaunchAgent that cannot start `tako fire` (moved checkout, no `raku`) writes only to `fire.log`, never to the schedule log: it shows as nothing, not as failed | platform + our code | §44.2 "A stale plist"; Schedule.rakumod:322-346 |
+| Without launchctl (Linux, Windows) the bootstrap fails and the plist is removed, so every `on` schedule there is "not installed" and counts | our code today | Schedule.rakumod:216-220 |
+| `failed` lines come from E79 and from `tako fire` itself | our code today | Server.rakumod:3553; Schedule.rakumod:330-346 |
+| E75 is read only in the Pipelines view; the rail counts only runs | our code today | App.tsx:453-456, 1401; Rail.tsx:63-69 |
+| E33 is polled every 5 s while the page shows | decided | §18.2 |
+
+### 46.6 Decided (2026-12-06)
+
+1. **Clears by facts only** (maintainer): a newer fire that neither failed
+   nor was skipped for the daily budget, Install again, Off, or Delete. No
+   Dismiss, no new endpoint, nothing written.
+2. **One count** (maintainer): the rail's `! N` on Runs, plus one line per
+   schedule atop the Runs list.
+3. **A daily-budget skip counts** (maintainer, against the architect's
+   "no"): a skipped day is work that did not happen, so it is seen from anywhere.
+4. **Architect's, veto here:** E33 carries every schedule's facts and the UI
+   holds the one rule; E33 and E75 share one fold for `last`; a broken
+   `schedules.json` counts once; missed fires and `open` or `off` skips do not count.
+5. **A broken entry or unreadable file is a 409, never a 500:** "<path>: schedule N has no
+   project|pipeline|time; …" or "<path> cannot be read; …" (Schedule.rakumod:28); E33 shows it as `schedules_error`.
+6. **A daily-budget skip clears also when its budget is set to warn** (maintainer, 2026-12-06,
+   after UX review): it needs you only while `budget_pauses`, so a Friday skip no longer
+   sits all weekend once the mode is `warn`.

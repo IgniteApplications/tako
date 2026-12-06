@@ -1165,6 +1165,35 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
     const own = b?.listed() ?? [];
     return [...own, ...templates.templates.filter((t) => !own.some((o) => o.name === t.name) && !b?.hides(t.name))];
   };
+  // E75 to E78 (api.md §44.12): schedules/list.json, changed in memory; E33 reads the same memory (api.md §46.4).
+  const schedules = fixtureSchedules(parseSchedules(JSON.parse(fixtureFile('schedules/list.json')), 'schedules/list.json'), {
+    project,
+    templates: offeredIn,
+    facts: async (id, run) => {
+      const s = sources.get(id);
+      // A run in History too: a run whose result went away moves there by itself.
+      const rows = s ? [...(await s.listRuns()).runs, ...(await s.listArchived()).runs] : [];
+      const row = rows.find((r) => r.id === run);
+      return row ? { state: row.state, waits: row.waits, worktrees: row.worktrees, pause: row.pause } : null;
+    },
+    // E76 checks as E11 does (api.md §44.7), in E11's words.
+    runRefusal: async (id, name) => {
+      const p = project(id);
+      const f = frameworks.find((x) => x.name === p.framework);
+      const t = offeredIn(p.id).find((x) => x.name === name);
+      if (!t) return null;
+      if (f && !offers(f, t)) return `Framework ${p.framework} does not offer the template ${t.name}.`;
+      const own = t.source === 'repository' ? await builders.get(p.id)?.read(t.name).catch(() => null) : null;
+      if (own && own.problems.length > 0) return `Run has problems: ${own.problems.map(problemText).join('\n')}`;
+      if (own?.graph?.blocks.length === 0) return `The template "${t.name}" has no blocks yet.`;
+      return null;
+    },
+    // api.md §46.2: the daily budget of the account its fires use (E79's, §45.2), as E55 left it.
+    budgetPauses: (id, pipeline) => {
+      const account = acc.resolve(id, pipeline).id;
+      return (account === 'default' ? dailyBudget : acc.dailyBudget(account)).mode === 'pause';
+    },
+  });
   return {
     kind: 'fixtures',
     agents: (id) => Promise.resolve().then(() => builder(id).agents()),
@@ -1408,7 +1437,7 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
         return { id: p.id, name: p.name, path: p.path, history: { runs: list.archived, pipelines }, runs, unreadable: list.unreadable };
       }));
       return {
-        projects: all.filter((p) => p !== null), usage: paced(), dailyBudget,
+        projects: all.filter((p) => p !== null), usage: paced(), dailyBudget, ...schedules.forAllRuns(),
         // api.md §45.5: one entry per account, in registry order.
         accounts: acc.list().map((a) => ({
           id: a.id, name: a.name, plan: a.plan, managed: a.managed, loggedIn: a.loggedIn, usage: pacedFor(a.id),
@@ -1492,30 +1521,7 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
     statuses: fixtureStatuses(statusFile, (id) => listed().some((p) => p.id === id)),
     // E74 (api.md §43.8): spend/<range>.json by `range`.
     spend: fixtureSpend((range) => parseSpend(JSON.parse(fixtureFile(`spend/${range}.json`)), `spend/${range}.json`), { known: acc.known, usage: pacedFor }),
-    // E75 to E78 (api.md §44.12): schedules/list.json, changed in memory.
-    schedules: fixtureSchedules(parseSchedules(JSON.parse(fixtureFile('schedules/list.json')), 'schedules/list.json'), {
-      project,
-      templates: offeredIn,
-      facts: async (id, run) => {
-        const s = sources.get(id);
-        // A run in History too: a run whose result went away moves there by itself.
-        const rows = s ? [...(await s.listRuns()).runs, ...(await s.listArchived()).runs] : [];
-        const row = rows.find((r) => r.id === run);
-        return row ? { state: row.state, waits: row.waits, worktrees: row.worktrees, pause: row.pause } : null;
-      },
-      // E76 checks as E11 does (api.md §44.7), in E11's words.
-      runRefusal: async (id, name) => {
-        const p = project(id);
-        const f = frameworks.find((x) => x.name === p.framework);
-        const t = offeredIn(p.id).find((x) => x.name === name);
-        if (!t) return null;
-        if (f && !offers(f, t)) return `Framework ${p.framework} does not offer the template ${t.name}.`;
-        const own = t.source === 'repository' ? await builders.get(p.id)?.read(t.name).catch(() => null) : null;
-        if (own && own.problems.length > 0) return `Run has problems: ${own.problems.map(problemText).join('\n')}`;
-        if (own?.graph?.blocks.length === 0) return `The template "${t.name}" has no blocks yet.`;
-        return null;
-      },
-    }),
+    schedules,
     rules: withAccountRows(acc, async (id, run) => {
       // E66's account (api.md §45.9): the run's, else the project's resolved one; with a run, each account its stages use.
       if (run === null) return { account: acc.projectAccount(id) ?? 'default', uses: new Map() };

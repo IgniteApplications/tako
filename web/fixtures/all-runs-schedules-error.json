@@ -1,0 +1,168 @@
+{
+  "accounts": [
+    {
+      "daily_budget": {
+        "days": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri"
+        ],
+        "mode": "warn"
+      },
+      "id": "default",
+      "logged_in": false,
+      "managed": false,
+      "name": "Default",
+      "pace": {
+        "allowed": 0.2,
+        "next": "2027-01-05T00:00:00+01:00",
+        "per_day": 0.2
+      },
+      "plan": null,
+      "usage": {
+        "five_hour": {
+          "resets_at": "2026-12-06T21:00:03Z",
+          "used": 0.1
+        },
+        "pace": {
+          "allowed": 0.2,
+          "next": "2027-01-05T00:00:00+01:00",
+          "per_day": 0.2
+        },
+        "seen_at": "2026-12-06T21:00:03+01:00",
+        "seven_day": {
+          "resets_at": "2027-01-09T22:00:00+01:00",
+          "used": 0.21
+        }
+      }
+    }
+  ],
+  "daily_budget": {
+    "days": [
+      "mon",
+      "tue",
+      "wed",
+      "thu",
+      "fri"
+    ],
+    "mode": "warn"
+  },
+  "projects": [
+    {
+      "history": {
+        "pipelines": 0,
+        "runs": 0
+      },
+      "id": "-Users-you-dev-notes",
+      "name": "notes",
+      "path": "/Users/you/dev/notes",
+      "runs": [
+        {
+          "account": "default",
+          "archived": null,
+          "cost": 0.1,
+          "id": "2026-12-06-changelog-bring-docs-in-line",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "changelog",
+          "problems": null,
+          "projects": [
+          ],
+          "resume": null,
+          "schedule": {
+            "id": "notes-changelog-0800",
+            "when": "weekdays 08:00"
+          },
+          "started": "2026-12-06T21:00:11+01:00",
+          "state": "finished",
+          "status": null,
+          "ticket": null,
+          "updated": "2026-12-06T21:00:12+01:00",
+          "waits": [
+          ],
+          "worktree": {
+            "branch": "tako/2026-12-06-changelog-bring-docs-in-line",
+            "files": [
+              "CHANGELOG.md"
+            ],
+            "state": "committed"
+          },
+          "worktrees": [
+            {
+              "branch": "tako/2026-12-06-changelog-bring-docs-in-line",
+              "files": [
+                "CHANGELOG.md"
+              ],
+              "project": null,
+              "state": "committed"
+            }
+          ]
+        },
+        {
+          "account": "default",
+          "archived": null,
+          "cost": 0.1,
+          "id": "2026-12-06-update-docs-bring-docs-in-line",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "update-docs",
+          "problems": null,
+          "projects": [
+          ],
+          "resume": null,
+          "schedule": {
+            "id": "notes-update-docs-0700",
+            "when": "weekdays 07:00"
+          },
+          "started": "2026-12-06T21:00:08+01:00",
+          "state": "finished",
+          "status": null,
+          "ticket": null,
+          "updated": "2026-12-06T21:00:09+01:00",
+          "waits": [
+          ],
+          "worktree": {
+            "branch": "tako/2026-12-06-update-docs-bring-docs-in-line",
+            "files": [
+              "docs/api.md"
+            ],
+            "state": "committed"
+          },
+          "worktrees": [
+            {
+              "branch": "tako/2026-12-06-update-docs-bring-docs-in-line",
+              "files": [
+                "docs/api.md"
+              ],
+              "project": null,
+              "state": "committed"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "schedules": [
+  ],
+  "schedules_error": "/Users/you/.tako/schedules.json is not valid JSON; fix or delete it first.",
+  "usage": {
+    "five_hour": {
+      "resets_at": "2026-12-06T21:00:03Z",
+      "used": 0.1
+    },
+    "pace": {
+      "allowed": 0.2,
+      "next": "2027-01-05T00:00:00+01:00",
+      "per_day": 0.2
+    },
+    "seen_at": "2026-12-06T21:00:03+01:00",
+    "seven_day": {
+      "resets_at": "2027-01-09T22:00:00+01:00",
+      "used": 0.21
+    }
+  }
+}

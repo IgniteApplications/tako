@@ -23,6 +23,23 @@
   font-size: 12px;
 }
 
+/* A schedule that needs you (api.md §46.3): the bar at the left a run row that needs you has; `!` and the bold words say it
+   without colour. */
+.needs {
+  border-radius: var(--r);
+  box-shadow: inset 2px 0 0 var(--need);
+}
+
+/* Two rows that need you in a row: each its own bar, never one unbroken. */
+.needs + .needs {
+  margin-top: 2px;
+}
+
+/* The row a line atop Runs (or a save) landed on (api.md §46.3): marked as a selected run row is, mouse or keyboard. */
+.row[aria-current='true'] {
+  background: var(--sel);
+}
+
 .top {
   display: flex;
   align-items: center;
@@ -95,6 +112,8 @@
 .error {
   margin: 2px 0 0;
   color: var(--error);
+  /* A long path (schedules.json's 409) breaks at the column's edge. */
+  overflow-wrap: anywhere;
 }
 
 .history {

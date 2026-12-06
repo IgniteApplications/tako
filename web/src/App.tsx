@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
-  Account, AccountReading, AccountUsage, AllRunsProject, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
+  Account, AccountReading, AccountUsage, AllRunsProject, AllRunsSchedule, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
   RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates, Resume, StatusListBody, StatusLists, Schedule,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
@@ -27,7 +27,7 @@ import { findBlock, liveReopens, gateInputs, latestFinishedExec, lineFile, loops
 import { changedBy, resultSendBlocked, stageIds, withHandles } from './comments';
 import { stageMode } from './chat';
 import { ON_HOLD, RUN_ICON, ageWords, onHold, blockProject, formatCost, parameterValues, problemText, runWords } from './labels';
-import { blockNamer, foldedWaits, runStatus, settledWords, toMerge, type ResultFacts, type RunStatusView } from './status';
+import { blockNamer, foldedWaits, runStatus, scheduleNeedsYou, settledWords, toMerge, type ResultFacts, type RunStatusView } from './status';
 import { Canvas } from './Canvas';
 import { DetailPanel } from './DetailPanel';
 import { RunControls } from './RunControls';
@@ -88,7 +88,7 @@ import { SpendView } from './SpendView';
 import { StatusText } from './StatusText';
 import { ScheduleList } from './ScheduleList';
 import { SchedulePanel, type ScheduleFormDraft } from './SchedulePanel';
-import { CLOCK, pipelineScheduled, scheduleOf, scheduledWords } from './schedule';
+import { CLOCK, pipelineScheduled, scheduleFileStatus, scheduleNeedsStatus, scheduleOf, scheduledWords } from './schedule';
 import scheduleStyles from './Schedule.module.css';
 import styles from './App.module.css';
 
@@ -185,6 +185,8 @@ export function App({
   const source = useMemo(() => (server && runTab ? server.runs(runTab.project) : null), [server, runTab?.project]);
   /** E33's last answer; null before the first. */
   const [allRuns, setAllRuns] = useState<AllRunsProject[] | null>(null);
+  /** E33's `schedules` and `schedules_error` (api.md §46.2): the facts the "needs you" lines and count read. */
+  const [scheduleFacts, setScheduleFacts] = useState<{ list: AllRunsSchedule[]; error: string | null }>({ list: [], error: null });
   /** E33's `usage` (api.md §20), or E35's answer when that is newer. */
   const [usage, setUsage] = useState<ClaudeUsage | null>(null);
   const showUsage = useCallback((u: ClaudeUsage | null) => setUsage((prev) => newerUsage(prev, u)), []);
@@ -293,8 +295,11 @@ export function App({
   const [schedules, setSchedules] = useState<{ list: Schedule[]; error: string | null }>({ list: [], error: null });
   /** Schedule… or Edit (api.md §44.11): the form for one pipeline; `opened`: a new form each time. */
   const [scheduling, setScheduling] = useState<{ project: string; pipeline: string; editing: Schedule | null; opened: number } | null>(null);
-  /** The schedule saved last: its row in Schedules is scrolled to and takes the focus (`n` counts the saves). */
-  const [scheduleSaved, setScheduleSaved] = useState<{ id: string; n: number } | null>(null);
+  /** The schedule saved last, or whose line atop Runs was clicked (api.md §46.3): its row in Schedules is scrolled to and
+   *  takes the focus (`n` counts the asks). */
+  const [scheduleFocus, setScheduleFocus] = useState<{ id: string; n: number } | null>(null);
+  /** Install again on a line atop Runs (api.md §46.3): the schedule being sent, and launchctl's or the server's words. */
+  const [lineInstall, setLineInstall] = useState<{ id: string; sending: boolean; error: string | null } | null>(null);
   /** What was typed in a schedule form that closed unsaved, by project, pipeline and schedule (none for a new one). */
   const scheduleDrafts = useRef(new Map<string, ScheduleFormDraft>());
   /** While it is open, a run's panels do not open by themselves (as for New run). */
@@ -407,6 +412,7 @@ export function App({
       if (!live() || n < reads.current.shown) return;
       reads.current.shown = n;
       setAllRuns(all.projects);
+      setScheduleFacts({ list: all.schedules, error: all.schedulesError });
       showUsage(all.usage);
       setDailyBudget(all.dailyBudget);
       // api.md §45.5: a newer E35 answer for an account is kept over an older E33 reading.
@@ -1398,7 +1404,12 @@ export function App({
   const statusUsers = useCallback((p: string, id: string, scope: 'project' | 'default') => groups
     .filter((g) => (scope === 'project' ? g.project.id === p : statusLists?.projects[g.project.id] === undefined))
     .reduce((n, g) => n + g.rows.filter((r) => r.summary.status?.id === id).length, 0), [groups, statusLists]);
-  const needsTotal = groups.reduce((n, g) => n + g.needs, 0);
+  /** The schedules that need you (api.md §46.1), in E33's order. */
+  const schedulesNeeding = useMemo(() => scheduleFacts.list.filter(scheduleNeedsYou), [scheduleFacts.list]);
+  /** The rail's `! N` on Runs (api.md §46.3): the runs and the schedules that need you; a broken schedules file once. */
+  const needsTotal = groups.reduce((n, g) => n + g.needs, 0) + schedulesNeeding.length + (scheduleFacts.error === null ? 0 : 1);
+  /** A group head's `! N` (api.md §46.3): its runs and its project's schedules that need you; `schedules_error` is rail-only. */
+  const scheduleNeedsIn = (p: string) => schedulesNeeding.filter((s) => s.project === p).length;
   /** The active project's runs, as E33 lists them. */
   const runs = useMemo(() => allRuns?.find((p) => p.id === project)?.runs ?? [], [allRuns, project]);
   const rowsOf = useCallback((p: string) => groups.find((g) => g.project.id === p)?.rows ?? [], [groups]);
@@ -1920,8 +1931,56 @@ export function App({
   const startPreset: Preset | null = startAccount !== null && startAccount.key === startKey
     ? presetAccount(startAccount.account, projectOf(project)?.account ?? null) : null;
 
+  /** A line atop Runs opens Pipelines; a schedule's line also scrolls to its row and focuses it (api.md §46.3). */
+  const openScheduleRow = (id: string | null) => {
+    setView('pipelines');
+    if (id !== null) setScheduleFocus((f) => ({ id, n: (f?.n ?? 0) + 1 }));
+  };
   const runsView = (
     <>
+      {/* Schedules that need you (api.md §46.3): one line each, above the groups; never hidden by the status filter. */}
+      {(schedulesNeeding.length > 0 || scheduleFacts.error !== null) && (
+        <ul aria-label="Schedules waiting for you" className={styles.scheduleNeeds}>
+          {scheduleFacts.error !== null && (
+            <li>
+              <button type="button" className={styles.runWaiting} onClick={() => openScheduleRow(null)}>
+                <StatusText status={scheduleFileStatus(scheduleFacts.error)} />
+              </button>
+            </li>
+          )}
+          {schedulesNeeding.map((s) => (
+            <li key={s.id}>
+              <button type="button" className={styles.runWaiting} onClick={() => openScheduleRow(s.id)}>
+                <StatusText status={scheduleNeedsStatus(s, projectLabel(s.project))} />
+              </button>
+              {/* Not installed: the fix in one click, E77 on as the Schedules row's Install again sends it. */}
+              {!s.installed && server && (
+                <div className={styles.scheduleFix}>
+                  <button
+                    type="button"
+                    aria-label={`Install again ${s.pipeline} · ${projectLabel(s.project)}`}
+                    aria-busy={(lineInstall?.id === s.id && lineInstall.sending) || undefined}
+                    onClick={() => {
+                      if (lineInstall?.sending) return;
+                      setLineInstall({ id: s.id, sending: true, error: null });
+                      server.schedules.switch(s.id, true).then(
+                        (a) => setLineInstall({ id: s.id, sending: false, error: a.on && !a.installed ? a.error : null }),
+                        (err: unknown) => setLineInstall({ id: s.id, sending: false, error: message(err) }),
+                      ).finally(() => {
+                        void refreshRuns();
+                        readSchedules();
+                      });
+                    }}
+                  >
+                    Install again
+                  </button>
+                  {lineInstall?.id === s.id && lineInstall.error !== null && <p role="alert">{lineInstall.error}</p>}
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
       {/* Your own status (api.md §42.8): one choice at a time. Filtered, every group head stays with its `! N`, and a run
           that needs you stays in view whatever its status: a wait never hides behind a filter. */}
       <div className={styles.statusFilter}>
@@ -1978,7 +2037,7 @@ export function App({
           label={projectLabel(p.id)}
           path={p.path}
           count={rows.length}
-          needs={needs}
+          needs={needs + scheduleNeedsIn(p.id)}
           open={groupOpen(ws.open[p.id], needs, p.id === project, hasLive(rows.map((r) => r.state), rows.map((r) => r.own)))}
           onToggle={() => {
             const now = groupOpen(ws.open[p.id], needs, p.id === project, hasLive(rows.map((r) => r.state), rows.map((r) => r.own)));
@@ -2114,7 +2173,7 @@ export function App({
         await server.schedules.remove(id);
         readSchedules();
       }}
-      focus={scheduleSaved}
+      focus={scheduleFocus}
     />
   );
   const pipelinesView = server && groupList(allRuns ?? [], (p) => p.id, () => false, (p, drag) => {
@@ -2854,7 +2913,7 @@ export function App({
           onSaved={(id) => {
             scheduleDrafts.current.delete(scheduleKey(scheduling));
             readSchedules();
-            setScheduleSaved((f) => ({ id, n: (f?.n ?? 0) + 1 }));
+            setScheduleFocus((f) => ({ id, n: (f?.n ?? 0) + 1 }));
           }}
           onClose={() => setScheduling(null)}
         />

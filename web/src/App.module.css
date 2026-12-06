@@ -532,6 +532,53 @@
   font-weight: 600;
 }
 
+/* Schedules that need you (api.md §46.3): above the groups, each line marked as a run row that needs you. */
+.runs .scheduleNeeds {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  font-size: 12px;
+}
+
+/* A path or a long name in a line breaks anywhere rather than run past the column. */
+.runs .scheduleNeeds li > button {
+  overflow-wrap: anywhere;
+}
+
+/* Each line its own bar: two lines that need you never share one. */
+.runs .scheduleNeeds li + li {
+  margin-top: 2px;
+}
+
+/* A not-installed line's Install again (api.md §46.3): under its words, inside the line's bar. */
+.runs .scheduleNeeds li:has(> .scheduleFix) > button {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.scheduleFix {
+  padding: 0 8px 4px 30px;
+  border-radius: 0 0 var(--r) var(--r);
+  box-shadow: inset 2px 0 0 var(--need);
+}
+
+.scheduleFix > button {
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.scheduleFix > button:hover { background: var(--hover); }
+
+.scheduleFix > p {
+  margin: 2px 0 0;
+  color: var(--error);
+  overflow-wrap: anywhere;
+}
+
 /* A run that needs the human: the "!" sign, "waiting for you" as a pill, a thin amber bar at the left. */
 .runs li > button.runWaiting {
   box-shadow: inset 2px 0 0 var(--need);

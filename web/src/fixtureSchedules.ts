@@ -1,7 +1,7 @@
 // E75 to E78 on the recorded server (api.md §44.12): `~/.tako/schedules.json` in memory, starting from
 // fixtures/schedules/list.json (an E75 answer), checked as the server checks it (§44.1, §44.7). No LaunchAgent is ever
 // written: `fixtureLaunchctl.fails` stands for a failing launchctl. E79 has no fixture: the UI never calls it.
-import type { Budget, Project, Schedule, ScheduleBody, ScheduleFacts, Template } from './contract';
+import type { AllRuns, Budget, Project, Schedule, ScheduleBody, ScheduleFacts, Template } from './contract';
 import { SCHEDULE_DAYS } from './contract';
 import { Refused, localIsoTime, type SchedulesApi } from './data';
 import { budgetRefusal } from './budget';
@@ -46,6 +46,9 @@ export interface ScheduleWorld {
   /** E11's refusal of the template where Run would be refused, in its words: the project's framework does not offer it,
    *  its checks find problems, it has no blocks. Null: it would start. */
   runRefusal?(project: string, pipeline: string): Promise<string | null>;
+  /** api.md §46.2 `budget_pauses`: the daily budget of the account the schedule's fires use is in `pause` mode now.
+   *  Absent: the schedule's own recorded value. */
+  budgetPauses?(project: string, pipeline: string): boolean;
 }
 
 /** E76's checks (api.md §44.7), in its order, as the server words them; a refusal throws its 400 or 404. */
@@ -71,8 +74,11 @@ async function checked(body: ScheduleBody, world: ScheduleWorld): Promise<void> 
   if (t.task !== null && !body.parameters[t.task]?.trim()) throw new Refused(400, `The task "${t.task}" is empty.`);
 }
 
-/** E75 to E78 over `list`, changed in place. */
-export function fixtureSchedules(list: Schedule[], world: ScheduleWorld, now: () => Date = () => new Date()): SchedulesApi {
+/** E75 to E78 over `list`, changed in place; `forAllRuns`: E33's `schedules` and `schedules_error` from the same memory
+ *  (api.md §46.2, §46.4), so E77 or E78 here changes what E33 says. */
+export function fixtureSchedules(
+  list: Schedule[], world: ScheduleWorld, now: () => Date = () => new Date(),
+): SchedulesApi & { forAllRuns(): Pick<AllRuns, 'schedules' | 'schedulesError'> } {
   const find = (id: string) => {
     readable();
     const s = list.find((x) => x.id === id);
@@ -96,7 +102,17 @@ export function fixtureSchedules(list: Schedule[], world: ScheduleWorld, now: ()
     };
     return [...list].sort((a, b) => name(a).localeCompare(name(b)) || a.time.localeCompare(b.time));
   };
+  const pauses = (s: Schedule) => world.budgetPauses?.(s.project, s.pipeline) ?? s.budgetPauses;
   return {
+    forAllRuns: () => (fixtureScheduleFile.broken !== null ? { schedules: [], schedulesError: fixtureScheduleFile.broken } : {
+      schedules: sorted().map((s) => ({
+        id: s.id, project: s.project, pipeline: s.pipeline, days: s.days, time: s.time, on: s.on, installed: s.installed,
+        budgetPauses: pauses(s),
+        // `last` without `facts` (api.md §46.2).
+        last: s.last === null ? null : (({ facts: _, ...entry }) => structuredClone(entry))(s.last),
+      })),
+      schedulesError: null,
+    }),
     list: async () => {
       readable();
       const out: Schedule[] = [];
@@ -104,7 +120,7 @@ export function fixtureSchedules(list: Schedule[], world: ScheduleWorld, now: ()
         // `next` from now, as the server answers each E75; a fired run's facts as its row reads now.
         const next = s.on ? localIsoTime(nextFire(s.days, s.time, now())) : null;
         const facts = s.last?.outcome === 'fired' ? await world.facts(s.project, s.last.run) ?? s.last.facts : s.last?.facts ?? null;
-        out.push(structuredClone({ ...s, next, last: s.last === null ? null : { ...s.last, facts } }));
+        out.push(structuredClone({ ...s, next, budgetPauses: pauses(s), last: s.last === null ? null : { ...s.last, facts } }));
       }
       return out;
     },
@@ -122,7 +138,7 @@ export function fixtureSchedules(list: Schedule[], world: ScheduleWorld, now: ()
           s = Object.assign(was, fields);
         } else {
           const id = scheduleId(world.project(body.project).name, body.pipeline, body.time, new Set(list.map((x) => x.id)));
-          s = { id, ...fields, on: true, installed: false, next: null, last: null, history: [] };
+          s = { id, ...fields, on: true, installed: false, budgetPauses: true, next: null, last: null, history: [] };
           list.push(s);
         }
         const error = install(s);

@@ -1,13 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Schedule, ScheduleEntry, ScheduleSwitched } from './contract';
-import type { RunStatusView } from './status';
+import { NEEDS_YOU, scheduleNeedsYou, type RunStatusView } from './status';
 import { StatusText } from './StatusText';
 import { budgetLine, entryTime, entryView, lastStatus, nextLine, whenWords } from './schedule';
 import { localWhen } from './usage';
 import { runHref } from './url';
 import styles from './Schedule.module.css';
+import appStyles from './App.module.css';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** §15.1's marks on a schedule that needs you (api.md §46.3): `!` and "waiting for you" in bold, before what it is. */
+const NEEDS: RunStatusView = { icon: '!', words: NEEDS_YOU, needsYou: true, problem: false };
+const Needs = () => <><StatusText status={NEEDS} />{' · '}</>;
 
 /** An entry's words, with Open run: one click to the run's tab. */
 function EntryWords({ entry, status, project, onOpenRun }: {
@@ -89,11 +94,14 @@ export function ScheduleList({ schedules, error, projectName, statusOf, onOpenRu
     setInstalling(null);
   }, [installing, schedules]);
   const focused = useRef(0);
+  /** The row the last focus ask landed on: marked as a selected run row is, so a mouse click shows it too. */
+  const [landed, setLanded] = useState<string | null>(null);
   useEffect(() => {
     if (focus === null || focus.n === focused.current) return;
     const el = whats.current.get(focus.id);
     if (!el) return;
     focused.current = focus.n;
+    setLanded(focus.id);
     el.scrollIntoView?.({ block: 'nearest' });
     el.focus();
   }, [focus, schedules]);
@@ -130,15 +138,23 @@ export function ScheduleList({ schedules, error, projectName, statusOf, onOpenRu
   return (
     <section className={styles.schedules} aria-label="Schedules">
       <h3 ref={heading} tabIndex={-1} className={styles.head}>Schedules</h3>
-      {error !== null && <p role="alert" className={styles.error}>{error}</p>}
+      {/* The file does not read (api.md §46.3): the same `!` and bold words as its line atop Runs, readable without colour. */}
+      {error !== null && <p role="alert" className={`${styles.error} ${appStyles.runWaiting}`}><Needs />{error}</p>}
       <ul aria-label="Schedules">
         {schedules.map((s) => {
           const last = s.last;
           const next = nextLine(s, now);
           /** What a screen reader names it by: the pipeline, its days and time. */
           const name = `${s.pipeline} ${whenWords(s.days, s.time)}`;
+          /** Needs you (api.md §46.1): the mark goes on the line that says why, "not installed" before the last fire. */
+          const needs = scheduleNeedsYou(s);
+          const notInstalled = s.on && !s.installed;
           return (
-            <li key={s.id} className={styles.row} aria-label={`${s.pipeline} · ${projectName(s.project)} · ${whenWords(s.days, s.time)}`}>
+            <li
+              key={s.id}
+              className={needs ? `${styles.row} ${styles.needs} ${appStyles.runWaiting}` : styles.row}
+              aria-current={landed === s.id || undefined}
+              aria-label={`${s.pipeline} · ${projectName(s.project)} · ${whenWords(s.days, s.time)}`}>
               <div className={styles.top}>
                 <button
                   ref={(el) => {
@@ -184,7 +200,7 @@ export function ScheduleList({ schedules, error, projectName, statusOf, onOpenRu
               <p className={styles.line}>
                 {!s.on ? 'off' : !s.installed ? (
                   <>
-                    not installed ·{' '}
+                    {needs && <Needs />}not installed ·{' '}
                     <button type="button" className={styles.link} aria-busy={sending === s.id || undefined} onClick={() => switchTo(s.id, true, true)}>
                       Install again
                     </button>
@@ -192,7 +208,7 @@ export function ScheduleList({ schedules, error, projectName, statusOf, onOpenRu
                 ) : next}
               </p>
               <p className={styles.line}>
-                last:{' '}
+                {needs && !notInstalled && <Needs />}last:{' '}
                 {last === null ? 'not run yet' : (
                   <>
                     {localWhen(last.time, now) ?? last.time} ·{' '}

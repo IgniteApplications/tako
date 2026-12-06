@@ -53,7 +53,7 @@ describe('parse', () => {
     expect(one.history).toEqual({ runs: 2, pipelines: 1 });
     expect(one.runs.map((r) => [r.id, r.problems])).toEqual([['r', null]]);
     expect(one.unreadable).toEqual(["all-runs response.projects[0].runs[1].state: expected one of ready, running, waiting, paused, finished, stopped"]);
-    expect(parseAllRuns({ projects: [] })).toEqual({ projects: [], usage: null, dailyBudget: null, accounts: null });
+    expect(parseAllRuns({ projects: [] })).toEqual({ projects: [], usage: null, dailyBudget: null, accounts: null, schedules: [], schedulesError: null });
     expect(() => parseAllRuns({ projects: [{ id: 'p', name: 'shop', path: '/x', runs: [] }] })).toThrow(/history/);
   });
 
@@ -71,7 +71,7 @@ describe('parse', () => {
     });
     expect(parseAllRuns({ projects: [], usage: { ...usage, five_hour: null } }).usage?.fiveHour).toBeNull();
     expect(parseAllRuns({ projects: [], usage: null }).usage).toBeNull();
-    expect(parseAllRuns({ projects: [], usage: { ...usage, seen_at: 3 } })).toEqual({ projects: [], usage: null, dailyBudget: null, accounts: null });
+    expect(parseAllRuns({ projects: [], usage: { ...usage, seen_at: 3 } })).toEqual({ projects: [], usage: null, dailyBudget: null, accounts: null, schedules: [], schedulesError: null });
   });
 
   it('E33 `pace` and `daily_budget` (api.md §32.4): read; unreadable they are null and the projects still list', () => {

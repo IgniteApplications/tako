@@ -120,11 +120,13 @@ if %*ENV<TAKO_RECORD_FIXTURES> {
     diag "recorded {$fixture.relative}";
 }
 
-#| E33 without the fields of api.md §45 (`accounts`, each row's `account`):
-#| web/fixtures/all-runs.json predates them; all-runs-two-accounts.json
-#| (t/60-accounts.rakutest) records them.
+#| E33 without the fields of api.md §45 (`accounts`, each row's `account`)
+#| and §46 (`schedules`, `schedules_error`): web/fixtures/all-runs.json
+#| predates them; all-runs-two-accounts.json (t/60-accounts.rakutest) and
+#| all-runs-schedules.json (t/61-schedule-needs-you.rakutest) record them.
 sub before-accounts(%a --> Hash) {
     %a<accounts>:delete;
+    %a<schedules schedules_error>:delete;
     .<account>:delete for %a<projects>.map({ |.<runs> });
     %a
 }

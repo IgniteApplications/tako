@@ -718,6 +718,16 @@ can be scheduled.
 - **Skipped while its last run is still open**: running, paused, waiting
   for you, or with a result to merge. Also skipped while your daily budget
   pauses new runs. A skip or a failure shows on the schedule's row, with why.
+- **A schedule that needs you shows from anywhere**: one that failed, is not
+  installed, or was skipped for the daily budget counts in the Runs `! N`
+  and gets a line atop the Runs list until a later fire, Install again, Off
+  or Delete clears it. A skipped one also clears when you set that daily
+  budget to warn.
+- **Two cases show nothing or too much**: a LaunchAgent that cannot start
+  Tako at all (moved checkout, changed `PATH`) shows nothing; check
+  `~/.tako/fire.log`. Without launchctl (Linux, Windows) a schedule cannot
+  be installed, so one that is on shows as "not installed" until you switch
+  it off.
 - **Nothing alerts you when a scheduled run waits** for you (a gate, a
   question, a refused command): its row and the run list show it.
 - **One LaunchAgent per schedule that is on**:

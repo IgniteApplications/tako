@@ -55,7 +55,7 @@ sub projects-file($home --> IO::Path) is export { $home.IO.add('.tako/projects.j
 our $DEFAULT-FRAMEWORK is export = 'full';
 
 #| `~/.tako/projects.json` as a hash; {} when it is missing or unreadable.
-sub projects-json($home --> Hash) {
+sub projects-json($home --> Hash) is export {
     my $file = projects-file($home);
     return {} unless $file.f;
     my $j = try from-json($file.slurp);
@@ -98,17 +98,18 @@ sub set-project-framework(Str $path, Str $name, :$home! --> Str) is export {
 sub path-keys(Str $path --> List) { ($path, |((try $path.IO.resolve.Str) // ())).unique.List }
 
 #| E13 `account`: the account id stored for the project at PATH in
-#| `~/.tako/projects.json` `accounts`, or Nil.
-sub project-account(Str $path, :$home! --> Str) is export {
-    my $map = projects-json($home)<accounts>;
+#| `~/.tako/projects.json` `accounts`, or Nil. JSON: the file as
+#| `projects-json` read it (E33 passes its memo, api.md §46.2).
+sub project-account(Str $path, :$home!, :$json = projects-json($home) --> Str) is export {
+    my $map = $json<accounts>;
     return Str unless $map ~~ Associative;
     path-keys($path).map({ $map{$_} }).first(Str) // Str
 }
 
 #| E15 `account`: the account id saved for pipeline NAME of the project at
-#| PATH (`pipeline_accounts`), or Nil.
-sub pipeline-account(Str $path, Str $name, :$home! --> Str) is export {
-    my $map = projects-json($home)<pipeline_accounts>;
+#| PATH (`pipeline_accounts`), or Nil. JSON as `project-account`.
+sub pipeline-account(Str $path, Str $name, :$home!, :$json = projects-json($home) --> Str) is export {
+    my $map = $json<pipeline_accounts>;
     return Str unless $map ~~ Associative;
     for path-keys($path) -> $k {
         my $p = $map{$k};

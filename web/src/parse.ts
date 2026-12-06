@@ -14,7 +14,7 @@ import {
   MUST_TEMPLATES, RULE_SCOPES, type MustOfRow, type MustPreview, type MustSuggest, type MustSuggestion,
   type OwnStatus, type Resume, type StatusChoice, type StatusLists,
   SPEND_RANGES, type Spend, type SpendAgent, type SpendProject,
-  SCHEDULE_DAYS, SKIP_REASONS, type RunSchedule, type Schedule, type ScheduleEntry, type ScheduleFacts, type ScheduleLast, type ScheduleSaved,
+  SCHEDULE_DAYS, SKIP_REASONS, type AllRunsSchedule, type RunSchedule, type Schedule, type ScheduleEntry, type ScheduleFacts, type ScheduleLast, type ScheduleSaved,
   type ScheduleSwitched,
   ACCOUNT_FROM, type Account, type AccountReading, type AccountUsage, type RulesAccount, type RunAccount,
 } from './contract';
@@ -679,6 +679,12 @@ export function parseAllRuns(v: unknown, path = 'all-runs response'): AllRuns {
     projects, usage: unlessBroken(() => claudeUsage(top, `${path}.usage`)), dailyBudget: unlessBroken(() => nullable(top, 'daily_budget', path, dailyBudget)),
     // api.md §45.5: absent from a server before it.
     accounts: unlessBroken(() => (top.accounts === undefined || top.accounts === null ? null : list(top, 'accounts', path, accountUsage))),
+    // api.md §46.2: absent from a server before it. Each entry on its own: one that does not read (an outcome or `why`
+    // a newer server adds) leaves the others counted.
+    schedules: Array.isArray(top.schedules)
+      ? top.schedules.flatMap((s: unknown, i) => unlessBroken(() => allRunsSchedule(s, `${path}.schedules[${i}]`)) ?? [])
+      : [],
+    schedulesError: unlessBroken(() => (top.schedules_error === undefined ? null : nullable(top, 'schedules_error', path, str))),
   };
 }
 
@@ -1590,6 +1596,10 @@ function scheduleLast(o: Obj, k: string, path: string): ScheduleLast {
   return { ...scheduleEntry(l, p), facts: nullable(l, 'facts', p, scheduleFacts) };
 }
 
+/** E33's and E75's `budget_pauses` (api.md §46.2). A server before it sends none: true, so a daily-budget skip still
+ *  needs you as it did before (§46.1); anything but a boolean reads the same way. */
+const budgetPauses = (o: Obj): boolean => (typeof o.budget_pauses === 'boolean' ? o.budget_pauses : true);
+
 function schedule(v: unknown, path: string): Schedule {
   const o = obj(v, path);
   const time = str(o, 'time', path);
@@ -1598,8 +1608,18 @@ function schedule(v: unknown, path: string): Schedule {
     id: str(o, 'id', path), project: str(o, 'project', path), pipeline: str(o, 'pipeline', path),
     parameters: textValues(o, 'parameters', path), skipped: strings(o, 'skipped', path),
     days: oneOf(o, 'days', SCHEDULE_DAYS, path), time, budget: budget(o, 'budget', path),
-    on: bool(o, 'on', path), installed: bool(o, 'installed', path), next: nullable(o, 'next', path, str),
+    on: bool(o, 'on', path), installed: bool(o, 'installed', path), budgetPauses: budgetPauses(o), next: nullable(o, 'next', path, str),
     last: nullable(o, 'last', path, scheduleLast), history: list(o, 'history', path, scheduleEntry),
+  };
+}
+
+/** E33's `schedules`, one entry (api.md §46.2): E75's facts; `last` without `facts`. */
+function allRunsSchedule(v: unknown, path: string): AllRunsSchedule {
+  const o = obj(v, path);
+  return {
+    id: str(o, 'id', path), project: str(o, 'project', path), pipeline: str(o, 'pipeline', path),
+    days: oneOf(o, 'days', SCHEDULE_DAYS, path), time: str(o, 'time', path), on: bool(o, 'on', path), installed: bool(o, 'installed', path),
+    budgetPauses: budgetPauses(o), last: nullable(o, 'last', path, (l, k, p) => scheduleEntry(object(l, k, p), `${p}.${k}`)),
   };
 }
 

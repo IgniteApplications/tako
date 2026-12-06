@@ -1,0 +1,298 @@
+{
+  "accounts": [
+    {
+      "daily_budget": {
+        "days": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri"
+        ],
+        "mode": "warn"
+      },
+      "id": "default",
+      "logged_in": false,
+      "managed": false,
+      "name": "Default",
+      "pace": {
+        "allowed": 0.2,
+        "next": "2027-01-05T00:00:00+01:00",
+        "per_day": 0.2
+      },
+      "plan": null,
+      "usage": {
+        "five_hour": {
+          "resets_at": "2026-12-06T21:00:03Z",
+          "used": 0.1
+        },
+        "pace": {
+          "allowed": 0.2,
+          "next": "2027-01-05T00:00:00+01:00",
+          "per_day": 0.2
+        },
+        "seen_at": "2026-12-06T21:00:03+01:00",
+        "seven_day": {
+          "resets_at": "2027-01-09T22:00:00+01:00",
+          "used": 0.21
+        }
+      }
+    }
+  ],
+  "daily_budget": {
+    "days": [
+      "mon",
+      "tue",
+      "wed",
+      "thu",
+      "fri"
+    ],
+    "mode": "warn"
+  },
+  "projects": [
+    {
+      "history": {
+        "pipelines": 0,
+        "runs": 0
+      },
+      "id": "-Users-you-dev-notes",
+      "name": "notes",
+      "path": "/Users/you/dev/notes",
+      "runs": [
+        {
+          "account": "default",
+          "archived": null,
+          "cost": 0.1,
+          "id": "2026-12-06-changelog-bring-docs-in-line",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "changelog",
+          "problems": null,
+          "projects": [
+          ],
+          "resume": null,
+          "schedule": {
+            "id": "notes-changelog-0800",
+            "when": "weekdays 08:00"
+          },
+          "started": "2026-12-06T21:00:11+01:00",
+          "state": "finished",
+          "status": null,
+          "ticket": null,
+          "updated": "2026-12-06T21:00:12+01:00",
+          "waits": [
+          ],
+          "worktree": {
+            "branch": "tako/2026-12-06-changelog-bring-docs-in-line",
+            "files": [
+              "CHANGELOG.md"
+            ],
+            "state": "committed"
+          },
+          "worktrees": [
+            {
+              "branch": "tako/2026-12-06-changelog-bring-docs-in-line",
+              "files": [
+                "CHANGELOG.md"
+              ],
+              "project": null,
+              "state": "committed"
+            }
+          ]
+        },
+        {
+          "account": "default",
+          "archived": null,
+          "cost": 0.1,
+          "id": "2026-12-06-update-docs-bring-docs-in-line",
+          "imported": null,
+          "name": null,
+          "pause": null,
+          "pipeline": "update-docs",
+          "problems": null,
+          "projects": [
+          ],
+          "resume": null,
+          "schedule": {
+            "id": "notes-update-docs-0700",
+            "when": "weekdays 07:00"
+          },
+          "started": "2026-12-06T21:00:08+01:00",
+          "state": "finished",
+          "status": null,
+          "ticket": null,
+          "updated": "2026-12-06T21:00:09+01:00",
+          "waits": [
+          ],
+          "worktree": {
+            "branch": "tako/2026-12-06-update-docs-bring-docs-in-line",
+            "files": [
+              "docs/api.md"
+            ],
+            "state": "committed"
+          },
+          "worktrees": [
+            {
+              "branch": "tako/2026-12-06-update-docs-bring-docs-in-line",
+              "files": [
+                "docs/api.md"
+              ],
+              "project": null,
+              "state": "committed"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "schedules": [
+    {
+      "budget_pauses": false,
+      "days": "weekdays",
+      "id": "notes-gone-0600",
+      "installed": false,
+      "last": {
+        "error": "There is no template \"gone\" in notes.",
+        "outcome": "failed",
+        "time": "2026-12-06T21:00:07+01:00"
+      },
+      "on": false,
+      "pipeline": "gone",
+      "project": "-Users-you-dev-notes",
+      "time": "06:00"
+    },
+    {
+      "budget_pauses": true,
+      "days": "weekdays",
+      "id": "notes-update-docs-0700",
+      "installed": true,
+      "last": {
+        "outcome": "skipped",
+        "run": "2026-12-06-update-docs-bring-docs-in-line",
+        "time": "2026-12-06T21:00:12+01:00",
+        "why": "open"
+      },
+      "on": true,
+      "pipeline": "update-docs",
+      "project": "-Users-you-dev-notes",
+      "time": "07:00"
+    },
+    {
+      "budget_pauses": true,
+      "days": "weekdays",
+      "id": "notes-update-docs-0730",
+      "installed": true,
+      "last": {
+        "error": "The week is at 21%; the daily budget allows 20% by tonight. New runs wait until Tue 00:01, or start anyway.",
+        "outcome": "skipped",
+        "time": "2026-12-06T21:00:12+01:00",
+        "why": "daily-budget"
+      },
+      "on": true,
+      "pipeline": "update-docs",
+      "project": "-Users-you-dev-notes",
+      "time": "07:30"
+    },
+    {
+      "budget_pauses": false,
+      "days": "weekdays",
+      "id": "notes-changelog-0745",
+      "installed": true,
+      "last": {
+        "error": "The week is at 21%; the daily budget allows 20% by tonight. New runs wait until Tue 00:01, or start anyway.",
+        "outcome": "skipped",
+        "time": "2026-12-06T21:00:12+01:00",
+        "why": "daily-budget"
+      },
+      "on": true,
+      "pipeline": "changelog",
+      "project": "-Users-you-dev-notes",
+      "time": "07:45"
+    },
+    {
+      "budget_pauses": false,
+      "days": "weekdays",
+      "id": "notes-changelog-0800",
+      "installed": true,
+      "last": {
+        "outcome": "fired",
+        "run": "2026-12-06-changelog-bring-docs-in-line",
+        "time": "2026-12-06T21:00:11+01:00"
+      },
+      "on": true,
+      "pipeline": "changelog",
+      "project": "-Users-you-dev-notes",
+      "time": "08:00"
+    },
+    {
+      "budget_pauses": false,
+      "days": "weekdays",
+      "id": "notes-gone-0900",
+      "installed": true,
+      "last": {
+        "error": "There is no template \"gone\" in notes.",
+        "outcome": "failed",
+        "time": "2026-12-06T21:00:07+01:00"
+      },
+      "on": true,
+      "pipeline": "gone",
+      "project": "-Users-you-dev-notes",
+      "time": "09:00"
+    },
+    {
+      "budget_pauses": true,
+      "days": "weekdays",
+      "id": "notes-update-docs-1000",
+      "installed": false,
+      "last": null,
+      "on": true,
+      "pipeline": "update-docs",
+      "project": "-Users-you-dev-notes",
+      "time": "10:00"
+    },
+    {
+      "budget_pauses": true,
+      "days": "weekdays",
+      "id": "notes-update-docs-1100",
+      "installed": true,
+      "last": {
+        "outcome": "skipped",
+        "time": "2026-12-06T21:00:04+01:00",
+        "why": "off"
+      },
+      "on": true,
+      "pipeline": "update-docs",
+      "project": "-Users-you-dev-notes",
+      "time": "11:00"
+    },
+    {
+      "budget_pauses": true,
+      "days": "weekdays",
+      "id": "notes-update-docs-1200",
+      "installed": true,
+      "last": null,
+      "on": true,
+      "pipeline": "update-docs",
+      "project": "-Users-you-dev-notes",
+      "time": "12:00"
+    }
+  ],
+  "schedules_error": null,
+  "usage": {
+    "five_hour": {
+      "resets_at": "2026-12-06T21:00:03Z",
+      "used": 0.1
+    },
+    "pace": {
+      "allowed": 0.2,
+      "next": "2027-01-05T00:00:00+01:00",
+      "per_day": 0.2
+    },
+    "seen_at": "2026-12-06T21:00:03+01:00",
+    "seven_day": {
+      "resets_at": "2027-01-09T22:00:00+01:00",
+      "used": 0.21
+    }
+  }
+}

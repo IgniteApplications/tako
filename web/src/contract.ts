@@ -366,6 +366,10 @@ export interface AllRuns {
   projects: AllRunsProject[]; usage: ClaudeUsage | null; dailyBudget: DailyBudget | null;
   /** api.md §45.5: one entry per account, in registry order; null from a server before it. */
   accounts: AccountUsage[] | null;
+  /** api.md §46.2: every schedule's facts, E75's order; [] from a server before it, and when the file does not read. */
+  schedules: AllRunsSchedule[];
+  /** api.md §46.2: E75's 409 text when `schedules.json` does not read; else null. */
+  schedulesError: string | null;
 }
 
 /** E33 `accounts`, one entry (api.md §45.5): the account's newest reading (null before its first), its pace inside it,
@@ -912,11 +916,18 @@ export type ScheduleEntry =
 export type ScheduleLast = ScheduleEntry & { facts: ScheduleFacts | null };
 
 /** One schedule of E75 (api.md §44.6). `project` is an E13 id. `installed`: its LaunchAgent file exists (a live check).
- *  `next`: the next local instant that matches, null when off. `history`: the newest 10 entries, newest first. */
+ *  `next`: the next local instant that matches, null when off. `history`: the newest 10 entries, newest first.
+ *  `budgetPauses` (api.md §46.2): the daily budget of the account its fires use is in `pause` mode. */
 export interface Schedule {
   id: string; project: string; pipeline: string; parameters: Record<string, string>; skipped: string[];
-  days: ScheduleDays; time: string; budget: Budget; on: boolean; installed: boolean;
+  days: ScheduleDays; time: string; budget: Budget; on: boolean; installed: boolean; budgetPauses: boolean;
   next: string | null; last: ScheduleLast | null; history: ScheduleEntry[];
+}
+
+/** One schedule of E33's `schedules` (api.md §46.2): E75's facts without `next` and `history`; `last` without `facts`. */
+export interface AllRunsSchedule {
+  id: string; project: string; pipeline: string; days: ScheduleDays; time: string; on: boolean; installed: boolean;
+  budgetPauses: boolean; last: ScheduleEntry | null;
 }
 
 /** E76's body (api.md §44.7): with `id` it replaces that schedule (and keeps `on`), without it creates one, on. */
