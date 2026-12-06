@@ -40,9 +40,11 @@ sub scrub(Str $text, IO::Path :$repo!, IO::Path :$home!, Str :$id!, Str :$name! 
 
 #| The machine paths a fixture file must not hold: the real HOME, the
 #| checkout, the temp folder — unless that is `/tmp` (Linux), the very
-#| placeholder `scrub` writes.
+#| placeholder `scrub` writes. A path counts only where its name ends, as
+#| `scrub` replaces it: a checkout at `/work` is not found in `.tako/worktrees/`.
 sub leaks(Str $text --> List) is export {
-    ($real-home, $checkout, $*TMPDIR.resolve.Str, $*TMPDIR.absolute).unique.grep({ $_ ne '/tmp' && $text.contains($_) }).List
+    ($real-home, $checkout, $*TMPDIR.resolve.Str, $*TMPDIR.absolute).map(*.subst(/ '/' $ /, '')).unique
+        .grep(-> $p { $p && $p ne "/tmp" && $text ~~ / $p <!before <[\w.-]>> / }).List
 }
 
 #| Copies a run as a fixture: run.tako, events.jsonl, graph.json and

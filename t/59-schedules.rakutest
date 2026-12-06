@@ -33,6 +33,23 @@ my $agents = $home.add('Library/LaunchAgents');
 my $calls  = %*ENV<TAKO_FAKE_LAUNCHCTL_LOG>.IO;
 my $uid    = user-id();
 
+# What is installed never decides a test. E76 reads raku and claude from
+# PATH (api.md §44.7): here a temp bin with a fake claude and this raku,
+# then the system folders. `$nobin` has git and sh only: no raku, no
+# claude; `$rakubin` adds raku, still no claude.
+my $fakebin = temp-dir('tako-fakebin');
+my $nobin   = temp-dir('tako-nobin');
+my $rakubin = temp-dir('tako-rakubin');
+unless $win {
+    $fakebin.add('claude').spurt("#!/bin/sh\nexit 0\n");
+    $fakebin.add('claude').chmod(0o755);
+    $*EXECUTABLE.absolute.IO.symlink($_.add('raku')) for $fakebin, $rakubin;
+    (find-in-path("git", %*ENV<PATH> // "") // "/usr/bin/git").IO.symlink($nobin.add('git'));
+    '/bin/sh'.IO.symlink($nobin.add('sh'));
+    %*ENV<PATH> = "$fakebin:/usr/bin:/bin:/usr/sbin:/sbin";
+    %*ENV<TAKO_CLAUDE>:delete;
+}
+
 sub stub-calls(--> List) { $calls.e ?? $calls.lines.map({ from-json($_) }).List !! () }
 sub reset-stub() { $calls.unlink if $calls.e }
 sub log-lines(IO::Path $h = $home --> List) { read-schedule-log(home => $h) }
@@ -266,8 +283,8 @@ subtest 'E76: every 400 and 404, solo refused, nothing written' => {
     is err(%( |%body, project => '-Users-you-dev-shp' )), '404 There is no project -Users-you-dev-shp.', 'no such project';
     is err(%( |%body, id => 'nope-0700' )), '404 There is no schedule nope-0700.', 'no such schedule to replace';
     unless $win {
-        temp %*ENV<PATH> = '/usr/bin:/bin';
-        is err(%body), '400 raku is not on the PATH Tako would record (/usr/bin:/bin). Start Tako from Tako.app or from a '
+        temp %*ENV<PATH> = ~$nobin;
+        is err(%body), "400 raku is not on the PATH Tako would record ($nobin). Start Tako from Tako.app or from a "
                      ~ 'terminal where raku runs.', 'raku not on the recorded PATH';
     }
     nok schedules-file($home).e, 'no schedules.json';
@@ -330,6 +347,16 @@ subtest 'E76: creates; the file, then the plist, then bootout and bootstrap' => 
     is read-schedules(:$home).first(*<id> eq $A)<time>, '07:15', 'its new time';
     is-deeply stub-calls()».<args>».[0].Array, [<bootout bootstrap>], 'loaded again';
     post('/api/schedules', %( |%body, id => $A ));      # back to 07:00
+}
+
+subtest 'E76: claude not on the recorded PATH is a warning, not a 400' => {
+    plan :skip-all('no POSIX PATH on Windows') if $win;
+    temp %*ENV<PATH> = "$rakubin:$nobin";
+    my $r = post('/api/schedules', %( |%body, time => '05:45' ));
+    is $r<status>, 200, '200';
+    is $r<json><warning>, "Claude Code (claude) is not on the PATH Tako records ($rakubin:$nobin): the run cannot start until it is.",
+        'the warning';
+    post("/api/schedules/{$r<json><id>}/delete");
 }
 
 subtest 'E76: a failing launchctl saves the schedule, installed false' => {
