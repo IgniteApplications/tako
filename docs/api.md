@@ -9009,3 +9009,173 @@ flagged until the next fire. Nothing is dismissed or stored.
 6. **A daily-budget skip clears also when its budget is set to warn** (maintainer, 2026-12-06,
    after UX review): it needs you only while `budget_pauses`, so a Friday skip no longer
    sits all weekend once the mode is `warn`.
+
+## 47. Tell me when something needs me: `(N) Tako` in the tab, a notification
+
+**Accepted 2026-12-06** (maintainer: all three defaults in 47.7) ([ADR-046](decisions/ADR-046-notify-when-needed.md)).
+**Probe failed 2026-12-08** (47.8: exit=0, no banner, as §37.1): with no page
+open `tako fire` opens the page in the background instead (47.7 #1 b, built; probe 2 in 47.8
+saw `open -g` from a LaunchAgent open a tab). The idea (ideas.md:46, research #10);
+README "Scheduled runs" said "Nothing alerts you when a scheduled run waits".
+Goal: the maintainer notices a wait or a failed schedule without watching
+the tab, also for a 07:00 schedule with no page open. No new event, nothing
+written: E13 gains one field, the page one rule, `tako fire` one call.
+
+### 47.1 What "something new" is
+
+The things the rail's `! N` counts (App.tsx:1410): runs that need you
+(§15.1, `needsYou`) and schedules that need you (§46.1, `scheduleNeedsYou`),
+plus a broken `schedules.json` once. Each gets a **key** built from facts:
+
+| Item | Key |
+|---|---|
+| A run wait (`reason` not `turn`, run not `paused`) | `run <project> <run> <block> <reason>` |
+| A run's result to merge; a run paused at a budget | `run <project> <run> merge`; `… budget` |
+| A schedule that needs you | `schedule <id> <last.time>`; not installed: `schedule <id> not-installed` |
+| `schedules_error` | `schedules-file` |
+
+**New** = a key in this E33 answer that was not in the page's previous one.
+The first answer after a page loads only sets the baseline: a reload never
+notifies. Nothing is stored; a key that goes and comes back is new again.
+
+### 47.2 The tab title (always on)
+
+`document.title` is `(N) Tako` with N the rail's count, `Tako` at 0
+(index.html:7 today). Every tab, every view, updated on each E33 answer.
+
+### 47.3 A page notifies (browser Notification API, opt-in)
+
+| Rule | Value |
+|---|---|
+| Switch | A bell in the rail foot, above Quit. Off by default; per browser in `localStorage` (as the workspace). The first click calls `Notification.requestPermission()` (a click is needed by Safari and Firefox). `denied`: the bell says "Blocked in this browser's site settings". No `Notification`: no bell |
+| Who | Only the tab that holds the `tako-presence` lock (presence.ts:60, 92), so one browser shows one banner. Without `navigator.locks` each tab may; `tag` = the key makes copies one |
+| When | On an E33 answer with new keys, unless the page is visible **and** focused (`document.hasFocus()`). Quiet ticks still move the baseline, so nothing fires later on blur |
+| How many | One per answer. One new key: its words. Several: `<N> need you · <first one's words>` |
+| Words | Title `Tako`; body = project, then the item, then the reason (the row's or line's words of §15.1 / §46.3), runs and schedules alike: `shop · update-docs · waiting for you · gate approve`, `shop · schedule update-docs · waiting for you · not installed`. A broken file: `schedules · waiting for you · ~/.tako/schedules.json is not valid JSON; fix or delete it first.` (the home folder as `~`) |
+| Click | `window.focus()`, then what a click on that row or §46.3 line does: the run's tab, or the schedule row in Pipelines. Several: the one the banner names. The banner closes |
+| Hidden tabs | E33 now polls while hidden too (today it skips them, App.tsx:539), so title and banner work in the background. Usage stays visible-only |
+
+### 47.4 No page open: `tako fire` opens the page (macOS)
+
+`tako fire` is the only Tako process alive for a 07:00 run with no page
+(§44.3), and it already watches the run until its first wait. It opens
+Tako's page in the browser in the background; that page then shows
+`(N) Tako` in its tab; with the bell on, a banner only for what needs you
+after that (47.3).
+
+| Moment | Opens |
+|---|---|
+| E79 refused (404, 409) or gave no answer; or E79 `failed` | `http://127.0.0.1:<port>/`: the `! N` line atop Runs shows it (no link names a schedule row) |
+| E79 `skipped` `daily-budget` | `http://127.0.0.1:<port>/` |
+| `hold-awake` lets go and the last row needs you (State.rakumod:525 `needs-you`) | the run's tab: `http://127.0.0.1:<port>/?project=<id>&run=<run>` (url.ts `tabFromUrl`), values percent-encoded |
+| No Tako answered (step 2): there is no page to open | nothing (` · page not opened: no Tako runs`) |
+| `skipped` `open` or `off`; the run ended with nothing to merge; three failed reads | nothing |
+
+- **Only when no page is open:** before opening, `tako fire` reads E13's
+  new `pages` (the server's E58 count, Server.rakumod:175). `pages` > 0:
+  that page tells you (47.3), or shows `(N)` if its bell is off. No answer
+  counts as 0. One wait, one open.
+- **fire.log:** a failure or a skip carries it on its one line
+  (`failed: <error> · opened the page`); a wait gets a line of its own after
+  `fired <run>`: `needs you (<run>) · opened the page`. With a page open
+  nothing is added: no suffix, no `needs you` line.
+- **Command:** `TAKO_NOTIFY` (words) when set, else `/usr/bin/open -g <url>`
+  (`-g`: the browser is not brought forward). The url goes as argv, never
+  through a shell. Its failure is ignored; the fire.log line ends
+  ` · opened the page` or ` · page not opened: <stderr>`. A command still
+  running after 10 s is killed (` · page not opened: open did not end
+  within 10 s`), so it never holds `tako fire` up. Where `open` is missing
+  (Linux, Windows: `tako fire` does not run there) the line says why; no crash.
+- **Each open is a new tab**, and the open page keeps Tako running (ADR-036
+  stops it only with no page open).
+- **Tests never open a page:** TakoTest sets `TAKO_NOTIFY` to a stand-in that
+  appends its arguments (the url) to a file, as it does for launchctl
+  (TakoTest.rakumod:42-46), and refuses to run if it names `open`.
+  `TAKO_NOTIFY` is not in the recorded env list (App.rakumod:18), so no
+  plist carries a stand-in.
+- **E13 gains `pages`:** `GET /api/projects` → `{"projects": [...], "pages": 1}`.
+  The UI ignores it.
+- **A run you started by hand** that waits with no page open alerts no one:
+  only `tako fire` opens the page (README "Scheduled runs", ADR-046).
+
+### 47.5 Build checklist and tests
+
+- **Probe first, by hand on the real Mac** (47.8): `display notification`
+  run by a LaunchAgent. **Done 2026-12-08: exit=0, no banner** (as §37.1),
+  so the fallback (47.7 #1 b) is built: `tako fire` opens the page.
+- Raku: each 47.4 row against the stand-in (the url per row, one open per
+  wait); `pages` 1 gives none; E13's `pages`.
+- TypeScript, with an injected `Notification`: the keys over
+  `all-runs-schedules.json`, the baseline, quiet when focused, one per
+  answer, only the lock holder, the click, the title, hidden polling.
+- README "Scheduled runs": the "Nothing alerts you" bullet is replaced.
+
+### 47.6 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The logs are the only truth; no "seen" or "notified" flag is stored | law | overview.md, runner.md §1 |
+| The server sends facts, the UI words them | decided | §15.1 |
+| The UI builds against recorded fixtures | law | overview.md:65-67 |
+| `Notification` needs a secure context (127.0.0.1 is one) and works only while a page of the origin is open (no service worker here) | platform | Notifications API; §37.1 |
+| Safari and Firefox grant permission only from a user gesture | platform, documented | MDN `requestPermission` |
+| A notification with the same `tag` replaces the earlier one | platform, documented | Notifications API |
+| Hidden-tab timers run at most once a minute after 5 min hidden (Chrome); a frozen or discarded tab runs nothing | platform, documented, unverified here | §37.1, §37.7 |
+| `display notification` run by a LaunchAgent showed no banner (exit 0) | platform; measured 2026-12-02 (§37.1) and 2026-12-08 (47.8) | §37.1, 47.8 |
+| `open -g <url>` opens the url in the default browser without bringing it forward | platform, documented (`man open`); measured from a LaunchAgent 2026-12-08 (47.8, probe 2) | 47.4, 47.8 |
+| An app- or fire-started Tako stops 60 s after nothing works and no page is open | decided | ADR-036, §44.3 step 5 |
+| `tako fire` watches the run every 30 s and exits at its first wait, pause or end | our code today | Schedule.rakumod:374-390 |
+| E33 is polled every 5 s only while the page is visible | our code today, changed | App.tsx:533-554 |
+| The rail's count: runs + schedules + a broken file | our code today | App.tsx:1408-1410; Rail.tsx:63, 69 |
+| One presence holder per browser via `navigator.locks` | our code today | presence.ts:60, 92; data.ts:470 |
+
+### 47.7 Decided (maintainer, 2026-12-06: all bold defaults)
+
+| # | Question | Options |
+|---|---|---|
+| 1 | With no page open, how does the news reach you? | **a. A macOS notification from `tako fire` (47.4)**, gated by the probe (47.8); Script Editor's icon, a click opens Script Editor, the words say "Open Tako". **If the probe shows nothing, b instead**, built only then. **b. `tako fire` opens the run's page in the background (`open -g`): no permission, seen working from a LaunchAgent (47.8, probe 2); a new tab each time, and the page keeps Tako running. Built: the probe failed 2026-12-08.** c. Nothing: the title only, once you look |
+| 2 | What notifies? | **a. Everything that raises `! N`** (waits, result to merge, budget pause, schedules): one rule, and a 07:00 run's finished result is news. b. Only waits and failed schedules: fewer banners, but a second rule beside `! N` |
+| 3 | Can you switch `tako fire`'s notifications off? | **a. No Tako switch** (was: macOS Settings › Notifications › Script Editor; with b there is no banner to switch off). b. A `notify` field per schedule in `schedules.json` and the Schedule… form: one more field to write and test |
+
+**Architect's, veto here:** keys from facts with a baseline per page, nothing
+stored; title always on; the bell off by default, per browser; only the
+presence holder notifies, one banner per answer, quiet when focused; E33
+polls hidden tabs; `tako fire` opens the page only when E13's `pages` is 0;
+`TAKO_NOTIFY` keeps tests silent.
+
+### 47.8 The probe (the maintainer runs it by hand)
+
+A temporary LaunchAgent in `/tmp`, loaded until logout or bootout; nothing
+in `~/Library/LaunchAgents`. It runs the `osascript` line 47.4 first chose, under launchd.
+
+```sh
+d=$(mktemp -d /tmp/tako-probe.XXXX) && cat > "$d/local.tako.probe.notify.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.tako.probe.notify</string>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string>
+    <string>/usr/bin/osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' Tako 'Probe: update-docs in shop is waiting for you.'; echo "exit=\$?"</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Standard</string>
+  <key>StandardOutPath</key><string>$d/out.log</string>
+  <key>StandardErrorPath</key><string>$d/out.log</string>
+</dict></plist>
+EOF
+launchctl bootstrap gui/$(id -u) "$d/local.tako.probe.notify.plist"; sleep 5; cat "$d/out.log"
+```
+
+Clean up: `launchctl bootout gui/$(id -u)/local.tako.probe.notify; rm -rf /tmp/tako-probe.*`
+
+**Result 2026-12-08 (maintainer, real Mac):** `exit=0`, no banner, as in
+§37.1. So 47.7 #1 b is built (47.4).
+
+**Probe 2, 2026-12-08 (maintainer, real Mac):** a temporary LaunchAgent
+(`gui/$UID`, `ProcessType` `Standard`) running `/usr/bin/open -g <local html>`
+opened a browser tab in the background, `exit=0`. So 47.4's `open -g` works
+when launchd starts it.
+
+Report (first probe): (1) did a banner show, under which name and icon; (2) did macOS ask
+to allow notifications; (3) the `out.log` lines; (4) what System Settings ›
+Notifications lists for it (Script Editor? allowed?). With Focus off. If it
+asked or was off: allow it, bootout, run again, and report both runs.

@@ -130,6 +130,26 @@ describe('holdPresence', () => {
     expect(streams[1].closed).toBe(true);
   });
 
+  it('onHold says which tab holds the lock: only that one notifies (api.md §47.3)', async () => {
+    const locks = fakeLocks();
+    const heard: string[] = [];
+    const tab = (name: string, page = fakePage().page) =>
+      holdPresence(() => new FakeStream(), locks, page, () => {}, 1000, (h) => heard.push(`${name} ${h}`));
+    const stopFirst = tab('first');
+    const stopSecond = tab('second');
+    await flush();
+    expect(heard).toEqual(['first true']);
+    stopFirst();
+    await flush();
+    expect(heard).toEqual(['first true', 'first false', 'second true']);
+    stopSecond();
+    expect(heard.at(-1)).toBe('second false');
+    // Without locks each tab holds its own.
+    const alone: boolean[] = [];
+    holdPresence(() => new FakeStream(), null, fakePage().page, () => {}, 1000, (h) => alone.push(h))();
+    expect(alone).toEqual([true, false]);
+  });
+
   it('pagehide closes E58 and lets the lock go; pageshow holds it again', async () => {
     const locks = fakeLocks();
     const { page, fire } = fakePage();

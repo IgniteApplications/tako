@@ -64,9 +64,11 @@ export const PRESENCE_RETRY_MS = 1000;
 
 /** Holds E58 while this page has the `tako-presence` lock (every tab without `locks`): other tabs wait in line and the
  *  next takes over when the holder goes. Closed on `pagehide`, lock let go; held again on `pageshow`. `signal` hears E58
- *  open (`up`) and fail (`down`). Returns a stop function. */
+ *  open (`up`) and fail (`down`). `onHold` hears whether this page holds it now: only the holder notifies (api.md §47.3).
+ *  Returns a stop function. */
 export function holdPresence(
   open: () => PresenceStream, locks: Locks | null, page: Page, signal: (s: ReachSignal) => void, retryMs = PRESENCE_RETRY_MS,
+  onHold: (holding: boolean) => void = () => {},
 ): () => void {
   let held: (() => void) | null = null;
   const hold = () => {
@@ -75,8 +77,13 @@ export function holdPresence(
     let stream: PresenceStream | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let release = () => {};
+    let holding = false;
     const openNow = () => {
       if (ended) return;
+      if (!holding) {
+        holding = true;
+        onHold(true);
+      }
       const s = open();
       stream = s;
       s.onopen = () => signal('up');
@@ -107,6 +114,7 @@ export function holdPresence(
       stream?.close();
       waiting.abort();
       release();
+      if (holding) onHold(false);
     };
   };
   const letGo = () => {

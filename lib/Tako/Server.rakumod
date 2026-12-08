@@ -868,7 +868,8 @@ method !run-route(%proj, @p, %req, Str $query --> Hash) {
 # --- Projects (E13 to E15) ----------------------------------------------------------
 
 #| E13, each project with its `readiness` (api.md §14.2): read from the
-#| files here only, not in every lookup of a project.
+#| files here only, not in every lookup of a project. `pages`: how many
+#| pages are open (E58 streams, §47.4), which `tako fire` reads.
 method !list-projects(--> Hash) {
     my $stamp = $!attention.stamp;
     my @listed = list-projects(serve => $!repo, :$!home);
@@ -876,7 +877,7 @@ method !list-projects(--> Hash) {
     my @projects = @listed.map({
         %( |$_, readiness => readiness(repo => .<path>.IO, home => self!home, framework => .<framework>) )
     });
-    json(200, { projects => @projects.Array })
+    json(200, { projects => @projects.Array, pages => self.presence })
 }
 
 #| E14: add a project by path, or several by `paths` (api.md §35.3: all

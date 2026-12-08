@@ -1490,10 +1490,14 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
     ticket: (ref) => Promise.resolve().then(() => askTicket(ref)),
     saveLinearKey: (key) => Promise.resolve().then(() => saveLinearKey(key)),
     saveJiraKey: (body) => Promise.resolve().then(() => saveJiraKey(body)),
-    // Recorded runs: no server to quit, nothing to hold or hear (api.md §37.6).
+    // Recorded runs: no server to quit, nothing to hold or hear (api.md §37.6). The page counts as the presence holder,
+    // so its notifications work as on a live server (api.md §47.3).
     quit: () => Promise.reject(new Error('The recorded runs have no server to quit.')),
     watch: () => () => {},
-    holdPresence: () => () => {},
+    holdPresence: (onHold) => {
+      onHold?.(true);
+      return () => onHold?.(false);
+    },
     // E46 to E53 (api.md §29.11): the first project as status.json; the others with a Claude turn running (status-turn.json).
     git: fixtureGit({
       start: (id) => {

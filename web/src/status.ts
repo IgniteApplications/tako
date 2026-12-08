@@ -55,7 +55,7 @@ export function scheduleNeedsYou(s: { on: boolean; installed: boolean; budgetPau
 
 /** A `paused` run that reached its budget or the daily budget (api.md §23.4, §32.5): it needs you, unlike a pause you
  *  made. */
-const budgetPaused = (f: Pick<RunFacts, 'state' | 'pause'>): boolean => f.state === 'paused' && (isBudgetPause(f.pause) || isDailyPause(f.pause));
+export const budgetPaused = (f: Pick<RunFacts, 'state' | 'pause'>): boolean => f.state === 'paused' && (isBudgetPause(f.pause) || isDailyPause(f.pause));
 
 /** How a result is named in words: the other project's handle, else the home's (`home`). */
 const repoName = (w: ResultFacts, home: string) => w.project ?? home;

@@ -111,6 +111,13 @@
   color: var(--text);
 }
 
+/* The bell (api.md §47.3): on and off read by the bell plain or struck through, never by a fill; blocked is dimmed and
+   takes no click. */
+.railBell[aria-pressed='true'] { background: none; }
+.railBell[aria-pressed='true']:hover { background: var(--hover); }
+.railBell[aria-disabled='true'] { opacity: 0.35; cursor: default; }
+.railBell[aria-disabled='true']:hover { background: none; }
+
 .railNeeds {
   position: absolute;
   top: 0;

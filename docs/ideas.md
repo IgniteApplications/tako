@@ -31,6 +31,8 @@ Parked ideas. Built ones are at the bottom, one line each.
 - **Spend per agent and per project** (Paperclip, 2026-12-04; **queued 1st**, maintainer 2026-12-04): Tako's usage line and budgets count per run and per day; add a view of which agents and projects use the most of the window.
 - **Spend ranges on a summer-time change day** (backend QA, 2026-12-04): `today`, `week` and `30d` use now's UTC offset (Rakudo's `$*TZ` is fixed), so today's midnight can be an hour off on a change day; `all` is fixed. Needs the offset at any instant (native `localtime`, Windows too), which touches all of Tako.
 - **Spend of a cut-off turn** (backend QA, 2026-12-04): a killed turn's open messages are counted in the next turn's share. Drop them at `system/init` once a probe shows whether the resumed session's `total_cost_usd` includes the killed turn.
+- **A hand-written schedule `days` value is listed but never counted** (UX, 2026-12-06): `days: "every day"` typed into schedules.json shows in the Schedules list but is neither fired, counted in `! N` nor announced. read-schedules should reject an unknown `days` with a 409, as it does for a missing `time` (ADR-045).
+- **A page tako fire opens shows a banner for what opened it** (PO, 2026-12-08): the opened page's first E33 answer is only the baseline, so no banner for the wait that opened it; tako fire could add a url flag so that page treats its first answer as new.
 
 ## From the tool research (2026-11-29)
 
@@ -43,7 +45,6 @@ Looked at JetBrains Air, n8n, Conductor, Cursor 3, GitHub Agent HQ and Imbue Scu
 5. **Push and open a PR from the result panel, with CI status** (Conductor, Cursor 3, GitHub Agent HQ; M): `gh pr create`, then checks and review comments, "Fix it" opens a chat.
 7. **Reviewer findings as line comments you accept or dismiss** (Air [agentic review](https://www.jetbrains.com/help/air/agentic-review.html); S, builds on #1).
 9. **Automations: start a pipeline on a git event or schedule** (**queued 2nd**, maintainer 2026-12-04: scheduled pipeline runs first) (Air Automations; M): rebase when behind main, update docs, keep CLAUDE.md current. Later: needs the R4 allow-list file first.
-10. **Desktop notification and `(2) Tako` in the tab title when a run waits** (Air, n8n; S).
 
 ## Built
 
@@ -78,6 +79,7 @@ Looked at JetBrains Air, n8n, Conductor, Cursor 3, GitHub Agent HQ and Imbue Scu
 - Desktop icon (macOS) — ADR-035, ADR-036, ADR-037 (2026-12-01 to 2026-12-02)
 - Text snippets — ADR-038 (2026-12-02)
 - A failed schedule shows outside Pipelines — ADR-045, in the Runs `! N` and a line atop Runs (2026-12-06)
+- Desktop notification and `(N) Tako` in the tab title when a run waits (research #10) — ADR-046 (2026-12-06 to 2026-12-08; with no page open, tako fire opens the page)
 
 ## Dropped
 

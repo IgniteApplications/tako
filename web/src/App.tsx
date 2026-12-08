@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
-  Account, AccountReading, AccountUsage, AllRunsProject, AllRunsSchedule, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
+  Account, AccountReading, AccountUsage, AllRuns, AllRunsProject, AllRunsSchedule, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
   RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates, Resume, StatusListBody, StatusLists, Schedule,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
 import { STOPPED, STOPPED_GRACE_MS, shownError } from './presence';
 import { useStopped } from './useStopped';
+import { BELL_KEY, bannerBody, bellOn, browserNotifier, fileBannerWords, freshTargets, keepBell, needs as needKeys, scheduleBannerWords, tabTitle, targetId, type NeedTarget, type Notifier } from './notify';
 import { BackContext } from './useBack';
 import { appendEvents, fold, foldName, foldStatus, movesRun, statusHistory, waitingBlocks, type BlockView, type RunView } from './fold';
 import { StatusPicker } from './StatusPicker';
@@ -88,7 +89,7 @@ import { SpendView } from './SpendView';
 import { StatusText } from './StatusText';
 import { ScheduleList } from './ScheduleList';
 import { SchedulePanel, type ScheduleFormDraft } from './SchedulePanel';
-import { CLOCK, pipelineScheduled, scheduleFileStatus, scheduleNeedsStatus, scheduleOf, scheduledWords } from './schedule';
+import { CLOCK, pipelineScheduled, scheduleFileStatus, scheduleNeedsStatus, scheduleNeedsWhy, scheduleOf, scheduledWords } from './schedule';
 import scheduleStyles from './Schedule.module.css';
 import styles from './App.module.css';
 
@@ -153,9 +154,11 @@ function typesHere(target: EventTarget | null): boolean {
 
 export function App({
   connectTo = connect, pollMs = RUN_LIST_EVERY_MS, noteMs = MOVED_NOTE_MS, gitPollMs = GIT_REFRESH_MS, gitFetchMs = AUTO_FETCH_MS,
-  usagePollMs = USAGE_POLL_MS, stoppedGraceMs = STOPPED_GRACE_MS,
+  usagePollMs = USAGE_POLL_MS, stoppedGraceMs = STOPPED_GRACE_MS, notifications,
 }: {
   connectTo?: () => Promise<Server>; pollMs?: number; noteMs?: number;
+  /** The browser's Notification API (api.md §47.3); null: none, no bell. Absent: the browser's own. */
+  notifications?: Notifier | null;
   /** How long a first sign of a gone server is held before "Tako is stopped" shows (api.md §37.5). */
   stoppedGraceMs?: number;
   /** E35's poll while the page is visible (api.md §31.3). */
@@ -164,6 +167,24 @@ export function App({
   gitPollMs?: number; gitFetchMs?: number;
 }) {
   const [server, setServer] = useState<Server | null>(null);
+  /** The Notification API (api.md §47.3): the browser's unless a test gives one; null, no bell. */
+  const notifier = useMemo(() => (notifications === undefined ? browserNotifier() : notifications), [notifications]);
+  /** The bell, per browser, off by default. */
+  const [bell, setBell] = useState(bellOn);
+  const switchBell = useCallback((on: boolean) => {
+    keepBell(on);
+    setBell(on);
+  }, []);
+  // Per browser: a bell switched in another tab switches here too, so the tab that holds the lock follows it.
+  useEffect(() => {
+    const heard = (e: StorageEvent) => {
+      if (e.key === BELL_KEY || e.key === null) setBell(bellOn());
+    };
+    window.addEventListener('storage', heard);
+    return () => window.removeEventListener('storage', heard);
+  }, []);
+  /** The keys of the previous E33 answer (api.md §47.1); null before the first, which only sets the baseline. */
+  const lastKeys = useRef<ReadonlySet<string> | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   /** "+ Add project" in the side head opened its panel. */
   const [addOpen, setAddOpen] = useState(false);
@@ -231,6 +252,9 @@ export function App({
   const [headRestore, setHeadRestore] = useState<{ sending: boolean; error: string | null }>({ sending: false, error: null });
   /** Graphs of runs other than the open one, to name their waiting blocks in the list; by `runKey`. */
   const [graphs, setGraphs] = useState<ReadonlyMap<string, Graph>>(new Map());
+  /** The graphs as last drawn, for a banner's block names (read when E33 answers). */
+  const graphsRef = useRef(graphs);
+  graphsRef.current = graphs;
   const [loaded, setLoaded] = useState<RunDetail | null>(null);
   /** The project `loaded` was read from: right after a switch, the tab names the new run while `loaded` is the old one. */
   const [loadedProject, setLoadedProject] = useState<string | null>(null);
@@ -406,11 +430,14 @@ export function App({
 
   /** E33 reads in the order they were asked: a read answered late never replaces a newer one's list. */
   const reads = useRef({ asked: 0, shown: 0 });
+  /** What an E33 answer tells the page's notifier (api.md §47.3); set below, where the clicks it needs are. */
+  const notice = useRef<(all: AllRuns) => void>(() => {});
   const readAll = useCallback((srv: Server, live: () => boolean): Promise<void> => {
     const n = ++reads.current.asked;
     return srv.allRuns().then((all) => {
       if (!live() || n < reads.current.shown) return;
       reads.current.shown = n;
+      notice.current(all);
       setAllRuns(all.projects);
       setScheduleFacts({ list: all.schedules, error: all.schedulesError });
       showUsage(all.usage);
@@ -472,7 +499,11 @@ export function App({
   const listOf = useCallback((p: string) => (statusLists === null ? null : listFor(statusLists, p)), [statusLists]);
   /** "Tako is stopped" (api.md §37.5): E58 held, every request heard; a doubt is checked with an E33 read. */
   const probe = useCallback(() => void refreshRuns(), [refreshRuns]);
-  const stopped = useStopped(server, probe, stoppedGraceMs);
+  /** This page holds the `tako-presence` lock: only it notifies (api.md §47.3). */
+  const holding = useRef(false);
+  const stopped = useStopped(server, probe, stoppedGraceMs, (h) => {
+    holding.current = h;
+  });
   /** Reads the open run again after Tako was stopped and its stream reopened (api.md §37.5); null with no run open. */
   const readRunAgain = useRef<(() => void) | null>(null);
   /** What an open panel could not read while Tako was stopped, read again once it is back (New run's E24 and E15). */
@@ -529,14 +560,15 @@ export function App({
     };
   }, [connectTo]);
 
-  // E33 every `pollMs` while the page is visible, and at once when it shows again; one read at a time, so a slow server
-  // does not pile them up. A run that starts waiting in the background rises to the top of its group.
+  // E33 every `pollMs`, hidden too (api.md §47.3: the title and the banner work in the background), and at once when the
+  // page shows again; one read at a time, so a slow server does not pile them up. A run that starts waiting in the
+  // background rises to the top of its group.
   useEffect(() => {
     if (!server) return;
     let live = true;
     let reading = false;
     const tick = () => {
-      if (reading || document.visibilityState !== 'visible') return;
+      if (reading) return;
       reading = true;
       void readAll(server, () => live).finally(() => {
         reading = false;
@@ -1408,6 +1440,10 @@ export function App({
   const schedulesNeeding = useMemo(() => scheduleFacts.list.filter(scheduleNeedsYou), [scheduleFacts.list]);
   /** The rail's `! N` on Runs (api.md §46.3): the runs and the schedules that need you; a broken schedules file once. */
   const needsTotal = groups.reduce((n, g) => n + g.needs, 0) + schedulesNeeding.length + (scheduleFacts.error === null ? 0 : 1);
+  // The tab title (api.md §47.2): `(N) Tako` from the rail's count, `Tako` at 0; every tab, every view.
+  useEffect(() => {
+    document.title = tabTitle(needsTotal);
+  }, [needsTotal]);
   /** A group head's `! N` (api.md §46.3): its runs and its project's schedules that need you; `schedules_error` is rail-only. */
   const scheduleNeedsIn = (p: string) => schedulesNeeding.filter((s) => s.project === p).length;
   /** The active project's runs, as E33 lists them. */
@@ -1936,6 +1972,34 @@ export function App({
     setView('pipelines');
     if (id !== null) setScheduleFocus((f) => ({ id, n: (f?.n ?? 0) + 1 }));
   };
+  // api.md §47.1, §47.3: each E33 answer moves the baseline; new keys give one banner, from the lock holder only, with
+  // the bell on, and never while this page is visible and focused. A click goes where that row's or line's click goes.
+  notice.current = (all: AllRuns) => {
+    const now = needKeys(all);
+    const fresh = freshTargets(lastKeys.current, now);
+    lastKeys.current = new Set(now.map((n) => n.key));
+    if (fresh.length === 0 || !bell || notifier === null || !holding.current || notifier.permission() !== 'granted') return;
+    if (document.visibilityState === 'visible' && document.hasFocus()) return;
+    const words = (t: NeedTarget): string => {
+      if (t.kind === 'schedules-file') return fileBannerWords(all.schedulesError ?? '');
+      if (t.kind === 'schedule') {
+        const s = all.schedules.find((x) => x.id === t.id);
+        return s ? scheduleBannerWords(projectLabel(s.project), s.pipeline, scheduleNeedsWhy(s)) : t.id;
+      }
+      const p = all.projects.find((x) => x.id === t.project);
+      const r = p?.runs.find((x) => x.id === t.run);
+      if (!p || !r) return runLabel(t.run);
+      const facts = { state: r.state, waits: r.waits, worktrees: r.worktrees, problems: r.problems, home: homeHandle(p.id), pause: r.pause };
+      return `${projectLabel(p.id)} · ${runLabel(r.id, r.name)} · ${runStatus(facts, blockNamer(graphsRef.current.get(runKey(p.id, r.id)))).words}`;
+    };
+    notifier.show('Tako', bannerBody(fresh, words), fresh.map(targetId).join('\n'), () => {
+      window.focus();
+      // Several: the one the banner names, as a click on its row or line.
+      const [t] = fresh;
+      if (t.kind === 'run') openRun(t.project, t.run);
+      else openScheduleRow(t.kind === 'schedule' ? t.id : null);
+    });
+  };
   const runsView = (
     <>
       {/* Schedules that need you (api.md §46.3): one line each, above the groups; never hidden by the status filter. */}
@@ -2327,6 +2391,7 @@ export function App({
         view={ws.view}
         needs={needsTotal}
         onView={setView}
+        bell={notifier === null ? undefined : { notifier, on: bell, onChange: switchBell }}
         quit={server?.kind === 'live' ? (force) => server.quit(force) : undefined}
         projectName={projectName}
         runName={(p, id) => runLabel(id, rowsOf(p).find((r) => r.summary.id === id)?.summary.name ?? null)}

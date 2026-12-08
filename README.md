@@ -728,8 +728,15 @@ can be scheduled.
   `~/.tako/fire.log`. Without launchctl (Linux, Windows) a schedule cannot
   be installed, so one that is on shows as "not installed" until you switch
   it off.
-- **Nothing alerts you when a scheduled run waits** for you (a gate, a
-  question, a refused command): its row and the run list show it.
+- **Tako opens its page when no Tako page is open**: a fire that failed,
+  one skipped for the daily budget, or a run that stops and needs you (a
+  gate, a question, a refused command, a result to merge, a budget pause)
+  opens Tako in your browser in the background, once: the run's tab, or
+  the Runs list for a schedule. That page shows `(N) Tako` in its tab; with
+  the bell on (rail foot), a banner only for what needs you after that.
+  `~/.tako/fire.log` says `· opened the page` or why not. With a page
+  already open, `tako fire` opens nothing: that page tells you. A run you
+  started by hand that waits with no page open still alerts no one.
 - **One LaunchAgent per schedule that is on**:
   `~/Library/LaunchAgents/local.tako.schedule.<id>.plist`. It runs
   `tako fire <id>`, which starts Tako without a page if none runs and stops

@@ -174,19 +174,18 @@ describe('one list for every project (api.md §18.4, E33)', () => {
     expect((await groupHead('notes')).textContent).toContain('! 1');
   });
 
-  it('is read at once when the page shows again, never while it is hidden', async () => {
+  it('is read while hidden too (api.md §47.3), and at once when the page shows again', async () => {
     let reads = 0;
     let hidden = true;
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
     try {
       open(withAllRuns(() => [project(NOTES, 'notes', [row('n1', [gate])])], () => reads++), 60_000);
       await nav();
-      await act(() => new Promise((r) => setTimeout(r, 20)));
-      expect(reads).toBe(0);
-      hidden = false;
-      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
       await group('notes');
       expect(reads).toBe(1);
+      hidden = false;
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      await waitFor(() => expect(reads).toBe(2));
     } finally {
       delete (document as { visibilityState?: unknown }).visibilityState; // back to jsdom's own
     }

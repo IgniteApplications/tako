@@ -10,6 +10,7 @@ use Tako::Attention;
 use Tako::Usage;
 use Tako::Projects;
 use Tako::App;
+use FakeTako;
 
 # Scheduled pipeline runs (docs/api.md §44, ADR-043): the id, the plist,
 # next-fire across DST, the skip rule "last run still open", E75 to E79,
@@ -609,56 +610,6 @@ subtest 'E79 unattended: never without a budget; two fires at once start one run
 
 # --- tako fire against a fake Tako (§44.3) ---------------------------------------------------
 
-#| A Tako stand-in: E13 answers (or not, as another program), E79 answers
-#| `fire`, E1 answers `rows` in turn (the last repeats; 'fail' a 500).
-class FakeTako {
-    has %.fire;
-    has Int $.fire-status = 200;
-    has Bool $.silent = False;         # closes the connection to E79 without an answer
-    has @.rows;
-    has Bool $.other = False;
-    has Int $.port;
-    has $!tap;
-    has atomicint $.reads = 0;
-    method start(--> FakeTako) {
-        $!tap = IO::Socket::Async.listen('127.0.0.1', 0).tap(-> $conn {
-            my $got = Buf.new;
-            $conn.Supply(:bin).tap(-> $b {
-                $got.append($b);
-                my $text = $got.decode('latin-1');
-                if $text.contains("\r\n\r\n") {
-                    my ($head, $body) = $text.split("\r\n\r\n", 2);
-                    my $len = ($head ~~ /:i 'content-length:' \s* (\d+)/) ?? +$0 !! 0;
-                    if $body.chars >= $len {
-                        my ($method, $path) = $head.lines[0].words;
-                        if $!silent && $path.ends-with('/fire') { $conn.close }
-                        else {
-                            my ($status, $json) = self.answer($method, $path);
-                            my $out = to-json($json, :!pretty);
-                            $conn.print("HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: {$out.encode.elems}\r\n"
-                                      ~ "Connection: close\r\n\r\n$out").then({ $conn.close });
-                        }
-                    }
-                }
-            });
-        });
-        $!port = await $!tap.socket-port;
-        self
-    }
-    method answer(Str $method, Str $path) {
-        return (404, { error => 'not here' }) if $!other;
-        return (200, { projects => [] }) if $path eq '/api/projects';
-        return ($!fire-status, %!fire) if $method eq 'POST' && $path.ends-with('/fire');
-        if $path.ends-with('/runs') {
-            my $n = $!reads⚛++;
-            my $r = @!rows[min($n, @!rows.end)];
-            return $r ~~ Str ?? (500, { error => 'boom' }) !! (200, { runs => [%( id => 'r1', |$r.Hash ).item] });
-        }
-        (404, { error => 'No such endpoint.' })
-    }
-    method stop { $!tap.close }
-}
-
 sub free-port(--> Int) {
     my $tap = IO::Socket::Async.listen('127.0.0.1', 0).tap;
     my $p = await $tap.socket-port;
@@ -690,7 +641,9 @@ subtest 'tako fire: caffeinate only on fired, released at a wait, a pause, an en
         my ($cpid, @args) = $caff.slurp.words;
         is-deeply @args, ['-i', '-w', ~$*PID], "{%case<name>}: caffeinate -i -w <own pid>";
         ok wait-for({ !alive(+$cpid) }, tries => 50), "{%case<name>}: caffeinate stopped";
-        like fire-log-file($h).slurp, /^ \S+ ' s1 fired r1' \n $/, "{%case<name>}: one fire.log line";
+        # A gate needs you: no page open, so a second line says it was told (§47.4, t/62).
+        is-deeply fire-log-file($h).lines.map(*.words.skip.join(' ')).List,
+            ('s1 fired r1', |('s1 needs you (r1) · opened the page' if %case<name> eq 'a gate')), "{%case<name>}: the fire.log lines";
     }
 }
 
@@ -708,7 +661,8 @@ subtest 'tako fire: skipped and failed outcomes; no Tako; another program; fire.
     is fire(%( outcome => 'skipped', why => 'daily-budget', error => 'x' ), $h), 0, 'skipped: exit 0';
     is fire(%( outcome => 'failed', error => 'There is no template "x" in p.' ), $h), 0, 'failed: exit 0';
     is-deeply fire-log-file($h).lines.map(*.words.skip.join(' ')).List,
-        ('s1 skipped open (r0)', 's1 skipped daily-budget', 's1 failed: There is no template "x" in p.'), 'one line each';
+        ('s1 skipped open (r0)', 's1 skipped daily-budget · opened the page', 's1 failed: There is no template "x" in p. · opened the page'),
+        'one line each';
     nok $caff.e, 'no caffeinate';
 
     for %( name => 'a 404', fake => { fire => { error => 'There is no schedule s1.' }, fire-status => 404 },
@@ -731,7 +685,7 @@ subtest 'tako fire: skipped and failed outcomes; no Tako; another program; fire.
     my $code = fire-schedule('s1', home => $n, port => free-port(), timeout => 20,
                              serve => ($*EXECUTABLE.absolute, '-e', 'note "no raku for you"; exit 1'));
     is $code, 1, 'no Tako: exit 1';
-    like fire-log-file($n).slurp, /^ \S+ ' s1 failed: Tako did not start: no raku for you' \n $/, 'the fire.log line';
+    like fire-log-file($n).slurp, /^ \S+ ' s1 failed: Tako did not start: no raku for you · page not opened: no Tako runs' \n $/, 'the fire.log line';
     is-deeply log-lines($n).map({ %(.<schedule outcome>:p) }).Array, [%( schedule => 's1', outcome => 'failed' ),],
         'and one schedule-log line, as the server cannot';
 

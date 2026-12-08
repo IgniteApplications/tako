@@ -338,7 +338,7 @@ describe('App on the recorded runs', () => {
     await waitFor(() => expect(document.activeElement).toBe(within(gatePanel).getByRole('button', { name: 'Approve' })));
   });
 
-  it('re-reads the run list while the page is visible, so a run that starts waiting rises to the top; not while hidden', async () => {
+  it('re-reads the run list, so a run that starts waiting rises to the top; hidden too (api.md §47.3)', async () => {
     const real = fixtureSource();
     let reads = 0;
     let waitingNow = false;
@@ -370,8 +370,7 @@ describe('App on the recorded runs', () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
     try {
       const before = reads;
-      await new Promise((r) => setTimeout(r, 80));
-      expect(reads).toBe(before);
+      await waitFor(() => expect(reads).toBeGreaterThan(before + 1));
     } finally {
       delete (document as { visibilityState?: unknown }).visibilityState; // back to jsdom's own
     }

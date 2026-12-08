@@ -63,11 +63,16 @@ export function lastStatus(last: ScheduleLast, now: Date = new Date()): RunStatu
  *  schedule update-docs · shop · failed Wed 07:00: …", "… · skipped Wed 07:00: daily budget reached", "… · not installed".
  *  Only for a schedule `scheduleNeedsYou` counts; `project`: the project's name. */
 export function scheduleNeedsStatus(s: AllRunsSchedule, project: string, now: Date = new Date()): RunStatusView {
+  return { icon: '!', words: `${NEEDS_YOU} · schedule ${s.pipeline} · ${project} · ${scheduleNeedsWhy(s, now)}`, needsYou: true, problem: false };
+}
+
+/** Why a schedule needs you, the end of its line: "not installed", "failed Wed 07:00: …", "skipped Wed 07:00: daily
+ *  budget reached". */
+export function scheduleNeedsWhy(s: AllRunsSchedule, now: Date = new Date()): string {
   const at = (iso: string) => localWhen(iso, now) ?? iso;
-  const why = !s.installed || s.last === null ? 'not installed'
+  return !s.installed || s.last === null ? 'not installed'
     : s.last.outcome === 'failed' ? `failed ${at(s.last.time)}: ${s.last.error}`
     : `skipped ${at(s.last.time)}: daily budget reached`;
-  return { icon: '!', words: `${NEEDS_YOU} · schedule ${s.pipeline} · ${project} · ${why}`, needsYou: true, problem: false };
 }
 
 /** The one line for a `schedules.json` that does not read (api.md §46.3): no schedule can fire. */

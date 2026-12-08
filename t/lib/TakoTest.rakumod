@@ -47,6 +47,14 @@ die "TakoTest: HOME is still the real one ($real-home); a test would write there
 die "TakoTest: TAKO_LAUNCHCTL would reach the real launchctl."
     if %*ENV<TAKO_LAUNCHCTL>.words.head.IO.basename eq 'launchctl';
 
+# No test opens a real page (api.md §47.4): `tako fire` uses TAKO_NOTIFY,
+# here a stub that appends its arguments (the url) to TAKO_FAKE_NOTIFY_LOG.
+%*ENV<TAKO_NOTIFY> = "{$*EXECUTABLE.absolute} {$?FILE.IO.parent.parent.add('bin/fake-notify.raku').absolute}";
+%*ENV<TAKO_FAKE_NOTIFY_LOG> = $*TMPDIR.add("tako-notify-{$*PID}-{(^1_000_000_000).pick}.jsonl").absolute;
+%*ENV<TAKO_FAKE_NOTIFY_FAIL>:delete;
+die "TakoTest: TAKO_NOTIFY would reach the real open."
+    if %*ENV<TAKO_NOTIFY>.words.head.IO.basename eq 'open' || !%*ENV<TAKO_NOTIFY>.words;
+
 #| The HOME this test process was started with (fixtures scrub it); never
 #| hand it to a server, a runner or a child.
 sub real-home(--> Str) is export { $real-home }

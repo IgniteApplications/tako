@@ -22,7 +22,7 @@ import {
   parseSchedules, parseScheduleSaved, parseScheduleSwitched, parseScheduleDeleted,
   parseAccounts, parseAccountSaved, parseAccountReading, parseProjectAccount, parsePipelineAccount,
 } from './parse';
-import { STOPPED, holdPresence, type ReachSignal } from './presence';
+import { PRESENCE_RETRY_MS, STOPPED, holdPresence, type ReachSignal } from './presence';
 
 /** A request the server refused, with its status (api.md §1: 400 bad body or problems, 409 not now).
  *  `run`: the project's running run a 409 names (E4, E11); `runProject`: the E13 id of the project it belongs to (api.md
@@ -251,8 +251,9 @@ export interface Server {
   /** What every request and E58 learn about the server (api.md §37.5). Returns a stop function. */
   watch(listener: (s: ReachSignal) => void): () => void;
   /** E58 held once per browser while the page shows (api.md §37.2); what it learns goes to `watch`. Returns a stop
-   *  function. The recorded runs hold nothing. */
-  holdPresence(): () => void;
+   *  function. `onHold` hears whether this page holds it (api.md §47.3). The recorded runs hold nothing; their page counts
+   *  as the holder. */
+  holdPresence(onHold?: (holding: boolean) => void): () => void;
 }
 
 /** `leaving`: the page is being hidden or closed; the write should outlive it (fetch `keepalive`). */
@@ -467,7 +468,7 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
       listeners.add(listener);
       return () => void listeners.delete(listener);
     },
-    holdPresence: () => holdPresence(() => openStream('/api/presence'), browserLocks(), window, emit),
+    holdPresence: (onHold) => holdPresence(() => openStream('/api/presence'), browserLocks(), window, emit, PRESENCE_RETRY_MS, onHold),
     listProjects: async () => parseProjects(await getJson(fetchImpl, '/api/projects')),
     addProject: async (path) => parseAddedProject(await postJson(fetchImpl, '/api/projects', { path }, 'Adding the project refused')),
     addProjects: async (paths) => parseAddedProjects(await postJson(fetchImpl, '/api/projects', { paths }, 'Adding the projects refused')),

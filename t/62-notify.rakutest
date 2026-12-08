@@ -1,0 +1,196 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use FakeTako;
+use JSON::Fast;
+use Tako::Schedule;
+use Tako::Server;
+use Tako::App;
+
+# Notify when needed (docs/api.md §47.4, ADR-046): E13's `pages`, and `tako
+# fire` opening Tako's page in the background for a failed fire, a
+# daily-budget skip and a run that stops needing you, only when no page is
+# open. TAKO_NOTIFY is TakoTest's stand-in (t/bin/fake-notify.raku): no test
+# runs the real `open`, none touches the real ~/.tako or port 8256.
+
+my $win   = $*DISTRO.is-win;
+my $calls = %*ENV<TAKO_FAKE_NOTIFY_LOG>.IO;
+
+sub opened(--> List) { $calls.e ?? $calls.lines.map({ from-json($_)<args> }).List !! () }
+sub reset-opened() { $calls.unlink if $calls.e }
+sub wait-for(&cond, Real $s = 15 --> Bool) {
+    my $until = now + $s;
+    until cond() { return False if now > $until; sleep 0.05 }
+    True
+}
+
+#| A scratch HOME with one schedule s1: pipeline update-docs in the folder shop.
+sub home-with-schedule(--> IO::Path) {
+    my $h = temp-home();
+    write-schedules([%( id => 's1', project => '/Users/you/dev/shop', pipeline => 'update-docs', time => '07:00',
+                        days => 'weekdays', on => True, budget => { cost => 3.0 } ),], home => $h);
+    $h
+}
+
+my @caffeinate = '/bin/sh', '-c', 'exec sleep 60', 'sh';
+
+#| Runs `tako fire s1` against a FakeTako; the exit code, the fake's port and the fire.log lines (without the time).
+sub fire(IO::Path $h, *%fake) {
+    my $fake = FakeTako.new(|%fake.grep(*.key ne 'rows').Hash, rows => (%fake<rows> // ()).list).start;
+    LEAVE $fake.stop;
+    my $code = fire-schedule('s1', home => $h, serve => ('false',), port => $fake.port, poll => 0.05, :@caffeinate);
+    ($code, $fake.port, |fire-log-file($h).lines.map(*.words.skip.join(' ')))
+}
+
+my %fired   = outcome => 'fired', run => 'r1', project => '-p', seq => 1;
+my $running = %( state => 'running', waits => [] );
+
+subtest 'the default can never reach the real open' => {
+    my @cmd = notify-command();
+    nok @cmd.head.IO.basename eq 'open', 'TakoTest points TAKO_NOTIFY at the stand-in';
+    is @cmd.tail.IO.basename, 'fake-notify.raku', 'the stand-in';
+    {
+        temp %*ENV<TAKO_NOTIFY> = "";
+        is-deeply notify-command(), ('/usr/bin/open', '-g'), 'unset (empty): open -g (only looked at, never run)';
+    }
+    nok recorded-names(%( PATH => '/bin', TAKO_NOTIFY => 'x', TAKO_CLAUDE => 'c' )).grep('TAKO_NOTIFY'),
+        'TAKO_NOTIFY is not recorded, so no plist carries a stand-in';
+    reset-opened;
+    is notify('http://127.0.0.1:1/?project=-p&run=r1'), Nil, 'notify: Nil when it worked';
+    is-deeply opened(), (['http://127.0.0.1:1/?project=-p&run=r1'],), 'the url goes as one argument, unchanged';
+    {
+        temp %*ENV<TAKO_FAKE_NOTIFY_FAIL> = '1';
+        is notify('x'), 'No browser to open it', 'a failure gives its error output';
+    }
+    like notify('x', notify => ('/nonexistent/open', '-g')), /'cannot run /nonexistent/open'/,
+        'no open (Linux, Windows): a reason, no exception';
+}
+
+subtest 'a notify command that hangs is ended, so tako fire goes on (§47.4)' => {
+    plan :skip-all('no sh on Windows') if $win;
+    my $pidf = temp-dir('tako-notify-hang').add('pid');
+    my $t0 = now;
+    like notify('x', notify => ('/bin/sh', '-c', "echo \$\$ > $pidf; exec sleep 60", 'sh'), wait => 1),
+        /'did not end within 1 s'/, 'a reason, after the wait';
+    ok now - $t0 < 10, 'it did not wait for the command';
+    my $pid = $pidf.slurp.trim;
+    ok wait-for({ run('kill', '-0', $pid, :out, :err).exitcode != 0 }, 5), 'the command is gone (no zombie)';
+}
+
+subtest 'E13 pages: how many pages are open (§47.4)' => {
+    my $repo = make-repo();
+    my $s = Tako::Server.new(:$repo, port => 0, home => temp-home(), claude => fake-command(),
+                             dist => temp-dir('tako-dist'), poll => 0.2, ping => 0.2).start;
+    LEAVE .stop with $s;
+    my $r = http-request($s.port, 'GET', '/api/projects');
+    is $r<json><pages>, 0, 'no page: 0';
+    ok $r<json><projects> ~~ Positional, 'projects as before';
+    my $conn = await IO::Socket::Async.connect('127.0.0.1', $s.port);
+    $conn.Supply.tap(-> $ { }, done => -> { Nil }, quit => -> $ { Nil });
+    await $conn.print("GET /api/presence HTTP/1.1\r\nHost: 127.0.0.1:{$s.port}\r\n\r\n");
+    ok wait-for({ $s.presence == 1 }), 'a presence stream';
+    is http-request($s.port, 'GET', '/api/projects')<json><pages>, 1, 'one page: 1';
+    is pages-open($s.port), 1, 'pages-open reads it';
+    $conn.close;
+    ok wait-for({ http-request($s.port, 'GET', '/api/projects')<json><pages> == 0 }, 5), 'closed: 0 again';
+
+    # A page that drops its stream and reconnects (EventSource does) counts once.
+    my sub open-stream() {
+        my $c = await IO::Socket::Async.connect('127.0.0.1', $s.port);
+        $c.Supply.tap(-> $ { }, done => -> { Nil }, quit => -> $ { Nil });
+        await $c.print("GET /api/presence HTTP/1.1\r\nHost: 127.0.0.1:{$s.port}\r\n\r\n");
+        $c
+    }
+    my ($a, $b) = open-stream(), open-stream();
+    ok wait-for({ pages-open($s.port) == 2 }), 'two pages: 2';
+    $a.close;
+    ok wait-for({ pages-open($s.port) == 1 }, 5), 'one drops: 1';
+    $a = open-stream();
+    ok wait-for({ pages-open($s.port) == 2 }), 'it reconnects: 2, not 3';
+    .close for $a, $b;
+    ok wait-for({ pages-open($s.port) == 0 }, 5), 'both gone: 0';
+}
+
+subtest 'tako fire opens the page for each §47.4 case when no page is open' => {
+    plan :skip-all('tako fire is macOS only; no sh on Windows') if $win;
+    # url: after http://127.0.0.1:<port>/ ; '' is the root page, whose `! N` line atop Runs shows a schedule.
+    my @cases =
+        %( name => 'E79 failed', fake => { fire => { outcome => 'failed', error => 'There is no template "update-docs" in shop.' } },
+           code => 0, url => '', lines => ('s1 failed: There is no template "update-docs" in shop. · opened the page',) ),
+        %( name => 'E79 refused (404)', fake => { fire => { error => 'There is no schedule s1.' }, fire-status => 404 },
+           code => 1, url => '', lines => ('s1 failed: There is no schedule s1. · opened the page',) ),
+        %( name => 'E79 gave no answer', fake => { silent => True },
+           code => 1, url => '', lines => ('s1 failed: Tako did not answer POST /api/schedules/s1/fire. · opened the page',) ),
+        %( name => 'a daily-budget skip', fake => { fire => { outcome => 'skipped', why => 'daily-budget', error => 'The week is at 21%.' } },
+           code => 0, url => '', lines => ('s1 skipped daily-budget · opened the page',) ),
+        %( name => 'a gate', fake => { fire => %fired, rows => [$running, %( state => 'waiting', waits => [{ block => 'g', reason => 'gate' },] )] },
+           code => 0, url => '?project=-p&run=r1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
+        %( name => 'a result to merge', fake => { fire => %fired,
+             rows => [%( state => 'finished', waits => [], worktrees => [{ state => 'committed', files => ['a.md'] },] ),] },
+           code => 0, url => '?project=-p&run=r1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
+        %( name => 'a budget pause', fake => { fire => %( |%fired, project => '-Users-you-dev-shop' ),
+             rows => [%( state => 'paused', waits => [], pause => { reason => 'budget' } ),] },
+           code => 0, url => '?project=-Users-you-dev-shop&run=r1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
+        # A run id is any folder name (Runs.rakumod run-id-ok): URLSearchParams must read back exactly
+        # this value (checked against node's URLSearchParams); `+` as %2B, not a space.
+        %( name => 'an odd run id', fake => { fire => %( |%fired, run => "r 1&x=+ü#%" ),
+             rows => [%( id => "r 1&x=+ü#%", state => 'waiting', waits => [{ block => 'g', reason => 'gate' },] ),] },
+           code => 0, url => '?project=-p&run=r%201%26x%3D%2B%C3%BC%23%25',
+           lines => ("s1 fired r 1&x=+ü#%", "s1 needs you (r 1&x=+ü#%) · opened the page") );
+    for @cases -> %c {
+        reset-opened;
+        my ($code, $port, @lines) = fire(home-with-schedule(), |%c<fake>);
+        is $code, %c<code>, "%c<name>: exit %c<code>";
+        is-deeply opened(), (["http://127.0.0.1:$port/%c<url>"],), "%c<name>: one open, the right url";
+        is-deeply @lines.List, %c<lines>, "%c<name>: the fire.log lines";
+    }
+
+    reset-opened;
+    my $n = home-with-schedule();
+    my $port = do { my $t = IO::Socket::Async.listen('127.0.0.1', 0).tap; my $p = await $t.socket-port; $t.close; $p };
+    is fire-schedule('s1', home => $n, :$port, timeout => 20,
+                     serve => ($*EXECUTABLE.absolute, '-e', 'note "no raku for you"; exit 1')), 1, 'no Tako: exit 1';
+    is-deeply opened(), (), 'no Tako answered: no page to open';
+    like fire-log-file($n).slurp, /' s1 failed: Tako did not start: no raku for you · page not opened: no Tako runs' \n $/,
+        'the line says so';
+}
+
+subtest 'tako fire stays quiet: nothing to tell, or a page is open' => {
+    plan :skip-all('tako fire is macOS only; no sh on Windows') if $win;
+    my @quiet =
+        %( name => 'skipped open', fake => { fire => { outcome => 'skipped', why => 'open', run => 'r0', project => '-p' } },
+           lines => ('s1 skipped open (r0)',) ),
+        %( name => 'skipped off', fake => { fire => { outcome => 'skipped', why => 'off' } }, lines => ('s1 skipped off',) ),
+        %( name => 'ended, nothing to merge', fake => { fire => %fired,
+             rows => [%( state => 'finished', waits => [], worktrees => [{ state => 'committed', files => [] },] ),] },
+           lines => ('s1 fired r1',) ),
+        %( name => "a chat's turn", fake => { fire => %fired, rows => [%( state => 'running', waits => [{ block => 'c', reason => 'turn' },] ),] },
+           lines => ('s1 fired r1',) ),
+        %( name => 'three failed reads', fake => { fire => %fired, rows => [$running, 'fail', 'fail', 'fail'] },
+           lines => ('s1 fired r1',) ),
+        %( name => 'a page is open: failed', fake => { pages => 1, fire => { outcome => 'failed', error => 'boom' } },
+           lines => ('s1 failed: boom',) ),
+        %( name => 'a page is open: daily-budget skip', fake => { pages => 1, fire => { outcome => 'skipped', why => 'daily-budget' } },
+           lines => ('s1 skipped daily-budget',) ),
+        %( name => 'a page is open: a gate', fake => { pages => 2, fire => %fired,
+             rows => [%( state => 'waiting', waits => [{ block => 'g', reason => 'gate' },] ),] },
+           lines => ('s1 fired r1',) );
+    for @quiet -> %c {
+        reset-opened;
+        my ($code, $, @lines) = fire(home-with-schedule(), |%c<fake>);
+        is $code, 0, "%c<name>: exit 0";
+        is-deeply opened(), (), "%c<name>: no page opened";
+        is-deeply @lines.List, %c<lines>, "%c<name>: the fire.log lines";
+    }
+}
+
+subtest 'a page that cannot be opened is ignored and logged' => {
+    plan :skip-all('tako fire is macOS only; no sh on Windows') if $win;
+    temp %*ENV<TAKO_FAKE_NOTIFY_FAIL> = '1';
+    my ($code, $, @lines) = fire(home-with-schedule(), fire => %fired,
+                                 rows => [%( state => 'waiting', waits => [{ block => 'q', reason => 'question' },] ),]);
+    is $code, 0, 'exit 0 all the same';
+    is-deeply @lines.List, ('s1 fired r1', 's1 needs you (r1) · page not opened: No browser to open it'), 'the reason in fire.log';
+}
+
+done-testing;

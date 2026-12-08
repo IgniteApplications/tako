@@ -9,6 +9,7 @@ unit module Tako::Schedule;
 use JSON::Fast;
 use NativeCall;
 use Tako::App;
+use Tako::State;
 
 our constant LABEL-PREFIX = 'local.tako.schedule.';
 our constant FIRE-LOG-MAX = 5 * 1024 * 1024;
@@ -326,24 +327,37 @@ sub fire-line(IO() $home, Str $id, Str $text) is export {
 #| holds `caffeinate -i -w <pid>` while the run's E1 row is `running` with
 #| no wait, reading it every `poll` seconds, and lets go at anything else or
 #| after three failed reads. Each fire ends with one line in fire.log.
+#| §47.4: a failed fire, a daily-budget skip, and a run that stops needing
+#| you open Tako's page in the background (`notify`) when E13's `pages` is
+#| 0; the line says ` · opened the page` or ` · page not opened: <why>` (a
+#| wait gets its own line).
 #| Returns the exit code: 1 when no Tako answered or E79 did not, else 0.
 sub fire-schedule(Str $id, IO() :$home!, :@serve!, Int :$port = 8256, Str :$checkout = '',
          :@caffeinate = ('/usr/bin/caffeinate',), Real :$poll = 30, :&pause = &sleep, Real :$timeout = 30,
-         :&say = -> $ { } --> Int) is export {
+         :@notify = notify-command(), :&say = -> $ { } --> Int) is export {
     my $log = fire-log-file($home);
     $log.parent.mkdir;
     $log.rename($home.add('.tako/fire.log.1')) if $log.e && $log.s > FIRE-LOG-MAX;
     my &line = -> Str $text { fire-line($home, $id, $text); say("$id $text") };
 
-    my &failed = -> Str $error {
+    # The root page for a failed or skipped fire: its `! N` line atop Runs
+    # shows it (there is no link to a schedule row); a run's own tab for a
+    # wait (url.ts tabFromUrl). '' when a page is open: that page tells you.
+    my $root = "http://127.0.0.1:$port/";
+    my &told = -> Str $url {
+        pages-open($port) ?? ''
+          !! do with notify($url, :@notify) { " · page not opened: {.subst(/\s+/, ' ', :g)}" } else { ' · opened the page' }
+    };
+
+    my &failed = -> Str $error, Bool :$up = True {
         log-schedule(%( schedule => $id, outcome => 'failed', :$error ), :$home);
-        line("failed: $error");
+        line("failed: $error" ~ ($up ?? told($root) !! ' · page not opened: no Tako runs'));
         1
     };
     my $why = '';
     my $found = app-open(:$port, :$home, cwd => $home, :@serve, :$checkout, :$timeout,
                          tell => -> $m, :$log { $why = $m }, open-url => -> $ { });
-    return failed($why || "No Tako answered on port $port.") without $found;
+    return failed($why || "No Tako answered on port $port.", :!up) without $found;
 
     # A fire Tako refused (404, 409) or did not answer is a schedule-log
     # line too, so the schedule's row says why (§44.5); the failures the
@@ -354,24 +368,75 @@ sub fire-schedule(Str $id, IO() :$home!, :@serve!, Int :$port = 8256, Str :$chec
     return failed(%a<error> // "HTTP $r<status>") if $r<status> != 200;
     given %a<outcome> // '' {
         when 'skipped' {
-            line("skipped {%a<why>}" ~ (%a<run> ?? " ({%a<run>})" !! ''));
+            line("skipped {%a<why>}" ~ (%a<run> ?? " ({%a<run>})" !! '')
+                 ~ ((%a<why> // '') eq 'daily-budget' ?? told($root) !! ''));
             return 0;
         }
         when 'fired' { line("fired %a<run>") }
         default {
-            line("failed: {%a<error> // 'no outcome'}");
+            my $error = %a<error> // 'no outcome';
+            line("failed: $error" ~ told($root));
             return 0;
         }
     }
 
-    hold-awake(%a<project>, %a<run>, :$port, :@caffeinate, :$poll, :&pause);
+    my $row = hold-awake(%a<project>, %a<run>, :$port, :@caffeinate, :$poll, :&pause);
+    if $row && needs-you(~($row<state> // ''), ($row<waits> // []).list, $row<worktrees>, $row<pause>) {
+        my $t = told("{$root}?project={url-part(~%a<project>)}&run={url-part(~%a<run>)}");
+        line("needs you (%a<run>)$t") if $t;
+    }
     0
+}
+
+# --- Open the page when no page is open (§47.4) ------------------------------------------
+
+#| The open command: TAKO_NOTIFY (words) when set, else `/usr/bin/open -g`
+#| (macOS: opens the url in the browser without bringing it forward). The
+#| url follows as argv, never through a shell.
+sub notify-command(--> List) is export {
+    my @set = (%*ENV<TAKO_NOTIFY> // '').words;
+    @set ?? @set.List !! ('/usr/bin/open', '-g')
+}
+
+#| Opens `url` in the background: Nil when it worked, else why not (its
+#| error output). Never dies, also where `open` is missing; a command still
+#| running after `wait` s is killed, so it cannot hold `tako fire` (and its
+#| caffeinate) up.
+sub notify(Str $url, :@notify = notify-command(), Real :$wait = 10 --> Str) is export {
+    my $p = Proc::Async.new(|@notify, $url);
+    my $err = '';
+    # A program that cannot start quits both supplies: handled, or it kills tako fire.
+    $p.stdout.tap(-> $ { }, quit => -> $ { }); $p.stderr.tap(-> $e { $err ~= $e }, quit => -> $ { });
+    my $done = try $p.start;
+    return "cannot run {@notify.head}: {$!.message}" without $done;
+    await Promise.anyof($done, Promise.in($wait));
+    unless $done {
+        try $p.kill(SIGKILL);
+        try await Promise.anyof($done, Promise.in(5));
+        return "{@notify.head.IO.basename} did not end within $wait s";
+    }
+    my $proc = try $done.result;
+    return "cannot run {@notify.head}: {$!.message}" without $proc;
+    $proc.exitcode == 0 ?? Nil !! ($err.trim || "exit {$proc.exitcode}")
+}
+
+#| A query value as URLSearchParams reads it: every byte outside
+#| A-Z a-z 0-9 - . _ ~ as %XX.
+sub url-part(Str $s --> Str) {
+    $s.encode.list.map({ .chr ~~ /<[A..Za..z0..9\-._~]>/ ?? .chr !! '%' ~ .fmt('%02X') }).join
+}
+
+#| How many pages are open: E13's `pages` (§47.4). No answer counts as 0.
+sub pages-open(Int $port --> Int) is export {
+    my $r = http-json($port, 'GET', '/api/projects', wait => 10);
+    $r && $r<status> == 200 && $r<json> ~~ Associative && $r<json><pages> ~~ Int ?? $r<json><pages> !! 0
 }
 
 #| §44.3 step 4: `caffeinate -i -w <own pid>` while the run's E1 row (of
 #| project `project`) is `running` with no wait; read every `poll` s. Any
 #| other row, or three failed reads in a row, lets go: caffeinate is stopped.
-sub hold-awake(Str $project, Str $run, Int :$port!, :@caffeinate!, Real :$poll!, :&pause!) {
+#| Returns the row that let go; Nil after three failed reads.
+sub hold-awake(Str $project, Str $run, Int :$port!, :@caffeinate!, Real :$poll!, :&pause! --> Associative) {
     my $awake = Proc::Async.new(|@caffeinate, '-i', '-w', ~$*PID);
     $awake.stdout.tap(-> $ { }); $awake.stderr.tap(-> $ { });
     my $done = $awake.start;
@@ -383,10 +448,10 @@ sub hold-awake(Str $project, Str $run, Int :$port!, :@caffeinate!, Real :$poll!,
         my $row = $rows && $rows<status> == 200 && $rows<json> ~~ Associative
             ?? ($rows<json><runs> // []).first({ $_ ~~ Associative && .<id> eq $run }) !! Nil;
         unless $row {
-            last if ++$misses >= 3;
+            return Nil if ++$misses >= 3;
             next;
         }
         $misses = 0;
-        last unless ($row<state> // '') eq 'running' && !($row<waits> // []).elems;
+        return $row unless ($row<state> // '') eq 'running' && !($row<waits> // []).elems;
     }
 }

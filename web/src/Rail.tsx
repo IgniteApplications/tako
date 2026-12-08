@@ -2,6 +2,8 @@ import type { ReactElement } from 'react';
 import { VIEWS, type View } from './workspace';
 import type { QuitAnswer } from './contract';
 import { QuitTako } from './QuitTako';
+import { NotifyBell } from './NotifyBell';
+import type { Notifier } from './notify';
 import styles from './App.module.css';
 
 /** Inline 16px icons: nothing is loaded (style.md "Rail"). */
@@ -46,9 +48,11 @@ const WORDS: Record<View, string> = { runs: 'Runs', pipelines: 'Pipelines', hist
 export const viewWord = (v: View) => WORDS[v];
 
 /** The thin rail (api.md §18.5, §27.5, §39.4, §43.7): Runs, Pipelines, History, Sessions, Snippets, Spend; one view at a time. While another view shows, Runs carries
- *  `! N`: the runs that need you over all projects. At its foot Quit Tako (api.md §37.6), with a live server only. */
-export function Rail({ view, needs, onView, quit, projectName = (id) => id, runName = (_p, id) => id }: {
+ *  `! N`: the runs that need you over all projects. At its foot the bell (api.md §47.3), where the browser has
+ *  notifications, and Quit Tako (api.md §37.6), with a live server only. */
+export function Rail({ view, needs, onView, quit, bell, projectName = (id) => id, runName = (_p, id) => id }: {
   view: View; needs: number; onView: (v: View) => void; quit?: (force: boolean) => Promise<QuitAnswer>; projectName?: (id: string) => string;
+  bell?: { notifier: Notifier; on: boolean; onChange: (on: boolean) => void };
   /** How a run is named (api.md §27.1), for Quit Tako's list of the work. */
   runName?: (project: string, run: string) => string;
 }) {
@@ -69,9 +73,10 @@ export function Rail({ view, needs, onView, quit, projectName = (id) => id, runN
           {v === 'runs' && view !== 'runs' && needs > 0 && <span className={styles.railNeeds} aria-hidden="true">! {needs}</span>}
         </button>
       ))}
-      {quit && (
+      {(bell || quit) && (
         <div className={styles.railFoot}>
-          <QuitTako quit={quit} projectName={projectName} runName={runName} />
+          {bell && <NotifyBell notifier={bell.notifier} on={bell.on} onChange={bell.onChange} />}
+          {quit && <QuitTako quit={quit} projectName={projectName} runName={runName} />}
         </div>
       )}
     </nav>
