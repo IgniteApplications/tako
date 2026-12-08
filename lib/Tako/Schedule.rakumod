@@ -342,8 +342,10 @@ sub fire-schedule(Str $id, IO() :$home!, :@serve!, Int :$port = 8256, Str :$chec
 
     # The root page for a failed or skipped fire: its `! N` line atop Runs
     # shows it (there is no link to a schedule row); a run's own tab for a
-    # wait (url.ts tabFromUrl). '' when a page is open: that page tells you.
+    # wait (url.ts tabFromUrl). Every url carries new=1: the page shows its
+    # first answer as new, not as a baseline. '' when a page is open: that page tells you.
     my $root = "http://127.0.0.1:$port/";
+    my $root-new = "{$root}?new=1";
     my &told = -> Str $url {
         pages-open($port) ?? ''
           !! do with notify($url, :@notify) { " · page not opened: {.subst(/\s+/, ' ', :g)}" } else { ' · opened the page' }
@@ -351,7 +353,7 @@ sub fire-schedule(Str $id, IO() :$home!, :@serve!, Int :$port = 8256, Str :$chec
 
     my &failed = -> Str $error, Bool :$up = True {
         log-schedule(%( schedule => $id, outcome => 'failed', :$error ), :$home);
-        line("failed: $error" ~ ($up ?? told($root) !! ' · page not opened: no Tako runs'));
+        line("failed: $error" ~ ($up ?? told($root-new) !! ' · page not opened: no Tako runs'));
         1
     };
     my $why = '';
@@ -369,20 +371,20 @@ sub fire-schedule(Str $id, IO() :$home!, :@serve!, Int :$port = 8256, Str :$chec
     given %a<outcome> // '' {
         when 'skipped' {
             line("skipped {%a<why>}" ~ (%a<run> ?? " ({%a<run>})" !! '')
-                 ~ ((%a<why> // '') eq 'daily-budget' ?? told($root) !! ''));
+                 ~ ((%a<why> // '') eq 'daily-budget' ?? told($root-new) !! ''));
             return 0;
         }
         when 'fired' { line("fired %a<run>") }
         default {
             my $error = %a<error> // 'no outcome';
-            line("failed: $error" ~ told($root));
+            line("failed: $error" ~ told($root-new));
             return 0;
         }
     }
 
     my $row = hold-awake(%a<project>, %a<run>, :$port, :@caffeinate, :$poll, :&pause);
     if $row && needs-you(~($row<state> // ''), ($row<waits> // []).list, $row<worktrees>, $row<pause>) {
-        my $t = told("{$root}?project={url-part(~%a<project>)}&run={url-part(~%a<run>)}");
+        my $t = told("{$root}?project={url-part(~%a<project>)}&run={url-part(~%a<run>)}&new=1");
         line("needs you (%a<run>)$t") if $t;
     }
     0

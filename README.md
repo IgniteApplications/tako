@@ -732,8 +732,8 @@ can be scheduled.
   one skipped for the daily budget, or a run that stops and needs you (a
   gate, a question, a refused command, a result to merge, a budget pause)
   opens Tako in your browser in the background, once: the run's tab, or
-  the Runs list for a schedule. That page shows `(N) Tako` in its tab; with
-  the bell on (rail foot), a banner only for what needs you after that.
+  the Runs list for a schedule. That page shows `(N) Tako` in its tab, a
+  dot on its icon, and with the bell on (rail foot) a banner for it.
   `~/.tako/fire.log` says `· opened the page` or why not. With a page
   already open, `tako fire` opens nothing: that page tells you. A run you
   started by hand that waits with no page open still alerts no one.

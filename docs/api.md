@@ -9037,11 +9037,20 @@ plus a broken `schedules.json` once. Each gets a **key** built from facts:
 **New** = a key in this E33 answer that was not in the page's previous one.
 The first answer after a page loads only sets the baseline: a reload never
 notifies. Nothing is stored; a key that goes and comes back is new again.
+**Except a page loaded with `new=1`** (only `tako fire` adds it, 47.4): its
+first answer has no baseline, so every key in it is new and the other 47.3
+rules apply (with the bell on, it banners for the wait that opened it). The
+baseline waits for the `tako-presence` lock: answers before it is granted
+leave every key new, so the first answer that holds it banners. The
+page then drops `new` from the url (`history.replaceState`), so a reload
+does not repeat it (2026-12-08).
 
 ### 47.2 The tab title (always on)
 
 `document.title` is `(N) Tako` with N the rail's count, `Tako` at 0
 (index.html:7 today). Every tab, every view, updated on each E33 answer.
+**The favicon shows a dot** while N > 0, the plain icon at 0
+(index.html:6, `favicon.svg`; 2026-12-08).
 
 ### 47.3 A page notifies (browser Notification API, opt-in)
 
@@ -9054,20 +9063,21 @@ notifies. Nothing is stored; a key that goes and comes back is new again.
 | Words | Title `Tako`; body = project, then the item, then the reason (the row's or line's words of §15.1 / §46.3), runs and schedules alike: `shop · update-docs · waiting for you · gate approve`, `shop · schedule update-docs · waiting for you · not installed`. A broken file: `schedules · waiting for you · ~/.tako/schedules.json is not valid JSON; fix or delete it first.` (the home folder as `~`) |
 | Click | `window.focus()`, then what a click on that row or §46.3 line does: the run's tab, or the schedule row in Pipelines. Several: the one the banner names. The banner closes |
 | Hidden tabs | E33 now polls while hidden too (today it skips them, App.tsx:539), so title and banner work in the background. Usage stays visible-only |
+| Schedule panel | While the bell is off, one hint line: "Turn on the bell (rail foot) to get a banner when it needs you." The hint is hidden when the bell is on, blocked, or not supported (2026-12-08) |
 
 ### 47.4 No page open: `tako fire` opens the page (macOS)
 
 `tako fire` is the only Tako process alive for a 07:00 run with no page
 (§44.3), and it already watches the run until its first wait. It opens
 Tako's page in the browser in the background; that page then shows
-`(N) Tako` in its tab; with the bell on, a banner only for what needs you
-after that (47.3).
+`(N) Tako` in its tab, a dot on its icon, and with the bell on a banner for
+it (`new=1`, 47.1, 47.3).
 
 | Moment | Opens |
 |---|---|
-| E79 refused (404, 409) or gave no answer; or E79 `failed` | `http://127.0.0.1:<port>/`: the `! N` line atop Runs shows it (no link names a schedule row) |
-| E79 `skipped` `daily-budget` | `http://127.0.0.1:<port>/` |
-| `hold-awake` lets go and the last row needs you (State.rakumod:525 `needs-you`) | the run's tab: `http://127.0.0.1:<port>/?project=<id>&run=<run>` (url.ts `tabFromUrl`), values percent-encoded |
+| E79 refused (404, 409) or gave no answer; or E79 `failed` | `http://127.0.0.1:<port>/?new=1`: the `! N` line atop Runs shows it (no link names a schedule row) |
+| E79 `skipped` `daily-budget` | `http://127.0.0.1:<port>/?new=1` |
+| `hold-awake` lets go and the last row needs you (State.rakumod:525 `needs-you`) | the run's tab: `http://127.0.0.1:<port>/?project=<id>&run=<run>&new=1` (url.ts `tabFromUrl`), values percent-encoded |
 | No Tako answered (step 2): there is no page to open | nothing (` · page not opened: no Tako runs`) |
 | `skipped` `open` or `off`; the run ended with nothing to merge; three failed reads | nothing |
 

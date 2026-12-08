@@ -62,6 +62,41 @@ export const targetId = (t: NeedTarget): string =>
 /** The tab title (api.md §47.2): `(N) Tako`, `Tako` at 0. */
 export const tabTitle = (n: number): string => (n > 0 ? `(${n}) Tako` : 'Tako');
 
+/** The tab icon: with a dot while the rail's `! N` is above 0, the plain one at 0. */
+export const faviconHref = (n: number): string => (n > 0 ? '/favicon-dot.svg' : '/favicon.svg');
+
+/** Points the page's `<link rel="icon">` at `href`; adds one when the page has none. */
+export function showFavicon(href: string): void {
+  let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (link === null) {
+    link = document.createElement('link');
+    link.rel = 'icon';
+    link.type = 'image/svg+xml';
+    document.head.appendChild(link);
+  }
+  if (link.getAttribute('href') !== href) link.setAttribute('href', href);
+}
+
+/** `tako fire` opened this page for what needs you (`new=1`, ADR-046): its first E33 answer is all new, not a baseline. */
+export const openedForNew = (): boolean => new URLSearchParams(window.location.search).get('new') === '1';
+
+/** Takes `new` out of the URL (replaced, not pushed), so a reload is an ordinary load. */
+export function dropNewFlag(): void {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has('new')) return;
+  url.searchParams.delete('new');
+  url.search = url.searchParams.toString().replace(/\+/g, '%20');
+  window.history.replaceState(window.history.state, '', url);
+}
+
+/** The Schedule panel's line about the bell: while it could be turned on (off, or never asked); not when it is on, blocked,
+ *  or the browser has none. */
+export function bellHintShown(notifier: Notifier | null, on: boolean): boolean {
+  if (notifier === null) return false;
+  const p = notifier.permission();
+  return p !== 'denied' && !(on && p === 'granted');
+}
+
 /** A schedule's banner words (api.md §47.3): project, the schedule, then why, as a run's banner. */
 export const scheduleBannerWords = (project: string, pipeline: string, why: string): string =>
   `${project} · schedule ${pipeline} · ${NEEDS_YOU} · ${why}`;

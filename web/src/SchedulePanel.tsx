@@ -11,6 +11,9 @@ import { shownError } from './presence';
 import styles from './DetailPanel.module.css';
 import own from './Schedule.module.css';
 
+/** The Schedule panel's line while the bell is off (ADR-046). */
+export const BELL_HINT = 'Turn on the bell (rail foot) to get a banner when it needs you.';
+
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** The lines under the form (api.md §44.11), always shown: where the run starts, when it fires, when it is skipped. */
@@ -30,7 +33,7 @@ export interface ScheduleFormDraft { typed: NewRunDraft | null; when: ScheduleDr
  *  and the time, a required budget with E38's estimate, and Save schedule (E76). `editing`: Edit, the form filled in and
  *  saved with its id. A 200 with `installed: false` shows launchctl's words and Try again (E77 on). */
 export function SchedulePanel({
-  project, projectName, pipeline, editing, load, estimate, usage, dailyPause, save, switchOn, onSaved, onClose, kept = null, onDraft, projectAccount = null, usageOf, dailyBudgetOf,
+  project, projectName, pipeline, editing, load, estimate, usage, dailyPause, bellHint = false, save, switchOn, onSaved, onClose, kept = null, onDraft, projectAccount = null, usageOf, dailyBudgetOf,
 }: {
   /** An account's daily share setting (api.md §45.6): with two or more accounts, the line about a paused day follows the
    *  setting of the account the schedule's runs use, not `dailyPause`. */
@@ -53,6 +56,8 @@ export function SchedulePanel({
   usage: ClaudeUsage | null;
   /** The daily budget's mode is `pause` (api.md §32.2): one more line. */
   dailyPause: boolean;
+  /** The bell could be turned on but is not (ADR-046): one line that says where it is. */
+  bellHint?: boolean;
   /** E76; refused, it throws the server's words. */
   save: (body: ScheduleBody) => Promise<ScheduleSaved>;
   /** E77 on: Try again. */
@@ -266,6 +271,7 @@ export function SchedulePanel({
         />
         <div className={own.lines}>
           {scheduleLines(when.time || '…', pausing).map((line) => <p key={line} className={styles.hint}>{line}</p>)}
+          {bellHint && <p className={styles.hint} data-bell-hint>{BELL_HINT}</p>}
         </div>
         <div className={styles.footer}>
           {refused !== null && <p role="alert" className={styles.error}>{refused}</p>}

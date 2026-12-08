@@ -113,29 +113,29 @@ subtest 'E13 pages: how many pages are open (§47.4)' => {
 
 subtest 'tako fire opens the page for each §47.4 case when no page is open' => {
     plan :skip-all('tako fire is macOS only; no sh on Windows') if $win;
-    # url: after http://127.0.0.1:<port>/ ; '' is the root page, whose `! N` line atop Runs shows a schedule.
+    # url: after http://127.0.0.1:<port>/ ; '?new=1' is the root page, whose `! N` line atop Runs shows a schedule.
     my @cases =
         %( name => 'E79 failed', fake => { fire => { outcome => 'failed', error => 'There is no template "update-docs" in shop.' } },
-           code => 0, url => '', lines => ('s1 failed: There is no template "update-docs" in shop. · opened the page',) ),
+           code => 0, url => '?new=1', lines => ('s1 failed: There is no template "update-docs" in shop. · opened the page',) ),
         %( name => 'E79 refused (404)', fake => { fire => { error => 'There is no schedule s1.' }, fire-status => 404 },
-           code => 1, url => '', lines => ('s1 failed: There is no schedule s1. · opened the page',) ),
+           code => 1, url => '?new=1', lines => ('s1 failed: There is no schedule s1. · opened the page',) ),
         %( name => 'E79 gave no answer', fake => { silent => True },
-           code => 1, url => '', lines => ('s1 failed: Tako did not answer POST /api/schedules/s1/fire. · opened the page',) ),
+           code => 1, url => '?new=1', lines => ('s1 failed: Tako did not answer POST /api/schedules/s1/fire. · opened the page',) ),
         %( name => 'a daily-budget skip', fake => { fire => { outcome => 'skipped', why => 'daily-budget', error => 'The week is at 21%.' } },
-           code => 0, url => '', lines => ('s1 skipped daily-budget · opened the page',) ),
+           code => 0, url => '?new=1', lines => ('s1 skipped daily-budget · opened the page',) ),
         %( name => 'a gate', fake => { fire => %fired, rows => [$running, %( state => 'waiting', waits => [{ block => 'g', reason => 'gate' },] )] },
-           code => 0, url => '?project=-p&run=r1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
+           code => 0, url => '?project=-p&run=r1&new=1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
         %( name => 'a result to merge', fake => { fire => %fired,
              rows => [%( state => 'finished', waits => [], worktrees => [{ state => 'committed', files => ['a.md'] },] ),] },
-           code => 0, url => '?project=-p&run=r1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
+           code => 0, url => '?project=-p&run=r1&new=1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
         %( name => 'a budget pause', fake => { fire => %( |%fired, project => '-Users-you-dev-shop' ),
              rows => [%( state => 'paused', waits => [], pause => { reason => 'budget' } ),] },
-           code => 0, url => '?project=-Users-you-dev-shop&run=r1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
+           code => 0, url => '?project=-Users-you-dev-shop&run=r1&new=1', lines => ('s1 fired r1', 's1 needs you (r1) · opened the page') ),
         # A run id is any folder name (Runs.rakumod run-id-ok): URLSearchParams must read back exactly
         # this value (checked against node's URLSearchParams); `+` as %2B, not a space.
         %( name => 'an odd run id', fake => { fire => %( |%fired, run => "r 1&x=+ü#%" ),
              rows => [%( id => "r 1&x=+ü#%", state => 'waiting', waits => [{ block => 'g', reason => 'gate' },] ),] },
-           code => 0, url => '?project=-p&run=r%201%26x%3D%2B%C3%BC%23%25',
+           code => 0, url => '?project=-p&run=r%201%26x%3D%2B%C3%BC%23%25&new=1',
            lines => ("s1 fired r 1&x=+ü#%", "s1 needs you (r 1&x=+ü#%) · opened the page") );
     for @cases -> %c {
         reset-opened;

@@ -21,7 +21,7 @@ run waits (§44.3). README "Scheduled runs" says nothing alerts him.
 - **Page notifications** are opt-in by a bell in the rail, per browser.
   Only the presence-lock holder notifies, once per answer, never while the
   page is visible and focused. A click opens the run or schedule row.
-- **Replaced 2026-12-08:** with no page open, `tako fire` posts a macOS
+- **Replaced 2026-12-08 by the next bullet (the probe showed no banner):** first decided: with no page open, `tako fire` posts a macOS
   notification (`osascript display notification`) for a failed fire, a daily-budget
   skip, and a run that stops needing you; only when E13's new `pages` is
   0. No off switch in Tako: macOS Settings turns it off.
@@ -29,14 +29,18 @@ run waits (§44.3). README "Scheduled runs" says nothing alerts him.
   (`open -g`: the run's tab for a wait, the root page otherwise). Probe 2
   (2026-12-08, real Mac): `open -g` run by a LaunchAgent opened a tab in
   the background, exit 0 (§47.8).
+- **Follow-ups 2026-12-08 (maintainer):** each url `tako fire` opens
+  carries `new=1`, so that page's first answer counts as new (then `new`
+  leaves the url); the favicon shows a dot while `! N` > 0; the Schedule
+  panel hints at the bell while it is off.
 
 ## Consequences
 
 - One wait gives one alert: the page's banner, or `tako fire` opening the
   page, never both.
 - No Script Editor banners and no macOS Settings to manage: the opened
-  page shows `(N) Tako` in its tab; with the bell on, a banner only for what
-  needs you after that.
+  page shows `(N) Tako` in its tab, a dot on its icon, and with the bell on
+  a banner for it.
 - Each open is a new browser tab, and that page keeps Tako running.
 - When no Tako runs at all, there is no page to open: fire.log says why.
 - Tests set `TAKO_NOTIFY` to a stand-in, so none opens a real page.

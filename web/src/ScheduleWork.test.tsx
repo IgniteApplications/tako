@@ -8,7 +8,7 @@ import type { ScheduleBody, ScheduleSaved, Template } from './contract';
 import { fixtureServer } from './fixtureSource';
 import { fixtureLaunchctl, fixtureScheduleFile } from './fixtureSchedules';
 import { PipelineList } from './PipelineList';
-import { SchedulePanel } from './SchedulePanel';
+import { BELL_HINT, SchedulePanel } from './SchedulePanel';
 import { pipelinesOf, showRuns } from './fixtures.test-util';
 
 beforeEach(() => window.history.replaceState(null, '', '/'));
@@ -191,11 +191,11 @@ describe('the form, alone', () => {
     name: 'nightly', source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null,
     parameters: [{ name: 'task', kind: 'text', default: null }], optional: [],
   };
-  const form = (save: (b: ScheduleBody) => Promise<ScheduleSaved>) => {
+  const form = (save: (b: ScheduleBody) => Promise<ScheduleSaved>, bellHint?: boolean) => {
     render(
       <SchedulePanel
         project="p" projectName="shop" pipeline="nightly" editing={null} load={async () => ({ templates: [t], agents: [], archived: [] })}
-        usage={null} dailyPause={false} save={save} switchOn={() => new Promise(() => {})} onSaved={() => {}} onClose={() => {}}
+        usage={null} dailyPause={false} bellHint={bellHint} save={save} switchOn={() => new Promise(() => {})} onSaved={() => {}} onClose={() => {}}
       />,
     );
     return panel('Schedule nightly in shop');
@@ -258,6 +258,18 @@ describe('the form, alone', () => {
     expect((await f.findByRole('alert')).textContent).toBe(refusal);
     // Refused: the focus is still on Save.
     expect(document.activeElement).toBe(save);
+  });
+
+  it('the bell could be turned on: one line says where it is', async () => {
+    const f = form(() => new Promise(() => {}), true);
+    await f.findByLabelText('Task');
+    expect(f.getByText(BELL_HINT)).toBeTruthy();
+  });
+
+  it('the bell on or blocked: no bell line', async () => {
+    const f = form(() => new Promise(() => {}), false);
+    await f.findByLabelText('Task');
+    expect(f.queryByText(BELL_HINT)).toBeNull();
   });
 
   it('no budget, 0 or a negative one: Save stays disabled', async () => {

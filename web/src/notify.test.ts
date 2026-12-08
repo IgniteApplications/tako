@@ -1,9 +1,9 @@
 // Tell me when something needs me (api.md §47.1, §47.2, ADR-046): the keys from E33's facts, the baseline, what is new,
 // the banner's words and the tab title. Over E33 as recorded (all-runs.json, all-runs-schedules*.json).
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { AllRunsProject, RunSummary } from './contract';
 import { parseAllRuns } from './parse';
-import { bannerBody, fileBannerWords, freshTargets, needs, scheduleBannerWords, tabTitle, targetId, type NeedTarget } from './notify';
+import { bannerBody, bellHintShown, dropNewFlag, faviconHref, fileBannerWords, freshTargets, needs, openedForNew, scheduleBannerWords, showFavicon, tabTitle, targetId, type NeedTarget, type Notifier, type Permission } from './notify';
 
 const files = import.meta.glob('../fixtures/all-runs*.json', { query: '?raw', import: 'default', eager: true });
 const recorded = (name: string) => {
@@ -100,5 +100,63 @@ describe('the banner and the title', () => {
   it('`(N) Tako`, `Tako` at 0', () => {
     expect(tabTitle(0)).toBe('Tako');
     expect(tabTitle(3)).toBe('(3) Tako');
+  });
+});
+
+describe('the tab icon\'s dot', () => {
+  afterEach(() => document.head.querySelectorAll('link[rel="icon"]').forEach((l) => l.remove()));
+  it('with a dot above 0, the plain icon at 0', () => {
+    expect(faviconHref(0)).toBe('/favicon.svg');
+    expect(faviconHref(1)).toBe('/favicon-dot.svg');
+    expect(faviconHref(7)).toBe('/favicon-dot.svg');
+  });
+  it('points the page\'s one icon link at it, adding one when there is none', () => {
+    showFavicon('/favicon-dot.svg');
+    showFavicon('/favicon.svg');
+    const links = document.head.querySelectorAll('link[rel="icon"]');
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute('href')).toBe('/favicon.svg');
+  });
+});
+
+describe('opened by `tako fire` (`new=1`)', () => {
+  afterEach(() => window.history.replaceState(null, '', '/'));
+  it('the flag is read; dropping it keeps the rest of the URL', () => {
+    window.history.replaceState(null, '', '/?project=-Users-you-dev-Tako&run=r%201&new=1');
+    expect(openedForNew()).toBe(true);
+    const entries = window.history.length;
+    dropNewFlag();
+    expect(window.history.length).toBe(entries);
+    expect(window.location.search).toBe('?project=-Users-you-dev-Tako&run=r%201');
+    expect(openedForNew()).toBe(false);
+  });
+  it('alone: the URL ends with no query', () => {
+    window.history.replaceState(null, '', '/?new=1');
+    dropNewFlag();
+    expect(window.location.href).toBe(`${window.location.origin}/`);
+  });
+  it('without the flag (or another value): not opened for new, the URL untouched', () => {
+    window.history.replaceState(null, '', '/?project=p');
+    expect(openedForNew()).toBe(false);
+    dropNewFlag();
+    expect(window.location.search).toBe('?project=p');
+    window.history.replaceState(null, '', '/?new=0');
+    expect(openedForNew()).toBe(false);
+  });
+});
+
+describe('the Schedule panel\'s bell line', () => {
+  const at = (p: Permission): Notifier => ({ permission: () => p, request: async () => p, show: () => {} });
+  it('shown while the bell could be turned on: off, or never asked', () => {
+    expect(bellHintShown(at('default'), false)).toBe(true);
+    expect(bellHintShown(at('granted'), false)).toBe(true);
+    // Kept on in another browser session but not allowed here yet: the bell shows off, so the line shows too.
+    expect(bellHintShown(at('default'), true)).toBe(true);
+  });
+  it('not shown when the bell is on, blocked, or the browser has none', () => {
+    expect(bellHintShown(at('granted'), true)).toBe(false);
+    expect(bellHintShown(at('denied'), false)).toBe(false);
+    expect(bellHintShown(at('denied'), true)).toBe(false);
+    expect(bellHintShown(null, false)).toBe(false);
   });
 });

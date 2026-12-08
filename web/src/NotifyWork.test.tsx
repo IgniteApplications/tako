@@ -8,6 +8,8 @@ import type { Server } from './data';
 import type { AllRuns, AllRunsSchedule } from './contract';
 import { fixtureServer } from './fixtureSource';
 import { BLOCKED } from './NotifyBell';
+import { BELL_HINT } from './SchedulePanel';
+import { pipelinesOf } from './fixtures.test-util';
 import { toMerge } from './status';
 
 /** The browser's Notification, as the page uses it (MDN): a permission, a request, and banners that can be clicked. */
@@ -334,5 +336,156 @@ describe('a banner when something new needs you (api.md §47.1, §47.3)', () => 
     await waitFor(() => expect(document.title).toMatch(/^\(\d+\) Tako$/));
     await answersPass(t);
     expect(FakeNotification.shown).toEqual([]);
+  });
+});
+
+describe('opened by `tako fire` with `new=1` (ADR-046)', () => {
+  const hidden = () => Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+
+  it('the first answer is all new: one banner for what opened the page; `new` leaves the URL, the run stays', async () => {
+    allowed();
+    hidden();
+    const t = changing();
+    let shownRun = '';
+    t.set((a) => {
+      const b = newGate(a);
+      shownRun = gateRun(b).id;
+      return { ...b, projects: [{ ...b.projects[0], runs: [gateRun(b)] }], schedules: [], schedulesError: null };
+    });
+    window.history.replaceState(null, '', '/?project=-Users-you-dev-Tako&run=r0&new=1');
+    open(t.server);
+    await waitFor(() => expect(FakeNotification.shown).toHaveLength(1));
+    expect(FakeNotification.shown[0].body).toMatch(/^Tako · .+ · waiting for you · approval · ask$/);
+    expect(FakeNotification.shown[0].tag).toBe(`run -Users-you-dev-Tako ${shownRun}`);
+    expect(new URLSearchParams(window.location.search).has('new')).toBe(false);
+    // Quiet answers after it: no second banner.
+    await answersPass(t);
+    expect(FakeNotification.shown).toHaveLength(1);
+  });
+
+  it('the lock granted after the first answer: the banner comes with the first answer that holds it, once', async () => {
+    allowed();
+    hidden();
+    const t = changing(false);
+    let grant: ((h: boolean) => void) | undefined;
+    const server: Server = { ...t.server, holdPresence: (onHold) => { grant = onHold; return () => {}; } };
+    t.set((a) => ({ ...newGate(a), schedules: [], schedulesError: null }));
+    window.history.replaceState(null, '', '/?new=1');
+    open(server);
+    await answersPass(t);
+    expect(FakeNotification.shown).toEqual([]);
+    act(() => grant?.(true));
+    await waitFor(() => expect(FakeNotification.shown).toHaveLength(1));
+    expect(FakeNotification.shown[0].body).toMatch(/waiting for you/);
+    await answersPass(t);
+    expect(FakeNotification.shown).toHaveLength(1);
+  });
+
+  it('alone (`/?new=1`): the banner, and the URL loses `new`', async () => {
+    allowed();
+    hidden();
+    const t = changing();
+    t.set((a) => ({ ...a, projects: a.projects.map((p) => ({ ...p, runs: [] })), schedules: [], schedulesError: 'schedules.json cannot be read.' }));
+    window.history.replaceState(null, '', '/?new=1');
+    open(t.server);
+    await waitFor(() => expect(FakeNotification.shown).toHaveLength(1));
+    expect(FakeNotification.shown[0].body).toBe('schedules · waiting for you · schedules.json cannot be read.');
+    expect(new URLSearchParams(window.location.search).has('new')).toBe(false);
+  });
+
+  it('the other rules still hold: the bell off, or the page visible and focused, gives no banner; `new` still leaves', async () => {
+    FakeNotification.permission = 'granted';
+    hidden();
+    const t = changing();
+    window.history.replaceState(null, '', '/?new=1');
+    open(t.server);
+    await answersPass(t);
+    expect(FakeNotification.shown).toEqual([]);
+    expect(new URLSearchParams(window.location.search).has('new')).toBe(false);
+  });
+
+  it('visible and focused: no banner', async () => {
+    allowed();
+    focused = true;
+    const t = changing();
+    window.history.replaceState(null, '', '/?new=1');
+    open(t.server);
+    await answersPass(t);
+    expect(FakeNotification.shown).toEqual([]);
+  });
+
+  it('without the flag: the first answer is only the baseline', async () => {
+    allowed();
+    hidden();
+    const t = changing();
+    open(t.server);
+    await answersPass(t);
+    expect(FakeNotification.shown).toEqual([]);
+  });
+});
+
+describe('the dot on the tab icon', () => {
+  const icon = () => document.head.querySelector('link[rel="icon"]')?.getAttribute('href');
+  afterEach(() => document.head.querySelectorAll('link[rel="icon"]').forEach((l) => l.remove()));
+
+  it('a dot while the rail\'s `! N` is above 0; the plain icon at 0', async () => {
+    // The page's own link, as index.html has it (earlier tests' pages added one each).
+    document.head.querySelectorAll('link[rel="icon"]').forEach((l) => l.remove());
+    const link = document.createElement('link');
+    link.rel = 'icon';
+    link.href = '/favicon.svg';
+    document.head.appendChild(link);
+    const t = changing();
+    open(t.server);
+    await waitFor(() => expect(document.title).toMatch(/^\(\d+\) Tako$/));
+    expect(icon()).toBe('/favicon-dot.svg');
+    t.set((a) => ({ ...a, projects: a.projects.map((p) => ({ ...p, runs: [] })), schedules: [], schedulesError: null }));
+    await waitFor(() => expect(document.title).toBe('Tako'));
+    expect(icon()).toBe('/favicon.svg');
+    // The same link, not a second one.
+    expect(document.head.querySelectorAll('link[rel="icon"]')).toHaveLength(1);
+  });
+});
+
+describe('the bell line in the Schedule panel', () => {
+  /** The recorded server with `nightly` in Tako, ready, so Schedule… shows on its row. */
+  const scheduleForm = async () => {
+    const server = fixtureServer();
+    await server.createTemplate('-Users-you-dev-Tako', { name: 'nightly', from: 'quick' });
+    open(server);
+    fireEvent.click(await (await pipelinesOf('Tako')).findByRole('button', { name: 'Schedule nightly' }));
+    const form = within(screen.getByRole('complementary', { name: 'Schedule nightly in Tako' }));
+    await form.findByLabelText('Task');
+    return form;
+  };
+
+  it('the bell off: the line shows; turned on from the rail, it goes', async () => {
+    const form = await scheduleForm();
+    expect(form.getByText(BELL_HINT)).toBeTruthy();
+    fireEvent.click(bell());
+    await waitFor(() => expect(bell().getAttribute('aria-label')).toBe('Notifications on'));
+    expect(form.queryByText(BELL_HINT)).toBeNull();
+  });
+
+  it('the bell on: no line', async () => {
+    allowed();
+    const form = await scheduleForm();
+    expect(form.queryByText(BELL_HINT)).toBeNull();
+  });
+
+  it('blocked: no line', async () => {
+    FakeNotification.permission = 'denied';
+    const form = await scheduleForm();
+    expect(form.queryByText(BELL_HINT)).toBeNull();
+  });
+
+  it('a browser with no Notification: no bell, no line', async () => {
+    const server = fixtureServer();
+    await server.createTemplate('-Users-you-dev-Tako', { name: 'nightly', from: 'quick' });
+    render(<App connectTo={() => Promise.resolve(server)} pollMs={20} notifications={null} />);
+    fireEvent.click(await (await pipelinesOf('Tako')).findByRole('button', { name: 'Schedule nightly' }));
+    const form = within(screen.getByRole('complementary', { name: 'Schedule nightly in Tako' }));
+    await form.findByLabelText('Task');
+    expect(form.queryByText(BELL_HINT)).toBeNull();
   });
 });

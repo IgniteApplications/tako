@@ -6,7 +6,7 @@ import type {
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
 import { STOPPED, STOPPED_GRACE_MS, shownError } from './presence';
 import { useStopped } from './useStopped';
-import { BELL_KEY, bannerBody, bellOn, browserNotifier, fileBannerWords, freshTargets, keepBell, needs as needKeys, scheduleBannerWords, tabTitle, targetId, type NeedTarget, type Notifier } from './notify';
+import { BELL_KEY, bannerBody, bellHintShown, bellOn, browserNotifier, dropNewFlag, faviconHref, fileBannerWords, freshTargets, keepBell, needs as needKeys, openedForNew, scheduleBannerWords, showFavicon, tabTitle, targetId, type NeedTarget, type Notifier } from './notify';
 import { BackContext } from './useBack';
 import { appendEvents, fold, foldName, foldStatus, movesRun, statusHistory, waitingBlocks, type BlockView, type RunView } from './fold';
 import { StatusPicker } from './StatusPicker';
@@ -183,8 +183,17 @@ export function App({
     window.addEventListener('storage', heard);
     return () => window.removeEventListener('storage', heard);
   }, []);
-  /** The keys of the previous E33 answer (api.md §47.1); null before the first, which only sets the baseline. */
-  const lastKeys = useRef<ReadonlySet<string> | null>(null);
+  /** Opened by `tako fire` for what needs you (`new=1`, ADR-046): read once, before the URL drops it. */
+  const [openedNew] = useState(openedForNew);
+  /** The keys of the previous E33 answer (api.md §47.1); null before the first, which only sets the baseline. Opened
+   *  with `new=1`: none, so the first answer is all new and gives the banner for what opened the page. */
+  const lastKeys = useRef<ReadonlySet<string> | null>(openedNew ? new Set() : null);
+  /** Opened with `new=1` and no answer read yet while holding the presence lock: the baseline waits for the lock. */
+  const newAwaitsLock = useRef(openedNew);
+  // A reload is an ordinary load: `new` leaves the URL once read.
+  useEffect(() => {
+    if (openedNew) dropNewFlag();
+  }, [openedNew]);
   const [projects, setProjects] = useState<Project[]>([]);
   /** "+ Add project" in the side head opened its panel. */
   const [addOpen, setAddOpen] = useState(false);
@@ -1444,6 +1453,11 @@ export function App({
   useEffect(() => {
     document.title = tabTitle(needsTotal);
   }, [needsTotal]);
+  // The tab icon's dot: changed only when the count crosses 0.
+  const needsAny = needsTotal > 0;
+  useEffect(() => {
+    showFavicon(faviconHref(needsAny ? 1 : 0));
+  }, [needsAny]);
   /** A group head's `! N` (api.md §46.3): its runs and its project's schedules that need you; `schedules_error` is rail-only. */
   const scheduleNeedsIn = (p: string) => schedulesNeeding.filter((s) => s.project === p).length;
   /** The active project's runs, as E33 lists them. */
@@ -1976,6 +1990,9 @@ export function App({
   // the bell on, and never while this page is visible and focused. A click goes where that row's or line's click goes.
   notice.current = (all: AllRuns) => {
     const now = needKeys(all);
+    // Opened with `new=1` and the lock not granted yet: what opened the page stays new until an answer comes with it.
+    if (newAwaitsLock.current && !holding.current) return;
+    newAwaitsLock.current = false;
     const fresh = freshTargets(lastKeys.current, now);
     lastKeys.current = new Set(now.map((n) => n.key));
     if (fresh.length === 0 || !bell || notifier === null || !holding.current || notifier.permission() !== 'granted') return;
@@ -2970,6 +2987,7 @@ export function App({
           projectAccount={projectOf(scheduling.project)?.account ?? null}
           usageOf={(id) => accountUsage?.find((a) => a.id === id)?.usage ?? null}
           dailyPause={dailyBudget?.mode === 'pause'}
+          bellHint={bellHintShown(notifier, bell)}
           dailyBudgetOf={(id) => (id === DEFAULT_ACCOUNT ? dailyBudget : accountUsage?.find((a) => a.id === id)?.dailyBudget ?? null)}
           save={(body) => server.schedules.save(body)}
           switchOn={(id) => server.schedules.switch(id, true)}
