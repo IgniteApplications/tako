@@ -1113,6 +1113,13 @@ button.num:focus-visible {
 
 .accountOff { color: var(--text-muted); }
 
+/* Add account…'s "Name [field]". */
+.accountName {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .accountRename {
   display: flex;
   flex-wrap: wrap;
@@ -1139,6 +1146,14 @@ button.num:focus-visible {
 .accountLogin .hint { flex-basis: 100%; margin: 0; }
 
 /* The work seat's line under Start (api.md §45.11): it informs, it does not block. */
+/* New run's and Start's "Account: Work ▾", with a save's picker under it. */
+.runAccount {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .workSeat {
   display: flex;
   flex-wrap: wrap;

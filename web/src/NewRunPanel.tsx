@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
 import type { ClaudeUsage, Conductor, Estimate, EstimateBody, EstimateStage, FolderQuery, Folders, Framework, NewRunBody, Project, StageChoice, Template, Templates } from './contract';
 import { Badge } from './Badge';
 import { Refused } from './data';
@@ -25,8 +25,8 @@ import snippetStyles from './Snippets.module.css';
 import styles from './DetailPanel.module.css';
 import { ConductorChoice } from './ConductorChoice';
 import { choicesRefusal } from './conduct';
-import { SaveAccount, useAccounts } from './AccountPicker';
-import { DEFAULT_ACCOUNT, accountName, defaultChoice, otherAccount, presetAccount, projectChoice, workSeatLine } from './accounts';
+import { AccountsContext, RunAccountChip, useAccounts, type SaveChoice } from './AccountPicker';
+import { accountName, presetAccount } from './accounts';
 
 export interface NewRunPanelProps {
   projectId: string;
@@ -96,11 +96,14 @@ export interface NewRunPanelProps {
   usageOf?: (account: string) => ClaudeUsage | null;
   /** The project's own account (E13 `account`, api.md §45.7): the picker's preset after the pipeline's. */
   projectAccount?: string | null;
-  /** E83: the project's account, next to the framework; null clears it. Refused, it throws the server's words. */
+  /** E83 from the chip's "Set Work for <project>". Refused, it throws the server's words. */
   onProjectAccount?: (account: string | null) => Promise<void>;
-  /** E84 from "Save for this pipeline…" (api.md §45.7, §45.11), any pipeline, built-in ones too; null clears it.
+  /** E84 from the chip's "Save Work for <pipeline>" (api.md §45.7, §45.11), any pipeline, built-in ones too.
    *  Refused, it throws the server's words. */
   onPipelineAccount?: (name: string, account: string | null) => Promise<void>;
+  /** The account chip's Add account… and Manage accounts…: Accounts…. Absent, no chip. */
+  onAddAccount?: () => void;
+  onManageAccounts?: () => void;
 }
 
 /** Run in the builder while New run is open on that project: choose pipe `name`; `n` counts the asks. */
@@ -146,10 +149,12 @@ function BusyLine({ problem, projectOf, onOpenRun }: {
 export function NewRunPanel({
   projectId, project, projects, onProject, onAddProject, onAddProjects, folders, children, projectPath, templates, loadError, frameworks, frameworksError, framework, projectFramework, onFramework,
   onMakeDefault, busyIn, onCreate, onOpenRun, runProject = () => projectId, onClose, onDirty, onDiscard, preferred = null, pick = null, hidden = false, onEdit, estimate, usage = null, tickets,
-  projectAccount = null, onProjectAccount, onPipelineAccount, usageOf,
+  projectAccount = null, onProjectAccount, onPipelineAccount, usageOf, onAddAccount, onManageAccounts,
 }: NewRunPanelProps) {
   /** Two or more accounts (api.md §45.11); else no account item shows. */
   const accounts = useAccounts();
+  /** The account chip shows with one account too (api.md §45.11). */
+  const allAccounts = useContext(AccountsContext);
   /** The run's account changed here, for one template: sent as E11's `account`, never saved (api.md §45.7). */
   const [accountChange, setAccountChange] = useState<{ template: string; id: string } | null>(null);
   /** Edit on its way, or what it was refused with. */
@@ -282,14 +287,13 @@ export function NewRunPanel({
   const missing = current ? missingFields(current.template, current.draft) : [];
   /** Where the run's account comes from (api.md §45.2): the pipeline's saved one, the project's, or `default`. */
   const preset = presetAccount(current?.template.account ?? null, projectAccount);
-  const chosenAccount = accountChange !== null && accountChange.template === current?.template.name ? accountChange.id : undefined;
+  /** This run's change; none once it is the preset (the chip's save made it so). */
+  const chosenAccount = accountChange !== null && accountChange.template === current?.template.name && accountChange.id !== preset.id
+    ? accountChange.id : undefined;
   const chooseAccount = (id: string | undefined) => {
     if (!current) return;
     setAccountChange(id === undefined ? null : { template: current.template.name, id });
   };
-  /** "Runs on Work (Corp, Team): …" (api.md §45.11), when only the fallback puts it on a managed seat. */
-  const seat = accounts ? workSeatLine([...accounts], preset, chosenAccount) : null;
-  const other = accounts ? otherAccount([...accounts], preset.id) : null;
   /** The run's account's reading (api.md §45.6): a daily budget refusal says its words from it. */
   const runAccountId = chosenAccount ?? preset.id;
   const runUsage = accounts && runAccountId !== 'default' && usageOf ? usageOf(runAccountId) : usage;
@@ -699,16 +703,8 @@ export function NewRunPanel({
                   general={general}
                   onChange={(c) => setModels((m) => ({ template: t.name, general: m.template === t.name ? m.general : {}, choices: c }))}
                   onGeneral={(g) => setModels((m) => ({ template: t.name, general: g, choices: m.template === t.name ? m.choices : {} }))}
-                  account={accounts ? { accounts, preset, value: chosenAccount, onChange: chooseAccount } : undefined}
+                  account={accounts ? { accounts, preset, value: chosenAccount } : undefined}
                 />
-                {/* Any pipeline can save its account (api.md §45.7 E84); on the work-seat line instead while that shows. */}
-                {accounts && onPipelineAccount && seat === null && (
-                  <SaveAccount
-                    opener="Save for this pipeline…" label={`Saved account of ${t.name}`} accounts={accounts} value={t.account ?? undefined}
-                    inherit={projectChoice(accounts, projectAccount)} inheritId={projectAccount ?? DEFAULT_ACCOUNT}
-                    onSave={(id) => onPipelineAccount(t.name, id)}
-                  />
-                )}
               </div>
             )}
             {t?.tree === 'worktree' && (
@@ -774,25 +770,21 @@ export function NewRunPanel({
             {busyShown?.anyway && (
               <DailyStartGuard usage={runUsage} refusal={busyShown.message} disabled={!ready || sending} onAnyway={() => start(true)} />
             )}
-            {seat !== null && (
-              <p className={styles.workSeat} data-work-seat>
-                <span>{seat}</span>
-                {other && <button type="button" onClick={() => chooseAccount(other.id)}>Use {other.name}</button>}
-                {accounts && onPipelineAccount && (
-                  <SaveAccount
-                    opener="Save for this pipeline…" label={`Saved account of ${t.name}`} accounts={accounts} value={t.account ?? undefined}
-                    inherit={projectChoice(accounts, projectAccount)} inheritId={projectAccount ?? DEFAULT_ACCOUNT}
-                    onSave={(id) => onPipelineAccount(t.name, id)}
-                  />
-                )}
-                {accounts && onProjectAccount && (
-                  <SaveAccount
-                    opener="Set for this project…" label={`Account for ${project}`} accounts={accounts} value={projectAccount ?? undefined}
-                    inherit={defaultChoice(accounts)} inheritId={DEFAULT_ACCOUNT}
-                    onSave={onProjectAccount}
-                  />
-                )}
-              </p>
+            {/* As every header (maintainer 2026-12-08): "Account: Work ▾"; any pipeline can save its account (E84). */}
+            {allAccounts && allAccounts.length > 0 && onAddAccount && onManageAccounts && (
+              <RunAccountChip
+                className={styles.runAccount} accounts={allAccounts} preset={preset.id} value={chosenAccount} onPick={chooseAccount}
+                onAdd={onAddAccount} onManage={onManageAccounts}
+                saves={accounts ? [
+                  ...(onPipelineAccount ? [{
+                    verb: 'Save' as const, target: t.name, value: t.account ?? undefined,
+                    onSave: (id: string) => onPipelineAccount(t.name, id),
+                  }] : []),
+                  ...(onProjectAccount ? [{
+                    verb: 'Set' as const, target: project, value: projectAccount ?? undefined, onSave: onProjectAccount,
+                  }] : []),
+                ] satisfies SaveChoice[] : []}
+              />
             )}
             {estimate && current && (
               <EstimateLine

@@ -3,17 +3,17 @@ import type { Account, StageChoice } from './contract';
 import { changedWords, chooseGeneral, chooseStage, chooseStageAccount, choiceWords, fromAgentFile } from './models';
 import { EffortPicker, ModelPicker } from './ModelPickers';
 import { AccountPicker } from './AccountPicker';
-import { accountName, presetWords, type Preset } from './accounts';
+import { accountName, type Preset } from './accounts';
 import styles from './DetailPanel.module.css';
 
 /** One stage of New run's or Start's model choice: its block id, who performs it, what its agent file gives (E38 `stages`,
  *  api.md §24.2; null when not known) and whether it is switched off. */
 export interface StageModelRow { block: string; performer: string | null; model: string | null; effort: string | null; off: boolean }
 
-/** The run's account (api.md §45.11), only with two or more accounts: the picker preselected with the preset's words,
- *  `value` a change for this run only (undefined: the preset). */
+/** The run's account (api.md §45.11), only with two or more accounts, for "Per stage…"'s account column: `value` the
+ *  chip's change for this run only (undefined: the preset). The run's account itself is picked on the chip. */
 export interface RunAccountChoice {
-  accounts: readonly Account[]; preset: Preset; value: string | undefined; onChange: (id: string | undefined) => void;
+  accounts: readonly Account[]; preset: Preset; value: string | undefined;
 }
 
 /** Model and effort for this run (api.md §24.6). A pipeline: one general row, "Model · Effort", for every stage, both
@@ -28,7 +28,7 @@ export function StageModels({ rows, choices, onChange, general = {}, onGeneral =
   onGeneral?: (general: StageChoice) => void;
   single?: boolean;
   focusGeneral?: number;
-  /** "Account" next to Model · Effort, and a column in "Per stage…" (api.md §45.11); absent: none. */
+  /** An account column in "Per stage…" (api.md §45.11); absent: none. */
   account?: RunAccountChoice;
 }) {
   const [perStage, setPerStage] = useState(false);
@@ -57,16 +57,6 @@ export function StageModels({ rows, choices, onChange, general = {}, onGeneral =
           inherit={one.effort === null ? 'default' : `default (${one.effort})`}
           onChange={(v) => onChange(chooseStage(choices, one, 'effort', v))}
         />
-        {account && (
-          <>
-            <span className={styles.modelsLabel}>· Account</span>
-            <AccountPicker
-              label="Account" accounts={account.accounts} value={account.value} inherit={presetWords(account.accounts, account.preset)}
-              inheritId={account.preset.id}
-              onChange={(v) => account.onChange(v === account.preset.id ? undefined : v)}
-            />
-          </>
-        )}
       </div>
     );
   }
@@ -91,16 +81,6 @@ export function StageModels({ rows, choices, onChange, general = {}, onGeneral =
           onChange={(v) => onGeneral(chooseGeneral(general, 'effort', v))}
         />
       </div>
-      {account && (
-        <div className={styles.models} data-option="account">
-          <span>Account</span>
-          <AccountPicker
-            label="Account" accounts={account.accounts} value={account.value} inherit={presetWords(account.accounts, account.preset)}
-              inheritId={account.preset.id}
-            onChange={(v) => account.onChange(v === account.preset.id ? undefined : v)}
-          />
-        </div>
-      )}
       <button type="button" className={styles.quietLink} aria-expanded={perStage} onClick={() => setPerStage((o) => !o)}>
         Per stage…{changed !== null && ` · ${changed}`}
       </button>

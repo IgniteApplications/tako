@@ -14,8 +14,11 @@ const openNewRun = async (server: Server) => {
   fireEvent.click(await screen.findByRole('button', { name: 'New run' }));
   return newRunPanel();
 };
-/** The estimate line: the paragraph after Start's row (Start and its chips). */
-const line = (panel: ReturnType<typeof within>) => panel.getByRole('button', { name: 'Start' }).parentElement?.nextElementSibling;
+/** The estimate line: the paragraph after Start's row (Start and its chips) and the account chip. */
+const line = (panel: ReturnType<typeof within>) => {
+  const next = panel.getByRole('button', { name: 'Start' }).parentElement?.nextElementSibling;
+  return next?.hasAttribute('data-account-line') ? next.nextElementSibling : next;
+};
 
 beforeEach(() => window.history.replaceState(null, '', '/'));
 

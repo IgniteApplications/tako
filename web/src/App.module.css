@@ -1104,6 +1104,23 @@ button.runState.runReady {
 }
 
 
+/* The run header's quiet words ("from agent files", "main folder") give way first: they take no room when the header
+   decides where to wrap, then grow back up to their full width where the line has room, cut with an ellipsis (whole in
+   the tooltip). So the controls stay on as few rows as they can. */
+.runHead > .quiet {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 3ch;
+  max-width: max-content;
+}
+
+.quiet > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .clip {
   min-width: 0;
   max-width: 24ch;
@@ -1724,9 +1741,74 @@ button.runModelOpen:hover { color: var(--text); }
   font-weight: normal;
 }
 
-/* The run header's account (api.md §45.11). */
-.runAccount {
-  color: var(--text-muted);
+/* The run header's account chip (api.md §45.11, maintainer 2026-12-08): always there; its menu lists the accounts, then
+   Add account… and Manage accounts…. The checked one has ✓, so it reads without colour. */
+.accountChipWrap {
+  position: relative;
+  flex: none;
+}
+
+/* As the header's Ticket ▾ (LinearTicket.module.css .menuButton): a control, in greyscale too. */
+.accountChip {
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--raised);
+  font: inherit;
   font-size: 12px;
+  color: var(--text);
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.accountMenu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 5;
+  min-width: 200px;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.12);
+  font-size: 13px;
+}
+
+.accountMenuAbove {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.accountMenu button {
+  display: block;
+  width: 100%;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.accountMenu button:hover,
+.accountMenu button:focus-visible { background: var(--hover); }
+
+.accountMenu button[aria-disabled='true'] {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.accountMenuCheck {
+  display: inline-block;
+  width: 1.25em;
+}
+
+.accountMenuRule {
+  margin: 4px 0;
+  border: none;
+  border-top: 1px solid var(--line);
 }

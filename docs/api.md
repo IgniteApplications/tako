@@ -8684,24 +8684,43 @@ a chat, the turn wait follows with that text.
 
 ### 45.11 What the UI shows
 
-**One account: nothing changes.** Every item below appears only once the
-registry has two or more accounts, except Accounts… itself.
+**One account: only the chip and the rail icon show** (2026-12-08). The
+Account chip, the rail icon and the Accounts panel always show. Every other
+item below appears only once the registry has two or more accounts. One
+exception: while `accounts.json` does not read (E80 `409`), no chip shows;
+the rail icon opens the Accounts panel, which shows E80's words.
 
-- **Accounts panel** (from the usage line's ⋯ and the project's settings).
+- **Accounts panel**: from the Account chip's menu, the rail icon, the
+  usage line's ⋯ → Accounts…, and the project's settings.
   It lists each account as `name · email · plan`, with "not logged in" when
   that is so. Below that: [Rename] and [Add account…]. Add asks for a name,
   then shows the `login` command with [Copy], and
   "Run this once in a terminal, then press Check." [Check] calls E82.
+- **Account chip** (always, even with one account): every run tab and chat
+  header shows "Account: <label> ▾". Its menu lists the accounts, then
+  "Add account…" and "Manage accounts…" (both open the Accounts panel).
+  With two or more: a chat run switches here (45.8), and the chat has no
+  picker of its own; a run not yet started sets its Start account; a
+  started run shows its account, or each stage's under "mixed", read-only.
+  An account since removed shows as "private (missing)".
+  New run and Start show the same chip (maintainer 2026-12-08); a pick
+  sets this run's account; the chip is the only place for it. With two or
+  more accounts their menu adds "Save Work for <pipeline>" (E84) and "Set
+  Work for <project>" (E83) after the accounts; each saves the account the
+  chip shows at once. One already saved there reads "Saved for <pipeline>"
+  ("Saved for <project>"), greyed out.
+- **Rail icon**: "Claude accounts" in the rail foot, next to the bell (§47).
+  It opens the Accounts panel.
 - **Account picker**: `[Private · Max ▾]`. Accounts that are not logged in
-  are greyed out with "not logged in". It appears in four places:
+  are greyed out with "not logged in". It appears in these places:
   - **the pipeline row** in the Pipelines view: a muted `· Work` when one
-    is saved, and "Account…" in the row's menu (E84). This is the one
-    place to save a pipeline's account;
-  - New run and Start: one "Account" row next to Model · Effort,
-    preselected with where it comes from ("Work (pipeline)", "Private
-    (project)"). A change there applies to this run only. "Per stage…"
-    gains an account column (§24.6 rules, field by field);
-  - a chat's header, next to the model;
+    is saved, and "Account…" in the row's menu (E84). New run's and
+    Start's chip ("Save Work for <pipeline>") save it too;
+  - New run and Start: no "Account" row under Options (their chip picks
+    the run's account); "Per stage…" gains an account column (§24.6
+    rules, field by field);
+  - a pipeline stage's chat, next to the model (a chat run's is its
+    Account chip);
   - the project's settings, next to the framework (E83).
 
   The Schedule… form shows the pipeline's account as text, with "Change
@@ -8709,8 +8728,8 @@ registry has two or more accounts, except Accounts… itself.
 - **A switch in a chat** shows under the input: "Tako copies this
   conversation to Private. The first turn there costs more (no shared cache)."
 - **Rows and headers**: the run row adds a muted `· Private` (E1 `account`).
-  The run header shows "Account: Private" when every stage uses one account,
-  "mixed" otherwise (each stage's account in the tooltip). Stage details
+  The run header's Account chip shows "Account: Private" when every stage
+  uses one account, "mixed" otherwise (each stage's account in the tooltip). Stage details
   show "Account: Private (pipeline)", naming 45.2's `from`.
 - **Usage line**: one block per account, the one in use by the active tab
   first, e.g. "Work 5h 42% · week 61%  |  Private 5h 3% · week 12%". The
@@ -8718,12 +8737,12 @@ registry has two or more accounts, except Accounts… itself.
   pace row and the daily-budget setting are per account.
 - **Spend**: an account switch at the top (E74 `account`).
 - **Rules panel**: the `managed` row of 45.9.
-- **Never silently on the work seat** (45.15 #4). New run, Start and the
-  Schedule… form say so when the resolved account is `managed` and comes
-  from `default`: "Runs on Work (Corp, Team): neither this pipeline nor
-  this project has an account of its own. Corp's settings apply. [Use
-  Private] [Save for this pipeline…] [Set for this project…]".
-  The line informs; it does not block.
+- **Never silently on the work seat** (45.15 #4). New run and Start always
+  name the account on their chip ("Account: Work ▾"). The Schedule… form
+  says so when the resolved account is `managed` and comes from `default`:
+  "Runs on Work (Corp, Team): neither this pipeline nor this project has an
+  account of its own. Corp's settings apply." The line informs; it does
+  not block.
 
 ### 45.12 Fixtures
 
@@ -8860,6 +8879,12 @@ The fixture server answers E80 from `list.json`, and E81 to E84 from memory.
    entry (never `default`, never its folder or usage files; saved ids stay
    and their runs fail `cannot-start`); E84 treats built-in pipelines as a
    project's own.
+12. **Maintainer, 2026-12-08 (accounts were too hidden behind ⋯):** every
+   run tab and chat header always shows an "Account: <label> ▾" chip, even
+   with one account; a "Claude accounts" icon in the rail foot, next to the bell,
+   opens the Accounts panel; ⋯ → Accounts… stays. This amends 45.11's "One
+   account: nothing changes": the chip and the rail icon show with one
+   account; the other pickers still hide (45.11).
 
 ### 45.16 Out
 

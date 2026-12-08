@@ -1,5 +1,5 @@
 // Claude accounts in the UI (api.md §45.11, §45.13): with one account nothing changes; with two or more, the picker on
-// the pipeline row (E84), in New run and Start, per stage and in a chat; the work-seat line; the account on rows and
+// the pipeline row (E84), in New run and Start (their "Account: … ▾" chip), per stage and in a chat; the account on rows and
 // headers; the usage line per account; Accounts… with the login command; the managed row in Rules.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -25,6 +25,30 @@ const openApp = (server: Server) => render(<App connectTo={() => Promise.resolve
 const newRunPanel = async () => within(await screen.findByRole('complementary', { name: /^New run in / }));
 const usageLine = async () => within(await screen.findByRole('region', { name: 'Claude usage' }));
 const shown = (el: HTMLElement) => (el as HTMLSelectElement).selectedOptions[0]?.textContent;
+type Scope = ReturnType<typeof within>;
+/** New run's or Start's "Account: … ▾" (maintainer 2026-12-08), as every header's, and its open menu. */
+const panelChip = (panel: Scope, name: RegExp | string = /^Account: /) => panel.findByRole('button', { name });
+const chipMenu = () => within(screen.getByRole('menu', { name: 'Claude account' }));
+/** The chip's items after the accounts ("Save Work for bugfix", "Saved for bugfix", "Set Work for Tako", Add, Manage),
+ *  each with whether it is greyed out. Opens the menu, reads it and closes it again, so it can be waited for. */
+async function chipSaves(panel: Scope): Promise<[string | null, boolean][]> {
+  const chip = await panelChip(panel);
+  fireEvent.click(chip);
+  const items = chipMenu().getAllByRole('menuitem').map((el): [string | null, boolean] => [el.textContent, el.getAttribute('aria-disabled') === 'true']);
+  fireEvent.click(chip);
+  return items;
+}
+/** Picks an account on the chip by its menu words, "Private · Max". */
+async function pickOnChip(panel: Scope, account: string) {
+  fireEvent.click(await panelChip(panel));
+  fireEvent.click(chipMenu().getByRole('menuitemradio', { name: account }));
+}
+/** One of the chip's saves, "Save Private for nightly": it saves the account the chip shows, at once. */
+async function saveVia(panel: Scope, item: string) {
+  fireEvent.click(await panelChip(panel));
+  fireEvent.click(chipMenu().getByRole('menuitem', { name: item }));
+}
+const ADD_MANAGE: [string, boolean][] = [['Add account…', false], ['Manage accounts…', false]];
 
 /** The recorded server with three accounts and `nightly`, a ready copy of quick in Tako (its row has Run and Account…).
  *  `sent` collects E11's bodies. */
@@ -36,7 +60,7 @@ async function withAccounts(): Promise<{ server: Server; sent: NewRunBody[] }> {
 }
 
 describe('one account: nothing changes (api.md §45.11)', () => {
-  it('no picker in New run, no Account… on a pipeline row, no row mark, the usage line as before; Accounts… is there', async () => {
+  it('no picker in New run (its chip shows the one account), no Account… on a pipeline row, no row mark, the usage line as before; Accounts… is there', async () => {
     const real = fixtureServer();
     await real.createTemplate(TAKO, { name: 'nightly', from: 'quick' });
     openApp(real);
@@ -47,7 +71,9 @@ describe('one account: nothing changes (api.md §45.11)', () => {
     const panel = await newRunPanel();
     await panel.findByRole('combobox', { name: 'Model' });
     expect(panel.queryByRole('combobox', { name: 'Account' })).toBeNull();
-    expect(document.querySelector('[data-work-seat]')).toBeNull();
+    // The chip shows the one account, as every header; nothing to save with one.
+    fireEvent.click(await panelChip(panel, 'Account: Default'));
+    expect(chipMenu().getAllByRole('menuitem').map((el) => el.textContent)).toEqual(['Add account…', 'Manage accounts…']);
     const tako = await pipelinesOf('Tako');
     await tako.findByRole('button', { name: 'Run nightly' });
     expect(tako.queryByRole('button', { name: 'Account of nightly' })).toBeNull();
@@ -67,15 +93,13 @@ describe('two or more accounts', () => {
 
     fireEvent.click(tako.getByRole('button', { name: 'Run nightly' }));
     const panel = await newRunPanel();
-    const account = await panel.findByRole('combobox', { name: 'Account' });
-    expect(shown(account)).toBe('Private (pipeline)');
+    expect(await panelChip(panel, 'Account: Private')).toBeTruthy();
+    // Saved for the pipeline: the chip's menu says so, greyed out.
+    expect(await chipSaves(panel)).toEqual([['Saved for nightly', true], ['Set Private for Tako', false], ...ADD_MANAGE]);
     // Not logged in: greyed out, saying so.
-    const spare = within(account).getByRole<HTMLOptionElement>('option', { name: 'Spare · not logged in' });
-    expect(spare.disabled).toBe(true);
-    // Nothing comes from `default`, so no work-seat line.
-    expect(document.querySelector('[data-work-seat]')).toBeNull();
-
-    fireEvent.change(account, { target: { value: 'default' } });
+    fireEvent.click(await panelChip(panel));
+    expect(chipMenu().getByRole('menuitemradio', { name: 'Spare · not logged in' }).getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(chipMenu().getByRole('menuitemradio', { name: 'Work · Team' }));
     expect(panel.getByRole('button', { name: 'account Work' })).toBeTruthy();
     fireEvent.change(panel.getByRole('textbox', { name: 'Task' }), { target: { value: 'Nightly check' } });
     fireEvent.change(panel.getByRole('combobox', { name: 'Builder' }), { target: { value: 'backend-engineer' } });
@@ -85,30 +109,23 @@ describe('two or more accounts', () => {
     expect((await server.templates(TAKO, 'full')).templates.find((t) => t.name === 'nightly')?.account).toBe('private');
   });
 
-  it('"Save for this pipeline…" saves in place (E84): New run says (pipeline) at once, so it never shows Work while the server picks Private', async () => {
+  it('the chip saves the account it shows for the pipeline (E84), named: "Save Private for nightly", then "Saved for nightly"; E11 sends no `account`', async () => {
     const { server, sent } = await withAccounts();
     openApp(server);
     const tako = await pipelinesOf('Tako');
     fireEvent.click(await tako.findByRole('button', { name: 'Run nightly' }));
     const panel = await newRunPanel();
-    const line = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-work-seat]');
-      if (!el) throw new Error('no line yet');
-      return el;
-    });
-    fireEvent.click(within(line).getByRole('button', { name: 'Save for this pipeline…' }));
-    // The focus moves into the picker that opens in its place; nothing saved: "Work (default)".
-    const picker = await within(line).findByRole('combobox', { name: 'Saved account of nightly' });
-    await waitFor(() => expect(document.activeElement).toBe(picker));
-    expect(shown(picker)).toBe("Project's account (Work)");
-    // One account, once: Work is the first option already.
-    expect(within(picker).queryByRole('option', { name: 'Work · Team' })).toBeNull();
-    fireEvent.change(picker, { target: { value: 'private' } });
-    await waitFor(() => expect(shown(panel.getByRole('combobox', { name: 'Account' }))).toBe('Private (pipeline)'));
-    expect((await server.templates(TAKO, 'full')).templates.find((t) => t.name === 'nightly')?.account).toBe('private');
+    // Nothing saved: the chip shows the project's account, and its item saves that one, by name.
+    await panelChip(panel, 'Account: Work');
+    expect(await chipSaves(panel)).toEqual([['Save Work for nightly', false], ['Set Work for Tako', false], ...ADD_MANAGE]);
+    await pickOnChip(panel, 'Private · Max');
+    await saveVia(panel, 'Save Private for nightly');
+    await waitFor(async () => expect((await server.templates(TAKO, 'full')).templates.find((t) => t.name === 'nightly')?.account).toBe('private'));
+    // Saved: the chip names Private and has the focus back; its item says it is saved.
+    await waitFor(() => expect(document.activeElement).toBe(panel.getByRole('button', { name: 'Account: Private' })));
+    await waitFor(async () => expect((await chipSaves(panel))[0]).toEqual(['Saved for nightly', true]));
     // The row reads E15 again and shows it.
     await waitFor(async () => expect((await pipelinesOf('Tako')).getByRole('button', { name: /^nightly/ }).querySelector('[data-pipeline-account]')?.textContent).toBe('Private'));
-    expect(document.querySelector('[data-work-seat]')).toBeNull();
     fireEvent.change(panel.getByRole('textbox', { name: 'Task' }), { target: { value: 'Nightly check' } });
     fireEvent.change(panel.getByRole('combobox', { name: 'Builder' }), { target: { value: 'backend-engineer' } });
     fireEvent.click(panel.getByRole('button', { name: 'Start' }));
@@ -121,51 +138,69 @@ describe('two or more accounts', () => {
     openApp(server);
     fireEvent.click(await screen.findByRole('button', { name: 'New run' }));
     const panel = await newRunPanel();
-    await panel.findByRole('combobox', { name: 'Account' });
+    await panelChip(panel);
     fireEvent.change(panel.getByRole('textbox', { name: 'Task' }), { target: { value: 'Fix the typo' } });
     fireEvent.click(panel.getByRole('button', { name: 'Start' }));
     await waitFor(() => expect(sent).toHaveLength(1));
     expect('account' in sent[0]).toBe(false);
   });
 
-  it('the work-seat line shows only for a managed account that comes from default; Use Private takes it away', async () => {
+  it('New run shows the account as every header does: "Account: Work ▾", its menu the accounts, the saves, Add and Manage; a pick sets this run\'s', async () => {
     const { server } = await withAccounts();
     openApp(server);
     fireEvent.click(await screen.findByRole('button', { name: 'New run' }));
     const panel = await newRunPanel();
-    // Just Claude (solo) is saved on private in the recording: nothing comes from default there.
-    await waitFor(() => expect(shown(panel.getByRole('combobox', { name: 'Account' }))).toBe('Private (pipeline)'));
-    expect(document.querySelector('[data-work-seat]')).toBeNull();
+    // Just Claude (solo) is saved on private in the recording.
+    expect(await panelChip(panel, 'Account: Private')).toBeTruthy();
     fireEvent.change(panel.getByRole('combobox', { name: 'Pipe' }), { target: { value: 'bugfix' } });
-    const line = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-work-seat]');
-      if (!el) throw new Error('no line yet');
-      return el;
-    });
-    expect(line.textContent).toContain("Runs on Work (Corp, Team): neither this pipeline nor this project has an account of its own. Corp's settings apply.");
-    expect(shown(await panel.findByRole('combobox', { name: 'Account' }))).toBe('Work');
-    fireEvent.click(within(line).getByRole('button', { name: 'Use Private' }));
-    expect(document.querySelector('[data-work-seat]')).toBeNull();
-    expect(shown(panel.getByRole('combobox', { name: 'Account' }))).toBe('Private · Max');
+    const button = await panelChip(panel, 'Account: Work');
+    // No sentence about the work seat any more.
+    expect(panel.queryByText(/settings apply/)).toBeNull();
+    fireEvent.click(button);
+    const items = chipMenu();
+    expect(items.getAllByRole('menuitemradio').map((el) => [el.textContent, el.getAttribute('aria-checked')]))
+      .toEqual([['✓Work · Team', 'true'], ['Private · Max', 'false'], ['Spare · not logged in', 'false']]);
+    expect(items.getAllByRole('menuitem').map((el) => el.textContent))
+      .toEqual(['Save Work for bugfix', 'Set Work for Tako', 'Add account…', 'Manage accounts…']);
+    fireEvent.click(items.getByRole('menuitemradio', { name: 'Private · Max' }));
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(await panelChip(panel, 'Account: Private'));
+    // This run's change, as a pick in Options: Start's row says it.
+    expect(panel.getByRole('button', { name: 'account Private' })).toBeTruthy();
+    // Back to the preset: no change.
+    fireEvent.click(panel.getByRole('button', { name: 'Account: Private' }));
+    fireEvent.click(chipMenu().getByRole('menuitemradio', { name: 'Work · Team' }));
+    expect(panel.queryByRole('button', { name: /^account / })).toBeNull();
   });
 
-  it('"Set for this project…" saves the project\'s account (E83) in place: New run then says (project), and the line goes; no second picker', async () => {
+  it("New run's chip: a refused save says the server's words under the chip, and nothing is saved", async () => {
+    const { server: real } = await withAccounts();
+    const server: Server = { ...real, accounts: { ...real.accounts, setProject: () => Promise.reject(new Error('Tako cannot write projects.json')) } };
+    openApp(server);
+    fireEvent.click(await screen.findByRole('button', { name: 'New run' }));
+    const panel = await newRunPanel();
+    fireEvent.change(await panel.findByRole('combobox', { name: 'Pipe' }), { target: { value: 'bugfix' } });
+    await panelChip(panel, 'Account: Work');
+    await saveVia(panel, 'Set Work for Tako');
+    expect((await panel.findByRole('alert')).textContent).toBe(' Tako cannot write projects.json');
+    await waitFor(() => expect(document.activeElement).toBe(panel.getByRole('button', { name: 'Account: Work' })));
+    expect((await real.listProjects()).find((p) => p.id === TAKO)?.account ?? null).toBeNull();
+  });
+
+  it('the chip\'s "Set Private for Tako" saves the account it shows for the project (E83); then "Saved for Tako"', async () => {
     const { server } = await withAccounts();
     openApp(server);
     fireEvent.click(await screen.findByRole('button', { name: 'New run' }));
     const panel = await newRunPanel();
     fireEvent.change(await panel.findByRole('combobox', { name: 'Pipe' }), { target: { value: 'bugfix' } });
-    expect(panel.queryByRole('combobox', { name: 'Account for Tako' })).toBeNull();
-    const line = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-work-seat]');
-      if (!el) throw new Error('no line yet');
-      return el;
-    });
-    fireEvent.click(within(line).getByRole('button', { name: 'Set for this project…' }));
-    fireEvent.change(await within(line).findByRole('combobox', { name: 'Account for Tako' }), { target: { value: 'private' } });
-    await waitFor(() => expect(shown(panel.getByRole('combobox', { name: 'Account' }))).toBe('Private (project)'));
-    expect(document.querySelector('[data-work-seat]')).toBeNull();
-    expect((await server.listProjects()).find((p) => p.id === TAKO)?.account).toBe('private');
+    await panelChip(panel, 'Account: Work');
+    await pickOnChip(panel, 'Private · Max');
+    await saveVia(panel, 'Set Private for Tako');
+    await waitFor(async () => expect((await server.listProjects()).find((p) => p.id === TAKO)?.account).toBe('private'));
+    await waitFor(async () => expect(await chipSaves(panel)).toEqual([['Save Private for bugfix', false], ['Saved for Tako', true], ...ADD_MANAGE]));
+    expect(await panelChip(panel, 'Account: Private')).toBeTruthy();
+    // The project's account is the preset now: no change for this run.
+    expect(panel.queryByRole('button', { name: /^account / })).toBeNull();
   });
 
   it('"Per stage…" gains an account column; a stage set apart goes into `stages`', async () => {
@@ -246,26 +281,40 @@ describe('Start (E4): the account (api.md §45.11)', () => {
   it("preselects the pipeline's saved account with (pipeline); untouched, E4 has no `account`", async () => {
     const bodies = startOn((s) => s.accounts.setPipeline(TAKO, 'bugfix', 'private'));
     const panel = within(await screen.findByRole('complementary', { name: 'Start bugfix' }));
-    await waitFor(() => expect(shown(panel.getByRole('combobox', { name: 'Account' }))).toBe('Private (pipeline)'));
-    expect(document.querySelector('[data-work-seat]')).toBeNull();
+    expect(await panelChip(panel, 'Account: Private')).toBeTruthy();
+    await waitFor(async () => expect((await chipSaves(panel))[0]).toEqual(['Saved for bugfix', true]));
     fireEvent.click(panel.getByRole('button', { name: 'Start' }));
     await waitFor(() => expect(bodies).toHaveLength(1));
     expect('account' in bodies[0]).toBe(false);
   });
 
-  it('on the work seat by default it says so; Use Private sends `account`', async () => {
+  it("Start's chip: picking Private sends `account`", async () => {
     const bodies = startOn(async () => {});
     const panel = within(await screen.findByRole('complementary', { name: 'Start bugfix' }));
-    const line = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-work-seat]');
-      if (!el) throw new Error('no line yet');
-      return el;
-    });
-    fireEvent.click(within(line).getByRole('button', { name: 'Use Private' }));
-    expect(shown(panel.getByRole('combobox', { name: 'Account' }))).toBe('Private · Max');
+    fireEvent.click(await panelChip(panel, 'Account: Work'));
+    fireEvent.click(chipMenu().getByRole('menuitemradio', { name: 'Private · Max' }));
+    expect(await panelChip(panel, 'Account: Private')).toBeTruthy();
+    expect(panel.queryByRole('combobox', { name: 'Account' })).toBeNull();
     fireEvent.click(panel.getByRole('button', { name: 'Start' }));
     await waitFor(() => expect(bodies).toHaveLength(1));
     expect(bodies[0].account).toBe('private');
+  });
+
+  it("Start's chip: \"Save Private for bugfix\" (E84) and \"Set Private for Tako\" (E83) save the account it shows; E4 then sends no `account`", async () => {
+    const holder: { server?: Server } = {};
+    const bodies = startOn(async (s) => { holder.server = s; });
+    const panel = within(await screen.findByRole('complementary', { name: 'Start bugfix' }));
+    await panelChip(panel, 'Account: Work');
+    await pickOnChip(panel, 'Private · Max');
+    await saveVia(panel, 'Save Private for bugfix');
+    await waitFor(async () => expect((await holder.server!.templates(TAKO, 'full')).templates.find((t) => t.name === 'bugfix')?.account).toBe('private'));
+    await waitFor(async () => expect(await chipSaves(panel)).toEqual([['Saved for bugfix', true], ['Set Private for Tako', false], ...ADD_MANAGE]));
+    await saveVia(panel, 'Set Private for Tako');
+    await waitFor(async () => expect((await holder.server!.listProjects()).find((p) => p.id === TAKO)?.account).toBe('private'));
+    await waitFor(async () => expect(await chipSaves(panel)).toEqual([['Saved for bugfix', true], ['Saved for Tako', true], ...ADD_MANAGE]));
+    fireEvent.click(panel.getByRole('button', { name: 'Start' }));
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect('account' in bodies[0]).toBe(false);
   });
 });
 
@@ -281,16 +330,11 @@ describe('a run on accounts (api.md §45.11)', () => {
     return answers;
   }
 
-  it('a chat shows its account next to the model; another one says it copies the conversation, and goes with the message', async () => {
-    const answers = accountRuns('account-switch');
-    const account = await screen.findByRole('combobox', { name: 'Account' });
-    expect(shown(account)).toBe('Private · Max');
-    fireEvent.change(account, { target: { value: 'default' } });
-    expect(screen.getByText('Tako copies this conversation to Work. The first turn there costs more (no shared cache).')).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Your message' }), { target: { value: 'Back on work' } });
-    fireEvent.click(screen.getByRole('button', { name: /^Send/ }));
-    await waitFor(() => expect(answers).toHaveLength(1));
-    expect(answers[0]).toMatchObject({ choice: 'answer', account: 'default' });
+  it("a chat's account is the header's chip (AccountChipWork), not a picker of its own next to the model", async () => {
+    accountRuns('account-switch');
+    expect(await screen.findByRole('button', { name: 'Account: Private' })).toBeTruthy();
+    await screen.findByRole('combobox', { name: 'Model' });
+    expect(screen.queryByRole('combobox', { name: 'Account' })).toBeNull();
   });
 
   it('the run row shows its account, muted; the header says mixed with each stage in the tooltip', async () => {
@@ -469,7 +513,7 @@ describe('the daily budget per account (api.md §45.6)', () => {
     const panel = await newRunPanel();
     fireEvent.change(panel.getByRole('combobox', { name: 'Pipe' }), { target: { value: 'bugfix' } });
     fireEvent.change(panel.getByRole('combobox', { name: 'Builder' }), { target: { value: 'backend-engineer' } });
-    if (account) fireEvent.change(await panel.findByRole('combobox', { name: 'Account' }), { target: { value: account } });
+    if (account) await pickOnChip(panel, account);
     fireEvent.change(panel.getByRole('textbox', { name: 'Task' }), { target: { value: 'TKT-1: totals' } });
     fireEvent.click(panel.getByRole('button', { name: 'Start' }));
   }
@@ -480,7 +524,7 @@ describe('the daily budget per account (api.md §45.6)', () => {
     await startBugfix();
     await waitFor(() => expect(started).toHaveLength(1));
     expect(guard()).toBeNull();
-    await startBugfix('private');
+    await startBugfix('Private · Max');
     const card = await screen.findByRole('region', { name: 'Daily budget reached' });
     expect(card.textContent).toContain('The week is at 95%');
     expect(started).toHaveLength(1);
@@ -492,7 +536,7 @@ describe('the daily budget per account (api.md §45.6)', () => {
     await startBugfix();
     const card = await screen.findByRole('region', { name: 'Daily budget reached' });
     expect(card.textContent).toContain('The week is at 82%');
-    fireEvent.change(await (await newRunPanel()).findByRole('combobox', { name: 'Account' }), { target: { value: 'private' } });
+    await pickOnChip(await newRunPanel(), 'Private · Max');
     fireEvent.click((await newRunPanel()).getByRole('button', { name: 'Start' }));
     await waitFor(() => expect(started).toHaveLength(1));
     expect(started[0].account).toBe('private');
@@ -679,15 +723,10 @@ describe('after the UX check (api.md §45.11)', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'New run' }));
     const panel = await newRunPanel();
     fireEvent.change(panel.getByRole('combobox', { name: 'Pipe' }), { target: { value: 'bugfix' } });
-    const line = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-work-seat]');
-      if (!el) throw new Error('no line yet');
-      return el;
-    });
-    fireEvent.click(within(line).getByRole('button', { name: 'Save for this pipeline…' }));
-    fireEvent.change(await within(line).findByRole('combobox', { name: 'Saved account of bugfix' }), { target: { value: 'private' } });
-    await waitFor(() => expect(shown(panel.getByRole('combobox', { name: 'Account' }))).toBe('Private (pipeline)'));
-    expect((await server.templates(TAKO, 'full')).templates.find((t) => t.name === 'bugfix')?.account).toBe('private');
+    await pickOnChip(panel, 'Private · Max');
+    await saveVia(panel, 'Save Private for bugfix');
+    await waitFor(async () => expect((await server.templates(TAKO, 'full')).templates.find((t) => t.name === 'bugfix')?.account).toBe('private'));
+    await waitFor(async () => expect((await chipSaves(panel))[0]).toEqual(['Saved for bugfix', true]));
   });
 
   it('Spend offers only logged-in accounts', async () => {
@@ -732,20 +771,10 @@ describe('after the UX re-check (api.md §45.11)', () => {
       return p;
     });
     await estimateLine('Work');
-    const line = document.querySelector<HTMLElement>('[data-work-seat]')!;
-    fireEvent.click(within(line).getByRole('button', { name: 'Save for this pipeline…' }));
-    fireEvent.change(await within(line).findByRole('combobox', { name: 'Saved account of bugfix' }), { target: { value: 'private' } });
+    await pickOnChip(panel, 'Private · Max');
+    await saveVia(panel, 'Save Private for bugfix');
+    await waitFor(async () => expect((await chipSaves(panel))[0]).toEqual(['Saved for bugfix', true]));
     expect((await estimateLine('Private')).textContent).not.toContain("Work's");
-  });
-
-  it("New run's Account lists the preset's account once: as the first option, not again below it", async () => {
-    const { server } = await withAccounts();
-    await server.accounts.setPipeline(TAKO, 'nightly', 'private');
-    openApp(server);
-    const tako = await pipelinesOf('Tako');
-    fireEvent.click(await tako.findByRole('button', { name: 'Run nightly' }));
-    const account = await (await newRunPanel()).findByRole('combobox', { name: 'Account' });
-    expect(within(account).getAllByRole('option').map((o) => o.textContent)).toEqual(['Private (pipeline)', 'Work · Team', 'Spare · not logged in']);
   });
 
   it("a stage on another account than the run's says it on its card, after the model", async () => {

@@ -44,14 +44,24 @@ const ICONS: Record<View, ReactElement> = {
   ),
 };
 
+/** Claude accounts: a person. */
+const ACCOUNTS = (
+  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+    <circle cx="8" cy="5.5" r="2.75" />
+    <path d="M2.75 13.75c.75-2.75 2.75-4 5.25-4s4.5 1.25 5.25 4" />
+  </svg>
+);
+
 const WORDS: Record<View, string> = { runs: 'Runs', pipelines: 'Pipelines', history: 'History', sessions: 'Sessions', snippets: 'Snippets', spend: 'Spend' };
 export const viewWord = (v: View) => WORDS[v];
 
 /** The thin rail (api.md §18.5, §27.5, §39.4, §43.7): Runs, Pipelines, History, Sessions, Snippets, Spend; one view at a time. While another view shows, Runs carries
  *  `! N`: the runs that need you over all projects. At its foot the bell (api.md §47.3), where the browser has
- *  notifications, and Quit Tako (api.md §37.6), with a live server only. */
-export function Rail({ view, needs, onView, quit, bell, projectName = (id) => id, runName = (_p, id) => id }: {
+ *  notifications, Claude accounts (maintainer 2026-12-08; opens Accounts…), and Quit Tako (api.md §37.6), with a live
+ *  server only. */
+export function Rail({ view, needs, onView, quit, bell, onAccounts, projectName = (id) => id, runName = (_p, id) => id }: {
   view: View; needs: number; onView: (v: View) => void; quit?: (force: boolean) => Promise<QuitAnswer>; projectName?: (id: string) => string;
+  onAccounts?: () => void;
   bell?: { notifier: Notifier; on: boolean; onChange: (on: boolean) => void };
   /** How a run is named (api.md §27.1), for Quit Tako's list of the work. */
   runName?: (project: string, run: string) => string;
@@ -73,9 +83,12 @@ export function Rail({ view, needs, onView, quit, bell, projectName = (id) => id
           {v === 'runs' && view !== 'runs' && needs > 0 && <span className={styles.railNeeds} aria-hidden="true">! {needs}</span>}
         </button>
       ))}
-      {(bell || quit) && (
+      {(bell || onAccounts || quit) && (
         <div className={styles.railFoot}>
           {bell && <NotifyBell notifier={bell.notifier} on={bell.on} onChange={bell.onChange} />}
+          {onAccounts && (
+            <button type="button" className={styles.railItem} aria-label="Claude accounts" title="Claude accounts" onClick={onAccounts}>{ACCOUNTS}</button>
+          )}
           {quit && <QuitTako quit={quit} projectName={projectName} runName={runName} />}
         </div>
       )}

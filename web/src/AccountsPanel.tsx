@@ -17,8 +17,10 @@ export const LOGIN_HINT = 'Run this once in a terminal, then press Check.';
 const clipboard = (text: string): Promise<void> =>
   typeof navigator !== 'undefined' && navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error('No clipboard here.'));
 
-export function AccountsPanel({ api, onChange, onClose, copy = clipboard }: {
+export function AccountsPanel({ api, onChange, onClose, copy = clipboard, addAsked = 0 }: {
   api: AccountsApi;
+  /** Counts "Add account…" from the run header's chip: above 0, Add's name field shows and takes the focus. */
+  addAsked?: number;
   onChange: (accounts: Account[]) => void;
   onClose: () => void;
   /** The clipboard; a test passes its own. */
@@ -29,7 +31,18 @@ export function AccountsPanel({ api, onChange, onClose, copy = clipboard }: {
   /** The account whose name is being changed, and the name typed. */
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   /** Add account…: the name typed; null while closed. */
-  const [adding, setAdding] = useState<string | null>(null);
+  const [adding, setAdding] = useState<string | null>(addAsked > 0 ? '' : null);
+  const addField = useRef<HTMLInputElement>(null);
+  /** Add was asked for: its field takes the focus once it shows (after the heading's, on open). */
+  const focusAdd = useRef(addAsked > 0);
+  const askedAdd = useRef(addAsked);
+  useEffect(() => {
+    if (addAsked === askedAdd.current) return;
+    askedAdd.current = addAsked;
+    if (addAsked === 0) return;
+    focusAdd.current = true;
+    setAdding((a) => a ?? '');
+  }, [addAsked]);
   /** The account just added: its login command shows first. */
   const [added, setAdded] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -50,7 +63,7 @@ export function AccountsPanel({ api, onChange, onClose, copy = clipboard }: {
     work().catch((err: unknown) => setError(message(err))).finally(() => setBusy(false));
   };
   useEffect(() => {
-    heading.current?.focus();
+    if (!focusAdd.current) heading.current?.focus();
     // E82 for all of them when the panel opens (api.md §45.7); E80 first, so the list shows while it checks.
     let live = true;
     // E80 answering after E82 would put back the unchecked list: it fills only an empty panel.
@@ -61,6 +74,11 @@ export function AccountsPanel({ api, onChange, onClose, copy = clipboard }: {
     };
   }, [api]);
 
+  useEffect(() => {
+    if (!focusAdd.current || !addField.current) return;
+    focusAdd.current = false;
+    addField.current.focus();
+  });
   /** After Rename's Save or Cancel, the focus goes back to that row's Rename, never the page body. */
   const backToRename = useRef<string | null>(null);
   useEffect(() => {
@@ -161,8 +179,11 @@ export function AccountsPanel({ api, onChange, onClose, copy = clipboard }: {
               </form>
             ) : (
               <p className={styles.accountLine}>
-                <span>{accountRow(a)}{a.id === DEFAULT_ACCOUNT ? ' (default)' : ''}</span>
-                {!a.loggedIn && <span className={styles.accountOff}> · not logged in</span>}
+                {/* One run of text, "·" bound to the name: a narrow panel never starts a line with it. */}
+                <span data-account-name>
+                  {accountRow(a)}{a.id === DEFAULT_ACCOUNT ? ' (default)' : ''}
+                  {!a.loggedIn && <span className={styles.accountOff}>{'\u00a0· not logged in'}</span>}
+                </span>
                 <button type="button" className={styles.quietLink} data-rename aria-label={`Rename ${a.name}`} onClick={() => setRenaming({ id: a.id, name: a.name })}>
                   Rename
                 </button>
@@ -218,14 +239,18 @@ export function AccountsPanel({ api, onChange, onClose, copy = clipboard }: {
             if (adding.trim() !== '') add(adding.trim());
           }}
         >
-          <input
-            aria-label="Account name" placeholder="Private" value={adding} autoFocus onChange={(ev) => setAdding(ev.target.value)}
-            onKeyDown={(ev) => {
-              if (ev.key !== 'Escape') return;
-              ev.stopPropagation();
-              setAdding(null);
-            }}
-          />
+          {/* A visible label and no placeholder: a grey example name read as a value already there. */}
+          <label className={styles.accountName}>
+            Name
+            <input
+              ref={addField} aria-label="Account name" value={adding} autoFocus onChange={(ev) => setAdding(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key !== 'Escape') return;
+                ev.stopPropagation();
+                setAdding(null);
+              }}
+            />
+          </label>
           <button type="submit" disabled={busy || adding.trim() === ''}>Add</button>
           <button type="button" onClick={() => setAdding(null)}>Cancel</button>
         </form>

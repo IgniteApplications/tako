@@ -21,8 +21,8 @@ import { elapsedSeconds } from './card';
 import { EFFORT_ASKED, SWITCH_NOTE, modelForm, unknownModel } from './models';
 import { startsRound } from './ownStatus';
 import { EffortPicker, ModelPicker } from './ModelPickers';
-import { AccountPicker, AccountsContext, useAccounts } from './AccountPicker';
-import { DEFAULT_ACCOUNT, accountName, frozenAccount, launchAccount, switchNote } from './accounts';
+import { AccountPicker, AccountsContext, useAccounts, useChatAccount } from './AccountPicker';
+import { accountName, chatAccount, switchNote } from './accounts';
 import { useSnippetHub, useSnippetPicker } from './useSnippetPicker';
 import { SaveAsSnippet } from './SnippetsView';
 import snippetStyles from './Snippets.module.css';
@@ -516,8 +516,8 @@ export function ChatView(props: ChatViewProps) {
   /** The chat's account now (api.md §45.2 rows 2 to 4), and the one chosen for the next message (§45.8); with two or more
    *  accounts only. */
   const accounts = useAccounts();
-  const [chosenAccount, setChosenAccount] = useState<string | undefined>(undefined);
-  const currentAccount = launchAccount(events, block, exec) ?? frozenAccount(events, block)?.id ?? DEFAULT_ACCOUNT;
+  const { chosen: chosenAccount, choose: setChosenAccount, inHeader: accountInHeader } = useChatAccount(block);
+  const currentAccount = chatAccount(events, block, undefined, exec);
   const accountMore = (): { account?: string } =>
     accounts && chosenAccount !== undefined && chosenAccount !== currentAccount ? { account: chosenAccount } : {};
 
@@ -754,8 +754,9 @@ export function ChatView(props: ChatViewProps) {
                 title={EFFORT_ASKED}
               />
             </label>
-            {/* api.md §45.11: the chat's account, next to the model; another one goes with the next message. */}
-            {accounts && (
+            {/* api.md §45.11: the chat's account, next to the model; another one goes with the next message. A chat run's is
+                the run header's chip instead. */}
+            {accounts && !accountInHeader && (
               <>
                 {' · '}
                 <label>

@@ -55,7 +55,9 @@ by side. Neither the stream nor `/usage` says which account they read.
   belongs to one organization. A remote MCP server with OAuth needs one
   sign-in per account.
 - Skills stay shared: Tako's plugin links `~/.claude/skills` for every account.
-- With one account, nothing changes on screen.
+- With one account, only the "Account" chip in each run and chat header
+  and the "Claude accounts" rail icon show; the other pickers hide (amended
+  2026-12-08 by the maintainer: accounts were too hidden; api.md 45.15 #12).
 
 ## Revisit when
 

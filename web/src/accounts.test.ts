@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Account } from './contract';
 import {
-  accountRow, headerAccount, launchAccount, manyAccounts, otherAccount, pickerLabel, presetAccount, presetWords, runAccount, stageAccountWords,
-  switchNote, usageOrder, workSeatLine,
+  accountRow, launchAccount, manyAccounts, pickerLabel, presetAccount, presetWords, runAccount, stageAccountWords,
+  startedChip, switchNote, usageOrder, workSeatLine,
 } from './accounts';
 import { parseAccountReading, parseAccounts, parseAllRuns, parseEventLines, parseRules, parseTemplates } from './parse';
 import { liveAccounts, liveServer } from './data';
@@ -113,7 +113,6 @@ describe('words and presets (api.md §45.11)', () => {
     expect(workSeatLine(ACCOUNTS, presetAccount(null, null), 'private')).toBeNull();
     const unmanaged = ACCOUNTS.map((a) => ({ ...a, managed: false }));
     expect(workSeatLine(unmanaged, presetAccount(null, null), undefined)).toBeNull();
-    expect(otherAccount(ACCOUNTS, 'default')?.id).toBe('private');
   });
 
   it('the switch note names the account the chat goes to', () => {
@@ -132,15 +131,22 @@ describe('from the log (api.md §45.4)', () => {
 
   it("the header says mixed when stages use two accounts, each stage's in the tooltip", () => {
     expect(runAccount(mixed.events)).toEqual({ id: 'private', from: 'project' });
-    expect(headerAccount(ACCOUNTS, mixed.graph, mixed.events)).toEqual({
-      text: 'Account: mixed', title: 'fix: Private\nreview: Work\nqa: Private\nexplain: Private',
+    expect(startedChip(ACCOUNTS, mixed.graph, mixed.events)).toMatchObject({
+      label: 'mixed', title: 'fix: Private\nreview: Work\nqa: Private\nexplain: Private', checked: null,
     });
   });
 
-  it('one account for every stage: its name; a run from before: nothing', () => {
+  it('an account since removed (E85) is named "(missing)", never as if it were there', () => {
+    const left = ACCOUNTS.filter((a) => a.id !== 'private');
+    expect(startedChip(left, mixed.graph, mixed.events).title).toBe('fix: private (missing)\nreview: Work\nqa: private (missing)\nexplain: private (missing)');
     const one = mixed.events.map((e) => (e.type === 'run-started' ? { ...e, stages: {} } : e)).filter((e) => e.type !== 'block-started' || e.block !== 'review');
-    expect(headerAccount(ACCOUNTS, mixed.graph, one)).toEqual({ text: 'Account: Private', title: null });
-    expect(headerAccount(ACCOUNTS, mixed.graph, recorded('bugfix-stage-models').events)).toBeNull();
+    expect(startedChip(left.filter((a) => a.id === 'default'), mixed.graph, one)).toMatchObject({ label: 'private (missing)', checked: 'private' });
+  });
+
+  it('one account for every stage: its name; a run from before: the default', () => {
+    const one = mixed.events.map((e) => (e.type === 'run-started' ? { ...e, stages: {} } : e)).filter((e) => e.type !== 'block-started' || e.block !== 'review');
+    expect(startedChip(ACCOUNTS, mixed.graph, one)).toMatchObject({ label: 'Private', title: null, checked: 'private' });
+    expect(startedChip(ACCOUNTS, mixed.graph, recorded('bugfix-stage-models').events)).toMatchObject({ label: 'Work', checked: 'default' });
   });
 
   it("stage details name §45.2's from: the project's, this run's own, a chat's switch", () => {

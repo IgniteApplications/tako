@@ -63,7 +63,7 @@ export function presetWords(accounts: readonly Account[], preset: Preset): strin
   return preset.from === 'default' ? name : `${name} (${preset.from})`;
 }
 
-/** The line New run, Start and Schedule… show when the run would land on a managed seat only because nothing else is set
+/** The line Schedule… shows when the run would land on a managed seat only because nothing else is set
  *  (api.md §45.11 "Never silently on the work seat"); null otherwise. It informs and does not block. */
 export function workSeatLine(accounts: readonly Account[], preset: Preset, chosen: string | undefined): string | null {
   if (chosen !== undefined || preset.from !== 'default') return null;
@@ -72,11 +72,6 @@ export function workSeatLine(accounts: readonly Account[], preset: Preset, chose
   const about = [a.org, planName(a.plan)].filter((x) => x !== null).join(', ');
   const org = a.org ?? 'The organization';
   return `Runs on ${a.name}${about ? ` (${about})` : ''}: neither this pipeline nor this project has an account of its own. ${org}'s settings apply.`;
-}
-
-/** The first other account that is logged in, for the work-seat line's [Use …]; null when there is none. */
-export function otherAccount(accounts: readonly Account[], than: string): Account | null {
-  return accounts.find((a) => a.id !== than && a.loggedIn) ?? null;
 }
 
 // ---- From the log (api.md §45.4) ----
@@ -125,18 +120,29 @@ function stageIds(blocks: readonly Block[]): string[] {
   return blocks.flatMap((b) => (b.kind === 'stage' ? [b.id] : isContainer(b) ? stageIds(b.children) : []));
 }
 
-/** The run header's words (api.md §45.11): "Account: Private" when every stage uses one account, "mixed" otherwise, with
- *  each stage's account in the tooltip. Each stage's account is its newest launch's, else its frozen one. Null when the
- *  log names none (a run from before, or a ready run). */
-export function headerAccount(accounts: readonly Account[], graph: Graph, events: readonly TakoEvent[]): { text: string; title: string | null } | null {
-  if (runAccount(events) === null) return null;
-  const each = stageIds(graph.blocks).map((b) => [b, launchAccount(events, b) ?? frozenAccount(events, b)?.id ?? DEFAULT_ACCOUNT] as const);
-  const ids = new Set(each.map(([, id]) => id));
+/** Each stage of a run and the account it uses: its newest launch's, else its frozen one, else `default` (a run from
+ *  before accounts ran on it, api.md §45.2). */
+function stageAccounts(graph: Graph, events: readonly TakoEvent[]): { stage: string; id: string }[] {
+  return stageIds(graph.blocks).map((stage) => ({ stage, id: launchAccount(events, stage) ?? frozenAccount(events, stage)?.id ?? DEFAULT_ACCOUNT }));
+}
+
+/** The header chip of a started pipeline run (read-only): one account's name, or "mixed" with each stage's account in
+ *  the tooltip; an account since removed is "private (missing)". `checked` is the one account, null when mixed. */
+export interface StartedChip { label: string; title: string | null; checked: string | null; stages: { stage: string; id: string }[] }
+export function startedChip(accounts: readonly Account[], graph: Graph, events: readonly TakoEvent[]): StartedChip {
+  const stages = stageAccounts(graph, events);
+  const ids = new Set(stages.map((s) => s.id));
   if (ids.size <= 1) {
-    const id = each[0]?.[1] ?? runAccount(events)?.id ?? DEFAULT_ACCOUNT;
-    return { text: `Account: ${accountName(accounts, id)}`, title: null };
+    const id = stages[0]?.id ?? runAccount(events)?.id ?? DEFAULT_ACCOUNT;
+    return { label: accountLabel(accounts, id), title: null, checked: id, stages };
   }
-  return { text: 'Account: mixed', title: each.map(([b, id]) => `${b}: ${accountName(accounts, id)}`).join('\n') };
+  return { label: 'mixed', title: stages.map((s) => `${s.stage}: ${accountLabel(accounts, s.id)}`).join('\n'), checked: null, stages };
+}
+
+/** The account a chat runs its next message on (api.md §45.2 rows 1 to 4): the one chosen for it, else its newest
+ *  turn's, else its frozen one, else `default`. */
+export function chatAccount(events: readonly TakoEvent[], block: string, chosen: string | undefined, exec?: number): string {
+  return chosen ?? launchAccount(events, block, exec) ?? frozenAccount(events, block)?.id ?? DEFAULT_ACCOUNT;
 }
 
 /** The note under a chat's message box when the next message goes to another account (api.md §45.11). */

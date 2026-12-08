@@ -53,10 +53,11 @@ import type { OpenLiveText } from './ChatView';
 import { RunTicket, SmallTicket } from './LinearTicket';
 import { foldTicket } from './linear';
 import { RunModel } from './RunModel';
-import { AccountsContext } from './AccountPicker';
+import { AccountsContext, ChatAccountContext, type ChatAccountChoice } from './AccountPicker';
+import { AccountChip } from './AccountChip';
 import { AccountsPanel } from './AccountsPanel';
 import {
-  DEFAULT_ACCOUNT, accountLabel, frozenAccount, headerAccount, launchAccount, manyAccounts, presetAccount, runAccount, type Preset,
+  DEFAULT_ACCOUNT, accountLabel, chatAccount, frozenAccount, launchAccount, manyAccounts, presetAccount, runAccount, startedChip, type Preset,
 } from './accounts';
 import { runModelWords } from './models';
 import { StageStrip, leafBlocks } from './StageStrip';
@@ -230,6 +231,8 @@ export function App({
     list === null ? list : list.map((a) => (a.id === r.account ? { ...a, usage: newerUsage(a.usage, r.usage) } : a))), []);
   /** Accounts… (api.md §45.11): from the usage line's ⋯ and New run's project settings. */
   const [accountsOpen, setAccountsOpen] = useState(false);
+  /** Counts "Add account…" from the run header's chip while Accounts… shows: its Add field opens, focused. */
+  const [accountsAddAsk, setAccountsAddAsk] = useState(0);
   /** E15's saved account of a ready run's pipeline, for Start's preset (api.md §45.2); by project and pipeline. */
   const [startAccount, setStartAccount] = useState<{ key: string; account: string | null } | null>(null);
   /** The new-run panel: its project and the template it opens with (Run in the builder or a pipeline row). `opened`: a new
@@ -1000,14 +1003,14 @@ export function App({
     const changed = await server.accounts.setProject(id, account);
     setProjects((have) => have.map((p) => (p.id === changed.id ? withReadiness(changed, p) : p)));
   }, [server]);
-  /** E84 saved (api.md §45.7), from a pipeline row or from "Save for this pipeline…": an open New run's and Start's
+  /** E84 saved (api.md §45.7), from a pipeline row or from the chip's "Save Work for <pipeline>": an open New run's and Start's
    *  presets follow it, else they name another account than the server then resolves (§45.2); the rows read again. */
   const pipelineAccountSaved = useCallback((project: string, name: string, account: string | null) => {
     setTemplates((t) => (t?.project === project && t.list !== null
       ? { ...t, list: { ...t.list, templates: t.list.templates.map((x) => (x.name === name ? { ...x, account } : x)) } } : t));
     setStartAccount((s) => (s?.key === `${project}\u0000${name}` ? { ...s, account } : s));
   }, []);
-  /** "Save for this pipeline…" in New run and Start (api.md §45.11): E84 for any pipeline, built-in ones too. */
+  /** The chip's "Save Work for <pipeline>" in New run and Start (api.md §45.11): E84 for any pipeline, built-in ones too. */
   const savePipelineAccount = useCallback(async (project: string, name: string, account: string | null) => {
     if (!server) return;
     const saved = await server.accounts.setPipeline(project, name, account);
@@ -1817,8 +1820,9 @@ export function App({
     onSend: sendToStage,
     handle: (p) => p ?? (loadedProject === null ? '' : homeHandle(loadedProject)),
   };
-  // Accounts… takes the panel's place while open (api.md §45.11), as New run and Schedule… do.
-  const panel = !newRunOpen && !scheduleOpen && !accountsOpen && !building && block && blockView && graph && loaded && (
+  // Accounts… takes the side panel's place while open (api.md §45.11), as New run and Schedule… do; a focused chat stays
+  // and Accounts… shows beside it, as Rules does, so the chip can switch it while Accounts… is open.
+  const panel = !newRunOpen && !scheduleOpen && (!accountsOpen || focus) && !building && block && blockView && graph && loaded && (
     <DetailPanel
       key={block.id}
       block={block}
@@ -1951,8 +1955,6 @@ export function App({
 
   // ---- Claude accounts (api.md §45.11) ----
 
-  /** The run header's "Account: Private" or "mixed"; null with one account, or for a run that names none. */
-  const accountWords = manyAccounts(accounts) && graph ? headerAccount(accounts ?? [], graph, events) : null;
   /** A stage's account on its card, by name, when it differs from the run's (api.md §45.11); with two or more accounts. */
   const cardAccount = useCallback((block: string): string | null => {
     if (!manyAccounts(accounts)) return null;
@@ -1964,8 +1966,11 @@ export function App({
   const inUseAccount = runTab ? rowsOf(runTab.project).find((r) => r.summary.id === runTab.run)?.summary.account ?? null : null;
   /** Start's preset (api.md §45.2): the pipeline's saved account from E15, else the project's, else `default`. */
   const startKey = project !== null && pipeline !== null ? `${project}\u0000${pipeline}` : null;
+  const manyStart = manyAccounts(accounts);
   useEffect(() => {
-    if (!server || !showStart || startKey === null || project === null || !manyAccounts(accounts)) return;
+    // While the run is ready, not only while Start shows: the header's chip names Start's account too. Once per run and
+    // pipeline: not again when Accounts… reads the list anew.
+    if (!server || !ready || startKey === null || project === null || !manyStart) return;
     let live = true;
     server.templates(project, 'full').then(
       (list) => {
@@ -1977,9 +1982,68 @@ export function App({
     return () => {
       live = false;
     };
-  }, [server, showStart, startKey, project, pipeline, accounts]);
+  }, [server, ready, startKey, project, pipeline, manyStart]);
   const startPreset: Preset | null = startAccount !== null && startAccount.key === startKey
     ? presetAccount(startAccount.account, projectOf(project)?.account ?? null) : null;
+
+  /** Accounts… from the usage line's ⋯, the rail and the run header's chip; `add`: its Add field opens, focused. */
+  const openAccounts = (add: boolean) => {
+    // The block panel comes back when Accounts… closes without taking the focus from its opener.
+    setFocusPanel(0);
+    setAccountsAddAsk((n) => (add ? n + 1 : accountsOpen ? n : 0));
+    setAccountsOpen(true);
+  };
+  /** The run header's chip (maintainer 2026-12-08): always there with E80's list, one account too. With two or more, a
+   *  ready run's picks Start's account; a chat run's (Just Claude) its next message's, and the chat shows no picker of its
+   *  own; a started pipeline run shows each stage's account, read-only ("mixed" as before). */
+  const chatStage = graph && graph.pipeline === 'solo' && graph.blocks.length === 1 && graph.blocks[0].kind === 'stage' ? graph.blocks[0].id : null;
+  const headerChat = server && manyAccounts(accounts) && !ready && !byHand && !imported ? chatStage : null;
+  /** That chat's account for its next message (api.md §45.8); by project, run and block. */
+  const [chatChoice, setChatChoice] = useState<{ key: string; id: string } | null>(null);
+  const chatKey = project !== null && loaded && headerChat !== null ? `${project}\u0000${loaded.id}\u0000${headerChat}` : null;
+  const chatAccounts = useMemo<ChatAccountChoice | null>(() => (chatKey === null || headerChat === null ? null : {
+    block: headerChat,
+    chosen: chatChoice?.key === chatKey ? chatChoice.id : undefined,
+    choose: (id) => setChatChoice(id === undefined ? null : { key: chatKey, id }),
+  }), [chatKey, headerChat, chatChoice]);
+  const accountChip = (() => {
+    if (!server || accounts === null || accounts.length === 0 || !graph || !loaded) return null;
+    const add = () => openAccounts(true);
+    const manage = () => openAccounts(false);
+    if (manyAccounts(accounts) && ready && draft) {
+      const preset = startPreset?.id ?? presetAccount(null, projectOf(project)?.account ?? null).id;
+      const id = draft.account ?? preset;
+      return (
+        <AccountChip
+          accounts={accounts} label={accountLabel(accounts, id)} checked={id} onAdd={add} onManage={manage}
+          onPick={(to) => {
+            // As Start's own picker: the preset is no change.
+            const { account: _was, ...rest } = draft;
+            setDraft(to === preset ? rest : { ...rest, account: to });
+            keepRun();
+          }}
+        />
+      );
+    }
+    if (chatAccounts) {
+      const { block } = chatAccounts;
+      const id = chatAccount(events, block, chatAccounts.chosen);
+      const now = chatAccount(events, block, undefined);
+      return (
+        <AccountChip
+          accounts={accounts} label={accountLabel(accounts, id)} checked={id} onAdd={add} onManage={manage}
+          onPick={(to) => {
+            // The next message goes there; the chat says it copies the conversation (api.md §45.8).
+            chatAccounts.choose(to === now ? undefined : to);
+            if (selected !== block) select(block);
+          }}
+        />
+      );
+    }
+    // One account, or a started run: what it runs on, read-only; a removed account shows "(missing)".
+    const started = startedChip(accounts, graph, events);
+    return <AccountChip accounts={accounts} label={started.label} title={started.title} checked={started.checked} stages={started.stages} onAdd={add} onManage={manage} />;
+  })();
 
   /** A line atop Runs opens Pipelines; a schedule's line also scrolls to its row and focuses it (api.md §46.3). */
   const openScheduleRow = (id: string | null) => {
@@ -2398,6 +2462,7 @@ export function App({
     <BackContext.Provider value={back}>
     <SnippetsContext.Provider value={snippetHub}>
     <AccountsContext.Provider value={accounts}>
+    <ChatAccountContext.Provider value={chatAccounts}>
     {stopped && (
       <p className={styles.stoppedLine} role="status">
         <strong>{STOPPED}</strong> Open Tako.app, or run <code>tako serve</code> in a terminal. This page reconnects by itself.
@@ -2409,6 +2474,7 @@ export function App({
         needs={needsTotal}
         onView={setView}
         bell={notifier === null ? undefined : { notifier, on: bell, onChange: switchBell }}
+        onAccounts={server ? () => openAccounts(false) : undefined}
         quit={server?.kind === 'live' ? (force) => server.quit(force) : undefined}
         projectName={projectName}
         runName={(p, id) => runLabel(id, rowsOf(p).find((r) => r.summary.id === id)?.summary.name ?? null)}
@@ -2457,11 +2523,7 @@ export function App({
               showAccountReading(r);
               if (r.account === DEFAULT_ACCOUNT) showUsage(r.usage);
             }}
-            onAccounts={() => {
-              // The block panel comes back when Accounts… closes without taking the focus from ⋯.
-              setFocusPanel(0);
-              setAccountsOpen(true);
-            }}
+            onAccounts={() => openAccounts(false)}
           />
         )}
       </div>
@@ -2651,18 +2713,18 @@ export function App({
                 }}
               />
             )}
-            {accountWords && (
-              <span className={styles.runAccount} title={accountWords.title ?? undefined} data-run-account>{accountWords.text}</span>
-            )}
+            {accountChip}
             {modelWords && (
-              <RunModel
-                text={modelWords.text}
-                title={modelWords.title}
-                onOpen={modelWords.chat !== null ? () => select(modelWords.chat) : ready ? () => {
-                  openStart();
-                  setFocusModel((n) => n + 1);
-                } : undefined}
-              />
+              <span className={styles.quiet}>
+                <RunModel
+                  text={modelWords.text}
+                  title={modelWords.title}
+                  onOpen={modelWords.chat !== null ? () => select(modelWords.chat) : ready ? () => {
+                    openStart();
+                    setFocusModel((n) => n + 1);
+                  } : undefined}
+                />
+              </span>
             )}
             {/* Running beats waiting (runner.md §4), so a parallel branch's wait shows here as in its row (api.md §15.1). */}
             {run && (run.status === 'waiting' || run.status === 'running') && openWaits.length > 0
@@ -2711,7 +2773,7 @@ export function App({
                 {shownError(headRestore.error) && <span role="alert" className={styles.controlError}> {headRestore.error}</span>}
               </span>
             ) : archived && <span>in History</span>}
-            {whereShown && <span className={styles.clip} title={whereShown.title}>{whereShown.text}</span>}
+            {whereShown && <span className={styles.quiet}><span className={styles.clip} title={whereShown.title}>{whereShown.text}</span></span>}
             {/* A merged run goes on in one click from its header (api.md §42.7), saying it starts a new round. */}
             {headContinue && (
               <button type="button" className={styles.control} onClick={headContinue.go}>Continue chatting{startsRound(headContinue.round)}</button>
@@ -2892,6 +2954,8 @@ export function App({
           usageOf={(id) => accountUsage?.find((a) => a.id === id)?.usage ?? null}
           onProjectAccount={(account) => setProjectAccount(newRun.project, account)}
           onPipelineAccount={(name, account) => savePipelineAccount(newRun.project, name, account)}
+          onAddAccount={server ? () => openAccounts(true) : undefined}
+          onManageAccounts={server ? () => openAccounts(false) : undefined}
         >
           {server && (
             <NewRunRules
@@ -2936,6 +3000,9 @@ export function App({
           onPipelineAccount={project !== null && pipeline !== null ? (account) => savePipelineAccount(project, pipeline, account) : undefined}
           onProjectAccount={project !== null ? (account) => setProjectAccount(project, account) : undefined}
           projectAccount={projectOf(project)?.account ?? null}
+          projectName={project !== null ? projectLabel(project) : undefined}
+          onAddAccount={server ? () => openAccounts(true) : undefined}
+          onManageAccounts={server ? () => openAccounts(false) : undefined}
         />
       )}
       {!building && showResult && loaded && project !== null && (
@@ -3002,10 +3069,11 @@ export function App({
         />
       )}
       {accountsOpen && server && (
-        <AccountsPanel api={server.accounts} onChange={setAccounts} onClose={() => setAccountsOpen(false)} />
+        <AccountsPanel api={server.accounts} onChange={setAccounts} onClose={() => setAccountsOpen(false)} addAsked={accountsAddAsk} />
       )}
       {!focus && panel}
     </div>
+    </ChatAccountContext.Provider>
     </AccountsContext.Provider>
     </SnippetsContext.Provider>
     </BackContext.Provider>

@@ -438,10 +438,15 @@ and resume**, **Resume without budget** or **Stop**.
 
 With two Claude subscriptions (say a work seat and a private plan), pick
 which one runs each pipeline, chat and stage, so each window pays for its
-own work. With one account nothing changes on screen.
+own work.
 
-- **Add one**: **Accounts…** (the usage line's ⋯, or the project's
-  settings) → **Add account…**. Tako makes the folder
+- **Where to find them**: every run tab and chat header shows
+  **Account: <name> ▾**, even with one account. Its menu lists your
+  accounts, **Add account…** and **Manage accounts…**. The **Claude accounts** icon
+  in the rail foot, next to the bell, and the usage line's ⋯ → **Accounts…**
+  open the same panel. With one account the other pickers stay hidden.
+- **Add one**: **Add account…** (in the header chip's menu or the Accounts
+  panel). Tako makes the folder
   `~/.tako/accounts/<id>/` and shows one command to run once in a terminal,
   e.g. `CLAUDE_CONFIG_DIR='/Users/you/.tako/accounts/private' claude auth login`
   (on Windows, PowerShell: `$env:CLAUDE_CONFIG_DIR='<folder>'; claude auth login`); then
@@ -454,7 +459,9 @@ own work. With one account nothing changes on screen.
   (**Account…** on its row in Pipelines; its schedules use it too), then the
   project's (its settings), then default. A run keeps the account it
   started with, through retries, recovery and run again.
-- **A chat can switch** in its header. Tako copies the conversation into
+- **A chat can switch** with its header chip (a pipeline stage's chat: with
+  its own picker, next to its model); a run not started yet picks
+  its account there too, and a started run shows its account(s). Tako copies the conversation into
   the other account's folder and resumes it there; the first turn there costs
   more (no shared prompt cache). If the copy fails, the chat starts fresh
   with a recap, and says so.
@@ -475,7 +482,7 @@ own work. With one account nothing changes on screen.
   stops starts and scheduled runs until you fix it, so nothing falls to the
   default account by mistake.
 - **Not logged in**: the stage stops at once with the command that logs it in.
-- **Remove an account**: **Remove** in **Accounts…** takes it off the list
+- **Remove an account**: **Remove** in the Accounts panel takes it off the list
   (not default). Its folder and login stay on disk, and its readings too;
   a pipeline or project that saved it then stops with "not set up" until
   you pick another account.

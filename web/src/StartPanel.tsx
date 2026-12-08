@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useContext, useEffect, useRef } from 'react';
 import type { ClaudeUsage, Estimate, EstimateBody, Graph } from './contract';
 import { RUN_ICON, blockTitle, blockWorker, runWords } from './labels';
 import { optionalBlocks, stageBlocks, startBody, startEstimateBody, type StartDraft } from './start';
@@ -10,8 +10,8 @@ import { TicketField, useCursorAtEnd, useTicketTask, type TicketApi } from './Li
 import { DailyStartGuard } from './BudgetPauseCard';
 import { ConductorChoice } from './ConductorChoice';
 import { conductRefusal } from './conduct';
-import { SaveAccount, useAccounts } from './AccountPicker';
-import { DEFAULT_ACCOUNT, defaultChoice, otherAccount, projectChoice, workSeatLine, type Preset } from './accounts';
+import { AccountsContext, RunAccountChip, useAccounts, type SaveChoice } from './AccountPicker';
+import { presetAccount, type Preset } from './accounts';
 import styles from './DetailPanel.module.css';
 
 export interface StartPanelProps {
@@ -39,24 +39,47 @@ export interface StartPanelProps {
   /** Where the run's account comes from (api.md §45.2): the pipeline's saved one (E15), the project's (E13), or
    *  `default`; null while E15 is read. */
   accountPreset?: Preset | null;
-  /** The work-seat line's "Save for this pipeline…" (api.md §45.11): E84, any pipeline; null clears. Rejects with the
-   *  server's words. Absent, no such button. */
+  /** The account chip's "Save Work for <pipeline>" (api.md §45.11): E84, any pipeline. Rejects with the server's words.
+   *  Absent, no such item. */
   onPipelineAccount?: (account: string | null) => Promise<void>;
-  /** "Set for this project…": E83; null clears. Absent, no such button. */
+  /** "Set Work for <project>": E83. Absent, no such item. */
   onProjectAccount?: (account: string | null) => Promise<void>;
-  /** The project's own account (E13), what "Set for this project…" shows first. */
+  /** The project's own account (E13): "Saved for <project>" when the chip shows it. */
   projectAccount?: string | null;
+  /** The project's name (E13 `label`), for "Set Work for <project>". */
+  projectName?: string;
   /** An account's reading (api.md §45.6): a daily budget refusal's words for a run on another account than `default`. */
   usageOf?: (account: string) => ClaudeUsage | null;
+  /** The account chip's Add account… and Manage accounts…: Accounts…. Absent, no chip. */
+  onAddAccount?: () => void;
+  onManageAccounts?: () => void;
 }
 
 /** A ready run (api.md E4): its parameters, a switch per optional block, and Start. No structure editing. */
 export function StartPanel({
   graph, draft, onChange, sending, error, focusFirst, onClose, onStart, estimate, tickets, focusModel = 0, usage = null, accountPreset = null, onPipelineAccount, usageOf, onProjectAccount, projectAccount = null,
+  projectName = 'this project', onAddAccount, onManageAccounts,
 }: StartPanelProps) {
   const accounts = useAccounts();
-  const seat = accounts && accountPreset ? workSeatLine([...accounts], accountPreset, draft.account) : null;
-  const other = accounts && accountPreset ? otherAccount([...accounts], accountPreset.id) : null;
+  /** The chip shows with one account too (api.md §45.11). */
+  const allAccounts = useContext(AccountsContext);
+  const chipPreset = accountPreset ?? presetAccount(null, projectAccount);
+  const setAccount = (account: string | undefined) => {
+    const { account: _was, ...rest } = draft;
+    onChange(account === undefined ? rest : { ...rest, account });
+  };
+  // The chip's save made this run's change the preset: no change any more, so E4 sends no `account`.
+  const sameAsPreset = draft.account !== undefined && accountPreset !== null && draft.account === accountPreset.id;
+  useEffect(() => {
+    if (sameAsPreset) setAccount(undefined);
+  }, [sameAsPreset]);
+  const saves: SaveChoice[] = accounts ? [
+    ...(onPipelineAccount ? [{
+      verb: 'Save' as const, target: graph.pipeline, value: accountPreset?.from === 'pipeline' ? accountPreset.id : undefined,
+      onSave: onPipelineAccount,
+    }] : []),
+    ...(onProjectAccount ? [{ verb: 'Set' as const, target: projectName, value: projectAccount ?? undefined, onSave: onProjectAccount }] : []),
+  ] : [];
   const runAccountId = draft.account ?? accountPreset?.id ?? 'default';
   const runUsage = accounts && runAccountId !== 'default' && usageOf ? usageOf(runAccountId) : usage;
   const start = useRef<HTMLButtonElement>(null);
@@ -179,36 +202,16 @@ export function StartPanel({
           general={draft.general ?? {}}
           onGeneral={(general) => onChange({ ...draft, general })}
           focusGeneral={focusModel}
-          account={accounts && accountPreset ? {
-            accounts, preset: accountPreset, value: draft.account,
-            onChange: (account) => {
-              const { account: _was, ...rest } = draft;
-              onChange(account === undefined ? rest : { ...rest, account });
-            },
-          } : undefined}
+          account={accounts && accountPreset ? { accounts, preset: accountPreset, value: draft.account } : undefined}
         />
         <BudgetFields draft={budgetDraft} onChange={(budget) => onChange({ ...draft, budget })} problem={budgetOf(budgetDraft).problem} />
         {error && error.field === null && !error.anyway && <p role="alert" className={styles.error}>{error.message}</p>}
         <button ref={start} type="submit" className={styles.start} disabled={sending || budgetProblem !== null}>Start</button>
-        {seat !== null && (
-          <p className={styles.workSeat} data-work-seat>
-            <span>{seat}</span>
-            {other && <button type="button" onClick={() => onChange({ ...draft, account: other.id })}>Use {other.name}</button>}
-            {accounts && onPipelineAccount && (
-              <SaveAccount
-                opener="Save for this pipeline…" label={`Saved account of ${graph.pipeline}`} accounts={accounts}
-                value={accountPreset?.from === 'pipeline' ? accountPreset.id : undefined} onSave={onPipelineAccount}
-                inherit={projectChoice(accounts, projectAccount)} inheritId={projectAccount ?? DEFAULT_ACCOUNT}
-              />
-            )}
-            {accounts && onProjectAccount && (
-              <SaveAccount
-                opener="Set for this project…" label="Account for the project" accounts={accounts} value={projectAccount ?? undefined}
-                inherit={defaultChoice(accounts)} inheritId={DEFAULT_ACCOUNT}
-                onSave={onProjectAccount}
-              />
-            )}
-          </p>
+        {allAccounts && allAccounts.length > 0 && onAddAccount && onManageAccounts && (
+          <RunAccountChip
+            className={styles.runAccount} accounts={allAccounts} preset={chipPreset.id} value={draft.account} onPick={setAccount}
+            saves={saves} onAdd={onAddAccount} onManage={onManageAccounts}
+          />
         )}
         {error?.anyway && (
           <DailyStartGuard usage={runUsage} refusal={error.message} disabled={sending || budgetProblem !== null} onAnyway={() => onStart(true)} />

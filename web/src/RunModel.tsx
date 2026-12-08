@@ -4,9 +4,9 @@ import styles from './App.module.css';
  *  `onOpen`: a click opens the picker that changes it (a ready run's Start panel, a chat's details); absent, words only. */
 export function RunModel({ text, title, onOpen }: { text: string; title: string | null; onOpen?: () => void }) {
   const label = `Model and effort: ${text}`;
-  if (!onOpen) return <span className={styles.runModel} title={title ?? undefined} aria-label={label}>{text}</span>;
+  if (!onOpen) return <span className={styles.runModel} title={title ?? text} aria-label={label}>{text}</span>;
   return (
-    <button type="button" className={`${styles.runModel} ${styles.runModelOpen}`} title={title ?? undefined} aria-label={label} onClick={onOpen}>
+    <button type="button" className={`${styles.runModel} ${styles.runModelOpen}`} title={title ?? text} aria-label={label} onClick={onOpen}>
       {text}
     </button>
   );

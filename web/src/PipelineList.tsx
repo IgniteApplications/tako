@@ -20,7 +20,7 @@ interface Own { template: Template; state: { ready: boolean; words: string } | n
  *  shown. `onNames`: the names E15 lists now, so gone ones leave the order. `onSchedule` adds Schedule… beside Run, for a
  *  pipeline in its own worktree (api.md §44.11); `scheduled` gives a row's "scheduled · weekdays 07:00". With two or
  *  more accounts (api.md §45.11): a muted "· Work" for a saved account, and Account… saves it (E84), the one place that
- *  does, with New run's and Start's "Save for this pipeline…". Escape closes Account…. */
+ *  does, with New run's and Start's "Save Work for <pipeline>". Escape closes Account…. */
 export function PipelineList({
   server, project, framework, again, current, order, onOpen, onKeep, onRun, onArchived, onOrder, onNames, onSchedule, scheduled, onAccount, projectAccount = null,
 }: {
