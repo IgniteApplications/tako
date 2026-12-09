@@ -210,8 +210,13 @@ sub run-auth-status(%a, @claude, IO::Path :$home!, :%base = %*ENV, Real :$timeou
     return %( error => 'No Claude Code command.' ) unless @claude;
     my $cwd = $home.add('.tako/tmp/usage');
     try $cwd.mkdir;
-    my @start = @claude[0].contains('/') || $*DISTRO.is-win ?? @claude.List
-                !! (on-path(@claude[0]) // return %( error => "Claude Code not found (\"{@claude[0]}\")." ), |@claude[1..*]);
+    # `return` is a list operator: `… // return %(…), |@claude[1..*]` would
+    # make the arguments part of the return and drop them from @start.
+    my @start = @claude.List;
+    unless @claude[0].contains('/') || $*DISTRO.is-win {
+        my $abs = on-path(@claude[0]) // return %( error => "Claude Code not found (\"{@claude[0]}\")." );
+        @start = ($abs, |@claude[1..*]);
+    }
     my %r = auth-call(@start, %a, :$cwd, :%base, :$timeout);
     # Windows: an npm install is `claude.cmd`, which a bare `claude` does not
     # start (as Tako::Claude's windows-fallback for invoke).

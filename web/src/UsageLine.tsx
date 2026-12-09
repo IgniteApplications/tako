@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { WEEKDAYS, type AccountReading, type AccountUsage, type ClaudeUsage, type DailyBudget, type DailyBudgetMode, type Weekday } from './contract';
 import { DEFAULT_ACCOUNT, manyAccounts, usageOrder } from './accounts';
 import { MON_FRI, asOf, dayName, paceRow, usageRows } from './usage';
@@ -11,10 +11,11 @@ const sameDays = (a: readonly Weekday[], b: readonly Weekday[]) => a.length === 
 const choiceOf = (days: readonly Weekday[]): DaysChoice => (sameDays(days, MON_FRI) ? 'mon-fri' : sameDays(days, WEEKDAYS) ? 'all' : 'custom');
 
 /** Claude usage at the foot of the side column (api.md §20, §31.4), in every view. ↻ asks E35 for fresh numbers; the
- *  week row opens Spend (§43.7). With a
- *  daily share (§32.7), a pace row; clicking it folds out the setting, saved with E55. Off: "daily budget off" folds it out.
- *  With two or more accounts (api.md §45.11): one block per account, the one the active tab uses first; ↻ asks E35 for
- *  each logged-in account. ⋯ opens Accounts…, also with one account. */
+ *  week row opens Spend (§43.7). With a daily share (§32.7), a pace row; clicking it folds out the setting, saved with
+ *  E55. Off: "daily budget off" folds it out. With two or more accounts (api.md §45.11, maintainer 2026-12-09): one full
+ *  block per account in the registry, the one the active tab uses first and marked "in use"; each block has its name,
+ *  its rows, its Spend link and its own ↻ (E35 for that account); one not logged in is one line with Log in…. ⋯ opens
+ *  Accounts…, also with one account. */
 export function UsageLine({
   usage, refresh, onUsage, dailyBudget = null, onSaveDailyBudget, onSpend, accounts = null, inUse = null, refreshAccount, onAccountUsage, onAccounts,
 }: {
@@ -24,73 +25,70 @@ export function UsageLine({
   dailyBudget?: DailyBudget | null;
   /** E55; rejects with the server's words. `account`: another account's setting (api.md §45.6). */
   onSaveDailyBudget?: (b: DailyBudget, account?: string) => Promise<void>;
-  /** The week row opens Spend on This week (api.md §43.7). */
-  onSpend?: () => void;
+  /** The week row opens Spend on This week (api.md §43.7), on `account` (E74; absent: the default). */
+  onSpend?: (account?: string) => void;
   /** E33 `accounts` (api.md §45.5), each with its newest reading; null or one: the line as before. */
   accounts?: readonly AccountUsage[] | null;
-  /** The account the active tab uses: its block comes first. */
+  /** The account the active tab uses: its block comes first, marked "in use". */
   inUse?: string | null;
-  /** E35 for one account (the button); rejects with the server's words. */
+  /** E35 for one account (its block's ↻); rejects with the server's words. */
   refreshAccount?: (id: string) => Promise<AccountReading>;
   onAccountUsage?: (r: AccountReading) => void;
   /** ⋯: the Accounts panel (api.md §45.11). */
   onAccounts?: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  /** Only logged-in accounts have a window to show (api.md §45.11); with fewer than two, the line as before. */
-  const shown = (accounts ?? []).filter((a) => a.loggedIn);
-  const many = manyAccounts(shown) && refreshAccount !== undefined;
-  /** The account in use (else the first) shows whole; the others fold to one line, a click unfolds one. */
-  const ordered = usageOrder(shown, inUse);
-  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
-  const toggle = (id: string) => setUnfolded((u) => {
-    const next = new Set(u);
-    if (!next.delete(id)) next.add(id);
-    return next;
-  });
+  const many = manyAccounts(accounts) && refreshAccount !== undefined;
+  const more = onAccounts && (
+    <button type="button" className={styles.usageRefresh} aria-label="Accounts…" title="Accounts…" onClick={onAccounts}>
+      <span aria-hidden="true">⋯</span>
+    </button>
+  );
 
-  const click = () => {
-    setBusy(true);
-    setError(null);
-    const asked = many
-      ? Promise.all(shown.map((a) => refreshAccount(a.id).then((r) => onAccountUsage?.(r))))
-      : refresh().then(onUsage);
-    asked.then(() => {}, (err: unknown) => setError(message(err))).finally(() => setBusy(false));
-  };
-
+  if (many) {
+    return (
+      <section className={`${styles.usage} ${styles.usageMany}`} aria-label="Claude usage">
+        {usageOrder(accounts ?? [], inUse).map((a, i) => !a.loggedIn ? (
+          <LoggedOut key={a.id} account={a} inUse={a.id === inUse} onAccounts={onAccounts} more={i === 0 ? more : undefined} />
+        ) : (
+          <AccountBlock
+            key={a.id}
+            account={a}
+            inUse={a.id === inUse}
+            refresh={() => refreshAccount(a.id).then((r) => onAccountUsage?.(r))}
+            onSaveDailyBudget={onSaveDailyBudget && ((b) => onSaveDailyBudget(b, a.id === DEFAULT_ACCOUNT ? undefined : a.id))}
+            onSpend={onSpend && (() => onSpend(a.id === DEFAULT_ACCOUNT ? undefined : a.id))}
+            more={i === 0 ? more : undefined}
+          />
+        ))}
+      </section>
+    );
+  }
   return (
     <section className={styles.usage} aria-label="Claude usage">
       <div className={styles.usageRows}>
-        {many
-          ? ordered.map((a, i) => i > 0 && !unfolded.has(a.id) ? (
-              <div key={a.id} role="group" aria-label={`${a.name} usage`} className={styles.usageAccount}>
-                <button type="button" className={styles.usagePace} aria-expanded={false} onClick={() => toggle(a.id)}>
-                  {foldedLine(a.name, a.usage)}
-                </button>
-              </div>
-            ) : (
-              <div key={a.id} role="group" aria-label={`${a.name} usage`} className={styles.usageAccount}>
-                {i > 0 ? (
-                  <button type="button" className={`${styles.usagePace} ${styles.usageAccountName}`} aria-expanded onClick={() => toggle(a.id)}>{a.name}</button>
-                ) : (
-                  <span className={styles.usageAccountName}>{a.name}</span>
-                )}
-                <UsageRows
-                  usage={a.usage}
-                  dailyBudget={a.dailyBudget}
-                  onSaveDailyBudget={onSaveDailyBudget && ((b) => onSaveDailyBudget(b, a.id === DEFAULT_ACCOUNT ? undefined : a.id))}
-                  onSpend={a.id === DEFAULT_ACCOUNT ? onSpend : undefined}
-                />
-              </div>
-            ))
-          : <UsageRows usage={usage} dailyBudget={dailyBudget} onSaveDailyBudget={onSaveDailyBudget} onSpend={onSpend} />}
+        <UsageRows usage={usage} dailyBudget={dailyBudget} onSaveDailyBudget={onSaveDailyBudget} onSpend={onSpend && (() => onSpend())} />
       </div>
+      <Refresh label="Refresh usage" refresh={() => refresh().then(onUsage)} more={more} />
+    </section>
+  );
+}
+
+/** ↻ (and ⋯ below it): fresh numbers from E35; while asked it spins; a refusal shows under the block. */
+function Refresh({ label, refresh, more }: { label: string; refresh: () => Promise<void>; more?: ReactNode }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const click = () => {
+    setBusy(true);
+    setError(null);
+    refresh().then(() => {}, (err: unknown) => setError(message(err))).finally(() => setBusy(false));
+  };
+  return (
+    <>
       <div className={styles.usageTools}>
         <button
           type="button"
           className={styles.usageRefresh}
-          aria-label="Refresh usage"
+          aria-label={label}
           title="Fetches fresh numbers from Claude Code's /usage (free)"
           aria-busy={busy}
           disabled={busy}
@@ -98,27 +96,60 @@ export function UsageLine({
         >
           <span className={busy ? styles.spin : undefined} aria-hidden="true">↻</span>
         </button>
-        {onAccounts && (
-          <button type="button" className={styles.usageRefresh} aria-label="Accounts…" title="Accounts…" onClick={onAccounts}>
-            <span aria-hidden="true">⋯</span>
-          </button>
-        )}
+        {more}
       </div>
       {error !== null && <p className={styles.usageError} role="alert">{error}</p>}
-    </section>
+    </>
   );
 }
 
-/** A folded account's one line (api.md §45.11): "Private 5h 3% · week 12%". */
-export function foldedLine(name: string, usage: ClaudeUsage | null): string {
-  if (usage === null) return `${name} · no reading yet`;
-  const rows = usageRows(usage, new Date()).map((r) => `${r.label} ${r.percent}%`);
-  return [name, rows.join(' · ')].filter((x) => x !== '').join(' ');
+/** One account's full block (api.md §45.11): its name as the heading ("· in use" for the active tab's), its rows, its
+ *  daily budget and Spend link, and its own ↻; "no reading yet" until E35 or E33 has one. */
+function AccountBlock({ account: a, inUse, refresh, onSaveDailyBudget, onSpend, more }: {
+  account: AccountUsage; inUse: boolean; refresh: () => Promise<void>;
+  onSaveDailyBudget?: (b: DailyBudget) => Promise<void>; onSpend?: () => void; more?: ReactNode;
+}) {
+  return (
+    <div role="group" aria-label={`${a.name} usage`} className={styles.usageAccount} data-in-use={inUse || undefined}>
+      {/* The head line: the name, then ↻ (and the box's ⋯ on the first block) at its right; the rows below, full width. */}
+      <h3 className={styles.usageAccountName}>
+        {inUse && <span aria-hidden="true">▸ </span>}
+        {a.name}
+        {inUse && <span className={styles.usageInUse}> · in use</span>}
+      </h3>
+      <Refresh label={`Refresh usage of ${a.name}`} refresh={refresh} more={more} />
+      <div className={styles.usageRows}>
+        <UsageRows usage={a.usage} dailyBudget={a.dailyBudget} onSaveDailyBudget={onSaveDailyBudget} onSpend={onSpend} none={NO_READING} />
+      </div>
+    </div>
+  );
 }
 
+/** An account that is not logged in (conductor 2026-12-09, api.md §45.11): one line, "<name> · not logged in", and
+ *  Log in… to the Accounts panel; no ↻, as E35 would only refuse. */
+function LoggedOut({ account: a, inUse, onAccounts, more }: {
+  account: AccountUsage; inUse: boolean; onAccounts?: () => void; more?: ReactNode;
+}) {
+  return (
+    <div role="group" aria-label={`${a.name} usage`} className={styles.usageAccount} data-in-use={inUse || undefined}>
+      <p className={styles.usageNone}>
+        {inUse && <span aria-hidden="true">▸ </span>}
+        <span className={styles.usageAccountName}>{a.name}</span> · not logged in
+        {onAccounts && <>{' '}<button type="button" className={styles.usagePace} onClick={onAccounts}>Log in…</button></>}
+      </p>
+      {more && <div className={styles.usageTools}>{more}</div>}
+    </div>
+  );
+}
+
+/** An account's block before its first reading. */
+export const NO_READING = 'no reading yet';
+
 /** One reading's rows: 5h and week, the pace row and its setting (api.md §20, §32.7). */
-function UsageRows({ usage, dailyBudget, onSaveDailyBudget, onSpend }: {
+function UsageRows({ usage, dailyBudget, onSaveDailyBudget, onSpend, none = "Usage: shown after Tako's first Claude call" }: {
   usage: ClaudeUsage | null;
+  /** The words while there is no reading. */
+  none?: string;
   dailyBudget: DailyBudget | null;
   onSaveDailyBudget?: (b: DailyBudget) => Promise<void>;
   onSpend?: () => void;
@@ -132,7 +163,7 @@ function UsageRows({ usage, dailyBudget, onSaveDailyBudget, onSpend }: {
     <>
       <div className={styles.usageRows} title={usage ? asOf(usage, now) : undefined}>
         {usage === null ? (
-          <p className={styles.usageNone}>Usage: shown after Tako's first Claude call</p>
+          <p className={styles.usageNone}>{none}</p>
         ) : (
           usageRows(usage, now).map((r) => (
             <div key={r.label} className={styles.usageRow} data-high={r.high || undefined}>

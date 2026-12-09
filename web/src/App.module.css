@@ -300,6 +300,9 @@
 }
 
 .groupNew {
+  grid-row: 1;
+  grid-column: 3;
+  margin-top: 2px;
   width: 24px;
   height: 24px;
   padding: 0;
@@ -323,8 +326,18 @@
 }
 
 /* Changes (api.md §29.10): the project's git, in its tab. Always shown, muted. */
+/* With a count or `! N`, the toggle's last line is theirs: Changes sits at its right end, over the room they leave, so
+   ⋯ and + alone narrow the name. Without them, Changes is the line under the name. */
+.groupHead:has(.groupFacts) > .groupToggle { grid-row: 1 / 3; }
+
 .groupChanges {
-  height: 24px;
+  z-index: 1;
+  grid-row: 2;
+  grid-column: 1 / -1;
+  align-self: end;
+  justify-self: end;
+  height: 20px;
+  margin-bottom: 4px;
   padding: 0 6px;
   border: 1px solid transparent;
   border-radius: var(--r);
@@ -340,20 +353,25 @@
   color: var(--text);
 }
 
+/* Two lines (maintainer 2026-12-09): chevron · badge · the whole name (wrapped, never cut), ⋯ and + at the right; under
+   the name, the count and `! N`, Changes at the right. */
 .groupHead {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: start;
   padding: 0 6px;
 }
 
 .groupToggle {
-  display: flex;
-  flex: 1;
+  display: grid;
+  grid-row: 1;
+  grid-column: 1;
+  grid-template-columns: auto auto minmax(0, 1fr);
   align-items: center;
-  gap: 6px;
+  column-gap: 6px;
   min-width: 0;
-  height: 28px;
-  padding: 0 6px 0 2px;
+  min-height: 28px;
+  padding: 4px 6px 4px 2px;
   border: none;
   border-radius: var(--r);
   background: none;
@@ -375,10 +393,16 @@
 
 .groupName {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-weight: 600;
+}
+
+.groupFacts {
+  display: flex;
+  grid-column: 3;
+  align-items: center;
+  gap: 6px;
+  min-height: 20px;
 }
 
 .groupCount {
@@ -387,7 +411,6 @@
 }
 
 .groupNeeds {
-  margin-left: auto;
   color: var(--waiting);
   font-size: 12px;
   font-weight: 600;
@@ -402,7 +425,10 @@
 /* ⋯ (the group's menu): shows while the head is hovered or focused, or its menu is open. */
 .groupMenuWrap {
   position: relative;
+  grid-row: 1;
+  grid-column: 2;
   flex: none;
+  margin-top: 2px;
 }
 
 .groupMore {
@@ -833,13 +859,16 @@
 }
 
 /* A run's name in a list: its end cut with an ellipsis when space is short (RunName), never its start. */
+/* A run row's name wraps to two lines before it is cut (maintainer 2026-12-09); the whole id is its tooltip. */
 .runId {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   max-width: 100%;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .runMeta {
@@ -860,14 +889,43 @@
 
 .runHead {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
+  flex-direction: column;
+  gap: 4px;
   min-height: 38px;
   box-sizing: border-box;
   padding: 5px 14px;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
+}
+
+/* The run header's two rows (maintainer 2026-12-09): row 1 the run, its state and Pause / Stop; row 2 the settings in
+   full. Each wraps its parts whole at narrow widths. */
+.headRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.headRow:empty { display: none; }
+
+/* Row 2's quiet words: where it works ("main folder") and the pipeline ("Just Claude"), in full. Only a text longer than
+   the whole row is cut, never a control. */
+.headQuiet {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* A one-stage run's wait chip, at row 2's right end. */
+.headStrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
 }
 
 .runState {
@@ -1080,8 +1138,13 @@ button.runState.runReady {
 }
 
 /* Each part of the run header keeps to one line; when the header is narrow, the parts wrap as a whole. */
-.runHead > * {
+.headRow > * {
   white-space: nowrap;
+}
+
+/* Row 2's controls keep their full label (maintainer 2026-12-09): they never shrink; the row wraps instead. */
+.headRow[data-head-row='settings'] > :not(.headQuiet) {
+  flex-shrink: 0;
 }
 
 /* The run id and where it works stay on one line; the whole text is in the tooltip. */
@@ -1103,32 +1166,6 @@ button.runState.runReady {
   font-weight: 600;
 }
 
-
-/* The run header's quiet words ("from agent files", "main folder") give way first: they take no room when the header
-   decides where to wrap, then grow back up to their full width where the line has room, cut with an ellipsis (whole in
-   the tooltip). So the controls stay on as few rows as they can. */
-.runHead > .quiet {
-  display: flex;
-  flex: 1 1 0;
-  min-width: 3ch;
-  max-width: max-content;
-}
-
-.quiet > * {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.clip {
-  min-width: 0;
-  max-width: 24ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-muted);
-}
 
 /* Leftover worktrees of the chosen project (api.md E13): muted, opened on demand. */
 .leftovers {
@@ -1295,12 +1332,11 @@ button.runState.runReady {
   padding: 3px 8px;
 }
 
+/* The whole name, wrapped where it must (a long one-word name breaks anywhere), never cut (maintainer 2026-12-09). */
 .pipelineName {
   flex: none;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .pipelineState {
@@ -1315,11 +1351,45 @@ button.runState.runReady {
   color: var(--text-muted);
 }
 
-.runs .pipelines li > .pipelineRun {
+/* Line 2 of a pipeline row: ▶ Run, Schedule…, Account…, Archive, under the name, so they never squeeze it. */
+.pipelineActions {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
+  padding: 0 0 4px 6px;
+}
+
+/* Tight, so ▶ Run · Schedule… · Account… · Archive fit one line in the side column (maintainer 2026-12-09): no
+   border, its hover outline drawn inside. */
+.pipelineActions > .rowAction {
+  flex: none;
+  padding: 2px 3px;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pipelineActions > .rowAction:hover {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  color: var(--text);
+}
+
+.pipelineActions > .rowAction:disabled { cursor: default; }
+
+.runs .pipelines .pipelineActions > .pipelineRun {
+  display: flex;
+  cursor: pointer;
   flex: none;
   width: auto;
-  margin-right: 4px;
-  padding: 1px 8px;
+  margin-right: 2px;
+  padding: 1px 5px;
   border: 1px solid var(--accent);
   border-radius: var(--r);
   background: transparent;
@@ -1720,19 +1790,49 @@ button.runModelOpen:hover { color: var(--text); }
   gap: 2px;
 }
 
-/* One account's block in the usage line (api.md §45.11): its name, then its rows. */
-.usageAccount {
+/* Two or more accounts (api.md §45.11, maintainer 2026-12-09): one full block per account, stacked. Taller than its room,
+   the box scrolls; the runs above keep at least half the column, and the rail beside it is not touched. */
+.usage.usageMany {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  align-items: stretch;
+  gap: 6px;
+  max-height: 45vh;
+  overflow-y: auto;
 }
 
+/* One account's block: its name with its own ↻ at the right (the box's ⋯ beside it on the first block, the box head);
+   its rows below, the block's full width. A not-logged-in account is its one line, left-aligned like the others. */
+.usageAccount {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 6px;
+  row-gap: 2px;
+}
+
+.usageAccount > .usageRows,
+.usageAccount > .usageError { grid-column: 1 / -1; }
+
+.usageMany .usageTools { flex-direction: row; align-self: center; }
+
 .usageAccount + .usageAccount {
-  padding-top: 4px;
+  padding-top: 6px;
   border-top: 1px solid var(--line);
 }
 
-.usageAccountName { color: var(--text); }
+.usageAccountName {
+  margin: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* The account the active tab uses: ▸ before the name and "· in use" after it, so it reads without colour. */
+.usageInUse {
+  font-weight: normal;
+  color: var(--text-muted);
+}
 
 /* A pipeline's saved account and a run's account in the lists (api.md §45.11): muted, after the name. */
 .pipelineAccount,

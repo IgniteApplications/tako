@@ -250,18 +250,37 @@ describe('two or more accounts', () => {
     expect(line.textContent).toContain(`(now ${Math.round((priv ?? 0) * 100)}%)`);
   });
 
-  it('the usage line: logged-in accounts only, the others than the one in use folded to one line that unfolds; ⋯ opens Accounts…', async () => {
+  it('a pipeline row is two lines: the whole name with its saved account as "· Private", then ▶ Run, Schedule…, Account…, Archive', async () => {
+    const { server } = await withAccounts();
+    await server.accounts.setPipeline(TAKO, 'nightly', 'private');
+    openApp(server);
+    const tako = await pipelinesOf('Tako');
+    const open = await tako.findByRole('button', { name: /^nightly/ });
+    // Line 1 (maintainer 2026-12-09): the name and the account in one text, nothing that cuts it.
+    await waitFor(() => expect(open.querySelector('.pipelineName')?.textContent).toBe('nightly · Private'));
+    expect(open.querySelector('[data-pipeline-account]')?.textContent).toBe('Private');
+    expect(open.querySelector('.pipelineName')?.className).toBe('pipelineName');
+    // Line 2: the actions, in their own box after the name, in this order.
+    const actions = open.nextElementSibling as HTMLElement;
+    expect(actions.className).toBe('pipelineActions');
+    expect([...actions.children].map((b) => b.getAttribute('aria-label'))).toEqual(['Run nightly', 'Schedule nightly', 'Account of nightly', 'Archive nightly']);
+  });
+
+  it('the usage box: a full block for every logged-in account, each with its name, rows and ↻; a logged-out one is a line with Log in…', async () => {
     const { server } = await withAccounts();
     openApp(server);
     const usage = await usageLine();
-    await waitFor(() => expect(usage.getAllByRole('group').map((g) => g.getAttribute('aria-label'))).toEqual(['Work usage', 'Private usage']));
-    const folded = within(usage.getByRole('group', { name: 'Private usage' })).getByRole('button', { name: 'Private 5h 3% · week 12%' });
-    expect(folded.getAttribute('aria-expanded')).toBe('false');
-    fireEvent.click(folded);
-    expect(within(usage.getByRole('group', { name: 'Private usage' })).getByText('5h 3%', { exact: false })).toBeTruthy();
-    fireEvent.click(within(usage.getByRole('group', { name: 'Private usage' })).getByRole('button', { name: 'Private' }));
-    expect(within(usage.getByRole('group', { name: 'Private usage' })).getByRole('button', { name: 'Private 5h 3% · week 12%' })).toBeTruthy();
-    fireEvent.click(usage.getByRole('button', { name: 'Accounts…' }));
+    await waitFor(() => expect(usage.getAllByRole('group').map((g) => g.getAttribute('aria-label'))).toEqual(['Work usage', 'Private usage', 'Spare usage']));
+    // Maintainer 2026-12-09: nothing folded; each block whole, as the default's.
+    const privat = within(usage.getByRole('group', { name: 'Private usage' }));
+    expect(privat.getByRole('heading', { name: 'Private' })).toBeTruthy();
+    expect(privat.getByText('5h 3%', { exact: false })).toBeTruthy();
+    expect(privat.getByRole('button', { name: 'Refresh usage of Private' })).toBeTruthy();
+    // Spare is not logged in: one line, no ↻ that could only fail; Log in… opens Accounts (conductor 2026-12-09).
+    const spare = within(usage.getByRole('group', { name: 'Spare usage' }));
+    expect(spare.getByText(/· not logged in/)).toBeTruthy();
+    expect(spare.queryByRole('button', { name: 'Refresh usage of Spare' })).toBeNull();
+    fireEvent.click(spare.getByRole('button', { name: 'Log in…' }));
     expect(await screen.findByRole('complementary', { name: 'Accounts' })).toBeTruthy();
   });
 });
@@ -354,6 +373,23 @@ describe('a run on accounts (api.md §45.11)', () => {
     // On the status line, and only a non-default account: account-switch is on Private now, mixed-accounts on Work.
     await waitFor(() => expect([...list.getAllByRole('listitem')].map((li) => li.querySelector('[data-row-account]')?.textContent ?? null))
       .toEqual(['Private · ', 'Private · ', null]));
+  });
+});
+
+describe('the usage box follows the active tab (api.md §45.11)', () => {
+  it("the tab's account comes first, marked in use; another tab moves the mark", async () => {
+    window.history.replaceState(null, '', '/?run=account-switch');
+    const real = fixtureServer({ accounts: true });
+    openApp({ ...real, runs: (id) => (id === TAKO ? fixtureSource('accounts/runs.json', TAKO) : real.runs(id)) });
+    const usage = await usageLine();
+    const marked = () => usage.getAllByRole('group').filter((g) => g.hasAttribute('data-in-use')).map((g) => g.getAttribute('aria-label'));
+    await waitFor(() => expect(usage.getAllByRole('group')[0].getAttribute('aria-label')).toBe('Private usage'));
+    expect(marked()).toEqual(['Private usage']);
+    const list = within(await screen.findByRole('list', { name: 'Runs in Tako' }));
+    const row = (await list.findAllByRole('listitem')).find((li) => li.textContent?.includes('mixed-accounts'));
+    fireEvent.click(within(row!).getAllByRole('button')[0]);
+    await waitFor(() => expect(usage.getAllByRole('group')[0].getAttribute('aria-label')).toBe('Work usage'));
+    expect(marked()).toEqual(['Work usage']);
   });
 });
 

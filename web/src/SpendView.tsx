@@ -14,9 +14,13 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 /** Opens on This week; mount it anew to open it again (api.md §43.7). With two or more accounts, an account switch at the
  *  top (api.md §45.6): each account's spend against its own window; `default` first, as E74 counts it without one. */
-export function SpendView({ load, pollMs = SPEND_POLL_MS }: { load: (range: SpendRange, account?: string) => Promise<Spend>; pollMs?: number }) {
+export function SpendView({ load, pollMs = SPEND_POLL_MS, initialAccount = DEFAULT_ACCOUNT }: {
+  load: (range: SpendRange, account?: string) => Promise<Spend>; pollMs?: number;
+  /** The account it opens on: the usage box's Spend link of that account's block (api.md §45.11). */
+  initialAccount?: string;
+}) {
   const accounts = useAccounts();
-  const [account, setAccount] = useState<string>(DEFAULT_ACCOUNT);
+  const [account, setAccount] = useState<string>(initialAccount);
   const [range, setRange] = useState<SpendRange>('week');
   const [answer, setAnswer] = useState<Spend | null>(null);
   /** The latest This week answer's outside share: the other ranges say the bias by it (they have no outside part). */

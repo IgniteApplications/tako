@@ -116,7 +116,8 @@ export function PipelineList({
             {...drag.item(t.name)}
             {...drag.handle(t.name)}
           >
-            {/* The name, and why it cannot run on its own line below. The purpose is the tooltip. */}
+            {/* Line 1 (maintainer 2026-12-09): the whole name, wrapped, never cut, and its saved account as a quiet
+                "· Work"; why it cannot run below it. The purpose is the tooltip. Line 2: the actions. */}
             <button
               type="button"
               className={styles.pipelineOpen}
@@ -125,7 +126,13 @@ export function PipelineList({
               onClick={() => onOpen(t)}
               onDoubleClick={() => onKeep(t)}
             >
-              <span className={styles.pipelineName}>{t.name}</span>
+              <span className={styles.pipelineName}>
+                {t.name}
+                {/* The saved account, only when it is not the default (api.md §45.11): it stands out. */}
+                {accounts && t.account !== null && t.account !== DEFAULT_ACCOUNT && (
+                  <span className={styles.pipelineAccount}> · <span data-pipeline-account>{accountLabel(accounts, t.account)}</span></span>
+                )}
+              </span>
               {/* A file that does not parse (E15 `problem`): it opens in the builder, where Text fixes it. */}
               {t.problem !== null ? (
                 <span className={styles.pipelineState} title={t.problem}><span aria-hidden="true">!</span> problem</span>
@@ -134,11 +141,8 @@ export function PipelineList({
               ) : state && !state.ready && (
                 <span className={styles.pipelineState}><span aria-hidden="true">✎</span> {state.words}</span>
               )}
-              {/* The saved account on the second line, only when it is not the default (api.md §45.11): it stands out. */}
-              {accounts && t.account !== null && t.account !== DEFAULT_ACCOUNT && (
-                <span className={`${styles.pipelineState} ${styles.pipelineAccount}`} data-pipeline-account>{accountLabel(accounts, t.account)}</span>
-              )}
             </button>
+            <div className={styles.pipelineActions}>
             {runnable && (
               <button type="button" className={styles.pipelineRun} aria-label={`Run ${t.name}`} onClick={() => onRun(t.name)}>
                 <span aria-hidden="true">▶</span> Run
@@ -169,6 +173,7 @@ export function PipelineList({
             >
               Archive
             </button>
+            </div>
             {scheduled?.(t.name) && <p className={styles.pipelineScheduled}>{scheduled(t.name)}</p>}
             {accounts && accountFor === t.name && (
               <p

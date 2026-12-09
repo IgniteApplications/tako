@@ -465,8 +465,9 @@ own work.
   the other account's folder and resumes it there; the first turn there costs
   more (no shared prompt cache). If the copy fails, the chat starts fresh
   with a recap, and says so.
-- **Usage, budgets and Spend count per account**: the usage line shows one
-  block per account, each with its own daily budget; a budget pause checks
+- **Usage, budgets and Spend count per account**: the usage box (bottom
+  left) shows a full block per account (5h and week bars, its own daily
+  budget, Spend), the one this tab uses marked; a budget pause checks
   the account the next stage runs on; Spend has an account switch. Tako never
   moves work to another account by itself.
 - **A Team or Enterprise seat** shows that its organization's managed

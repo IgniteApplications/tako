@@ -335,15 +335,17 @@ describe('pipeline rows (polish)', () => {
     expect(await within(await history.findByRole('region', { name: 'Tako' })).findByRole('list', { name: 'Pipelines in History' })).toBeTruthy();
   });
 
-  it('the hint goes on its own line below the name, so Archive never squeezes the name', async () => {
+  it('the hint goes on its own line below the name; Archive is on the action line under both, so it never squeezes the name', async () => {
     spied().render();
     await showPipelines();
     const list = await (await pipelinesOf()).findByRole('list', { name: 'Pipelines' });
     const open = await within(list).findByRole('button', { name: /^review-fix/ });
     await waitFor(() => expect(open.textContent).toBe('review-fix✎ 1 problem'));
-    // Name and hint are two lines of the open button (App.module.css stacks them; jsdom applies no CSS); Archive is beside both.
+    // Name and hint are two lines of the open button (App.module.css stacks them; jsdom applies no CSS); Archive is on the
+    // action line after it (maintainer 2026-12-09).
     expect([...open.children].map((c) => c.className)).toEqual(['pipelineName', 'pipelineState']);
-    expect(open.nextElementSibling?.getAttribute('aria-label')).toBe('Archive review-fix');
+    expect(open.nextElementSibling?.className).toBe('pipelineActions');
+    expect(open.nextElementSibling?.lastElementChild?.getAttribute('aria-label')).toBe('Archive review-fix');
   });
 });
 

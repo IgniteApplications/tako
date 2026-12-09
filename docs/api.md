@@ -8713,9 +8713,11 @@ the rail icon opens the Accounts panel, which shows E80's words.
   It opens the Accounts panel.
 - **Account picker**: `[Private · Max ▾]`. Accounts that are not logged in
   are greyed out with "not logged in". It appears in these places:
-  - **the pipeline row** in the Pipelines view: a muted `· Work` when one
-    is saved, and "Account…" in the row's menu (E84). New run's and
-    Start's chip ("Save Work for <pipeline>") save it too;
+  - **the pipeline row** in the Pipelines view, two lines (2026-12-09):
+    a name line (the full name, never cut, then its saved account, muted
+    `· Work`) and an action line (▶ Run · Schedule… · Account… (E84) ·
+    Archive). New run's and Start's chip ("Save Work for <pipeline>")
+    save it too;
   - New run and Start: no "Account" row under Options (their chip picks
     the run's account); "Per stage…" gains an account column (§24.6
     rules, field by field);
@@ -8731,10 +8733,17 @@ the rail icon opens the Accounts panel, which shows E80's words.
   The run header's Account chip shows "Account: Private" when every stage
   uses one account, "mixed" otherwise (each stage's account in the tooltip). Stage details
   show "Account: Private (pipeline)", naming 45.2's `from`.
-- **Usage line**: one block per account, the one in use by the active tab
-  first, e.g. "Work 5h 42% · week 61%  |  Private 5h 3% · week 12%". The
-  page polls E35 for each logged-in account (§31.3: `max_age: 300`). The
-  pace row and the daily-budget setting are per account.
+- **Run header, two rows** (2026-12-09). Row 1: project · run name, the
+  state pill, Pause / Stop. Row 2: the setting chips in full (Set status,
+  Rules, Ticket, Account, model), then folder and pipeline as quiet text,
+  and the "! … · your turn" wait chip. No chip is cut or folded away.
+- **Usage box** (bottom left): one full block per account, the one in use
+  by the active tab first and marked. Each block: the name, the 5h and
+  week bars, the daily budget (pace row and setting), and the Spend link;
+  with no reading yet, "no reading yet" and ↻. An account not logged in is
+  one line, "<name> · not logged in" and "Log in…" (opens the Accounts
+  panel), no ↻ (2026-12-09). With one account it looks as before. The page polls E35 for each logged-in account (§31.3:
+  `max_age: 300`).
 - **Spend**: an account switch at the top (E74 `account`).
 - **Rules panel**: the `managed` row of 45.9.
 - **Never silently on the work seat** (45.15 #4). New run and Start always
@@ -8812,7 +8821,7 @@ The fixture server answers E80 from `list.json`, and E81 to E84 from memory.
   (E80 to E84), `fixtureAccounts.ts`, `AccountsPanel.tsx`,
   `AccountPicker.tsx`, the usage line per account, and Spend's switch.
 - Tests:
-  - with one account, no picker, no row mark, the usage line unchanged;
+  - with one account, no picker, no row mark, the usage box unchanged;
   - with two, the picker in all four places; logged-out accounts are greyed;
   - the pipeline row shows its saved account and sets it from its menu
     (E84); New run preselects it with "(pipeline)", and a change there
@@ -8820,7 +8829,9 @@ The fixture server answers E80 from `list.json`, and E81 to E84 from memory.
   - the switch warning; the header's "mixed";
   - the work-seat line only for `managed` from `default`;
   - Add shows the command with Copy and Check;
-  - the usage line shows one block per account.
+  - the usage box shows one full block per account, the active tab's
+    marked, "no reading yet" with ↻ for an account without a reading;
+  - the run header's two rows and the pipeline row's two lines (45.11).
 
 ### 45.14 Constraints I am treating as fixed
 
@@ -8885,6 +8896,11 @@ The fixture server answers E80 from `list.json`, and E81 to E84 from memory.
    opens the Accounts panel; ⋯ → Accounts… stays. This amends 45.11's "One
    account: nothing changes": the chip and the rail icon show with one
    account; the other pickers still hide (45.11).
+13. **Maintainer, 2026-12-09 (the UI got packed with a second account):**
+   the run header is two rows (state and actions; then the chips in full,
+   folder, pipeline, the wait chip); a pipeline row is a name line and an
+   action line; the usage box shows a full block per account, the active
+   tab's marked. Layout only: no endpoint or event changes (45.11).
 
 ### 45.16 Out
 

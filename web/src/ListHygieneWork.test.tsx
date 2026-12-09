@@ -70,7 +70,7 @@ describe('a project is named by its label (api.md §9.1)', () => {
     const tab = await screen.findByRole('tab', { name: /^shop · dev, shop-web · / });
     expect(tab.getAttribute('title')).toBe(`shop · dev, shop-web · ${RUN}`);
     await waitFor(() => expect(document.querySelector('main > header')).not.toBeNull());
-    const home = document.querySelector<HTMLElement>('main > header')!.firstElementChild as HTMLElement;
+    const home = document.querySelector<HTMLElement>('main > header [data-head-row="run"]')!.firstElementChild as HTMLElement;
     expect(home.textContent).toBe('SH shop · dev');
     expect(home.getAttribute('title')).toBe('/Users/you/dev/shop');
   });
@@ -147,13 +147,15 @@ describe('"Remove from list" (E34)', () => {
 });
 
 describe('"▶ Run" on a pipeline row', () => {
-  it('is one line at any width: a row with nowrap, never the column every side-list button is; the name truncates', async () => {
+  it('is one line at any width: a row with nowrap, never the column every side-list button is; the name wraps, never cut', async () => {
     const css = await sideListCss();
-    const rule = /\.runs \.pipelines li > \.pipelineRun \{([^}]*)\}/.exec(css)?.[1] ?? '';
+    const rule = /\.runs \.pipelines \.pipelineActions > \.pipelineRun \{([^}]*)\}/.exec(css)?.[1] ?? '';
     expect(rule).toMatch(/flex-direction:\s*row/);
     expect(rule).toMatch(/white-space:\s*nowrap/);
     expect(rule).toMatch(/flex:\s*none/);
+    // Maintainer 2026-12-09: the whole name, wrapped (line 1), the actions on line 2.
     const name = /\.pipelineName \{([^}]*)\}/.exec(css)?.[1] ?? '';
-    expect(name).toMatch(/text-overflow:\s*ellipsis/);
+    expect(name).not.toMatch(/text-overflow|white-space:\s*nowrap/);
+    expect(name).toMatch(/overflow-wrap:\s*anywhere/);
   });
 });

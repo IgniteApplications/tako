@@ -172,6 +172,8 @@ describe('one list for every project (api.md §18.4, E33)', () => {
     waits = [gate];
     await waitFor(async () => expect((await groupHead('notes')).getAttribute('aria-expanded')).toBe('true'));
     expect((await groupHead('notes')).textContent).toContain('! 1');
+    // On the line under the name (maintainer 2026-12-09), so the name shows in full.
+    expect((await groupHead('notes')).querySelector('[class*="groupFacts"]')?.textContent).toContain('! 1');
   });
 
   it('is read while hidden too (api.md §47.3), and at once when the page shows again', async () => {
@@ -248,7 +250,10 @@ describe('the project in every header (api.md §15.5 a)', () => {
     window.history.replaceState(null, '', `/?project=${TAKO}&run=bugfix-tkt-1234`);
     open();
     const header = await runHeader();
-    await waitFor(() => expect(header.textContent).toMatch(/^TA Tako ·bugfix-tkt-1234Set status ▾pipeline bugfix/));
+    // Row 1 starts with the project and the run; row 2 with Set status (maintainer 2026-12-09).
+    const row = (n: 'run' | 'settings') => header.querySelector(`[data-head-row="${n}"]`)?.textContent ?? '';
+    await waitFor(() => expect(row('run')).toMatch(/^TA Tako ·bugfix-tkt-1234/));
+    expect(row('settings')).toMatch(/^Set status ▾.*pipeline bugfix/);
     expect(within(header).getByTitle('/Users/you/dev/Tako').textContent).toBe('TA Tako ·');
   });
 

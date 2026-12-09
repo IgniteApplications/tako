@@ -86,8 +86,13 @@ function GroupHead({ name, label, path, count, needs, open, onToggle, onNew, onR
           </svg>
           <Badge name={name} />
           <span className={styles.groupName}>{label}</span>
-          {count !== null && <span className={styles.groupCount}>{count}</span>}
-          {needs > 0 && <span className={styles.groupNeeds}>! {needs}<span className={styles.sep}> waiting for you</span></span>}
+          {/* Line 2, under the name (maintainer 2026-12-09): the count and `! N`, Changes at its right; the name never cut. */}
+          {(count !== null || needs > 0) && (
+            <span className={styles.groupFacts}>
+              {count !== null && <span className={styles.groupCount}>{count}</span>}
+              {needs > 0 && <span className={styles.groupNeeds}>! {needs}<span className={styles.sep}> waiting for you</span></span>}
+            </span>
+          )}
         </button>
         {onChanges && (
           <button type="button" className={styles.groupChanges} aria-label={`Open Changes for ${label}`} onClick={onChanges}>Changes</button>

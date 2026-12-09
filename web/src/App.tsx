@@ -352,7 +352,8 @@ export function App({
   const [newSnippetAsked, setNewSnippetAsked] = useState(0);
   const [snippetsAgain, setSnippetsAgain] = useState(0);
   /** The Spend view (api.md §43.7): opened anew from the usage line's week row, so it shows This week again. */
-  const [spendOpened, setSpendOpened] = useState(0);
+  /** Spend opened from the usage box: bumped each time, on the account whose Spend link it was (absent: the default). */
+  const [spendOpened, setSpendOpened] = useState<{ n: number; account: string }>({ n: 0, account: DEFAULT_ACCOUNT });
   /** The last message box used: a click on a snippet inserts there. */
   const lastSnippetBox = useRef<SnippetBox | null>(null);
   /** The chat's and New run's Task box while they are drawn: a click before any box was used goes to the one in view. */
@@ -2449,8 +2450,23 @@ export function App({
     () => (server ? { api: server.snippets, project, run: runId, projectName: projectLabel, last: lastSnippetBox, boxes: snippetBoxes, saved: savedSnippet } : null),
     [server, project, runId, projectLabel, savedSnippet],
   );
+  /** The focused stage's strip: with one block it is one wait chip, which sits at the run header's row 2 right end
+   *  (maintainer 2026-12-09); with several it stays the line of stage chips under the header. */
+  const stripInHead = !building && focus && !!graph && !!run && leafBlocks(graph.blocks).length === 1;
+  /** Row 2's chip already says the run's wait ("! work · your turn"): row 1 then shows no second pill for it
+   *  (maintainer 2026-12-09). A conducted run's chip is a guess, so its pill stays. */
+  const waitInChip = stripInHead && !inferred && openWaits.length > 0
+    && openWaits.every((w) => w.block === leafBlocks(graph.blocks)[0]?.id);
+  const stripSelect = (id: string) => {
+    // A conducted run's block opens the conductor's chat at its call; its gate, at the question.
+    if (inferred && id !== CONDUCTOR) openConductor(inferred.get(id)?.card?.key ?? null);
+    else select(id);
+    setExpanded(true); // a chip keeps the focus layout
+  };
   const withPanel = accountsOpen
     || (building ? newRunOpen || scheduleShown : (block && !focus) || showStart || newRunOpen || showResult || showRules || scheduleShown);
+  /** Rules or Accounts beside the run: the header's row 2 then drops its quiet text (maintainer 2026-12-09). */
+  const quietOff = accountsOpen || showRules;
   const builderInitial = building ? initials.current.get(tabKey(building)) ?? null : null;
   // E26's answer is only where the builder starts: a later visit to the tab reads E27.
   const buildingKey = building ? tabKey(building) : null;
@@ -2497,7 +2513,7 @@ export function App({
               again={snippetsAgain}
             />
           )}
-          {ws.view === 'spend' && server && <SpendView key={spendOpened} load={server.spend} />}
+          {ws.view === 'spend' && server && <SpendView key={spendOpened.n} load={server.spend} initialAccount={spendOpened.account} />}
         </nav>
         {server?.kind === 'fixtures' && <p className={styles.recorded}>recorded runs</p>}
         {server && (
@@ -2512,8 +2528,8 @@ export function App({
               // The pace follows the days: E33 answers it anew.
               void refreshRuns();
             }}
-            onSpend={() => {
-              setSpendOpened((n) => n + 1);
+            onSpend={(account = DEFAULT_ACCOUNT) => {
+              setSpendOpened((s) => ({ n: s.n + 1, account }));
               setView('spend');
             }}
             accounts={accountUsage?.map((a) => (a.id === DEFAULT_ACCOUNT ? { ...a, usage: newerUsage(a.usage, usage) } : a)) ?? null}
@@ -2607,115 +2623,202 @@ export function App({
         {tab === null && server && <p className={styles.nothingOpen}>Nothing open. Pick a run on the left, or New run.</p>}
         {!building && loaded && project !== null && (
           <header className={styles.runHead}>
-            {/* The project is never cut; the run name gives way first, from its end (RunName). */}
-            <span className={styles.project} title={chosenProject?.path}>
-              <Badge name={projectName(project)} /> {projectLabel(project)}{otherHere.length === 0 && ' ·'}
-            </span>
-            {/* A multi-repo chat names each other project too, its folder as tooltip (api.md §19.7). */}
-            {otherHere.map((o, i) => (
-              <span key={o.path} className={styles.project} title={o.path}>
-                <Badge name={o.name} /> {o.name}{i === otherHere.length - 1 && ' ·'}
+            {/* Two rows (maintainer 2026-12-09): row 1 the run and its state with Pause / Stop at the right; row 2 the
+                settings in full, then where it works and its pipeline, the wait chip at the right. Each row wraps
+                whole parts at narrow widths; no control's label is cut. */}
+            <div className={styles.headRow} data-head-row="run">
+              {/* The project is never cut; the run name gives way first, from its end (RunName). */}
+              <span className={styles.project} title={chosenProject?.path}>
+                <Badge name={projectName(project)} /> {projectLabel(project)}{otherHere.length === 0 && ' ·'}
               </span>
-            ))}
-            {/* Click to rename (api.md §27.3): Enter saves (E42), Escape cancels, empty goes back to the id's name. */}
-            <NameEdit text={runLabel(loaded.id, name)} title={loaded.id} label="Run name" onSave={renameRun} className={styles.runIdHead} />
-            {/* Your own status (api.md §42.8): the label ▾ and the note, either opens the picker with the history. */}
-            {server && source && (
-              <span className={statusStyles.headStatus}>
+              {/* A multi-repo chat names each other project too, its folder as tooltip (api.md §19.7). */}
+              {otherHere.map((o, i) => (
+                <span key={o.path} className={styles.project} title={o.path}>
+                  <Badge name={o.name} /> {o.name}{i === otherHere.length - 1 && ' ·'}
+                </span>
+              ))}
+              {/* Click to rename (api.md §27.3): Enter saves (E42), Escape cancels, empty goes back to the id's name. */}
+              <NameEdit text={runLabel(loaded.id, name)} title={loaded.id} label="Run name" onSave={renameRun} className={styles.runIdHead} />
+              {/* Running beats waiting (runner.md §4), so a parallel branch's wait shows here as in its row (api.md §15.1). */}
+              {run && (run.status === 'waiting' || run.status === 'running') && openWaits.length > 0
+                ? !waitInChip && openWaits.map((w) => (
+                    <button key={w.block} type="button" className={styles.runState} onClick={() => select(w.block)}>
+                      <StatusText status={runStatus({ state: run.status, waits: [w], worktrees: [], problems: 0 }, blockNamer(graph))} />
+                    </button>
+                  ))
+                : ready
+                ? (
+                    <button type="button" className={`${styles.runState} ${styles.runReady}`} onClick={openStart}>
+                      <span aria-hidden="true">{RUN_ICON.ready}</span> {runWords('ready')}
+                    </button>
+                  )
+                : run && yourPause
+                ? (
+                    // Paused at its budget or the daily budget (api.md §23.4, §32.5): needs you; the card under the header says
+                    // why and how to go on.
+                    <span className={styles.runState}>
+                      <StatusText status={runStatus({ state: run.status, waits: [], worktrees: [], problems: 0, pause: yourPause })} />
+                    </span>
+                  )
+                : run && (
+                    <span className={styles.runState}>
+                      {stopped && run.status === 'running'
+                        ? <><span aria-hidden="true">{ON_HOLD.icon}</span> {ON_HOLD.words}</>
+                        : <><span aria-hidden="true">{RUN_ICON[run.status]}</span> {runWords(run.status)}</>}
+                    </span>
+                  )}
+              {byHand ? (
+                <span className={styles.inHistory}>
+                  In History. Restore it to continue.{' '}
+                  <button
+                    type="button"
+                    className={styles.control}
+                    disabled={headRestore.sending}
+                    onClick={() => {
+                      setHeadRestore({ sending: true, error: null });
+                      keepRun();
+                      void restoreRun(project, loaded.id, (text) => setHeadRestore({ sending: false, error: text }))
+                        .then((ok) => ok && setHeadRestore({ sending: false, error: null }));
+                    }}
+                  >
+                    Restore
+                  </button>
+                  {shownError(headRestore.error) && <span role="alert" className={styles.controlError}> {headRestore.error}</span>}
+                </span>
+              ) : archived && <span>in History</span>}
+              {/* A merged run goes on in one click from its header (api.md §42.7), saying it starts a new round. */}
+              {headContinue && (
+                <button type="button" className={styles.control} onClick={headContinue.go}>Continue chatting{startsRound(headContinue.round)}</button>
+              )}
+              {resultsIn && (results.some(toMerge) ? (
+                <button type="button" className={styles.runState} onClick={openResult}>
+                  <StatusText status={runStatus({ state: 'finished', waits: [], worktrees: results, problems: 0, home: homeHandle(project) })} />
+                </button>
+              ) : (
+                <button type="button" className={`${styles.runState} ${styles.runReady}`} onClick={openResult}>
+                  result · {settledWords(results, homeHandle(project))}
+                </button>
+              ))}
+              {imported && <span>{importedWords(imported)}</span>}
+              {again && (
+                <span>
+                  Run it again:{' '}
+                  <a
+                    href={runHref(project, again.id)}
+                    onClick={(ev) => {
+                      ev.preventDefault();
+                      openRun(project, again.id);
+                    }}
+                  >
+                    open {again.id}
+                  </a>{' '}
+                  (ready to start)
+                </span>
+              )}
+              {source && run && !imported && (
+                // Keyed by paused or not: the event of a sent Pause or Resume enables the buttons again.
+                <RunControls
+                  key={`${loaded.id}:${run.status === 'paused' ? 'paused' : 'on'}`}
+                  status={run.status}
+                  resume={yourPause === null}
+                  pause={!conducted}
+                  onCommand={(command) => {
+                    keepRun();
+                    return source.control(loaded.id, command);
+                  }}
+                />
+              )}
+            </div>
+            <div className={styles.headRow} data-head-row="settings">
+              {/* Your own status (api.md §42.8): the label ▾ and the note, either opens the picker with the history. */}
+              {server && source && (
+                <span className={statusStyles.headStatus}>
+                  <button
+                    type="button"
+                    className={styles.control}
+                    aria-expanded={headPicker}
+                    title={headOwn ? statusTitle(headOwn) : undefined}
+                    data-status-opener
+                    onClick={toggleHeadPicker}
+                  >
+                    {headOwn ? <span className={headOwn.removed ? statusStyles.removed : undefined}>{headOwn.label}</span> : 'Set status'} ▾
+                  </button>
+                  {headOwn?.note && (
+                    <button type="button" className={statusStyles.headNote} data-status-opener onClick={toggleHeadPicker}>{headOwn.note}</button>
+                  )}
+                  {headPicker && (
+                    <StatusPicker
+                      place="head"
+                      runLabel={runLabel(loaded.id, name)}
+                      project={project}
+                      projectName={projectLabel(project)}
+                      status={ownState}
+                      lists={statusLists}
+                      history={ownHistory}
+                      onRead={readStatuses}
+                      onSet={(id, note) => {
+                        keepRun();
+                        return setRunStatus(project, loaded.id, id, note);
+                      }}
+                      onSaveList={saveStatuses}
+                      usedBy={(id, scope) => statusUsers(project, id, scope)}
+                      onClose={closePicker}
+                    />
+                  )}
+                </span>
+              )}
+              {headResume && (
+                <span className={statusStyles.headLine} title={resumeLine(headResume).title ?? undefined}>{resumeLine(headResume).text}</span>
+              )}
+              {ownState?.end && archived === null && (
+                <span className={statusStyles.headLine}>{endLine(results.some(toMerge), [...(run?.blocks.values() ?? [])].some((v) => v.chat))}</span>
+              )}
+              {/* What the run is under, Enforced first (api.md §40.7); a chat is a run. */}
+              {server && (
                 <button
                   type="button"
                   className={styles.control}
-                  aria-expanded={headPicker}
-                  title={headOwn ? statusTitle(headOwn) : undefined}
-                  data-status-opener
-                  onClick={toggleHeadPicker}
+                  aria-pressed={showRules && rulesFor?.run === loaded.id}
+                  onClick={() => (showRules && rulesFor?.run === loaded.id ? closeRules() : openRules(project, loaded.id))}
                 >
-                  {headOwn ? <span className={headOwn.removed ? statusStyles.removed : undefined}>{headOwn.label}</span> : 'Set status'} ▾
+                  Rules
                 </button>
-                {headOwn?.note && (
-                  <button type="button" className={statusStyles.headNote} data-status-opener onClick={toggleHeadPicker}>{headOwn.note}</button>
-                )}
-                {headPicker && (
-                  <StatusPicker
-                    place="head"
-                    runLabel={runLabel(loaded.id, name)}
-                    project={project}
-                    projectName={projectLabel(project)}
-                    status={ownState}
-                    lists={statusLists}
-                    history={ownHistory}
-                    onRead={readStatuses}
-                    onSet={(id, note) => {
-                      keepRun();
-                      return setRunStatus(project, loaded.id, id, note);
-                    }}
-                    onSaveList={saveStatuses}
-                    usedBy={(id, scope) => statusUsers(project, id, scope)}
-                    onClose={closePicker}
-                  />
-                )}
-              </span>
-            )}
-            {headResume && (
-              <span className={statusStyles.headLine} title={resumeLine(headResume).title ?? undefined}>{resumeLine(headResume).text}</span>
-            )}
-            {ownState?.end && archived === null && (
-              <span className={statusStyles.headLine}>{endLine(results.some(toMerge), [...(run?.blocks.values() ?? [])].some((v) => v.chat))}</span>
-            )}
-            {headSchedule && (
-              <span className={scheduleStyles.scheduled}><span aria-hidden="true">{CLOCK}</span> {scheduledWords(headSchedule)}</span>
-            )}
-            {/* The template as New run names it: Just Claude is one stage, not a pipeline. Its framework is the tooltip. */}
-            {pipeline !== null && (
-              <span title={runFramework === null ? undefined : `Framework ${runFramework}`}>
-                {pipeline === 'solo' ? templateLabel({ name: pipeline }) : `pipeline ${pipeline}`}
-              </span>
-            )}
-            {/* What the run is under, Enforced first (api.md §40.7); a chat is a run. */}
-            {server && (
-              <button
-                type="button"
-                className={styles.control}
-                aria-pressed={showRules && rulesFor?.run === loaded.id}
-                onClick={() => (showRules && rulesFor?.run === loaded.id ? closeRules() : openRules(project, loaded.id))}
-              >
-                Rules
-              </button>
-            )}
-            {/* Claude conducts (api.md §34.6): its chat one click away; the pipeline or what happened; calls outside it counted. */}
-            {conducted && (
-              <>
-                <button type="button" className={styles.control} onClick={() => openConductor(null)}>Claude conducts</button>
-                <span className={styles.conductsWords}>{CONDUCTS_WORDS}</span>
-                <span className={styles.sides} role="group" aria-label="Show">
-                  <button type="button" className={styles.control} aria-pressed={!happened} onClick={() => showSide(false)}>Pipeline</button>
-                  <button type="button" className={styles.control} aria-pressed={happened} onClick={() => showSide(true)}>What happened</button>
-                </span>
-                {!happened && extras > 0 && (
-                  <button type="button" className={styles.control} onClick={() => showSide(true)}>
-                    {extras} {extras === 1 ? 'call' : 'calls'} not in the pipeline
-                  </button>
-                )}
-              </>
-            )}
-            {/* The ticket and its menu (api.md §26.8, §28.8); E41 writes run-ticket, which an ended run's stream needs reopened for. */}
-            {server && source && (
-              <RunTicket
-                key={loaded.id}
-                ticket={ticket}
-                started={events.some(movesRun)}
-                api={server}
-                onPin={async (ref) => {
-                  keepRun();
-                  await source.pinTicket(loaded.id, ref);
-                  followAgain.current?.();
-                  void refreshRuns();
-                }}
-              />
-            )}
-            {accountChip}
-            {modelWords && (
-              <span className={styles.quiet}>
+              )}
+              {/* Claude conducts (api.md §34.6): its chat one click away; the pipeline or what happened; calls outside it counted. */}
+              {conducted && (
+                <>
+                  <button type="button" className={styles.control} onClick={() => openConductor(null)}>Claude conducts</button>
+                  <span className={styles.conductsWords}>{CONDUCTS_WORDS}</span>
+                  <span className={styles.sides} role="group" aria-label="Show">
+                    <button type="button" className={styles.control} aria-pressed={!happened} onClick={() => showSide(false)}>Pipeline</button>
+                    <button type="button" className={styles.control} aria-pressed={happened} onClick={() => showSide(true)}>What happened</button>
+                  </span>
+                  {!happened && extras > 0 && (
+                    <button type="button" className={styles.control} onClick={() => showSide(true)}>
+                      {extras} {extras === 1 ? 'call' : 'calls'} not in the pipeline
+                    </button>
+                  )}
+                </>
+              )}
+              {/* The ticket and its menu (api.md §26.8, §28.8); E41 writes run-ticket, which an ended run's stream needs reopened for. */}
+              {server && source && (
+                <RunTicket
+                  key={loaded.id}
+                  ticket={ticket}
+                  started={events.some(movesRun)}
+                  api={server}
+                  onPin={async (ref) => {
+                    keepRun();
+                    await source.pinTicket(loaded.id, ref);
+                    followAgain.current?.();
+                    void refreshRuns();
+                  }}
+                />
+              )}
+              {accountChip}
+              {/* With Rules or Accounts open, row 2 drops its quiet text (the model as plain words, folder, pipeline) instead
+                  of wrapping it onto more lines (maintainer 2026-12-09); the chips stay, in full. */}
+              {modelWords && (modelWords.chat !== null || ready || !quietOff) && (
                 <RunModel
                   text={modelWords.text}
                   title={modelWords.title}
@@ -2724,98 +2827,23 @@ export function App({
                     setFocusModel((n) => n + 1);
                   } : undefined}
                 />
-              </span>
-            )}
-            {/* Running beats waiting (runner.md §4), so a parallel branch's wait shows here as in its row (api.md §15.1). */}
-            {run && (run.status === 'waiting' || run.status === 'running') && openWaits.length > 0
-              ? openWaits.map((w) => (
-                  <button key={w.block} type="button" className={styles.runState} onClick={() => select(w.block)}>
-                    <StatusText status={runStatus({ state: run.status, waits: [w], worktrees: [], problems: 0 }, blockNamer(graph))} />
-                  </button>
-                ))
-              : ready
-              ? (
-                  <button type="button" className={`${styles.runState} ${styles.runReady}`} onClick={openStart}>
-                    <span aria-hidden="true">{RUN_ICON.ready}</span> {runWords('ready')}
-                  </button>
-                )
-              : run && yourPause
-              ? (
-                  // Paused at its budget or the daily budget (api.md §23.4, §32.5): needs you; the card under the header says
-                  // why and how to go on.
-                  <span className={styles.runState}>
-                    <StatusText status={runStatus({ state: run.status, waits: [], worktrees: [], problems: 0, pause: yourPause })} />
-                  </span>
-                )
-              : run && (
-                  <span className={styles.runState}>
-                    {stopped && run.status === 'running'
-                      ? <><span aria-hidden="true">{ON_HOLD.icon}</span> {ON_HOLD.words}</>
-                      : <><span aria-hidden="true">{RUN_ICON[run.status]}</span> {runWords(run.status)}</>}
-                  </span>
-                )}
-            {byHand ? (
-              <span className={styles.inHistory}>
-                In History. Restore it to continue.{' '}
-                <button
-                  type="button"
-                  className={styles.control}
-                  disabled={headRestore.sending}
-                  onClick={() => {
-                    setHeadRestore({ sending: true, error: null });
-                    keepRun();
-                    void restoreRun(project, loaded.id, (text) => setHeadRestore({ sending: false, error: text }))
-                      .then((ok) => ok && setHeadRestore({ sending: false, error: null }));
-                  }}
-                >
-                  Restore
-                </button>
-                {shownError(headRestore.error) && <span role="alert" className={styles.controlError}> {headRestore.error}</span>}
-              </span>
-            ) : archived && <span>in History</span>}
-            {whereShown && <span className={styles.quiet}><span className={styles.clip} title={whereShown.title}>{whereShown.text}</span></span>}
-            {/* A merged run goes on in one click from its header (api.md §42.7), saying it starts a new round. */}
-            {headContinue && (
-              <button type="button" className={styles.control} onClick={headContinue.go}>Continue chatting{startsRound(headContinue.round)}</button>
-            )}
-            {resultsIn && (results.some(toMerge) ? (
-              <button type="button" className={styles.runState} onClick={openResult}>
-                <StatusText status={runStatus({ state: 'finished', waits: [], worktrees: results, problems: 0, home: homeHandle(project) })} />
-              </button>
-            ) : (
-              <button type="button" className={`${styles.runState} ${styles.runReady}`} onClick={openResult}>
-                result · {settledWords(results, homeHandle(project))}
-              </button>
-            ))}
-            {imported && <span>{importedWords(imported)}</span>}
-            {again && (
-              <span>
-                Run it again:{' '}
-                <a
-                  href={runHref(project, again.id)}
-                  onClick={(ev) => {
-                    ev.preventDefault();
-                    openRun(project, again.id);
-                  }}
-                >
-                  open {again.id}
-                </a>{' '}
-                (ready to start)
-              </span>
-            )}
-            {source && run && !imported && (
-              // Keyed by paused or not: the event of a sent Pause or Resume enables the buttons again.
-              <RunControls
-                key={`${loaded.id}:${run.status === 'paused' ? 'paused' : 'on'}`}
-                status={run.status}
-                resume={yourPause === null}
-                pause={!conducted}
-                onCommand={(command) => {
-                  keepRun();
-                  return source.control(loaded.id, command);
-                }}
-              />
-            )}
+              )}
+              {/* Where it works, as quiet text in full (maintainer 2026-12-09): it wraps as a whole, never cut at normal widths. */}
+              {whereShown && !quietOff && <span className={styles.headQuiet} title={whereShown.title}>{whereShown.text}</span>}
+              {/* The template as New run names it: Just Claude is one stage, not a pipeline. Its framework is the tooltip. */}
+              {pipeline !== null && !quietOff && (
+                <span className={styles.headQuiet} title={runFramework === null ? undefined : `Framework ${runFramework}`}>
+                  {pipeline === 'solo' ? templateLabel({ name: pipeline }) : `pipeline ${pipeline}`}
+                </span>
+              )}
+              {headSchedule && (
+                <span className={scheduleStyles.scheduled}><span aria-hidden="true">{CLOCK}</span> {scheduledWords(headSchedule)}</span>
+              )}
+              {/* A one-stage run's wait chip ("! work · your turn") sits at row 2's right end, not on a line of its own. */}
+              {stripInHead && graph && run && (
+                <StageStrip place="head" graph={graph} run={shownRun ?? run} inferred={inferred} selectedId={selected} onSelect={stripSelect} />
+              )}
+            </div>
           </header>
         )}
         {!building && loaded && source && budgetPause && (
@@ -2849,18 +2877,7 @@ export function App({
         )}
         {!building && focus && graph && run && (
           <>
-            <StageStrip
-              graph={graph}
-              run={shownRun ?? run}
-              inferred={inferred}
-              selectedId={selected}
-              onSelect={(id) => {
-                // A conducted run's block opens the conductor's chat at its call; its gate, at the question.
-                if (inferred && id !== CONDUCTOR) openConductor(inferred.get(id)?.card?.key ?? null);
-                else select(id);
-                setExpanded(true); // a chip keeps the focus layout
-              }}
-            />
+            {!stripInHead && <StageStrip graph={graph} run={shownRun ?? run} inferred={inferred} selectedId={selected} onSelect={stripSelect} />}
             {bandFlow && selected && (
               <FlowBand
                 placed={bandFlow}

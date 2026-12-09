@@ -10,13 +10,15 @@ export function leafBlocks(blocks: readonly Block[]): Block[] {
 }
 
 /** The pipeline as a slim strip above the focused stage: one chip per block, its state as sign and word. */
-export function StageStrip({ graph, run, selectedId, onSelect, inferred = null }: {
+export function StageStrip({ graph, run, selectedId, onSelect, inferred = null, place = 'line' }: {
   graph: Graph; run: RunView; selectedId: string | null; onSelect: (id: string) => void;
+  /** `head`: inside the run header's row 2, at its right end (a one-stage run's single chip); `line`: a line of its own. */
+  place?: 'line' | 'head';
   /** A run Claude conducts: each pipeline block's inferred state (api.md §34.6). */
   inferred?: ReadonlyMap<string, Inferred> | null;
 }) {
   return (
-    <nav className={styles.strip} aria-label="Pipeline">
+    <nav className={place === 'head' ? styles.headStrip : styles.strip} aria-label="Pipeline">
       {leafBlocks(graph.blocks).map((b) => {
         const view = run.blocks.get(b.id);
         if (!view) return null;

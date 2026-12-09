@@ -175,6 +175,18 @@ subtest 'the check: logged in, logged out, the wrong folder (§45.7)' => {
     sleep 0.5;                                  # an unhandled quit would end this process here
     ok $p && $p.status ~~ Kept && ($p.result<error> // '').starts-with("Cannot start $gone"),
         'a command that cannot start: an error answer' or diag ($p.status ~~ Broken ?? $p.cause.message !! $p.result.raku);
+    # A bare name with arguments (`--claude "raku /path/fake-claude.raku"`):
+    # the name is looked up on PATH and the arguments are kept.
+    my $cfg = $home.add('bare-cfg');
+    $cfg.mkdir;
+    $cfg.add('fake-auth.json').spurt(auth-reply('auth-logged-in', $cfg));
+    {
+        temp %*ENV<PATH> = ($*EXECUTABLE.parent.absolute, |(%*ENV<PATH> // '').split($*DISTRO.path-sep)).join($*DISTRO.path-sep);
+        my %bare = run-auth-status(%( id => 'bare', dir => $cfg.absolute ),
+                                   [$*EXECUTABLE.basename, fake-command()[1]], :$home);
+        ok %bare<logged_in>, 'a bare name plus arguments: the arguments reach the command' or diag %bare.raku;
+        is %bare<email>, 'you@example.com', 'its reply is read';
+    }
 }
 
 subtest 'the transcript copy replaces a stale target and keeps the source (§45.8 step 4)' => {
