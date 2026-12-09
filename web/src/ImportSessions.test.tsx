@@ -109,7 +109,8 @@ describe('Import (E37)', () => {
     expect(onOpenPipeline).toHaveBeenCalledWith('sample-task');
     fireEvent.click(ready);
     expect(onOpenRun).toHaveBeenCalledWith('2026-11-28-sample-task');
-    expect(load).toHaveBeenCalledTimes(2);
+    // The re-read runs in an effect after the status renders: wait for it.
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
 
     fireEvent.change(within(second).getByRole('textbox', { name: 'Name for session 00000002' }), { target: { value: ' my-name ' } });
     fireEvent.submit(within(second).getByRole('textbox'));
