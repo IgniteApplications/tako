@@ -1012,8 +1012,11 @@ After `/compact`, Claude Code repeats earlier command outputs as
 
 The user's messages come from `human-answered` and `block-continued`
 (`message`, `attachments`); Claude's from E12, grouped by `turn`.
-Attachments show as thumbnails from E18
-(`Content-Type` from the file extension, `404` if missing). Slash commands (`/compact`, `/build-prompt …`) are sent as typed;
+Attachments show as thumbnails from E18 (`404` if missing). E18 serves a file
+as an image only when its first bytes are PNG, JPEG, GIF or WebP, else as
+`application/octet-stream` with `Content-Disposition: attachment` (a download);
+every answer has `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`
+([ADR-049](decisions/ADR-049-serve-user-files-safely.md); E9, E10, E19 and E47 send both headers too). Slash commands (`/compact`, `/build-prompt …`) are sent as typed;
 verified for custom commands, skills, `/cost`, `/model`, `/mcp` and
 `/compact` (runner.md V12).
 

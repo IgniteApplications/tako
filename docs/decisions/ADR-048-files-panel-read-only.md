@@ -43,7 +43,7 @@ cross-site-scripting risk.
 - Your own edits during a turn and a command's writes stay "during the
   turn" or "a command": the snapshot diff cannot say who typed.
 - New web dependencies: `@codemirror/search` and language packs.
-- E18 still serves attachments raw; a separate fix is parked in ideas.md.
+- E18 served attachments raw; fixed by [ADR-049](ADR-049-serve-user-files-safely.md).
 
 ## Revisit when
 

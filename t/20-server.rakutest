@@ -315,6 +315,12 @@ subtest 'the web app' => {
     $r = http('GET', '/assets/app.js');
     is $r<headers><content-type>, 'text/javascript; charset=utf-8', 'assets with their type';
     is http('GET', '/../../etc/passwd')<body>, '<html>tako</html>', 'no way out of dist';
+    # An encoded slash is one part after decoding: `assets/../..` must not reach a file
+    # outside dist, least of all an .html served as text/html at Tako's origin (ADR-049).
+    my $out = temp-dir('tako-out');
+    $out.add('evil.html').spurt('<script>alert(1)</script>');
+    $r = http('GET', "/assets%2F..%2F..%2F{$out.basename}%2Fevil.html");
+    is $r<body>, '<html>tako</html>', 'no way out of dist with %2F';
     is http('GET', '/', host => 'evil.example')<status>, 403, 'host check here too';
 
     my $bare = Tako::Server.new(:$repo, port => 0, :$home, dist => temp-dir('tako-nodist')).start;

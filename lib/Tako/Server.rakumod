@@ -596,6 +596,10 @@ sub response(Int $status, $body, Str $type --> Hash) {
     { bytes => $head.encode('latin-1') ~ ($status == 204 ?? Blob.new !! $bytes) }
 }
 
+#| The headers of every answer that carries a user's or a repository's
+#| bytes (ADR-049): never sniffed, never run as a page at Tako's origin.
+my constant USER-BYTES = ('X-Content-Type-Options: nosniff', 'Content-Security-Policy: sandbox');
+
 sub json(Int $status, $data --> Hash) {
     response($status, to-json($data, :!pretty, :sorted-keys), 'application/json')
 }
@@ -2517,8 +2521,8 @@ method !block-file(%proj, Str $id, Str $block, Str $exec, Str $kind, Str $query 
     my $file = %run<dir>.add("blocks/{$block.subst('/', '--', :g)}.{+$exec}."
                              ~ ($kind eq 'output' ?? 'output.md' !! $diff));
     return $missing unless $file.f;
-    response(200, $file.slurp(:bin),
-             $kind eq 'output' ?? 'text/markdown; charset=utf-8' !! 'text/plain; charset=utf-8')
+    with-headers(response(200, $file.slurp(:bin),
+                          $kind eq 'output' ?? 'text/markdown; charset=utf-8' !! 'text/plain; charset=utf-8'), USER-BYTES)
 }
 
 #| The built frontend: a file of the web app's build, else its index.html.
@@ -2529,7 +2533,8 @@ method !static(Str $method, @raw --> Hash) {
     return response(404, not-built($dist), 'text/plain; charset=utf-8') unless $index.f;
     my @parts = @raw.map(&uri-decode);
     my $file = $index;
-    if @parts && !@parts.first({ $_ eq '..' || .starts-with('.') || .contains(any('\\', ':', "\0")) }) {
+    # A decoded part is one name: `%2F` would make `assets/../..` a way out of dist.
+    if @parts && !@parts.first({ $_ eq '..' || .starts-with('.') || .contains(any('/', '\\', ':', "\0")) }) {
         my $candidate = $dist.add(@parts.join('/'));
         $file = $candidate if $candidate.f;
     }
@@ -3079,7 +3084,7 @@ method !result-diff(%proj, Str $id, Str $query = '' --> Hash) {
     my $w = %run<state><worktrees>.first({ (.<project> // '') eq ($project // '') });
     my $file = %run<dir>.add($project.defined ?? "result.$project.diff" !! 'result.diff');
     return error(404, "Run $id has no result yet{$project.defined ?? " in $project" !! ''}.") unless $w<end> && $file.f;
-    response(200, $file.slurp(:bin), 'text/plain; charset=utf-8')
+    with-headers(response(200, $file.slurp(:bin), 'text/plain; charset=utf-8'), USER-BYTES)
 }
 
 #| E20 (GET, `?project=`): can the result be merged now, from git, never
@@ -3219,8 +3224,8 @@ method !git-diff(%proj, Str $query --> Hash) {
     CATCH { when X::Tako::Git { return json(.status, .body) } }
     my %env = panel-env(%proj<path>);
     my %file = listed-file(git-status(%proj<path>, %env, :log(1)), $path);
-    response(200, git-file-diff(%proj<path>, %env, %file, staged => (query-param($query, 'staged') // '') eq '1'),
-             'text/plain; charset=utf-8')
+    with-headers(response(200, git-file-diff(%proj<path>, %env, %file, staged => (query-param($query, 'staged') // '') eq '1'),
+                          'text/plain; charset=utf-8'), USER-BYTES)
 }
 
 #| Why the body of E48 or E49 cannot be used, or Nil.
@@ -3573,14 +3578,23 @@ method !restore-template(%proj, Str $file, %req --> Hash) {
     }
 }
 
-#| E18: one attachment as stored, its type from the file name.
+#| E18 (api.md §10.6, ADR-049): one attachment as stored. An image only
+#| when its first bytes say so, shown inline; anything else a download as
+#| application/octet-stream, so no HTML or SVG runs at Tako's origin. Every
+#| answer carries nosniff and `Content-Security-Policy: sandbox`.
 method !attachment(%proj, Str $id, Str $name --> Hash) {
+    with-headers(self!attachment-answer(%proj, $id, $name), USER-BYTES)
+}
+
+method !attachment-answer(%proj, Str $id, Str $name --> Hash) {
     my %run = self!load(%proj, $id) // return no-run($id);
     my $missing = error(404, "Run $id has no attachment $name.");
     return $missing unless plain-file-name($name);
     my $file = %run<dir>.add("attachments/$name");
     return $missing unless $file.f;
-    response(200, $file.slurp(:bin), %TYPES{$file.extension.lc} // 'application/octet-stream')
+    my $bytes = $file.slurp(:bin);
+    with image-kind($bytes) { return response(200, $bytes, "image/{$_}") }
+    with-headers(response(200, $bytes, 'application/octet-stream'), ("Content-Disposition: attachment; filename=\"$name\"",))
 }
 
 #| E6 to E8: the runner writes one event, then acts (stop ends the

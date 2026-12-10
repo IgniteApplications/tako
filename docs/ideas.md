@@ -4,7 +4,6 @@ Parked ideas. Built ones are at the bottom, one line each.
 
 ## Open
 
-- **Security fix, do soon: E18 attachments serve repository .html/.svg raw at Tako's origin** (constraint check 2026-12-10, [files-panel-constraints.md](notes/files-panel-constraints.md) finding 5): `%TYPES` (Server.rakumod:120-125) sends `text/html` and `image/svg+xml` at :3422, so a script in an attached file runs with Tako's power to POST runs. Send them with `Content-Security-Policy: sandbox` + `X-Content-Type-Options: nosniff`, or as a download (`Content-Disposition: attachment`).
 - **Rewind and @-mentions in chat** (maintainer, 2026-12-01; parked 2026-12-04, not needed yet): both in README "Not built yet". (1) Rewind: pick an earlier message, drop everything after it, optionally roll the worktree back (Claude Code: Esc Esc, `/rewind`). (2) `@` autocompletes files and folders (E56 can feed it) and `@agent-name`. Rewind is the bigger win; check how `claude -p --resume` forks from an earlier message; architect + challenger first.
 - **Connectors for other AI providers** (maintainer, 2026-11-27; README says "coming soon"): today every chat and stage runs through Claude Code (lib/Tako/Claude.rakumod is the only performer). ACP checked 2026-12-01 (docs/notes/acp-constraints.md): keep Claude direct, add one ACP v1 performer. Wanted: Codex, Gemini CLI, GitHub Copilot (check an ACP adapter exists). Needs an ADR. Parked until he wants a non-Claude agent.
 - **Real parallel running** (maintainer, 2026-11-28; parked from Builder v2, ADR-022): a `parallel` runs its blocks one after another, read-only (R2, runner.md:376), so the canvas offers no parallel. Run the blocks at once (own worktree each, or still read-only), then `wrap-parallel` and "Run in parallel with…" on the canvas.
@@ -85,6 +84,7 @@ Looked at JetBrains Air, n8n, Conductor, Cursor 3, GitHub Agent HQ and Imbue Scu
 - A page tako fire opens shows a banner for what opened it (`new=1`); a dot on the tab icon; a bell hint in the Schedule panel — ADR-046 (2026-12-08)
 - Priority and to-dos per run and pipeline — ADR-047 (2026-12-10)
 - Files panel, read-only, with "changed by" per stage and subagent — ADR-048 (2026-12-10)
+- E18 serves user files safely (images by their bytes, the rest as a download; nosniff and CSP sandbox) — ADR-049 (2026-12-10)
 
 ## Dropped
 

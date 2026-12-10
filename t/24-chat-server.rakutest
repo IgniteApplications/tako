@@ -115,6 +115,42 @@ subtest 'E11 solo with a screenshot: saved, named, sent as an image block' => {
     is get("/api/runs/$solo/attachments/..%2Frun.tako")<status>, 404, 'E18: no way out of the folder';
 }
 
+subtest 'E18 serves user files safely (ADR-049): images by their bytes, the rest downloads' => {
+    my $dir = $repo.add(".tako/runs/$solo/attachments");
+    my %bad = '7-x.html' => '<html><script>fetch("/api/runs",{method:"POST"})</script></html>',
+              '8-x.svg'  => '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>',
+              '9-fake.png' => '<html><script>alert(1)</script></html>';
+    $dir.add(.key).spurt(.value) for %bad;
+    for %bad.keys.sort -> $name {
+        my $r = get("/api/runs/$solo/attachments/$name");
+        is-deeply $r<headers><content-type x-content-type-options content-security-policy content-disposition>,
+            ('application/octet-stream', 'nosniff', 'sandbox', "attachment; filename=\"$name\""),
+            "$name: a download, never text/html or image/svg+xml";
+        is $r<bytes>.decode, %bad{$name}, "$name: the bytes as stored";
+    }
+    my $img = get("/api/runs/$solo/attachments/1-login-error.png");
+    is-deeply $img<headers><content-type x-content-type-options content-security-policy content-disposition>,
+        ('image/png', 'nosniff', 'sandbox', Any), 'a real PNG: inline, with nosniff and CSP sandbox';
+    is get("/api/runs/$solo/attachments/2-nothing.png")<headers><x-content-type-options>, 'nosniff', 'nosniff on a 404 too';
+    # A polyglot: a PNG signature, then HTML. An image by its bytes, so image/png; nosniff
+    # and CSP sandbox keep any browser from running it as a page.
+    $dir.add('10-poly.png').spurt(Blob.new(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+                                  ~ '<html><script>alert(1)</script></html>'.encode);
+    is-deeply get("/api/runs/$solo/attachments/10-poly.png")<headers><content-type x-content-type-options content-security-policy>,
+        ('image/png', 'nosniff', 'sandbox'), 'a PNG/HTML polyglot: image/png with nosniff and CSP sandbox';
+    $dir.add('11-svg.png').spurt('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>');
+    is get("/api/runs/$solo/attachments/11-svg.png")<headers><content-type>, 'application/octet-stream',
+        'an SVG named .png: a download';
+    # Names that would break the Content-Disposition line never reach it: 404, no extra header.
+    for '1-a%22.png', '1-a%0D%0ASet-Cookie:%20x=1', '1-%C3%A4.png', '..%2F..%2Frun.tako', '%2E%2E' -> $name {
+        my $head = raw("GET /api/runs/$solo/attachments/$name HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n").split("\r\n\r\n", 2)[0];
+        ok $head.starts-with('HTTP/1.1 404') && !$head.lc.contains('set-cookie') && !$head.contains('Content-Disposition'),
+            "$name: 404, no header from the name";
+    }
+    is http('HEAD', "/api/runs/$solo/attachments/1-login-error.png")<status>, 405, 'HEAD: 405, no bytes';
+    .unlink for (|%bad.keys, '10-poly.png', '11-svg.png').map({ $dir.add($_) });
+}
+
 subtest 'E5: a message with a mode, a tool request with Always, the turn diff, live deltas' => {
     my $log = $chat-log;
     my %w = events($solo).first({ .<type> eq 'block-waiting' && .<reason> eq 'turn' });
@@ -152,6 +188,8 @@ subtest 'E5: a message with a mode, a tool request with Always, the turn diff, l
     is-approx %w2<cost>, 0.1, 'its cost';
     my $diff = get("/api/runs/$solo/blocks/work/1/diff?turn=2");
     is $diff<status>, 200, 'E10 ?turn=2: 200';
+    is-deeply $diff<headers><x-content-type-options content-security-policy>, ('nosniff', 'sandbox'),
+        'E10: repository bytes with nosniff and CSP sandbox (ADR-049)';
     like $diff<body>, /'fixed.txt'/, 'the turn\'s diff';
     is get("/api/runs/$solo/blocks/work/1/diff?turn=9")<status>, 404, 'a turn without a diff: 404';
     is get("/api/runs/$solo/blocks/work/1/diff")<status>, 404, 'the whole diff only at Done';
