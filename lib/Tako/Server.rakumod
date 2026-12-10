@@ -31,6 +31,7 @@ use Tako::Spend;
 use Tako::Schedule;
 use Tako::App;
 use Tako::Accounts;
+use Tako::Files;
 
 #| The local HTTP API (docs/api.md, ADR-004): plain Raku on
 #| `IO::Socket::Async`, bound to 127.0.0.1 only. One server serves many
@@ -724,8 +725,10 @@ method !route(%req --> Hash) {
         return self!add-project(%req) if $method eq 'POST';
         return error(405, 'Use GET or POST.');
     }
-    return error(404, 'No such endpoint.') unless @p.elems >= 3 && @p[2] eq any <runs templates framework agents archive hide sessions estimate git account pipelines>;
+    return error(404, 'No such endpoint.') unless @p.elems >= 3 && @p[2] eq any <runs templates framework agents archive hide sessions estimate git account pipelines files>;
     my %proj = self!project(@p[1]) // return error(404, "There is no project {@p[1]}.");
+    # api.md §49: E90 to E93 on the project's main folder.
+    return self!files-route(%proj, Str, @p[3..*].List, %req, $query) if @p[2] eq 'files';
     # api.md §45.7: E83 and E84.
     if @p[2] eq 'account' {
         return error(404, 'No such endpoint.') unless @p.elems == 3;
@@ -802,6 +805,8 @@ method !agent-projects(%proj --> List) {
 #| E1 to E12 under one project's `runs`; `@p` is the path after it.
 method !run-route(%proj, @p, %req, Str $query --> Hash) {
     my $method = %req<method>;
+    # api.md §49: E90 to E94 on the run's tree.
+    return self!files-route(%proj, @p[0], @p[2..*].List, %req, $query) if @p.elems >= 2 && @p[1] eq 'files';
     given @p.elems {
         when 0 {
             return self!list(%proj, $query) if $method eq 'GET';
@@ -3304,6 +3309,162 @@ method !git-drafting(%proj --> Hash) {
     return error(409, %account<error>) if %account<error>;
     my %r = draft-message(@!claude, %proj<path>, %env, git-status(%proj<path>, %env), home => self!home, :%settings, :%account);
     %r<error> ?? error(500, %r<error>) !! json(200, %r)
+}
+
+# --- The Files tab (E90 to E94, api.md §49) ---------------------------------------------
+
+#| RESPONSE with header LINES after its status line.
+sub with-headers(%r, @lines --> Hash) {
+    my $b = %r<bytes>;
+    my $i = (^($b.elems - 1)).first({ $b[$_] == 13 && $b[$_ + 1] == 10 }) // return %r;
+    %( |%r, bytes => $b.subbuf(0, $i + 2) ~ @lines.map({ "$_\r\n" }).join.encode('latin-1') ~ $b.subbuf($i + 2) )
+}
+
+my constant MONTHS = <Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec>;
+
+#| An event's day as the panel says it: "3 Dec".
+sub day-of(%e --> Str) {
+    my $t = (try DateTime.new(%e<time> // '')) // return 'an earlier day';
+    "{$t.day} {MONTHS[$t.month - 1]}"
+}
+
+#| E90 to E94 (api.md §49) under a run (`id`) or a project (`id` undefined);
+#| `@p` is the path after `files`. GET only, never under $!lock; every
+#| answer carries `X-Content-Type-Options: nosniff`.
+method !files-route(%proj, $id, @p, %req, Str $query --> Hash) {
+    with-headers(self!files-answer(%proj, $id, @p, %req, $query), ('X-Content-Type-Options: nosniff',))
+}
+
+method !files-answer(%proj, $id, @p, %req, Str $query --> Hash) {
+    # §49.2: a page of another site must not read (or show) a repository's files.
+    with %req<headers><sec-fetch-site> {
+        return error(403, 'Tako answers only its own page; a request from another site is refused.')
+            if .lc eq 'cross-site' | 'same-site';
+    }
+    my $what = @p[0] // '';
+    return error(404, 'No such endpoint.')
+        unless @p.elems <= 1 && ($what eq any('', 'file', 'image', 'search') || ($what eq 'changes' && $id.defined));
+    return error(405, 'Use GET.') unless %req<method> eq 'GET';
+    CATCH { when X::Tako::Git { return json(.status, .body) } }
+    my %t = self!files-tree(%proj, $id, query-param($query, 'project'));
+    return %t if %t<bytes>:exists;
+    return self!files-changes(%t) if $what eq 'changes';
+    return json(409, { error => %t<gone-text>, gone => %t<gone> }) if %t<gone>;
+    my $root = %t<root>;
+    given $what {
+        when '' {
+            my $dir = query-param($query, 'dir') // '';
+            if $dir.chars {
+                with path-problem($dir) { return error(400, $_) }
+            }
+            my %listing = tree-listing($root);
+            if $dir.chars {
+                check-folder($root, $dir, %listing);
+                check-inside($root, $dir);
+            }
+            my %changes = tree-changes($root, %listing, base => %t<base>, links => %t<links>);
+            my %f = folder-entries($root, $dir, %listing, ignored-listing($root), %changes);
+            return json(200, %( root => $root.absolute, tree => %t<tree>, project => %t<project>, :$dir,
+                                entries => %f<entries>, changed_total => %changes.elems, truncated => %f<truncated> ));
+        }
+        when 'file' | 'image' {
+            my $path = query-param($query, 'path') // return error(400, 'Name the file: ?path=src/app.ts.');
+            with path-problem($path) { return error(400, $_) }
+            my %listing = tree-listing($root);
+            if $what eq 'image' {
+                my %img = image-file($root, $path, %listing);
+                return with-headers(response(200, %img<bytes>, %img<type>),
+                                    ('Content-Security-Policy: sandbox', 'Cache-Control: no-store'));
+            }
+            my %changes = tree-changes($root, %listing, base => %t<base>, links => %t<links>);
+            return json(200, file-view($root, $path, %listing, %changes));
+        }
+        when 'search' {
+            my $q = query-param($query, 'q');
+            with query-problem($q) { return error(400, $_) }
+            return json(200, search-tree($root, $q, case => (query-param($query, 'case') // '') eq '1',
+                                         links => %t<links>));
+        }
+    }
+    error(404, 'No such endpoint.')
+}
+
+#| The tree of a run or a project (api.md §49.1): `root`, `tree`
+#| (worktree or main), `project` (the handle, or Nil), `key` ('' home),
+#| `base`, `links`, `run`, `wt` (the fold's worktree entry); a run whose
+#| tree is gone has `gone` and `gone-text`. An error answer for an
+#| unknown run or project.
+method !files-tree(%proj, $id, $handle --> Hash) {
+    return %( root => %proj<path>, tree => 'main', project => Any, key => '', base => Str, links => [],
+              gone => Any ) without $id;
+    my %run = self!load(%proj, $id) // return no-run($id);
+    my %s = %run<state>;
+    return error(404, "Run $id has no project $handle.")
+        if $handle.defined && !((%s<projects> // {}){$handle}:exists);
+    my $key = $handle // '';
+    my %base = :%run, project => $handle // Any, :$key, base => Str, links => [], tree => Any, wt => Any;
+    return %( |%base, gone => 'none', gone-text => 'An imported run has no files in Tako.') if %s<imported>;
+    return %( |%base, gone => 'none', gone-text => 'This run has no files yet.') if %s<run> eq 'ready';
+    my @wt = %run<events>.grep({ .<type>.starts-with('worktree-') && (.<project> // '') eq $key });
+    my $at = @wt.first(*<type> eq 'worktree-created', :k, :end);
+    without $at {
+        my $root = $handle.defined ?? other-project(%run, $handle)<path> !! %proj<path>;
+        return %( |%base, :$root, tree => 'main', gone => Any );
+    }
+    my %created = @wt[$at];
+    my @later = @wt[$at ^.. *];
+    my $root = %created<path>.IO;
+    my %tree = |%base, :$root, tree => 'worktree', base => %created<base>,
+               links => linked-paths((%created<setup> // []).list).Array,
+               wt => (%s<worktrees> // []).first({ (.<project> // '') eq $key }) // Any;
+    with @later.first(*<type> eq 'worktree-discarded') -> %d {
+        return %( |%tree, gone => 'discarded',
+                  gone-text => "This run's worktree is gone: it was discarded on {day-of(%d)}. Its changes are kept as diffs." );
+    }
+    with @later.first(*<type> eq 'worktree-merged') -> %m {
+        return %( |%tree, gone => 'merged',
+                  gone-text => "This run's worktree is gone: it was merged into {%m<into> // 'main'} on {day-of(%m)}. "
+                             ~ 'Its changes are kept as diffs.' ) if @later.first(*<type> eq 'worktree-removed');
+    }
+    return %( |%tree, gone => 'missing',
+              gone-text => "This run's worktree folder is missing. Tako makes it again before the next stage." )
+        unless $root.d;
+    %( |%tree, gone => Any )
+}
+
+#| E94 (api.md §49.6): "changed by", folded from the run's diffs and
+#| streams; what is changed now from git while the tree is there, else
+#| from the run's end commit and result diff.
+method !files-changes(%t --> Hash) {
+    my %run = %t<run>;
+    my %s = %run<state>;
+    my $key = %t<key>;
+    my ($diffs, $streams) = run-files(%run<dir>);
+    my (%now, @after, @working);
+    my $root = %t<root>;
+    if !%t<gone> {
+        my %listing = tree-listing($root);
+        %now = tree-changes($root, %listing, base => %t<base>, links => %t<links>).map({ .key => (.value eq 'conflict' ?? 'modified' !! .value) });
+        @after = worktree-changes($root, links => %t<links>.list) if %t<tree> eq 'worktree' && ((%t<wt> // {})<state> // '') eq 'committed';
+        for (%s<blocks> // {}).kv -> $block, $b {
+            next unless $b<state> eq 'running' || ($b<chat> && (%s<chat-working> // '') eq $block);
+            next unless ($b<project> // '') eq $key && $b<exec>;
+            @working.push: %( :$block, exec => +$b<exec>, turn => ($b<chat> ?? $b<turn> !! Any),
+                              from => ($b<chat> ?? (($b<turn-start> // {})<stream> // 0) !! 0) );
+        }
+    }
+    elsif %t<gone> eq 'merged' | 'discarded' {
+        my $file = %run<dir>.add($key eq '' ?? 'result.diff' !! "result.$key.diff");
+        my %from-diff = $file.f ?? diff-now($file.slurp(:enc<utf8-c8>)) !! {};
+        with %run<events>.first({ .<type> eq 'worktree-committed' && (.<project> // '') eq $key }, :end) -> %c {
+            %now{$_} = %from-diff{$_} // 'modified' for (%c<files> // []).list;
+        }
+    }
+    my @roots = ($root.defined ?? ($root.IO.absolute, ((try $root.IO.resolve.absolute) // Empty)) !! ()).unique;
+    my @files = changed-by(%run<events>, graph => %run<graph> // {}, :$key, main => (%t<tree> // '') eq 'main',
+                           diffs => $diffs, streams => $streams, :@roots, :%now, :@after,
+                           working => @working.sort(*<block>));
+    json(200, %( tree => %t<tree>, gone => %t<gone>, project => %t<project>, files => @files.Array ))
 }
 
 # --- History (E31, E32, api.md §17) ---------------------------------------------------

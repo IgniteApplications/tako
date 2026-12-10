@@ -250,7 +250,7 @@ describe('two or more accounts', () => {
     expect(line.textContent).toContain(`(now ${Math.round((priv ?? 0) * 100)}%)`);
   });
 
-  it('a pipeline row is two lines: the whole name with its saved account as "· Private", then ▶ Run, Schedule…, Account…, Archive', async () => {
+  it('a pipeline row is two lines: the whole name with its saved account as "· Private", then ▶ Run, Schedule…, Account…, Files, Archive', async () => {
     const { server } = await withAccounts();
     await server.accounts.setPipeline(TAKO, 'nightly', 'private');
     openApp(server);
@@ -267,7 +267,7 @@ describe('two or more accounts', () => {
     // Line 2: the actions, in their own box after them, in this order.
     const actions = chips.nextElementSibling as HTMLElement;
     expect(actions.className).toBe('pipelineActions');
-    expect([...actions.children].map((b) => b.getAttribute('aria-label'))).toEqual(['Run nightly', 'Schedule nightly', 'Account of nightly', 'Archive nightly']);
+    expect([...actions.children].map((b) => b.getAttribute('aria-label'))).toEqual(['Run nightly', 'Schedule nightly', 'Account of nightly', 'Files of nightly', 'Archive nightly']);
   });
 
   it('the usage box: a full block for every logged-in account, each with its name, rows and ↻; a logged-out one is a line with Log in…', async () => {

@@ -103,8 +103,8 @@ export function showDiffers(view: EditorView, lines: readonly number[]): void {
 /** The lines marked now (tests read the state: jsdom draws nothing). */
 export const differsShown = (state: EditorState): readonly number[] => state.field(differs, false) ?? [];
 
-/** Only CSS variables: index.css sets them for light and dark. */
-const theme = EditorView.theme({
+/** Only CSS variables: index.css sets them for light and dark. Shared with the Files tab's viewer (fileEditor.ts). */
+export const theme = EditorView.theme({
   '&': { height: '100%', color: 'var(--text)', backgroundColor: 'var(--surface)', fontSize: '13px' },
   '&.cm-focused': { outline: '1px solid var(--accent)' },
   '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.5' },

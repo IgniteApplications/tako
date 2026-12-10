@@ -1,0 +1,37 @@
+diff --git a/package-lock.json b/package-lock.json
+new file mode 100644
+index 0000000..03b6e56
+--- /dev/null
++++ b/package-lock.json
+@@ -0,0 +1 @@
++{"lockfileVersion": 3, "name": "shop"}
+diff --git a/src/cart.ts b/src/cart.ts
+index 819ccf0..0b09784 100644
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -1,3 +1,6 @@
+-export function cart(items: number[]) {
+-  return items.reduce((a, b) => a + b, 0);
++import { applyCoupon } from './coupon';
++
++export function cart(items: number[], code = '') {
++  const total = items.reduce((a, b) => a + b, 0);
++  return applyCoupon(total, code);
+ }
+diff --git a/src/coupon.ts b/src/coupon.ts
+new file mode 100644
+index 0000000..3a8bc4a
+--- /dev/null
++++ b/src/coupon.ts
+@@ -0,0 +1,3 @@
++export function applyCoupon(total: number, code: string) {
++  return code === 'TAKO10' ? total * 0.9 : total;
++}
+diff --git a/src/old-cart.ts b/src/old-cart.ts
+deleted file mode 100644
+index 45a8304..0000000
+--- a/src/old-cart.ts
++++ /dev/null
+@@ -1,2 +0,0 @@
+-// The old cart, kept for the migration.
+-export const OLD = true;

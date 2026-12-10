@@ -1,0 +1,35 @@
+{
+  "files": [
+    {
+      "by": [
+        {
+          "agent": null,
+          "block": "work",
+          "exec": 1,
+          "kind": "turn",
+          "stage": null,
+          "turn": 1
+        }
+      ],
+      "now": "modified",
+      "path": "README.md"
+    },
+    {
+      "by": [
+        {
+          "agent": "explore",
+          "block": "work",
+          "exec": 1,
+          "kind": "turn",
+          "stage": null,
+          "turn": 2
+        }
+      ],
+      "now": "new",
+      "path": "notes.md"
+    }
+  ],
+  "gone": null,
+  "project": null,
+  "tree": "main"
+}

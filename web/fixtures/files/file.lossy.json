@@ -1,0 +1,13 @@
+{
+  "binary": false,
+  "change": null,
+  "image": null,
+  "kind": "file",
+  "lines": 1,
+  "lossy": true,
+  "mtime": "2026-12-10T16:05:15+01:00",
+  "path": "src/latin1.txt",
+  "size": 13,
+  "text": "caf� au lait\n",
+  "too_large": false
+}

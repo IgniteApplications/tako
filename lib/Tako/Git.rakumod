@@ -68,8 +68,10 @@ sub stop-git(Proc::Async $proc, Signal $signal, Bool $group) {
 #| SIGTERM, 5 s later SIGKILL (`timed-out`). `detach`: no controlling
 #| terminal (detach-words). `unset`: variables removed from the
 #| environment. `bin`: `out` as bytes. Output is read as utf8-c8.
+#| `max-lines`: once that many lines came, git is stopped as on a timeout
+#| (SIGTERM, 5 s later SIGKILL) and `limited` is True (api.md §49.5).
 sub git-call(IO::Path $dir, *@args, :%env, :@unset, Real :$timeout, Bool :$detach,
-             Bool :$bin --> Hash) is export {
+             Bool :$bin, Int :$max-lines --> Hash) is export {
     my %ENV = %*ENV.Hash;
     %ENV{$_}:delete for @unset;
     %ENV = |%ENV, |%env, GIT_OPTIONAL_LOCKS => '0';
@@ -78,10 +80,21 @@ sub git-call(IO::Path $dir, *@args, :%env, :@unset, Real :$timeout, Bool :$detac
     my @pre = $detach ?? detach-words() !! ();
     my $proc = Proc::Async.new(:w, |@pre, $git, |@args);
     my ($out, $err) = Buf.new, Buf.new;
-    my ($exit, $timed-out, $failed);
+    my ($exit, $timed-out, $failed, $limited);
+    my $lines = 0;
     try {
         react {
-            whenever $proc.stdout(:bin) { $out.append($_) }
+            whenever $proc.stdout(:bin) {
+                $out.append($_);
+                if $max-lines.defined && !$limited {
+                    $lines += .grep(10).elems;
+                    if $lines >= $max-lines {
+                        $limited = True;
+                        stop-git($proc, SIGTERM, so @pre);
+                        whenever Promise.in(5) { stop-git($proc, SIGKILL, so @pre) }
+                    }
+                }
+            }
             whenever $proc.stderr(:bin) { $err.append($_) }
             whenever $proc.ready { $proc.close-stdin }
             whenever $proc.start(:cwd($dir), :ENV(%ENV)) {
@@ -103,7 +116,7 @@ sub git-call(IO::Path $dir, *@args, :%env, :@unset, Real :$timeout, Bool :$detac
     my $text = $err.decode('utf8-c8');
     $text ~= "cannot start git: $failed" if $failed && !$exit.defined;
     %( exit => $exit // -1, out => ($bin ?? $out !! $out.decode('utf8-c8')), err => $text,
-       timed-out => so $timed-out )
+       timed-out => so $timed-out, limited => so $limited )
 }
 
 #| One git command in `dir`; its output, or it dies with git's message.

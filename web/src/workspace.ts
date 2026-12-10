@@ -2,11 +2,13 @@
 // one storage key read and written in try/catch. Addresses and choices only: never a state, cost, wait or event.
 import { isPriorityFilter, type PriorityFilter } from './priority';
 
-/** A run, a pipeline in the builder, or a project's Changes (its main folder's git, api.md §29.10): one per project. */
+/** A run, a pipeline in the builder, a project's Changes (its main folder's git, api.md §29.10): one per project, or
+ *  Files (api.md §49.8): one per run, and one per project (`run` null) that every pipeline of it opens. */
 export type TabAddress =
   | { kind: 'run'; project: string; run: string }
   | { kind: 'pipeline'; project: string; name: string }
-  | { kind: 'git'; project: string };
+  | { kind: 'git'; project: string }
+  | { kind: 'files'; project: string; run: string | null };
 /** `kept`: pinned, never replaced; otherwise it is the one preview tab. */
 export type Tab = TabAddress & { kept: boolean };
 
@@ -60,12 +62,13 @@ export const EMPTY_WORKSPACE: Workspace = { view: 'runs', tabs: [], active: null
 export function sameTab(a: TabAddress, b: TabAddress): boolean {
   if (a.kind !== b.kind || a.project !== b.project) return false;
   if (a.kind === 'git') return true;
+  if (a.kind === 'files') return b.kind === 'files' && a.run === b.run;
   return a.kind === 'run' ? b.kind === 'run' && a.run === b.run : b.kind === 'pipeline' && a.name === b.name;
 }
 
 /** One string per tab, for keys and in-memory views. */
 export function tabKey(t: TabAddress): string {
-  return `${t.kind}\u0000${t.project}\u0000${t.kind === 'run' ? t.run : t.kind === 'pipeline' ? t.name : ''}`;
+  return `${t.kind}\u0000${t.project}\u0000${t.kind === 'run' ? t.run : t.kind === 'pipeline' ? t.name : t.kind === 'files' ? t.run ?? '' : ''}`;
 }
 
 export function activeTab(ws: Workspace): Tab | null {
@@ -74,7 +77,8 @@ export function activeTab(ws: Workspace): Tab | null {
 
 const address = (t: TabAddress): TabAddress =>
   (t.kind === 'run' ? { kind: 'run', project: t.project, run: t.run }
-    : t.kind === 'pipeline' ? { kind: 'pipeline', project: t.project, name: t.name } : { kind: 'git', project: t.project });
+    : t.kind === 'pipeline' ? { kind: 'pipeline', project: t.project, name: t.name }
+    : t.kind === 'files' ? { kind: 'files', project: t.project, run: t.run } : { kind: 'git', project: t.project });
 
 /** Opens `t` and makes it active. Already open: activated, and kept if asked. A preview takes the place of the current
  *  preview; anything else goes right of the active tab. */
@@ -203,6 +207,7 @@ function readTab(v: unknown): Tab | null {
   if (v.kind === 'run' && isStr(v.run)) return { kind: 'run', project: v.project, run: v.run, kept: v.kept };
   if (v.kind === 'pipeline' && isStr(v.name)) return { kind: 'pipeline', project: v.project, name: v.name, kept: v.kept };
   if (v.kind === 'git') return { kind: 'git', project: v.project, kept: v.kept };
+  if (v.kind === 'files' && (v.run === null || isStr(v.run))) return { kind: 'files', project: v.project, run: v.run, kept: v.kept };
   return null;
 }
 

@@ -296,7 +296,7 @@ describe('the 409 prompt holds the builder (App)', () => {
     await type(view, 0, '# mine\n');
     fireEvent.blur(view.contentDOM);
     await screen.findByText('Not saved — the file changed on disk');
-    const otherName = /^[^\s✎!]+/.exec(within(list).getAllByRole('button').find((b) => b.textContent !== null && !/review-fix|Run|Archive|Priority|To-dos/.test(b.textContent))!.textContent!)![0];
+    const otherName = /^[^\s✎!]+/.exec(within(list).getAllByRole('button').find((b) => b.textContent !== null && !/review-fix|Run|Archive|Priority|To-dos|^Files$/.test(b.textContent))!.textContent!)![0];
     const other = () => within(within(within(screen.getByRole('navigation', { name: 'Pipelines' })).getByRole('region', { name: 'Tako' })).getByRole('list', { name: 'Pipelines' })).getByRole('button', { name: new RegExp(`^${otherName}`) });
     fireEvent.click(other());
     await showRuns();

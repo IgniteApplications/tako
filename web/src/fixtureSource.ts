@@ -36,6 +36,7 @@ import { fixtureSnippets } from './fixtureSnippets';
 import { fixtureRules } from './fixtureRules';
 import { parseMustSuggest, parseRules } from './parse';
 import { fixtureGit } from './fixtureGit';
+import { filesFixtureOf, fixtureFiles, filesRecording } from './fixtureFiles';
 import { listFolders, parseFolderTree, pathRefusal, projectId, realPath } from './fixtureFolders';
 import { foldTicket, jiraSiteOf, readTicketRef, refreshed, ticketSite, trackerOf } from './linear';
 import { CONDUCTOR, conductRefusal, isConducted, withConductor } from './conduct';
@@ -1566,6 +1567,8 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
       draft: parseGitDraft(JSON.parse(fixtureFile('git/draft.json')), 'git/draft.json'),
       pushRefused: JSON.parse(fixtureFile('git/push-refused.json')),
     }),
+    // E90 to E94 (api.md §49.9): web/fixtures/files/, the tree chosen by the run's own events.
+    files: fixtureFiles(filesRecording, async (root) => (root.run === null ? 'main' : filesFixtureOf((await sources.get(root.project)?.loadRun(root.run))?.events ?? []))),
     // E59 to E65 (api.md §39.6): list.json is the first project's and the personal snippets, changed in memory.
     snippets: fixtureSnippets(
       parseSnippetList(JSON.parse(fixtureFile('snippets/list.json')), 'snippets/list.json'),

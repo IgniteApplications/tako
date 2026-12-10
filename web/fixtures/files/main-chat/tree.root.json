@@ -1,0 +1,78 @@
+{
+  "changed_total": 2,
+  "dir": "",
+  "entries": [
+    {
+      "changed": 0,
+      "kind": "folder",
+      "name": ".claude"
+    },
+    {
+      "ignored": true,
+      "kind": "folder",
+      "name": ".tako"
+    },
+    {
+      "changed": 0,
+      "kind": "folder",
+      "name": "docs"
+    },
+    {
+      "changed": 0,
+      "kind": "folder",
+      "name": "fixtures"
+    },
+    {
+      "ignored": true,
+      "kind": "folder",
+      "name": "node_modules"
+    },
+    {
+      "changed": 0,
+      "kind": "folder",
+      "name": "src"
+    },
+    {
+      "changed": 0,
+      "kind": "folder",
+      "name": "vendor"
+    },
+    {
+      "ignored": true,
+      "kind": "file",
+      "name": ".env"
+    },
+    {
+      "change": null,
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": ".gitignore",
+      "size": 36
+    },
+    {
+      "change": "new",
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:46+01:00",
+      "name": "notes.md",
+      "size": 8
+    },
+    {
+      "change": null,
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": "package.json",
+      "size": 17
+    },
+    {
+      "change": "modified",
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:46+01:00",
+      "name": "README.md",
+      "size": 22
+    }
+  ],
+  "project": null,
+  "root": "/Users/you/dev/shop",
+  "tree": "main",
+  "truncated": false
+}

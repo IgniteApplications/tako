@@ -1,8 +1,13 @@
-import { useContext, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { DiffTarget } from './files';
 import { diffLines, type DiffLine } from './diff';
 import { commentPlace, type LineComment } from './comments';
 import { CommentBox, CommentsContext, type CommentsApi } from './DiffComments';
 import styles from './DetailPanel.module.css';
+
+/** The diff a Files "changed by" line opened (api.md §49.8), for the block panel it is in: the diff of that execution or
+ *  turn opens by itself and scrolls to the file. */
+export const DiffTargetContext = createContext<DiffTarget | null>(null);
 
 /** The number a comment on the line uses: the new one, the old one on a deleted line; null for no line. */
 const numberOf = (l: DiffLine) => (l.kind === 'del' ? l.oldLine : l.kind === 'add' || l.kind === 'same' ? l.newLine : null);
@@ -13,12 +18,23 @@ const selecting = () => (window.getSelection?.()?.toString() ?? '') !== '';
 /** A unified diff, monospace, each line keeping its + or - sign; the colour only repeats it. Each line has its number
  *  from the hunk header. Inside a CommentsContext and given an `id`, a click on a line or its number opens a comment box
  *  under it; its drafts show there. `repo`: the project its paths are in, when the diffs shown span several (ADR-020). */
-export function DiffText({ text, id, repo }: { text: string; id?: string; repo?: string }) {
+export function DiffText({ text, id, repo, scrollTo = null }: {
+  text: string; id?: string; repo?: string;
+  /** Scrolled to this file's first line once shown (a Files "changed by" line); `at` tells two clicks apart. */
+  scrollTo?: { path: string; at: number } | null;
+}) {
   const api = useContext(CommentsContext);
   const lines = useMemo(() => diffLines(text), [text]);
   /** The open box: under line `at`, new (`edit` null) or editing a draft. */
   const [box, setBox] = useState<{ at: number; edit: string | null } | null>(null);
   const root = useRef<HTMLDivElement>(null);
+  const toPath = scrollTo?.path ?? null;
+  const toAt = scrollTo?.at ?? null;
+  useEffect(() => {
+    if (toPath === null || !root.current) return;
+    const head = [...root.current.querySelectorAll<HTMLElement>('[data-file]')].find((e) => e.dataset.file === toPath);
+    (head ?? root.current).scrollIntoView?.({ block: 'start' });
+  }, [toPath, toAt, lines]);
   if (!text.trim()) return <p className={styles.none}>no changes</p>;
   const on: CommentsApi | null = id === undefined ? null : api;
   /** The box closed (added, saved or cancelled): the focus goes back to its line's number. */
@@ -40,7 +56,7 @@ export function DiffText({ text, id, repo }: { text: string; id?: string; repo?:
         const targets = on?.targets;
         return (
           <div key={i}>
-            <div className={`${styles.row} ${can ? styles.rowCan : ''}`} data-kind={l.kind}>
+            <div className={`${styles.row} ${can ? styles.rowCan : ''}`} data-kind={l.kind} data-file={groupStart && l.path !== null ? l.path : undefined}>
               {can ? (
                 <button type="button" className={styles.num} data-num={i} aria-label={`Comment on ${place}`} onClick={open}>{n}</button>
               ) : (

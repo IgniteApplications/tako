@@ -29,8 +29,10 @@ interface Own { template: Template; state: { ready: boolean; words: string } | n
  *  in your own order, and a move stays within its level. */
 export function PipelineList({
   server, project, framework, again, current, order, onOpen, onKeep, onRun, onArchived, onOrder, onNames, onSchedule, scheduled, onAccount, projectAccount = null,
-  marks, readMarks, priorityFilter = null, sorted = false, onPriority, onTodos, todosOpen = null,
+  marks, readMarks, priorityFilter = null, sorted = false, onPriority, onTodos, todosOpen = null, onFiles,
 }: {
+  /** Files (api.md §49.8): the project's main folder, one click from the action line. */
+  onFiles?: () => void;
   marks?: PipelineMarks; readMarks?: () => (marks: PipelineMarks) => void;
   priorityFilter?: PriorityFilter | null; sorted?: boolean;
   /** E88; resolves once written. Refused, it throws the server's words. */
@@ -212,6 +214,9 @@ export function PipelineList({
               >
                 Account…
               </button>
+            )}
+            {onFiles && (
+              <button type="button" className={styles.rowAction} aria-label={`Files of ${t.name}`} onClick={onFiles}>Files</button>
             )}
             <button
               type="button"

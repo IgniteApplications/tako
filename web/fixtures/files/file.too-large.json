@@ -1,0 +1,13 @@
+{
+  "binary": false,
+  "change": null,
+  "image": null,
+  "kind": "file",
+  "lines": null,
+  "lossy": false,
+  "mtime": "2026-12-10T16:05:15+01:00",
+  "path": "fixtures/huge.json",
+  "size": 1200004,
+  "text": null,
+  "too_large": true
+}

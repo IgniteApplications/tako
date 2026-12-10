@@ -1,0 +1,81 @@
+{
+  "changed_total": 4,
+  "dir": "src",
+  "entries": [
+    {
+      "ignored": true,
+      "kind": "folder",
+      "name": "generated"
+    },
+    {
+      "change": "modified",
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:16+01:00",
+      "name": "cart.ts",
+      "size": 191
+    },
+    {
+      "change": "new",
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": "coupon.ts",
+      "size": 111
+    },
+    {
+      "change": null,
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": "current.ts",
+      "size": 26
+    },
+    {
+      "change": null,
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": "fake.png",
+      "size": 39
+    },
+    {
+      "change": null,
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": "icon.svg",
+      "size": 72
+    },
+    {
+      "change": null,
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": "latin1.txt",
+      "size": 13
+    },
+    {
+      "kind": "link",
+      "name": "link-to-cart.ts",
+      "target": "cart.ts"
+    },
+    {
+      "change": null,
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": "logo.png",
+      "size": 68
+    },
+    {
+      "change": null,
+      "kind": "file",
+      "mtime": "2026-12-10T16:05:15+01:00",
+      "name": "page.html",
+      "size": 38
+    },
+    {
+      "kind": "link",
+      "name": "shared",
+      "target": "../../shared"
+    }
+  ],
+  "project": null,
+  "root": "/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-12-10-feature-cart",
+  "tree": "worktree",
+  "truncated": false
+}

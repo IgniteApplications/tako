@@ -88,6 +88,8 @@ import { chatRepos, handleProject, rowProjects, startedProjects } from './alsoPr
 import { Rail, viewWord } from './Rail';
 import { SideGroup } from './SideGroup';
 import { GIT_REFRESH_MS, GitPanel } from './GitPanel';
+import { FILES_REFRESH_MS, FilesPanel, type FilesView } from './FilesPanel';
+import type { DiffTarget } from './files';
 import { AUTO_FETCH_MS, useAutoFetch } from './useAutoFetch';
 import { EMPTY_COMMIT_BOX, type CommitBox } from './git';
 import { TabStrip, type TabSign } from './TabStrip';
@@ -172,7 +174,7 @@ function typesHere(target: EventTarget | null): boolean {
 }
 
 export function App({
-  connectTo = connect, pollMs = RUN_LIST_EVERY_MS, noteMs = MOVED_NOTE_MS, gitPollMs = GIT_REFRESH_MS, gitFetchMs = AUTO_FETCH_MS,
+  connectTo = connect, pollMs = RUN_LIST_EVERY_MS, noteMs = MOVED_NOTE_MS, gitPollMs = GIT_REFRESH_MS, gitFetchMs = AUTO_FETCH_MS, filesPollMs = FILES_REFRESH_MS,
   usagePollMs = USAGE_POLL_MS, stoppedGraceMs = STOPPED_GRACE_MS, notifications,
 }: {
   connectTo?: () => Promise<Server>; pollMs?: number; noteMs?: number;
@@ -184,6 +186,8 @@ export function App({
   usagePollMs?: number;
   /** The Changes tab's E46 refresh and its background fetch (api.md §29.10). */
   gitPollMs?: number; gitFetchMs?: number;
+  /** The Files tab's refresh (api.md §49.7). */
+  filesPollMs?: number;
 }) {
   const [server, setServer] = useState<Server | null>(null);
   /** The Notification API (api.md §47.3): the browser's unless a test gives one; null, no bell. */
@@ -231,6 +235,7 @@ export function App({
   const building = tab?.kind === 'pipeline' ? tab : null;
   const runTab = tab?.kind === 'run' ? tab : null;
   const gitTab = tab?.kind === 'git' ? tab : null;
+  const filesTab = tab?.kind === 'files' ? tab : null;
   const source = useMemo(() => (server && runTab ? server.runs(runTab.project) : null), [server, runTab?.project]);
   /** E33's last answer; null before the first. */
   const [allRuns, setAllRuns] = useState<AllRunsProject[] | null>(null);
@@ -315,8 +320,13 @@ export function App({
   const lastSeq = useRef(0);
   /** The focused stage's layout, as the user set it (Expand, Back to pipeline); null: the default for the block. */
   const [expanded, setExpanded] = useState<boolean | null>(null);
-  /** Each run tab's view (the chosen block, Expand), for this session only, never in storage (api.md §18.6). */
-  const views = useRef(new Map<string, { selected: string | null; expanded: boolean | null }>());
+  /** Each run tab's view (the chosen block, Expand, the diff a Files "changed by" line opened), for this session only,
+   *  never in storage (api.md §18.6). */
+  const views = useRef(new Map<string, { selected: string | null; expanded: boolean | null; diff?: DiffTarget | null }>());
+  /** The diff a Files "changed by" line opened (api.md §49.8): the selected block's panel opens it, scrolled to the file. */
+  const [diffShown, setDiffShown] = useState<DiffTarget | null>(null);
+  /** Each Files tab's view (Changed only, open folders, the open file, the search), as run tabs' views. */
+  const filesViews = useRef(new Map<string, FilesView>());
   /** A chat's message typed and not sent, by `tabKey` and block: in memory while the tab is open, never in storage. */
   const unsent = useRef(new Map<string, Map<string, string>>());
   const [error, setError] = useState<string | null>(null);
@@ -399,6 +409,8 @@ export function App({
   const openRun = useCallback((p: string, run: string, kept = false) => openAt({ kind: 'run', project: p, run }, kept), [openAt]);
   /** Changes on a group head: the project's git, one kept tab per project (api.md §29.10). */
   const openChanges = useCallback((p: string) => openAt({ kind: 'git', project: p }, true), [openAt]);
+  /** Files (api.md §49.8): a run's tab, or the project's (`run` null), one click from the run header or a pipeline row. */
+  const openFiles = useCallback((p: string, run: string | null) => openAt({ kind: 'files', project: p, run }, true), [openAt]);
   /** A POST from a tab keeps it (api.md §18.6). */
   const keep = useCallback((t: TabAddress) => setWs((w) => {
     const i = w.tabs.findIndex((x) => sameTab(x, t));
@@ -670,6 +682,7 @@ export function App({
     setEvents([]);
     setSelected(null);
     setExpanded(null);
+    setDiffShown(null);
     setFocusPanel(0);
     setActionError(null);
     setError(null);
@@ -698,6 +711,7 @@ export function App({
         if (view) {
           setSelected(view.selected);
           setExpanded(view.expanded);
+          setDiffShown(view.diff ?? null);
         }
         // Ready: no events but History's two (api.md §17.1).
         if (run.graph && !run.events.some(movesRun)) setDraft(startDraft(run.graph, run.start));
@@ -762,8 +776,12 @@ export function App({
   // The tab's view, kept for this session while it is shown.
   useEffect(() => {
     if (!loaded || project === null || loaded.id !== runId) return;
-    views.current.set(tabKey({ kind: 'run', project, run: runId }), { selected, expanded });
-  }, [loaded, project, runId, selected, expanded]);
+    views.current.set(tabKey({ kind: 'run', project, run: runId }), { selected, expanded, diff: diffShown });
+  }, [loaded, project, runId, selected, expanded, diffShown]);
+  // Another block chosen: the diff opened from Files is done with.
+  useEffect(() => {
+    if (diffShown !== null && selected !== diffShown.block) setDiffShown(null);
+  }, [selected, diffShown]);
 
   useEffect(() => {
     lastSeq.current = events.at(-1)?.seq ?? 0;
@@ -1855,9 +1873,11 @@ export function App({
 
   /** A tab's run name (api.md §27.3): the open run's from its log, any other's from E33's row; null: none. */
   const nameOf = useCallback((t: Tab) => {
-    if (t.kind !== 'run') return null;
-    if (t.project === project && t.run === runId && loaded?.id === runId) return name;
-    return rowsOf(t.project).find((r) => r.summary.id === t.run)?.summary.name ?? null;
+    // A run's Files tab is named by its run too (api.md §49.8).
+    const run = t.kind === 'run' || t.kind === 'files' ? t.run : null;
+    if (run === null) return null;
+    if (t.project === project && run === runId && loaded?.id === runId) return name;
+    return rowsOf(t.project).find((r) => r.summary.id === run)?.summary.name ?? null;
   }, [project, runId, loaded, name, rowsOf]);
 
   /** The schedule that started the open run (api.md §44.11), from its log. */
@@ -1978,6 +1998,7 @@ export function App({
         startsRound: stageRound,
       }}
       commentsKey={unsentKey}
+      diffTarget={diffShown?.block === block.id ? diffShown : null}
       rejectStops={block.kind === 'gate' && !rejectRetries(graph, block.id)}
       onRunAgain={run && !conducted && offersRunAgain(graph, events, block, run.status, imported !== null) ? (text, force) => runAgain(block.id, text, force) : null}
       attachmentUrl={attachmentUrl}
@@ -2521,6 +2542,7 @@ export function App({
             setAccountsOpen(false);
             setTodosFor((now) => (now?.kind === 'pipeline' && now.project === p.id && now.name === name ? null : { kind: 'pipeline', project: p.id, name }));
           }}
+          onFiles={() => openFiles(p.id, null)}
           framework={framework}
           again={`${pipelinesAgain}`}
           current={current}
@@ -2807,6 +2829,29 @@ export function App({
             }}
           />
         )}
+        {filesTab && server && (
+          <FilesPanel
+            key={tabKey(filesTab)}
+            api={server.files}
+            project={filesTab.project}
+            run={filesTab.run}
+            label={filesTab.run === null ? projectLabel(filesTab.project) : runLabel(filesTab.run, nameOf(filesTab))}
+            source={filesTab.run === null ? null : server.runs(filesTab.project)}
+            git={filesTab.run === null ? server.git : null}
+            working={filesTab.run !== null && rowsOf(filesTab.project).find((r) => r.summary.id === filesTab.run)?.summary.state === 'running'}
+            pollMs={filesPollMs}
+            onOpenDiff={(target) => {
+              if (filesTab.run === null) return;
+              // The run opens at that block, its diff (E10) or its turn's open and scrolled to the file.
+              views.current.set(tabKey({ kind: 'run', project: filesTab.project, run: filesTab.run }), { selected: target.block, expanded: null, diff: target });
+              openRun(filesTab.project, filesTab.run, true);
+            }}
+            view={filesViews.current.get(tabKey(filesTab)) ?? null}
+            onView={(v) => filesViews.current.set(tabKey(filesTab), v)}
+            onOpenMain={() => openFiles(filesTab.project, null)}
+            mainHref={tabHref({ kind: 'files', project: filesTab.project, run: null })}
+          />
+        )}
         {/* Hidden while Tako is stopped: the line above says it (api.md §37.5). */}
         {!building && shownError(error) && !stopped && <p role="alert" className={styles.error}>{error}</p>}
         {tab === null && server && <p className={styles.nothingOpen}>Nothing open. Pick a run on the left, or New run.</p>}
@@ -3036,6 +3081,10 @@ export function App({
               )}
               {server && source && (
                 <button type="button" className={styles.control} aria-pressed={headTodos} onClick={toggleTodos}>{todosChip(todoCounts(runTodos))}</button>
+              )}
+              {/* Files (api.md §49.8): at the end of the settings, after To-dos; one click opens the run's Files tab. */}
+              {server && (
+                <button type="button" className={styles.control} onClick={() => openFiles(project, loaded.id)}>Files</button>
               )}
               {/* With a side panel open, row 2 drops its quiet text (the model as plain words, folder, pipeline) instead
                   of wrapping it onto more lines (maintainer 2026-12-09); the chips stay, in full. */}

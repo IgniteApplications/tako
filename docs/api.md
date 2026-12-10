@@ -143,6 +143,11 @@ arrives on the stream, never from the POST response.
 | E87 | `POST /api/runs/{id}/todos` | Add, edit, check, uncheck, move or delete one of a run's to-dos; writes `run-todo` (section 48) |
 | E88 | `POST /api/projects/{p}/pipelines/{name}/priority` | Set or clear a pipeline's priority in `~/.tako/pipelines.json`; runs copy it once at start (section 48) |
 | E89 | `POST /api/projects/{p}/pipelines/{name}/todos` | One to-do op on a pipeline's list in `~/.tako/pipelines.json` (section 48) |
+| E90 | `GET /api/runs/{id}/files?dir=`, `GET /api/projects/{p}/files?dir=` | One folder of a run's tree or the main folder, changed files marked (section 49) |
+| E91 | `GET …/files/file?path=` | One file as JSON text: size cap, binary and image detection, links never followed (section 49) |
+| E92 | `GET …/files/image?path=` | A PNG, JPEG, GIF or WebP file's bytes with `Content-Security-Policy: sandbox` (section 49) |
+| E93 | `GET …/files/search?q=&case=` | Find in files with `git grep`, ignored files never searched (section 49) |
+| E94 | `GET /api/runs/{id}/files/changes` | Who changed each file: stage, subagent, command or turn, folded from diffs and streams (section 49) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -9448,3 +9453,256 @@ Your own levels or colours; a priority on tabs; to-dos copied to runs; to-dos th
 4. **Open to-dos do not keep a run out of History** (the default, taken 2026-12-10): a status already does that; a run's to-dos go to History with it and come back on Restore.
 
 **Architect's, veto here:** both stores (log for runs, `~/.tako/pipelines.json` for pipelines); one event per to-do change with server-made ids; E43 moves the entry instead of copying, and refuses (409) a name that still has an archived pipeline's entry; a broken file never stops a start; the three hues; one sort choice for the whole list; one priority filter per view.
+
+## 49. Files: browse, search and read a run's tree or the main folder
+
+**Accepted 2026-12-10** ([ADR-048](decisions/ADR-048-files-panel-read-only.md); the maintainer's three decisions are 49.13 #1 to #3).
+Facts: [the constraint check](notes/files-panel-constraints.md). Research idea #2. Five GET endpoints, E90 to E94.
+No event, no file written, no language item, no new process. Editing is the next slice.
+
+### 49.1 Which tree (49.13 #1)
+
+| Opened from | Tree | Highlighted | "Changed by" |
+|---|---|---|---|
+| A run with a worktree | Its worktree (`worktree-created.path`); `?project=<handle>` picks another project of a multi-repo run (as E19, §19) | Its change: `git diff --name-status -z --no-renames <base>` plus untracked files, `base` from the last `worktree-created` | Yes (49.6) |
+| A run or chat in the main folder (`solo`, §11.1) | The project's main folder | Uncommitted changes, as E46 | Yes, per turn (49.6) |
+| A pipeline row | The project's main folder | Uncommitted changes, as E46 | No |
+
+**Roots.** Each endpoint has two roots: `{run}` = `/api/projects/{p}/runs/{id}` and `{proj}` = `/api/projects/{p}`. E94 has only `{run}`.
+
+**A run with no tree** answers `409` on E90 to E93 with `gone`:
+
+| `gone` | When | Text |
+|---|---|---|
+| `merged` | `worktree-merged` and `worktree-removed` | "This run's worktree is gone: it was merged into main on 3 Dec. Its changes are kept as diffs." |
+| `discarded` | `worktree-discarded` | "…: it was discarded on 3 Dec. …" |
+| `missing` | The folder is gone, the run not ended (runner.md §12 makes it again before the next block) | "This run's worktree folder is missing. Tako makes it again before the next stage." |
+| `none` | A `ready` run, an imported run | "This run has no files yet." / "An imported run has no files in Tako." |
+
+**What the panel shows then** (merged or discarded): no tree, no search, no file view. Only E94's list with "changed by", each file opening its stage's diff (E10) or the run's (E19), which are kept. One line: "Merged into main · see the files in the main folder", a link to the project's Files (`{proj}`). After `git gc` the end commit is gone too (constraint check, ledger 8), so Tako never offers to browse it.
+
+### 49.2 Rules for every call
+
+| Rule | Value |
+|---|---|
+| Read only | Git runs only `ls-files`, `grep`, `diff`, `status`. Every call has `GIT_OPTIONAL_LOCKS=0` (ADR-029), a 10 s timeout, and runs outside `$!lock` |
+| Path form | `dir` and `path` are relative, `/` between names, no empty, `.` or `..` part, no NUL, at most 4,096 bytes. Else `400` "A path is relative, with / between names and no . or .. parts." |
+| Listed only | A `path` must be a name `git ls-files --cached --others --exclude-standard` gives now (`GIT_LITERAL_PATHSPECS=1`). Else `404` "There is no file src/x.ts here, or git ignores it." So ignored files (`.env`, `dist/`) and `.git/` are never read |
+| Inside the tree | `(root ~ path).resolve` must start with `root.resolve ~ '/'`. A link out (or a folder link on the way) is `403` "src/shared points outside this folder; Tako does not follow it." |
+| Links | Git's mode 120000. Shown as `link` with its `target`, never followed or read |
+| Linked folders | A worktree's `symlinkDirectories` links (runner.md §12) are entries of kind `link`, never listed inside, never searched |
+| Same page only | A request whose `Sec-Fetch-Site` is `cross-site` or `same-site` is `403` (an `<img>` on another site must not show a repository's image). No header (curl) passes |
+| Headers | `X-Content-Type-Options: nosniff` on every answer |
+| No raw text | File content only as a JSON string (E91). Never `text/html` or `image/svg+xml` at Tako's origin. SVG and HTML are text |
+| Git refused | `409` with git's text, as §29.2. Not a repository any more: `409` as E46 |
+| Check-then-read race | Accepted (2026-12-10): Raku has no `O_NOFOLLOW`, so a file swapped for a link between the inside-tree check and the read is followed. Only an agent already running with your rights can win that race, and the bytes go only to your own page |
+
+### 49.3 E90 `GET {run|proj}/files?dir=`
+
+One folder, lazily. No `dir`: the top. From one `git ls-files -z --cached --others --exclude-standard` (27 ms for 1,712 files, ledger 6), cut to the folder's direct children; one `git ls-files -z --others --ignored --exclude-standard --directory` for the ignored ones; one `stat` per entry; the change set of 49.1.
+
+```json
+GET /api/projects/-Users-you-dev-shop/runs/2026-12-10-feature-cart/files?dir=src
+200 {"root": "/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-12-10-feature-cart",
+     "tree": "worktree", "project": null, "dir": "src",
+     "entries": [
+       {"name": "app", "kind": "folder", "changed": 2},
+       {"name": "cart.ts", "kind": "file", "size": 4180, "mtime": "2026-12-10T10:02:11+01:00", "change": "modified"},
+       {"name": "coupon.ts", "kind": "file", "size": 912, "mtime": "2026-12-10T10:04:40+01:00", "change": "new"},
+       {"name": "logo.png", "kind": "file", "size": 20311, "mtime": "2026-12-01T08:00:00+01:00", "change": null},
+       {"name": "shared", "kind": "link", "target": "../../shared"},
+       {"name": "generated", "kind": "folder", "ignored": true}],
+     "changed_total": 4, "truncated": false}
+409 {"error": "This run's worktree is gone: it was merged into main on 3 Dec. Its changes are kept as diffs.", "gone": "merged"}
+```
+
+| Field | Rule |
+|---|---|
+| `tree` | `worktree` or `main` |
+| `root` | The tree's absolute path, for "Open in editor" (49.8) |
+| `entries` | Folders first, then files and links, by name, case-insensitive. At most 5,000; then `truncated: true` |
+| `change` | `modified`, `new` or `conflict` (main folder only); `null` unchanged. Deleted files have no entry; they are in E94 and E46 |
+| `changed` | On a folder: changed files below it, deleted ones included; `0` none |
+| `ignored` | Greyed, never opened, listed, or searched (`node_modules`, `dist/`). Only `name`, `kind` and `ignored: true`: a folder `{"name": "generated", "kind": "folder", "ignored": true}` (no `changed`), a file `{"name": ".env", "kind": "file", "ignored": true}` (no `size`, `mtime` or `change`: absent, never `null`), a link with its `target` |
+| `changed_total` | The whole tree's changed files, deleted ones included |
+
+### 49.4 E91 `GET {run|proj}/files/file?path=`, E92 `GET {run|proj}/files/image?path=`
+
+```json
+GET …/files/file?path=src/cart.ts
+200 {"path": "src/cart.ts", "kind": "file", "size": 4180, "mtime": "2026-12-10T10:02:11+01:00",
+     "change": "modified", "text": "export function cart(…", "lines": 142,
+     "binary": false, "image": null, "too_large": false, "lossy": false}
+200 {"path": "src/logo.png", "kind": "file", "size": 20311, "…": "…", "text": null, "binary": true, "image": "png"}
+200 {"path": "vendor/data.bin", "…": "…", "text": null, "binary": true, "image": null}
+200 {"path": "fixtures/huge.json", "size": 5242880, "…": "…", "text": null, "too_large": true}
+200 {"path": "src/link-to-cart.ts", "kind": "link", "target": "cart.ts", "text": null}
+403 {"error": "src/shared points outside this folder; Tako does not follow it."}
+```
+
+A link inside the tree answers its `target`, never read; a link out (`src/shared` → `../../shared`) is `403`, as 49.2 says.
+
+| Field | Rule |
+|---|---|
+| `binary` | A NUL byte in the first 8,000 bytes (git's rule). Then `text` is `null` |
+| `image` | `png`, `jpeg`, `gif` or `webp` by the file's first bytes, never its name; else `null`. SVG is text |
+| `too_large` | Over 1 MiB (1,048,576 bytes): `text` is `null`. "Open in editor" still works |
+| `lossy` | Not valid UTF-8: shown with U+FFFD for each bad byte |
+| `lines` | Lines of `text` |
+
+**E92** sends an `image` file's bytes, at most 10 MiB, with `Content-Type` from its first bytes, `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`. Anything else is `400` "Tako shows only PNG, JPEG, GIF and WebP images." Over 10 MiB is `409` "Too large to show; open it in your editor."
+
+### 49.5 E93 `GET {run|proj}/files/search?q=&case=`
+
+`git grep -z -n -I --untracked --no-color --fixed-strings [-i] -e <q> -- . [':(exclude,literal)<link>'…]` (48 ms here, ledger 7). The text goes only after `-e`; pathspecs are Tako's own. Ignored files are never searched.
+
+```json
+GET …/files/search?q=applyCoupon
+200 {"q": "applyCoupon", "case": false,
+     "matches": [{"path": "src/cart.ts", "line": 88, "text": "  return applyCoupon(total, code);"},
+                 {"path": "src/coupon.ts", "line": 3, "text": "export function applyCoupon(total: number, code: string) {"}],
+     "files": 2, "truncated": null}
+200 {"q": "the", "…": "…", "truncated": "limit"}
+400 {"error": "Search for 1 to 200 characters on one line."}
+```
+
+| Rule | Value |
+|---|---|
+| `q` | 1 to 200 characters, one line, literal (no regex) |
+| `case` | `1`: case-sensitive. Default: not (`-i`) |
+| Caps | 500 matches (git is stopped after), each `text` cut to 300 characters with `…`. 10 s: `truncated: "time"` with what came |
+| No poll | Sent on Enter, or 300 ms after typing stops |
+
+### 49.6 E94 `GET {run}/files/changes?project=`: who changed what (49.13 #3)
+
+A fold over what the run already keeps. No event, nothing stored; memoised per file by size and modified time, as the run memo (§15.4).
+
+**Steps.**
+
+1. **Executions.** Every execution with a diff: `blocks/<id>.<exec>.diff` (a stage), `blocks/<id>.<exec>.turn-N.diff` (a chat's turn), or `….<handle>.diff` for another project (§19). Skip executions that finished before a `run-rewound` naming their block (§30.3 put the tree back).
+2. **Its files.** A stage: `block-finished.files`. A chat (interactive stage, Just Claude) uses its turns only, never its `block-finished.files`, so nothing counts twice. A turn: the turn diff's paths (`+++ b/<path>`, `--- a/<path>` when `+++` is `/dev/null`, `rename to <path>`; git's C-quoting undone).
+3. **Its calls.** In `blocks/<id>.<exec>.stream.jsonl` (a turn: lines from its `block-continued.stream` up to the next turn's), every `assistant` line's `tool_use` named `Edit`, `Write`, `MultiEdit` (`input.file_path`) or `NotebookEdit` (`input.notebook_path`), made relative to the tree's root; paths outside the tree are dropped. The line's `parent_tool_use_id`: `null` is the main thread; else the subagent with that `agent_id`, named by the `subagent_type` of the `task_started` whose `task_id` is that id (§25.4).
+4. **Each file of step 2** gets one `by` entry per execution or turn, with `kind`:
+
+| `kind` | When | UI words |
+|---|---|---|
+| `stage` | A worktree, and the main thread made a call naming the file | "changed by build (raku-engineer)": the stage, its performer |
+| `subagent` | A worktree, and only subagents made calls naming it | "changed by explore in build" (several: "explore, docs-writer in build") |
+| `command` | A worktree, and no call names it (Bash: `sed -i`, a formatter, `npm install`, or you) | "changed in build, not by a Claude edit (a command or you)" |
+| `turn` | The main folder, any file of the turn | "changed during Claude's turn 3"; with `agent` set: "changed during Claude's turn 3 (explore edited it)". Your own edits in that turn land here too (constraint check, ledger 1) |
+| `after` | A worktree after its end commit, in `git status` there (E20 `hand_edits`) | "changed after the run ended" |
+| `working` | Changed now (49.1), a block works, and a call of it names the file (main folder), or no diff names it yet (worktree) | "changing now in build". Its calls so far fill `agent` |
+| `uncommitted` | The main folder: changed now, and no turn's or stage's diff of this run names it (your own work, or another run's) | "uncommitted, not from this run" |
+
+5. **Conducted runs (ADR-033).** One block, `conductor`. A call's `stage` comes from its top subagent (walk up as §43.2 step 3): `stage-<id>` names the stage. `agent` is the direct subagent when it is not that stage's own. A `command` file has `stage: null`: "changed in the conductor's turn 2, not by a Claude edit (a command or you)".
+6. **A file changed now with no entry at all.** A worktree (a failed execution's leftovers): one `by` `{"kind": "unknown"}`, "changed in this run; no stage's diff names it". The main folder: one `by` `{"kind": "uncommitted"}`, "uncommitted, not from this run": an uncommitted change no diff of the run names is not the run's, even while a turn works (a command's file in that turn moves to `turn` when the turn's diff names it).
+
+```json
+GET /api/projects/-Users-you-dev-shop/runs/2026-12-10-feature-cart/files/changes
+200 {"tree": "worktree", "gone": null, "project": null,
+     "files": [
+       {"path": "src/cart.ts", "now": "modified",
+        "by": [{"kind": "stage", "block": "build", "exec": 1, "turn": null, "stage": "build", "agent": "raku-engineer"},
+               {"kind": "subagent", "block": "fix", "exec": 2, "turn": null, "stage": "fix", "agent": "explore"}]},
+       {"path": "package-lock.json", "now": "modified",
+        "by": [{"kind": "command", "block": "build", "exec": 1, "turn": null, "stage": "build", "agent": null}]},
+       {"path": "src/old-cart.ts", "now": "deleted",
+        "by": [{"kind": "stage", "block": "build", "exec": 1, "turn": null, "stage": "build", "agent": "raku-engineer"}]}]}
+200 {"tree": "main", "gone": null, "project": null,
+     "files": [{"path": "README.md", "now": "modified",
+                "by": [{"kind": "turn", "block": "work", "exec": 1, "turn": 3, "stage": null, "agent": "explore"}]}]}
+200 {"tree": "worktree", "gone": "merged", "…": "…"}
+```
+
+| Field | Rule |
+|---|---|
+| `files` | Every file any `by` names, plus the changed-now ones (49.1); sorted by path |
+| `now` | `modified`, `new`, `deleted` against base (worktree) or HEAD (main folder), or `null` (changed back, or committed by you). Gone: from `worktree-committed.files` and `result.diff` |
+| `by` | In log order. `exec` and `turn` let the UI open E10's diff, or the turn's |
+| `agent` | `stage`: the block's performer; `subagent`, `turn`, `working`: the `subagent_type`s, joined by ", "; else `null` |
+
+**What it cannot tell** (law, ledger 1-2): a command's files beyond "a command", and your own edits during a turn in the same tree.
+
+### 49.7 Fresh: polling, never watching
+
+- **E90** for the open folders and **E94** (or E46 for a pipeline): on open, on window focus, every 5 s while the tab is active and the page visible (as §29.10), and on E2's `block-finished`, `block-waiting` (`turn`) and `worktree-*` events.
+- **The open file** is read again (E91) only when its E90 `size` or `mtime` changed.
+- No recursive watch: `IO::Path.watch` is not recursive on macOS (ledger 6).
+
+### 49.8 What the UI shows
+
+| Where | Shows |
+|---|---|
+| Run header, row 2 | **Files** at the end, after To-dos. One click opens the tab |
+| Pipeline row, action line | ▶ Run · Schedule… · Account… · **Files** · Archive. One click opens the project's tab |
+| The tab | Kind `files` (ADR-019): "Files · <run name>" for a run, "Files · shop" for a project (every pipeline of shop opens the same one). A multi-repo run: a project picker at the top |
+| Left: the tree | Lazy folders. A changed file: bold name and a letter, M or A, with the word as tooltip. A folder: "· 2" changed below. Greys only (style.md): no amber, blue, red or green. Ignored folders greyed, closed. Long names wrap, never cut. A link: "shared → ../../shared", an absolute target relative to the link's folder when inside the tree, else its last two names ("…/shop/node_modules"); a folder Tako linked in (`worktree-created.setup`, `how: link`): "node_modules (linked)". **Changed only** switch: the flat E94 list (E46 for a pipeline), deleted files struck through, each file's `by` lines under it; a run's Files opened the first time starts with it on when E94 lists a file |
+| Top: search | One field, Cmd+Shift+F. Results grouped by file, "line 88" and the line from a few characters before the match ("…" when cut), the match in bold. A click opens the file at that line, the match marked |
+| Right: the file | The builder's CodeMirror, read-only (`EditorState.readOnly`, `EditorView.editable` false): line numbers, Cmd+F (`@codemirror/search`), a language by extension, loaded on first use, `.tako` with `takoLanguage`, others plain. Binary, too large, link: one line instead, with "Open in editor". An image: E92 in an `<img>` |
+| Above the file | Its path; its `by` lines in words (49.6), each a link to that diff (E10, or the turn's): the run opens at that block with that execution's or turn's diff open, scrolled to the file. `after`, `unknown`, `working` and `uncommitted` have no diff: plain text |
+| Open in editor | A link, no endpoint: `vscode://file/<root>/<path>:<line>` (49.13 #4). While Claude works in that tree its tooltip says "Claude is working here; what you change now lands in its diff." |
+| Tab shown again | Kept per tab for the session, as a run tab's view (§18.6): the project picked, Changed only, the open folders, the open file at its line and scroll, the search |
+| Gone | 49.1's text and E94's list only |
+
+New dependencies: `@codemirror/search` and the language packs (only `commands`, `language`, `lint`, `state`, `view` are in today).
+
+### 49.9 Fixtures
+
+To be recorded from the real server, `web/fixtures/files/`:
+
+| Path | Content |
+|---|---|
+| `worktree-run/` | A `feature` run in a worktree: `build` writes `cart.ts` (main thread), deletes `old-cart.ts`, runs `npm install` (`package-lock.json`); `fix` uses `explore` to edit `cart.ts`. `events.jsonl`, stream and diff files |
+| `worktree-run/tree.root.json`, `tree.src.json` | E90 with a change, a new file, a link, an ignored folder |
+| `worktree-run/changes.json`, `changes.working.json`, `changes.after.json` | E94: `stage`, `subagent`, `command`; one mid-stage (`working`); one with hand edits (`after`) |
+| `file.text.json`, `file.binary.json`, `file.image.json` + `logo.png`, `file.too-large.json`, `file.lossy.json`, `file.link.json` | E91, E92 |
+| `search.json`, `search.limit.json` | E93 |
+| `conducted-run/changes.json` | E94 for an ADR-033 run: `stage` from `stage-<id>`, a `command` with `stage: null` |
+| `main-chat/changes.json`, `main-chat/tree.root.json` | A `solo` chat, two turns: `turn` entries, one with `agent` |
+| `main-chat/changes.uncommitted.json` | The same chat with `scratch.txt` changed by hand: an `uncommitted` entry |
+| `project.tree.root.json` | E90 `{proj}`; the Changed list uses `web/fixtures/git/status.json` |
+| `gone-merged.json`, `outside.json`, `not-listed.json`, `unreadable.json` | The `409` with `gone`, the `403`, the `404`, the `409` for a file the system refuses |
+
+### 49.10 Build checklist and tests
+
+**raku-engineer**
+- `Tako::Files`: the tree of 49.1, the path checks of 49.2, E90 to E93; `changed-by` (49.6) as one pure function over events, file lists, diff headers and stream lines. Routes for both roots. `Sec-Fetch-Site` and `nosniff`.
+- Tests: `../`, an absolute path, NUL, a link out, a folder link out, an ignored file, `.git/config` are refused; a link inside shows its target; binary, too large, lossy, image by bytes (a `.png` holding HTML is not an image); E92 sends the CSP header, refuses an SVG; search stops at 500 and never reads ignored files; every `kind` from the fixtures, a rewound execution skipped, a conducted run's `stage`; a gone worktree is `409` with `gone` while E94 still answers.
+
+**react-engineer**
+- `contract.ts`, `data.ts` (E90 to E94), the `files` tab kind, the tree, search, the read-only viewer, the polling of 49.7, the words of 49.6.
+- Tests: one click from the run header and the pipeline row; folders open lazily; Changed only; a search match opens at its line; a viewer with no way to type; binary, link, too large and image cases; a merged run shows the list only; the `by` lines read without colour.
+
+### 49.11 Out
+
+Editing and saving (the next slice: `version` as E62, refused while a turn works in that tree, as ADR-029); creating, renaming or deleting files; a per-file diff inside the panel (the `by` links open the existing diffs); blame and file history; browsing ignored folders; regex search; browsing a gone run's end commit; a terminal (research idea #3); a "changed by" for a pipeline's main folder.
+
+### 49.13 Decided (maintainer, 2026-12-10)
+
+1. **Which tree:** a run's Files shows its worktree, or the main folder for a main-folder run or chat. A pipeline's Files shows the project's main folder, uncommitted changes highlighted, no "changed by".
+2. **Read-only in v1:** browse the tree, search with git grep, view a file in CodeMirror read-only, changed files highlighted, "Open in editor". Editing is the next slice.
+3. **Changed by:** always the stage or chat turn; the subagent too when the stream names it (an Edit or Write call's `file_path` with `parent_tool_use_id`); a file in the diff with no such call is "changed by a command in <stage>"; in the main folder "changed during Claude's turn".
+4. **"Open in editor" opens VS Code** (`vscode://file/…`, at the line), a link in the browser; no server action.
+
+**Architect's, veto here:** GET only, no event, no stored state (E94 folds diffs and streams); polling, never a watch; content only as JSON text, images only by their bytes with CSP sandbox, SVG and HTML as text; `Sec-Fetch-Site` refused cross-site; the listed-name check plus resolve, links never followed; the caps (5,000 entries, 1 MiB text, 10 MiB image, 500 matches); a tab per run or project, not a side panel; the extra kinds `after`, `working`, `uncommitted` and `unknown` so no file is left unexplained.
+
+### 49.14 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| The log is the only truth; "changed by" is a fold, never a new event | law | overview.md, runner.md §1 |
+| A snapshot diff cannot say who typed: your edits in a turn land in that turn | law | constraint check, ledger 1 |
+| A command's writes have no file list in the stream | platform | ledger 2 |
+| Stage and turn diffs, `block-finished.files` and stream files are kept forever | our code today | Runner.rakumod:1495-1513, :2594; ADR-018 |
+| Stream `tool_use` Edit/Write carry `file_path`; subagent lines carry `parent_tool_use_id`, `agent_id` | platform, measured (2.1.332) | Projects.rakumod:585, :633; §25 |
+| A conducted run's stage is the top subagent's `stage-<id>` | decided | ADR-033 |
+| Ignored files never enter a snapshot or a worktree's diff | our code, decided | Git.rakumod:144-148; runner.md §12 |
+| A worktree is removed at merge and discard; the end commit is pruned by `git gc` | our code, decided | ADR-012; runner.md §12; ledger 8 |
+| `IO::Path.watch` is not recursive on macOS | platform, measured | ledger 6 |
+| No ripgrep on Tako's PATH; `git grep --untracked` honours `.gitignore` | our environment, measured | ledger 7 |
+| Host and Origin are checked; no CORS headers | our code today | Server.rakumod:607-615; §1 |
+| A repository's HTML or SVG at Tako's origin runs with Tako's power | platform | ledger 5; Server.rakumod:120-125, :3422 |
+| `GIT_OPTIONAL_LOCKS=0` on every git call; panel git outside `$!lock` | decided | ADR-029, §29.2 |
+| Tako writes only `.tako/` and `~/.tako/` | law | overview.md |
+| Greys only for a changed mark; amber, blue, red, green are taken | decided | style.md:3 |
+| Tabs hold views, the workspace holds choices | decided | ADR-019 |

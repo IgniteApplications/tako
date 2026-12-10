@@ -1,0 +1,18 @@
+{
+  "case": false,
+  "files": 2,
+  "matches": [
+    {
+      "line": 5,
+      "path": "src/cart.ts",
+      "text": "  return Math.round(applyCoupon(total, code));"
+    },
+    {
+      "line": 1,
+      "path": "src/coupon.ts",
+      "text": "export function applyCoupon(total: number, code: string) {"
+    }
+  ],
+  "q": "applyCoupon(total",
+  "truncated": null
+}

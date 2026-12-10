@@ -1,0 +1,11 @@
+diff --git a/src/cart.ts b/src/cart.ts
+index 0b09784..9216611 100644
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -2,5 +2,5 @@ import { applyCoupon } from './coupon';
+ 
+ export function cart(items: number[], code = '') {
+   const total = items.reduce((a, b) => a + b, 0);
+-  return applyCoupon(total, code);
++  return Math.round(applyCoupon(total, code));
+ }

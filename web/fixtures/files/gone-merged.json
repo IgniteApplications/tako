@@ -1,0 +1,4 @@
+{
+  "error": "This run's worktree is gone: it was merged into main on 10 Dec. Its changes are kept as diffs.",
+  "gone": "merged"
+}

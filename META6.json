@@ -23,6 +23,7 @@
     "Tako::Commands": "lib/Tako/Commands.rakumod",
     "Tako::Conductor": "lib/Tako/Conductor.rakumod",
     "Tako::Estimate": "lib/Tako/Estimate.rakumod",
+    "Tako::Files": "lib/Tako/Files.rakumod",
     "Tako::EventLog": "lib/Tako/EventLog.rakumod",
     "Tako::Framework": "lib/Tako/Framework.rakumod",
     "Tako::Git": "lib/Tako/Git.rakumod",

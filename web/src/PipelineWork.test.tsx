@@ -65,7 +65,7 @@ describe('Pipelines in the side bar', () => {
     spied();
     expect((await section()).querySelector('details')).toBeNull();
     const fix = await entry('review-fix');
-    expect(fix.textContent).toBe('review-fix✎ 1 problemPriority ▾To-dosArchive');
+    expect(fix.textContent).toBe('review-fix✎ 1 problemPriority ▾To-dosFilesArchive');
     expect(within(fix).getByRole('button', { name: /^review-fix/ }).getAttribute('title')).toBe('a builder, then QA on its diff, then you approve.');
     expect(within(fix).queryByRole('button', { name: 'Run review-fix' })).toBeNull();
     const names = (await entries()).map((li) => li.querySelector('span')?.textContent);
@@ -88,7 +88,7 @@ describe('Pipelines in the side bar', () => {
     fireEvent.change(screen.getByRole('textbox', { name: 'Pipeline name' }), { target: { value: 'tidy' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     const tidy = await entry('tidy');
-    await waitFor(() => expect(tidy.textContent).toBe('tidy✎ no stages yetPriority ▾To-dosArchive'));
+    await waitFor(() => expect(tidy.textContent).toBe('tidy✎ no stages yetPriority ▾To-dosFilesArchive'));
     expect(within(tidy).getByRole('button', { name: /^tidy/ }).getAttribute('aria-current')).toBe('true');
     fireEvent.click(await screen.findByRole('button', { name: 'Close' }));
     expect(within(await entry('tidy')).getByRole('button', { name: /^tidy/ }).getAttribute('aria-current')).toBe('true');
@@ -103,7 +103,7 @@ describe('Pipelines in the side bar', () => {
         return fixed && name === 'review-fix' ? { ...f, ...ready } : f;
       },
     }));
-    expect((await entry('review-fix')).textContent).toBe('review-fix✎ 1 problemPriority ▾To-dosArchive');
+    expect((await entry('review-fix')).textContent).toBe('review-fix✎ 1 problemPriority ▾To-dosFilesArchive');
     fireEvent.click(within(await entry('review-fix')).getByRole('button', { name: /^review-fix/ }));
     await within(screen.getByRole('main')).findByText('pipeline review-fix');
     fixed = true;
@@ -111,7 +111,7 @@ describe('Pipelines in the side bar', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Close' }).at(-1)!);
     await waitFor(() => expect(s.templates.mock.calls.length).toBeGreaterThan(asked));
     const fix = await entry('review-fix');
-    await waitFor(() => expect(fix.textContent).toBe('review-fixPriority ▾To-dos▶ RunSchedule…Archive'));
+    await waitFor(() => expect(fix.textContent).toBe('review-fixPriority ▾To-dos▶ RunSchedule…FilesArchive'));
     fireEvent.click(within(fix).getByRole('button', { name: 'Run review-fix' }));
     const panel = await screen.findByRole('complementary', { name: /^New run in/ });
     await waitFor(async () => expect((await pipeSelect(panel)).value).toBe('review-fix'));
@@ -124,7 +124,7 @@ describe('Pipelines in the side bar', () => {
       return { template: async (p, name) => ({ ...(await real.template(p, name)), ...ready }) };
     });
     const fix = await entry('review-fix');
-    await waitFor(() => expect(fix.textContent).toBe('review-fix✎ not offered under defaultPriority ▾To-dosArchive'));
+    await waitFor(() => expect(fix.textContent).toBe('review-fix✎ not offered under defaultPriority ▾To-dosFilesArchive'));
     expect(within(fix).queryByRole('button', { name: 'Run review-fix' })).toBeNull();
     expect(s.templates).toHaveBeenCalledWith(TAKO, 'full');
     fireEvent.click((await pipelinesOf()).getByRole('button', { name: 'New pipeline' }));
@@ -140,12 +140,12 @@ describe('Pipelines in the side bar', () => {
     fireEvent.click((await pipelinesOf()).getByRole('button', { name: 'New pipeline' }));
     fireEvent.change(screen.getByRole('textbox', { name: 'Pipeline name' }), { target: { value: 'tidy' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-    await waitFor(async () => expect((await entry('tidy')).textContent).toBe('tidy✎ no stages yetPriority ▾To-dosArchive'));
+    await waitFor(async () => expect((await entry('tidy')).textContent).toBe('tidy✎ no stages yetPriority ▾To-dosFilesArchive'));
     const asked = s.template.mock.calls.filter(([, n]) => n === 'tidy').length;
     const agents = within(screen.getByRole('navigation', { name: 'Agents' }));
     fireEvent.click(agents.getByRole('button', { name: 'qa-engineer' }));
     fireEvent.click(within(screen.getByRole('complementary', { name: 'Agent qa-engineer' })).getByRole('button', { name: 'Add to pipeline' }));
-    await waitFor(async () => expect((await entry('tidy')).textContent).toBe('tidyPriority ▾To-dos▶ RunSchedule…Archive'));
+    await waitFor(async () => expect((await entry('tidy')).textContent).toBe('tidyPriority ▾To-dos▶ RunSchedule…FilesArchive'));
     expect(s.template.mock.calls.filter(([, n]) => n === 'tidy').length).toBeGreaterThan(asked);
     expect(within(screen.getByRole('main')).getByText('pipeline tidy')).toBeTruthy(); // still in the builder
   });

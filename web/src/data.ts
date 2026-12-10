@@ -9,6 +9,7 @@ import type {
   RuleSwitches, RulesAnswer, RulesBody, MustBody, MustPreview, MustSuggest, RuleScope, StatusListBody, StatusLists,
   PipelineEntry, Priority, TodoBody,
   Spend, SpendRange, Schedule, ScheduleBody, ScheduleSaved, ScheduleSwitched, Account, AccountReading,
+  FileChanges, FileContent, FileFolder, FileSearch, FilesGone,
 } from './contract';
 import { folderWords } from './labels';
 import { runEnded } from './fold';
@@ -23,6 +24,7 @@ import {
   parsePipelineEntry, parsePrioritySet,
   parseSchedules, parseScheduleSaved, parseScheduleSwitched, parseScheduleDeleted,
   parseAccounts, parseAccountSaved, parseAccountReading, parseProjectAccount, parsePipelineAccount,
+  parseFileChanges, parseFileContent, parseFileFolder, parseFileSearch, parseFilesGone,
 } from './parse';
 import { PRESENCE_RETRY_MS, STOPPED, holdPresence, type ReachSignal } from './presence';
 
@@ -79,6 +81,32 @@ export interface GitApi {
   push(project: string): Promise<GitStatus>;
   /** E53: one Haiku call drafts a message for what is staged; writes nothing. */
   draft(project: string): Promise<GitDraft>;
+}
+
+/** Which tree a Files call reads (api.md §49.1): a run's (`{run}`) or, with `run` null, the project's main folder
+ *  (`{proj}`). `other`: another project of a multi-repo run, by its handle (`?project=`, as E19); null for home. */
+export interface FilesRoot { project: string; run: string | null; other: string | null }
+
+/** E90 to E93's 409 with `gone` (api.md §49.1): the run has no tree to browse; `message` is the server's words. */
+export class FilesGoneError extends Refused {
+  constructor(message: string, readonly gone: FilesGone) {
+    super(409, message);
+  }
+}
+
+/** E90 to E94 (api.md §49): read only. Refused, each throws a `Refused` with the server's words; a run with no tree a
+ *  `FilesGoneError`. */
+export interface FilesApi {
+  /** E90: one folder's direct children; '' is the top. */
+  list(root: FilesRoot, dir: string): Promise<FileFolder>;
+  /** E91: one file as JSON text, or why there is none. */
+  file(root: FilesRoot, path: string): Promise<FileContent>;
+  /** E92's address, for an `<img>`: the server sends only PNG, JPEG, GIF and WebP bytes. */
+  imageUrl(root: FilesRoot, path: string): string;
+  /** E93: git grep, literal; `caseSensitive` false is `-i`. */
+  search(root: FilesRoot, q: string, caseSensitive: boolean): Promise<FileSearch>;
+  /** E94 (a run only): who changed what. */
+  changes(root: FilesRoot): Promise<FileChanges>;
 }
 
 /** E62's 409 (api.md §39.2): the text changed on disk since it was opened; `now` is the snippet as it is now. */
@@ -246,6 +274,8 @@ export interface Server {
   saveJiraKey(body: JiraKeyBody): Promise<JiraKey>;
   /** E46 to E53 (api.md §29). */
   git: GitApi;
+  /** E90 to E94 (api.md §49). */
+  files: FilesApi;
   /** E59 to E65 (api.md §39). */
   snippets: SnippetApi;
   /** E66 and E67 (api.md §40). */
@@ -572,6 +602,7 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
     saveLinearKey: async (key) => parseLinearKey(await postJson(fetchImpl, '/api/linear/key', { key }, 'Saving the key refused')),
     saveJiraKey: async (body) => parseJiraKey(await postJson(fetchImpl, '/api/jira/key', body, 'Saving the token refused')),
     git: liveGit(fetchImpl),
+    files: liveFiles(fetchImpl),
     snippets: liveSnippets(fetchImpl),
     rules: liveRules(fetchImpl),
     statuses: {
@@ -689,6 +720,34 @@ export function liveSnippets(fetchImpl: Fetch = defaultFetch): SnippetApi {
 async function gitRefused(res: Response, what: string): Promise<GitRefused> {
   const body: unknown = await res.json().catch(() => null);
   return new GitRefused(res.status, parseErrorBody(body) ?? `${what}: HTTP ${res.status}`, parseGitRefusal(body), parseBusyRun(body), parseBusyRunProject(body));
+}
+
+/** `{run}/files` or `{proj}/files` (api.md §49.1), and the query with `?project=` for another project of the run. */
+function filesUrl(root: FilesRoot, end: string, pairs: [string, string][]): string {
+  const base = root.run === null ? `${projectPath(root.project)}/files` : `${projectPath(root.project)}/runs/${encodeURIComponent(root.run)}/files`;
+  const all = [...pairs, ...(root.other === null ? [] : [['project', root.other] as [string, string]])];
+  return `${base}${end}${all.length > 0 ? `?${new URLSearchParams(all)}` : ''}`;
+}
+
+/** A Files GET: a 409 with `gone` throws a `FilesGoneError`, any other refusal a `Refused`, both in the server's words. */
+async function filesGet(fetchImpl: Fetch, url: string): Promise<unknown> {
+  const res = await fetchImpl(url);
+  if (res.ok) return res.json();
+  const body: unknown = await res.json().catch(() => null);
+  const text = parseErrorBody(body) ?? `Error ${res.status}: ${res.statusText}`;
+  const gone = res.status === 409 ? parseFilesGone(body) : null;
+  throw gone !== null ? new FilesGoneError(text, gone) : new Refused(res.status, text);
+}
+
+export function liveFiles(fetchImpl: Fetch = defaultFetch): FilesApi {
+  return {
+    list: async (root, dir) => parseFileFolder(await filesGet(fetchImpl, filesUrl(root, '', dir === '' ? [] : [['dir', dir]]))),
+    file: async (root, path) => parseFileContent(await filesGet(fetchImpl, filesUrl(root, '/file', [['path', path]]))),
+    imageUrl: (root, path) => filesUrl(root, '/image', [['path', path]]),
+    search: async (root, q, caseSensitive) =>
+      parseFileSearch(await filesGet(fetchImpl, filesUrl(root, '/search', [['q', q], ...(caseSensitive ? [['case', '1'] as [string, string]] : [])]))),
+    changes: async (root) => parseFileChanges(await filesGet(fetchImpl, filesUrl(root, '/changes', []))),
+  };
 }
 
 export function liveGit(fetchImpl: Fetch = defaultFetch): GitApi {

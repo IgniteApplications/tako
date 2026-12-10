@@ -1,0 +1,12 @@
+{
+  "binary": false,
+  "change": null,
+  "image": null,
+  "kind": "link",
+  "lines": null,
+  "lossy": false,
+  "path": "src/link-to-cart.ts",
+  "target": "cart.ts",
+  "text": null,
+  "too_large": false
+}

@@ -1,7 +1,7 @@
 import type { MouseEvent } from 'react';
 import { Badge, OtherBadges } from './Badge';
 import type { OtherProject } from './alsoProjects';
-import { RunName } from './RunName';
+import { RunName, runLabel } from './RunName';
 import { SmallTicket } from './LinearTicket';
 import type { Ticket } from './contract';
 import { tabKey, type Tab } from './workspace';
@@ -53,8 +53,10 @@ export function TabStrip({
           const s = t.kind === 'run' ? sign(t) : null;
           const also = others(t);
           const name = [projectLabel(t.project), ...also.map((o) => o.name)].join(', ');
-          const label = t.kind === 'run' ? t.run : t.kind === 'pipeline' ? `pipeline ${t.name}` : 'Changes';
           const own = runName(t);
+          // Files (api.md §49.8): "Files · <run name>" for a run, "Files · shop" for a project.
+          const files = t.kind === 'files' ? `Files · ${t.run === null ? name : runLabel(t.run, own)}` : null;
+          const label = t.kind === 'run' ? t.run : t.kind === 'pipeline' ? `pipeline ${t.name}` : files ?? 'Changes';
           const tk = ticket(t);
           const mine = t.kind === 'run' ? status(t) : null;
           return (
@@ -71,7 +73,7 @@ export function TabStrip({
                 type="button"
                 role="tab"
                 aria-selected={i === active}
-                aria-label={`${name} · ${tk ? `${tk.id} ` : ''}${own ?? label}${t.kept ? '' : ' (preview)'}${s ? ` · ${s.words}` : ''}${mine ? ` · ${mine.label}` : ''}`}
+                aria-label={`${name} · ${tk ? `${tk.id} ` : ''}${files ?? own ?? label}${t.kept ? '' : ' (preview)'}${s ? ` · ${s.words}` : ''}${mine ? ` · ${mine.label}` : ''}`}
                 title={`${name} · ${label}`}
                 className={styles.tabOpen}
                 onClick={() => onActivate(i)}
@@ -81,6 +83,7 @@ export function TabStrip({
                 {tk && <SmallTicket ticket={tk} />}
                 {t.kind === 'run' ? <RunName id={t.run} name={own} className={styles.tabName} />
                   : t.kind === 'pipeline' ? <span className={styles.tabName}>pipeline {t.name}</span>
+                  : files !== null ? <span className={styles.tabName}>{files}</span>
                   : <span className={styles.tabName}>Changes · {name}</span>}
                 <OtherBadges projects={also} small />
                 {s && (

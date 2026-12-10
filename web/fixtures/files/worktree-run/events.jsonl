@@ -1,0 +1,8 @@
+{"seq":1,"time":"2026-12-10T10:01:00+01:00","type":"run-started","conductor":"tako","parameters":{"task":"Add coupons to the cart"},"pipeline":"feature","skipped":[]}
+{"seq":2,"time":"2026-12-10T10:02:00+01:00","type":"worktree-created","base":"e2c4e51a85c0217ef5c2d0b5134fb69a9d0a1f95","branch":"tako/2026-12-10-feature-cart","head":"e2c4e51a85c0217ef5c2d0b5134fb69a9d0a1f95","path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-12-10-feature-cart","setup":[{"path":".claude","how":"copy"},{"how":"link","path":"node_modules"}]}
+{"seq":3,"time":"2026-12-10T10:03:00+01:00","type":"block-started","block":"build","exec":1,"performer":"raku-engineer","round":1,"session":"1b0d4c2e-1f3a-4b5c-8d6e-7f8a9b0c1d2e","tree":"d9d9a97e8df8da51cd39409cde73d68b1012a7bd"}
+{"seq":4,"time":"2026-12-10T10:04:00+01:00","type":"block-finished","block":"build","exec":1,"cost":0.42,"duration":95,"files":["package-lock.json","src/cart.ts","src/coupon.ts","src/old-cart.ts"]}
+{"seq":5,"time":"2026-12-10T10:05:00+01:00","type":"block-started","block":"fix","exec":1,"performer":"raku-engineer","round":1,"session":"2c1e5d3f-2a4b-4c6d-9e7f-8a9b0c1d2e3f","tree":"a47d3d331dee83f8b436483f4493bf2dcf4bcbfd"}
+{"seq":6,"time":"2026-12-10T10:06:00+01:00","type":"block-finished","block":"fix","exec":1,"cost":0.18,"duration":40,"files":["src/cart.ts"]}
+{"seq":7,"time":"2026-12-10T10:07:00+01:00","type":"worktree-committed","commit":"315692e2cec3db568213f0ffc305c16e106e54a5","files":["package-lock.json","src/cart.ts","src/coupon.ts","src/old-cart.ts"]}
+{"seq":8,"time":"2026-12-10T10:08:00+01:00","type":"run-finished","cost":0.6,"duration":140}

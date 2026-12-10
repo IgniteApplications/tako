@@ -1,0 +1,13 @@
+{
+  "binary": true,
+  "change": null,
+  "image": null,
+  "kind": "file",
+  "lines": null,
+  "lossy": false,
+  "mtime": "2026-12-10T16:05:15+01:00",
+  "path": "vendor/data.bin",
+  "size": 5,
+  "text": null,
+  "too_large": false
+}

@@ -1,0 +1,8 @@
+start feature {
+  task "Add coupons to the cart"
+}
+
+pipeline feature(task: text) {
+  stage build: raku-engineer <- task
+  stage fix: raku-engineer <- build.diff
+}

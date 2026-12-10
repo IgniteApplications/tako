@@ -1,0 +1,49 @@
+{
+  "files": [
+    {
+      "by": [
+        {
+          "agent": null,
+          "block": "conductor",
+          "exec": 1,
+          "kind": "command",
+          "stage": null,
+          "turn": 2
+        }
+      ],
+      "now": "new",
+      "path": "package-lock.json"
+    },
+    {
+      "by": [
+        {
+          "agent": "raku-engineer",
+          "block": "conductor",
+          "exec": 1,
+          "kind": "stage",
+          "stage": "fix",
+          "turn": 1
+        }
+      ],
+      "now": "modified",
+      "path": "src/cart.ts"
+    },
+    {
+      "by": [
+        {
+          "agent": "explore",
+          "block": "conductor",
+          "exec": 1,
+          "kind": "subagent",
+          "stage": "fix",
+          "turn": 1
+        }
+      ],
+      "now": "new",
+      "path": "src/coupon.ts"
+    }
+  ],
+  "gone": null,
+  "project": null,
+  "tree": "worktree"
+}

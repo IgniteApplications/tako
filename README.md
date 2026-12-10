@@ -564,6 +564,27 @@ the changed files and the last 10 commits.
   before committing, pushing or changing history.
 - There is no force push, reset, rebase, stash or amend.
 
+### Files
+
+**Files** in a run's header opens the run's worktree (or the main folder,
+for a chat there) in a tab; **Files** on a pipeline row opens the
+project's main folder. Read only: edit in your editor.
+
+- **The tree** lists what git lists: ignored folders (`node_modules`,
+  `dist/`) are greyed and never opened. Changed files are bold with M or A.
+- **Search** finds literal text with `git grep`, ignored files left out,
+  at most 500 matches.
+- **A file** opens read-only. Binary files, files over 1 MiB and links
+  say so instead; PNG, JPEG, GIF and WebP show as images. **Open in
+  editor** opens VS Code at the line.
+- **Changed by** names the stage (and its agent), or the subagent when
+  the stream names one. "Not by a Claude edit" means no Claude edit names
+  the file: a command changed it, or you did. In the main folder it says
+  "during Claude's turn"; your own edits during a turn count as that
+  turn's. A line opens that stage's or turn's diff at the file.
+- **After a merge or discard** only the list of changed files is left,
+  each opening its kept diff.
+
 ### Rules
 
 **Rules** in a run's or chat's header lists every rule it runs under, in

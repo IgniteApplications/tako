@@ -1,0 +1,13 @@
+{
+  "binary": false,
+  "change": "modified",
+  "image": null,
+  "kind": "file",
+  "lines": 6,
+  "lossy": false,
+  "mtime": "2026-12-10T16:05:16+01:00",
+  "path": "src/cart.ts",
+  "size": 191,
+  "text": "import { applyCoupon } from './coupon';\n\nexport function cart(items: number[], code = '') {\n  const total = items.reduce((a, b) => a + b, 0);\n  return Math.round(applyCoupon(total, code));\n}\n",
+  "too_large": false
+}

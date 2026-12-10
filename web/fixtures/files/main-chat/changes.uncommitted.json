@@ -1,0 +1,49 @@
+{
+  "files": [
+    {
+      "by": [
+        {
+          "agent": null,
+          "block": "work",
+          "exec": 1,
+          "kind": "turn",
+          "stage": null,
+          "turn": 1
+        }
+      ],
+      "now": "modified",
+      "path": "README.md"
+    },
+    {
+      "by": [
+        {
+          "agent": "explore",
+          "block": "work",
+          "exec": 1,
+          "kind": "turn",
+          "stage": null,
+          "turn": 2
+        }
+      ],
+      "now": "new",
+      "path": "notes.md"
+    },
+    {
+      "by": [
+        {
+          "agent": null,
+          "block": null,
+          "exec": null,
+          "kind": "uncommitted",
+          "stage": null,
+          "turn": null
+        }
+      ],
+      "now": "new",
+      "path": "scratch.txt"
+    }
+  ],
+  "gone": null,
+  "project": null,
+  "tree": "main"
+}

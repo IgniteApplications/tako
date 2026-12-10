@@ -995,3 +995,60 @@ export interface Account {
 
 /** E35's 200 (api.md §45.5): the account it answers for and its reading. */
 export interface AccountReading { account: string; usage: ClaudeUsage | null }
+
+// ---- Files: browse, search and read a run's tree or the main folder (api.md §49, ADR-048) ----
+
+/** E90 `tree`: a run's worktree or the project's main folder (api.md §49.1). */
+export const FILE_TREES = ['worktree', 'main'] as const;
+export type FileTree = (typeof FILE_TREES)[number];
+/** A changed file's state against base (worktree) or HEAD (main folder); `conflict` in the main folder only. */
+export const FILE_CHANGES = ['modified', 'new', 'conflict'] as const;
+export type FileChange = (typeof FILE_CHANGES)[number];
+
+/** One entry of E90 (api.md §49.3). A folder carries `changed` (changed files below it, deleted ones included) and
+ *  `ignored`; a file its `size`, `mtime` and `change`; a link its `target`, never followed. An ignored file (`.env`)
+ *  comes as the server records it: `ignored`, no `size` or `mtime`; never opened. */
+export type FileEntry =
+  | { kind: 'folder'; name: string; changed: number; ignored: boolean }
+  | { kind: 'file'; name: string; size: number | null; mtime: string | null; change: FileChange | null; ignored: boolean }
+  | { kind: 'link'; name: string; target: string };
+
+/** E90's 200: one folder's direct children, folders first. `dir` '' is the top. */
+export interface FileFolder {
+  root: string; tree: FileTree; project: string | null; dir: string;
+  entries: FileEntry[]; changedTotal: number; truncated: boolean;
+}
+
+export const IMAGE_KINDS = ['png', 'jpeg', 'gif', 'webp'] as const;
+export type ImageKind = (typeof IMAGE_KINDS)[number];
+
+/** E91's 200 (api.md §49.4). `text` null when binary, too large, or a link. */
+export interface FileContent {
+  path: string; kind: 'file' | 'link'; size: number | null; mtime: string | null; change: FileChange | null;
+  text: string | null; lines: number | null; binary: boolean; image: ImageKind | null; tooLarge: boolean; lossy: boolean;
+  target: string | null;
+}
+
+/** One line of E93's `matches`. */
+export interface FileMatch { path: string; line: number; text: string }
+/** E93's 200 (api.md §49.5). `truncated`: `limit` (500 matches) or `time` (10 s); null when complete. */
+export interface FileSearch { q: string; caseSensitive: boolean; matches: FileMatch[]; files: number; truncated: 'limit' | 'time' | null }
+
+/** Who changed a file (api.md §49.6 step 4-6). */
+export const CHANGED_BY_KINDS = ['stage', 'subagent', 'command', 'turn', 'after', 'working', 'unknown', 'uncommitted'] as const;
+export type ChangedByKind = (typeof CHANGED_BY_KINDS)[number];
+/** One `by` entry: `block`, `exec` and `turn` let the UI open E10's diff or the turn's. */
+export interface ChangedBy {
+  kind: ChangedByKind; block: string | null; exec: number | null; turn: number | null; stage: string | null; agent: string | null;
+}
+/** A file's state now: `deleted` too (it has no E90 entry); null when changed back or committed by you. */
+export const FILE_NOW = ['modified', 'new', 'deleted'] as const;
+export type FileNow = (typeof FILE_NOW)[number];
+export interface ChangedFile { path: string; now: FileNow | null; by: ChangedBy[] }
+
+/** What a run with no tree says (api.md §49.1); E90 to E93 answer 409 with it, E94 carries it beside its list. */
+export const FILES_GONE = ['merged', 'discarded', 'missing', 'none'] as const;
+export type FilesGone = (typeof FILES_GONE)[number];
+
+/** E94's 200 (api.md §49.6). */
+export interface FileChanges { tree: FileTree; gone: FilesGone | null; project: string | null; files: ChangedFile[] }

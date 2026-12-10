@@ -18,6 +18,8 @@ import {
   SCHEDULE_DAYS, SKIP_REASONS, type AllRunsSchedule, type RunSchedule, type Schedule, type ScheduleEntry, type ScheduleFacts, type ScheduleLast, type ScheduleSaved,
   type ScheduleSwitched,
   ACCOUNT_FROM, type Account, type AccountReading, type AccountUsage, type RulesAccount, type RunAccount,
+  CHANGED_BY_KINDS, FILE_CHANGES, FILE_NOW, FILE_TREES, FILES_GONE, IMAGE_KINDS, type ChangedBy, type ChangedFile, type FileChanges,
+  type FileContent, type FileEntry, type FileFolder, type FileMatch, type FileSearch, type FilesGone,
 } from './contract';
 
 export class ParseError extends Error {}
@@ -1746,4 +1748,109 @@ export function parseProjectAccount(v: unknown, path = 'project account response
 export function parsePipelineAccount(v: unknown, path = 'pipeline account response'): { pipeline: string; account: string | null } {
   const o = obj(v, path);
   return { pipeline: str(o, 'pipeline', path), account: nullable(o, 'account', path, str) };
+}
+
+// ---- Files (api.md §49) ----
+
+function fileEntry(v: unknown, path: string): FileEntry {
+  const o = obj(v, path);
+  const name = str(o, 'name', path);
+  const kind = oneOf(o, 'kind', ['folder', 'file', 'link'] as const, path);
+  if (kind === 'folder') return { kind, name, changed: optional(o, 'changed', path, num) ?? 0, ignored: optional(o, 'ignored', path, bool) ?? false };
+  if (kind === 'link') return { kind, name, target: str(o, 'target', path) };
+  // An ignored file (`.env`) has no size or modified time: the server never stats it (recorded, web/fixtures/files/).
+  const ignored = optional(o, 'ignored', path, bool) ?? false;
+  if (ignored) return { kind, name, size: null, mtime: null, change: null, ignored };
+  return {
+    kind, name, size: num(o, 'size', path), mtime: str(o, 'mtime', path),
+    change: nullable(o, 'change', path, (q, k, p) => oneOf(q, k, FILE_CHANGES, p)), ignored,
+  };
+}
+
+/** E90's 200 (api.md §49.3). */
+export function parseFileFolder(v: unknown, path = 'files'): FileFolder {
+  const o = obj(v, path);
+  return {
+    root: str(o, 'root', path),
+    tree: oneOf(o, 'tree', FILE_TREES, path),
+    project: nullable(o, 'project', path, str),
+    dir: nullable(o, 'dir', path, str) ?? '',
+    entries: list(o, 'entries', path, fileEntry),
+    changedTotal: num(o, 'changed_total', path),
+    truncated: optional(o, 'truncated', path, bool) ?? false,
+  };
+}
+
+/** E91's 200 (api.md §49.4). A link carries `target`; the flags absent read as false. */
+export function parseFileContent(v: unknown, path = 'file'): FileContent {
+  const o = obj(v, path);
+  const flag = (k: string) => optional(o, k, path, bool) ?? false;
+  return {
+    path: str(o, 'path', path),
+    kind: oneOf(o, 'kind', ['file', 'link'] as const, path),
+    size: nullable(o, 'size', path, num),
+    mtime: nullable(o, 'mtime', path, str),
+    change: nullable(o, 'change', path, (q, k, p) => oneOf(q, k, FILE_CHANGES, p)),
+    text: nullable(o, 'text', path, str),
+    lines: nullable(o, 'lines', path, num),
+    binary: flag('binary'),
+    image: nullable(o, 'image', path, (q, k, p) => oneOf(q, k, IMAGE_KINDS, p)),
+    tooLarge: flag('too_large'),
+    lossy: flag('lossy'),
+    target: nullable(o, 'target', path, str),
+  };
+}
+
+function fileMatch(v: unknown, path: string): FileMatch {
+  const o = obj(v, path);
+  return { path: str(o, 'path', path), line: num(o, 'line', path), text: str(o, 'text', path) };
+}
+
+/** E93's 200 (api.md §49.5). */
+export function parseFileSearch(v: unknown, path = 'search'): FileSearch {
+  const o = obj(v, path);
+  return {
+    q: str(o, 'q', path),
+    caseSensitive: optional(o, 'case', path, bool) ?? false,
+    matches: list(o, 'matches', path, fileMatch),
+    files: num(o, 'files', path),
+    truncated: nullable(o, 'truncated', path, (q, k, p) => oneOf(q, k, ['limit', 'time'] as const, p)),
+  };
+}
+
+function changedBy(v: unknown, path: string): ChangedBy {
+  const o = obj(v, path);
+  return {
+    kind: oneOf(o, 'kind', CHANGED_BY_KINDS, path),
+    block: nullable(o, 'block', path, str),
+    exec: nullable(o, 'exec', path, num),
+    turn: nullable(o, 'turn', path, num),
+    stage: nullable(o, 'stage', path, str),
+    agent: nullable(o, 'agent', path, str),
+  };
+}
+
+function changedFile(v: unknown, path: string): ChangedFile {
+  const o = obj(v, path);
+  return {
+    path: str(o, 'path', path),
+    now: nullable(o, 'now', path, (q, k, p) => oneOf(q, k, FILE_NOW, p)),
+    by: list(o, 'by', path, changedBy),
+  };
+}
+
+/** E94's 200 (api.md §49.6). A gone run's answer may leave `files` out: read as none. */
+export function parseFileChanges(v: unknown, path = 'changes'): FileChanges {
+  const o = obj(v, path);
+  return {
+    tree: oneOf(o, 'tree', FILE_TREES, path),
+    gone: nullable(o, 'gone', path, (q, k, p) => oneOf(q, k, FILES_GONE, p)),
+    project: nullable(o, 'project', path, str),
+    files: o.files === undefined ? [] : list(o, 'files', path, changedFile),
+  };
+}
+
+/** E90 to E93's 409 `gone` (api.md §49.1); null when the refusal names none. */
+export function parseFilesGone(v: unknown): FilesGone | null {
+  return isObj(v) ? FILES_GONE.find((g) => g === v.gone) ?? null : null;
 }

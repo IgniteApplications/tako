@@ -8,7 +8,7 @@ import { isImageName } from './attachments';
 import { ATTACH_HINT, AttachButton, AttachedList, useAttachments, withoutPasted } from './AttachedFiles';
 import { Badge } from './Badge';
 import type { Repo } from './alsoProjects';
-import { DiffText } from './DiffText';
+import { DiffTargetContext, DiffText } from './DiffText';
 import { CommentsContext, type CommentsApi, type DraftStore } from './DiffComments';
 import { commentCount, formatComments, type LineComment } from './comments';
 import { Markdown } from './Markdown';
@@ -136,21 +136,26 @@ function useFile(load: LoadFile, block: string, exec: number, kind: BlockFileKin
 }
 
 /** The diff of one turn, or of the whole execution, of one tree. A multi-repo chat's is headed by its repo. */
-function ChangesShown({ load, block, exec, turn, repo, many }: { load: LoadFile; block: string; exec: number; turn?: number; repo: Repo; many: boolean }) {
+function ChangesShown({ load, block, exec, turn, repo, many, scrollTo }: {
+  load: LoadFile; block: string; exec: number; turn?: number; repo: Repo; many: boolean;
+  /** Opened by a Files "changed by" line: scrolled to this file instead. */
+  scrollTo: { path: string; at: number } | null;
+}) {
   const file = useFile(load, block, exec, 'diff', turn, true, repo.project ?? undefined);
   // An opened diff scrolls into view: it opens below the line clicked, often under the message box.
   const shown = useRef<HTMLDivElement>(null);
   const loaded = file !== undefined;
+  const toFile = scrollTo !== null;
   useEffect(() => {
-    if (loaded) shown.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
-  }, [loaded]);
+    if (loaded && !toFile) shown.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  }, [loaded, toFile]);
   if (!file) return null;
   return (
     <div ref={shown} data-changes {...(many ? { role: 'region', 'aria-label': `Changes in ${repo.label}` } : {})}>
       {many && <p className={styles.changesRepo}><Badge name={repo.name} /> {repo.label}</p>}
       {file.error !== null ? <p role="alert" className={styles.problem}>{file.error}</p>
       : file.text === null ? <p className={styles.muted}>No changes recorded for this turn.</p>
-      : <DiffText text={file.text} id={`${block}/${exec}/${turn ?? 'all'}/${repo.project ?? ''}`} repo={many ? repo.label : undefined} />}
+      : <DiffText text={file.text} id={`${block}/${exec}/${turn ?? 'all'}/${repo.project ?? ''}`} repo={many ? repo.label : undefined} scrollTo={scrollTo} />}
     </div>
   );
 }
@@ -169,8 +174,16 @@ function reposOf(events: readonly TakoEvent[], given: readonly Repo[] | undefine
 function TreeChanges({ load, block, exec, turn, events, repos }: {
   load: LoadFile; block: string; exec: number; turn?: number; events: readonly TakoEvent[]; repos?: readonly Repo[];
 }) {
-  const [open, setOpen] = useState<number | null>(null);
   const all = reposOf(events, repos);
+  // A Files "changed by" line naming this turn (or, with no turn, this execution) opens its tree's diff.
+  const target = useContext(DiffTargetContext);
+  const mine = target !== null && target.block === block && target.exec === exec && target.turn === (turn ?? null) ? target : null;
+  const repoOf = (t: { project: string | null }) => Math.max(all.findIndex((r) => r.project === t.project), 0);
+  const [open, setOpen] = useState<number | null>(mine === null ? null : repoOf(mine));
+  const mineAt = mine?.at ?? null;
+  useEffect(() => {
+    if (mine !== null) setOpen(repoOf(mine));
+  }, [mineAt]);
   const many = all.length > 1;
   const shown = open === null ? null : all[open] ?? null;
   return (
@@ -188,7 +201,12 @@ function TreeChanges({ load, block, exec, turn, events, repos }: {
           </button>
         </Fragment>
       ))}
-      {shown && <ChangesShown key={shown.project ?? ''} load={load} block={block} exec={exec} turn={turn} repo={shown} many={many} />}
+      {shown && (
+        <ChangesShown
+          key={shown.project ?? ''} load={load} block={block} exec={exec} turn={turn} repo={shown} many={many}
+          scrollTo={mine !== null && shown.project === mine.project ? mine : null}
+        />
+      )}
     </>
   );
 }

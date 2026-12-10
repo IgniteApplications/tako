@@ -1,0 +1,6 @@
+{"session_id":"SESSION","subtype":"init","tools":["Read","StructuredOutput"],"type":"system"}
+{"message":{"content":[{"id":"toolu_f1","input":{"description":"Round the total","prompt":"…","subagent_type":"explore"},"name":"Agent","type":"tool_use"}],"id":"msg-toolu_f1"},"parent_tool_use_id":null,"type":"assistant"}
+{"subagent_type":"explore","subtype":"task_started","task_id":"a7e1c0de9f","tool_use_id":"toolu_f1","type":"system"}
+{"agent_id":"a7e1c0de9f","message":{"content":[{"id":"toolu_f2","input":{"file_path":"/Users/you/.tako/worktrees/-Users-you-dev-shop/2026-12-10-feature-cart/src/cart.ts","new_string":"total","old_string":"total"},"name":"Edit","type":"tool_use"}],"id":"msg-toolu_f2"},"parent_tool_use_id":"toolu_f1","type":"assistant"}
+{"status":"completed","subtype":"task_notification","task_id":"a7e1c0de9f","type":"system"}
+{"is_error":false,"permission_denials":[],"result":"done","session_id":"SESSION","subtype":"success","total_cost_usd":0.18,"type":"result","usage":{"cache_read_input_tokens":5,"input_tokens":10,"output_tokens":3}}

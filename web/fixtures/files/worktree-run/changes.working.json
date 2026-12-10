@@ -1,0 +1,71 @@
+{
+  "files": [
+    {
+      "by": [
+        {
+          "agent": null,
+          "block": "build",
+          "exec": 1,
+          "kind": "command",
+          "stage": "build",
+          "turn": null
+        }
+      ],
+      "now": "new",
+      "path": "package-lock.json"
+    },
+    {
+      "by": [
+        {
+          "agent": "raku-engineer",
+          "block": "build",
+          "exec": 1,
+          "kind": "stage",
+          "stage": "build",
+          "turn": null
+        },
+        {
+          "agent": "explore",
+          "block": "fix",
+          "exec": 1,
+          "kind": "working",
+          "stage": "fix",
+          "turn": null
+        }
+      ],
+      "now": "modified",
+      "path": "src/cart.ts"
+    },
+    {
+      "by": [
+        {
+          "agent": "raku-engineer",
+          "block": "build",
+          "exec": 1,
+          "kind": "stage",
+          "stage": "build",
+          "turn": null
+        }
+      ],
+      "now": "new",
+      "path": "src/coupon.ts"
+    },
+    {
+      "by": [
+        {
+          "agent": null,
+          "block": "build",
+          "exec": 1,
+          "kind": "command",
+          "stage": "build",
+          "turn": null
+        }
+      ],
+      "now": "deleted",
+      "path": "src/old-cart.ts"
+    }
+  ],
+  "gone": null,
+  "project": null,
+  "tree": "worktree"
+}

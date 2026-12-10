@@ -1,0 +1,766 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use TakoFixtures;
+use JSON::Fast;
+use Tako::Git;
+use Tako::Files;
+use Tako::Files :memo;
+use Tako::Server;
+use Tako::EventLog;
+use Tako::Projects;
+
+# The Files tab (api.md §49, ADR-048): E90 to E94 on scratch repositories
+# and worktrees only, a scratch HOME and git config; never a real
+# repository. Runs are written as event logs with real git trees, diffs
+# and stream files; Claude is never started. TAKO_RECORD_FIXTURES=1
+# records web/fixtures/files/ (§49.9).
+
+my $WIN = $*DISTRO.is-win;
+my $git-home = temp-dir('tako-files-git-home');
+$git-home.add('.gitconfig').spurt("[user]\n\tname = Tako Test\n\temail = test\@example.invalid\n"
+                                  ~ "[init]\n\tdefaultBranch = main\n");
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+%*ENV<GIT_CONFIG_GLOBAL> = $git-home.add('.gitconfig').absolute;
+%*ENV{$_}:delete for <GIT_SSH_COMMAND GIT_SSH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_LITERAL_PATHSPECS>;
+
+my $record = so %*ENV<TAKO_RECORD_FIXTURES>;
+
+#| A git command in a scratch folder; its output, or it dies.
+sub sh(IO::Path $dir, *@args --> Str) {
+    my $p = run 'git', |@args, :cwd($dir), :out, :err;
+    my $out = $p.out.slurp(:close);
+    my $err = $p.err.slurp(:close);
+    die "git {@args.join(' ')}: $err" unless $p.exitcode == 0;
+    $out
+}
+
+my $PNG = Blob.new(('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c'
+                    ~ '6360000200000500017a5eab3f0000000049454e44ae426082').comb(2).map({ :16($_) }));
+
+#| Events with seq and time.
+sub log(**@e) {
+    @e.kv.map(-> $i, %e { %( seq => $i + 1, time => "2026-12-10T10:{($i + 1).fmt('%02d')}:00+01:00", |%e ) }).List
+}
+sub tool(Str $id, Str $name, %input, :$parent, :$agent) {
+    %( type => 'assistant', parent_tool_use_id => $parent // Any, |(agent_id => $_ with $agent),
+       message => %( id => "msg-$id", content => [%( type => 'tool_use', :$id, :$name, :%input ),] ) )
+}
+sub task(Str $task, Str $call, Str $type) {
+    %( type => 'system', subtype => 'task_started', task_id => $task, tool_use_id => $call, subagent_type => $type )
+}
+sub jsonl(@lines --> Str) { @lines.map({ to-json($_, :!pretty, :sorted-keys) ~ "\n" }).join }
+
+# --- Pure parts -------------------------------------------------------------------------------
+
+subtest 'path-problem: relative, / between names, no . or .. parts, no NUL' => {
+    nok path-problem('src/cart.ts').defined, 'a plain path';
+    nok path-problem('.env').defined, 'a dot file is a name';
+    nok path-problem('a b/ü.txt').defined, 'spaces and non-ASCII';
+    ok path-problem($_).defined, "refused: {.raku}"
+        for '', '/etc/passwd', '../x', 'src/../README.md', './x', 'src/', 'src//x', "a\0b", 'x' x 4097, Str;
+}
+
+subtest 'image-kind by the first bytes, never the name' => {
+    is image-kind($PNG), 'png', 'png';
+    is image-kind(Blob.new(0xFF, 0xD8, 0xFF, 0xE0)), 'jpeg', 'jpeg';
+    is image-kind('GIF89a....'.encode), 'gif', 'gif';
+    is image-kind('RIFF0000WEBPVP8 '.encode), 'webp', 'webp';
+    nok image-kind('<html><script>x</script>'.encode).defined, 'html: none';
+    nok image-kind('<svg xmlns="http://www.w3.org/2000/svg"/>'.encode).defined, 'svg: none';
+    nok image-kind(Blob.new(0x89, 0x50)).defined, 'too short';
+}
+
+subtest 'decode-lossy: U+FFFD for each bad byte' => {
+    is-deeply decode-lossy("caf\x[e9]".encode), ("caf\x[e9]", False), 'valid UTF-8';
+    is-deeply decode-lossy(Blob.new(0x63, 0x61, 0x66, 0xE9, 0x20, 0x6F, 0x6B)), ("caf\x[FFFD] ok", True), 'latin-1 é';
+    is-deeply decode-lossy(Blob.new(0xFF, 0xFE, 0x41)), ("\x[FFFD]\x[FFFD]A", True), 'two bad bytes';
+    is-deeply decode-lossy(Blob.new(0xE2, 0x82)), ("\x[FFFD]\x[FFFD]", True), 'a cut sequence';
+}
+
+subtest 'diff-paths: +++, --- for a deletion, rename to, binary, C-quoting' => {
+    my $d = qq:to/END/;
+        diff --git a/src/cart.ts b/src/cart.ts
+        index 1..2 100644
+        --- a/src/cart.ts
+        +++ b/src/cart.ts
+        @@ -1 +1 @@
+        -a
+        +b
+        diff --git a/src/old.ts b/src/old.ts
+        deleted file mode 100644
+        --- a/src/old.ts
+        +++ /dev/null
+        @@ -1 +0,0 @@
+        -x
+        diff --git a/a.txt b/b.txt
+        similarity index 100%
+        rename from a.txt
+        rename to b.txt
+        diff --git a/logo.png b/logo.png
+        new file mode 100644
+        Binary files /dev/null and b/logo.png differ
+        diff --git "a/sp\\303\\251cial.txt" "b/sp\\303\\251cial.txt"
+        new file mode 100644
+        --- /dev/null
+        +++ "b/sp\\303\\251cial.txt"
+        @@ -0,0 +1 @@
+        +x
+        diff --git a/run.sh b/run.sh
+        old mode 100644
+        new mode 100755
+        END
+    is-deeply diff-paths($d), ('src/cart.ts', 'src/old.ts', 'b.txt', 'logo.png', "sp\x[e9]cial.txt", 'run.sh'), 'every kind';
+    is-deeply diff-now($d)<src/old.ts logo.png src/cart.ts>, ('deleted', 'new', 'modified'), 'diff-now';
+    is diff-paths("Diff unavailable: the working tree recorded at the start (abc) could not be compared\n").elems, 0,
+        'a "Diff unavailable" note names nothing';
+}
+
+subtest 'diff-paths: a name with a space (git ends its ---/+++ line with a tab)' => {
+    my $d = "diff --git a/foo bar.txt b/foo bar.txt\nindex 1..2 100644\n--- a/foo bar.txt\t\n+++ b/foo bar.txt\t\n@@ -1 +1 @@\n-x\n+y\n"
+          ~ "diff --git a/gone file.txt b/gone file.txt\ndeleted file mode 100644\n--- a/gone file.txt\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
+    is-deeply diff-paths($d), ('foo bar.txt', 'gone file.txt'), 'no trailing tab';
+    is diff-now($d){'gone file.txt'}, 'deleted', 'diff-now by the same name';
+}
+
+subtest 'changed-by (pure): uncommitted in the main folder, a turn in another project, .. in a call' => {
+    my @roots = '/w/tree';
+    my @chat = log(%( type => 'run-started' ),
+                   %( type => 'block-started', block => 'work', exec => 1, turn => 1, stream => 0 ));
+    my %cs = 'work.1.stream.jsonl' => stream-facts([tool('a', 'Edit', %( file_path => '/w/tree/README.md' )),
+                                                    tool('b', 'Edit', %( file_path => '/w/tree/../outside/x.ts' ))]);
+    my @m = changed-by(@chat, streams => %cs, :@roots, :main, now => %( 'mine.txt' => 'modified', 'README.md' => 'modified' ),
+                       working => [%( block => 'work', exec => 1, turn => 1, from => 0 ),]);
+    my %m = @m.map({ .<path> => .<by> });
+    is-deeply %m<mine.txt>.map(*<kind>).List, ('uncommitted',), 'main folder, no diff names it: uncommitted, not this run';
+    is-deeply %m<README.md>.map(*<kind turn>.List).List, (('working', 1),), 'the working turn\'s own call: working';
+    is-deeply @m.map(*<path>).sort.List, <README.md mine.txt>, 'a call through .. names no file';
+    my %d = 'work.1.turn-1.diff' => ['api.ts'];
+    my @w = log(%( type => 'run-started' ),
+                %( type => 'block-started', block => 'work', exec => 1, turn => 1, stream => 0, project => 'web' ));
+    is changed-by(@w, diffs => %d, :@roots, :main).elems, 0, 'a turn working in web: its diff is not the home tree\'s';
+    is-deeply changed-by(@w, diffs => %d, :@roots, :main, key => 'web').map(*<path>).List, ('api.ts',), '…but web\'s';
+}
+
+subtest 'changed-by (pure): stage, subagent, command, turn, conducted, rewound, after, working, unknown' => {
+    my @roots = '/w/tree';
+    my %graph = blocks => [%( id => 'build', kind => 'stage', performer => %( kind => 'parameter', name => 'builder' ) ),
+                           %( id => 'fix', kind => 'stage', performer => %( kind => 'agent', name => 'raku-engineer' ) )];
+    my @build = tool('t1', 'Edit', %( file_path => '/w/tree/src/cart.ts' )),
+                tool('t2', 'Agent', %( subagent_type => 'explore' )), task('ag1', 't2', 'explore'),
+                tool('t3', 'Write', %( file_path => '/w/tree/src/coupon.ts' ), parent => 't2', agent => 'ag1'),
+                tool('t4', 'Edit', %( file_path => '/elsewhere/x.ts' )),
+                tool('t5', 'Bash', %( command => 'npm install' ));
+    my @events = log(%( type => 'run-started', parameters => %( builder => 'backend-engineer' ) ),
+                     %( type => 'block-started', block => 'build', exec => 1 ),
+                     %( type => 'block-finished', block => 'build', exec => 1,
+                        files => <src/cart.ts src/coupon.ts package-lock.json> ),
+                     %( type => 'block-started', block => 'fix', exec => 1, performer => 'raku-engineer' ),
+                     %( type => 'block-finished', block => 'fix', exec => 1, files => ['src/gone.ts'] ),
+                     %( type => 'run-rewound', blocks => ['fix'] ),
+                     %( type => 'block-started', block => 'fix', exec => 2, performer => 'raku-engineer' ),
+                     %( type => 'block-finished', block => 'fix', exec => 2, files => ['src/cart.ts'] ));
+    my %streams = 'build.1.stream.jsonl' => stream-facts(@build),
+                  'fix.2.stream.jsonl' => stream-facts([tool('t9', 'MultiEdit', %( file_path => '/w/tree/src/cart.ts' )),]);
+    my @f = changed-by(@events, :%graph, :%streams, :@roots, now => %( 'src/cart.ts' => 'modified', 'stray.txt' => 'new' ),
+                       after => ['README.md']);
+    my %by = @f.map({ .<path> => .<by> });
+    is-deeply @f.map(*<path>).List, <README.md package-lock.json src/cart.ts src/coupon.ts stray.txt>,
+        'every file, sorted; the rewound execution names nothing';
+    is-deeply %by<src/cart.ts>.map(*<kind block exec stage agent>.List).List,
+        (('stage', 'build', 1, 'build', 'backend-engineer'), ('stage', 'fix', 2, 'fix', 'raku-engineer')),
+        'main-thread calls: stage, the performer (a parameter by its value)';
+    is-deeply %by<src/coupon.ts>[0]<kind agent>, ('subagent', 'explore'), 'a subagent edit';
+    is-deeply %by<package-lock.json>[0]<kind agent>, ('command', Any), 'no call: a command';
+    is %by<README.md>[0]<kind>, 'after', 'after the end commit';
+    is %by<stray.txt>[0]<kind>, 'unknown', 'changed now, no entry, nothing works: unknown';
+    is (@f.first(*<path> eq 'src/cart.ts')<now>), 'modified', 'now';
+    nok (@f.first(*<path> eq 'package-lock.json')<now>).defined, 'not changed now: null';
+
+    my @w = changed-by(@events.head(4), :%graph, :%streams, :@roots, now => %( 'stray.txt' => 'new' ),
+                       working => [%( block => 'fix', exec => 1, turn => Any, from => 0 ),]);
+    is-deeply @w.first(*<path> eq 'stray.txt')<by>[0]<kind block exec>, ('working', 'fix', 1), 'a block works: working';
+
+    # A chat in the main folder: its turns only, never its block-finished files.
+    my @chat = log(%( type => 'run-started' ),
+                   %( type => 'block-started', block => 'work', exec => 1, turn => 1, stream => 0 ),
+                   %( type => 'block-continued', block => 'work', exec => 1, reason => 'chat', turn => 2, stream => 1 ),
+                   %( type => 'block-finished', block => 'work', exec => 1, files => <README.md notes.md> ));
+    my %diffs = 'work.1.turn-1.diff' => ['README.md'], 'work.1.turn-2.diff' => <README.md notes.md>;
+    my %cs = 'work.1.stream.jsonl' => stream-facts([
+        tool('a', 'Edit', %( file_path => '/w/tree/README.md' )),
+        tool('b', 'Agent', %( subagent_type => 'explore' )), task('x1', 'b', 'explore'),
+        tool('c', 'Write', %( file_path => '/w/tree/notes.md' ), parent => 'b', agent => 'x1')]);
+    my @m = changed-by(@chat, :%diffs, streams => %cs, :@roots, :main);
+    is-deeply @m.first(*<path> eq 'README.md')<by>.map(*<kind turn stage agent>.List).List,
+        (('turn', 1, Any, Any), ('turn', 2, Any, Any)), 'main folder: one turn entry per turn, block-finished not counted';
+    is-deeply @m.first(*<path> eq 'notes.md')<by>[0]<kind turn agent>, ('turn', 2, 'explore'), 'a turn with a subagent: agent';
+
+    # A conducted run (ADR-033): the stage from the top subagent `stage-<id>`.
+    my @c = log(%( type => 'run-started', conductor => 'session', conductor_prompt => %( file => 'conductor.md' ) ),
+                %( type => 'block-started', block => 'conductor', exec => 1, turn => 1, stream => 0 ),
+                %( type => 'block-continued', block => 'conductor', exec => 1, reason => 'chat', turn => 2, stream => 6 ));
+    my %cd = 'conductor.1.turn-1.diff' => <src/cart.ts src/coupon.ts>, 'conductor.1.turn-2.diff' => ['package-lock.json'];
+    my %cst = 'conductor.1.stream.jsonl' => stream-facts([
+        tool('u1', 'Agent', %( subagent_type => 'stage-fix' )), task('s1', 'u1', 'stage-fix'),
+        tool('u2', 'Edit', %( file_path => '/w/tree/src/cart.ts' ), parent => 'u1', agent => 's1'),
+        tool('u3', 'Agent', %( subagent_type => 'explore' ), parent => 'u1', agent => 's1'), task('s2', 'u3', 'explore'),
+        tool('u4', 'Write', %( file_path => '/w/tree/src/coupon.ts' ), parent => 'u3', agent => 's2')]);
+    my @k = changed-by(@c, :%graph, diffs => %cd, streams => %cst, :@roots);
+    my %kb = @k.map({ .<path> => .<by>[0] });
+    is-deeply %kb<src/cart.ts><kind stage agent turn>, ('stage', 'fix', 'raku-engineer', 1), 'the stage agent: stage, its performer';
+    is-deeply %kb<src/coupon.ts><kind stage agent>, ('subagent', 'fix', 'explore'), 'a subagent under it: its stage, its type';
+    is-deeply %kb<package-lock.json><kind block stage turn>, ('command', 'conductor', Any, 2), 'a command: stage null';
+}
+
+subtest 'memo: keeps at most 200 files, the least recently used dropped first' => {
+    my $d = temp-dir('tako-files-memo');
+    my %reads;
+    sub read(IO::Path $f) { memo($f, { %reads{.basename}++; .slurp }) }
+    my @f = (^205).map({ $d.add("f$_.diff").spurt("$_\n"); $d.add("f$_.diff") });
+    read($_) for @f[^200];
+    read(@f[0]);                       # f0 used again: now the most recent
+    read($_) for @f[200..204];         # five more: f1 to f5 dropped, not f0
+    is memo-count(), 200, '200 kept, not 205';
+    read(@f[0]);
+    is %reads<f0.diff>, 1, 'a recently used file is still held';
+    read(@f[1]);
+    is %reads<f1.diff>, 2, 'the least recently used was dropped and is read again';
+    is memo-count(), 200, '…and the cap holds';
+}
+
+# --- A scratch project, its runs and the server -----------------------------------------------
+
+my $parent = temp-dir('tako-files');
+my $home = temp-home();
+my $shop = $parent.add('shop');
+$shop.mkdir;
+sh($shop, 'init', '-q');
+$shop.add('.git/info/exclude').spurt(".tako/\n", :append);
+$shop.add('.claude/agents').mkdir(:p);
+$shop.add('.claude/agents/raku-engineer.md').spurt("---\nname: raku-engineer\ndescription: Builds\n---\nBuild.\n");
+$shop.add('.gitignore').spurt("node_modules/\ngenerated/\n.env\ndist/\n");
+$shop.add('README.md').spurt("# Shop\n");
+$shop.add('package.json').spurt("\{\"name\": \"shop\"}\n");
+$shop.add('src/generated').mkdir(:p);
+$shop.add('src/generated/api.js').spurt("// generated\n");
+$shop.add('src/cart.ts').spurt("export function cart(items: number[]) \{\n  return items.reduce((a, b) => a + b, 0);\n}\n");
+$shop.add('src/old-cart.ts').spurt("// The old cart, kept for the migration.\nexport const OLD = true;\n");
+$shop.add('src/logo.png').spurt($PNG);
+$shop.add('src/fake.png').spurt("<html><script>alert(1)</script></html>\n");
+$shop.add('src/icon.svg').spurt("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>\n");
+$shop.add('src/page.html').spurt("<html><body>applyCoupon</body></html>\n");
+$shop.add('src/latin1.txt').spurt(Blob.new("caf".encode.list, 0xE9, " au lait\n".encode.list));
+$shop.add('vendor').mkdir;
+$shop.add('vendor/data.bin').spurt(Blob.new(1, 2, 0, 3, 4));
+$shop.add('fixtures').mkdir;
+$shop.add('fixtures/huge.json').spurt('[' ~ ('"applyCoupon", ' x 80_000) ~ "0]\n");
+$shop.add('docs').mkdir;
+$shop.add('docs/words.txt').spurt((1..600).map({ "the line $_\n" }).join);
+$shop.add('.env').spurt("SECRET=applyCoupon\n");
+$shop.add('src/current.ts').spurt("export const current = 1;\n");
+unless $WIN {
+    for ('cart.ts', 'src/link-to-cart.ts'), ('../../shared', 'src/shared') -> ($to, $at) {
+        my $ln = run 'ln', '-s', $to, $at, :cwd($shop), :out, :err;
+        $ln.out.slurp(:close); $ln.err.slurp(:close);
+    }
+}
+$shop.add('node_modules').mkdir;
+$shop.add('node_modules/left-pad.js').spurt("module.exports = 1; // applyCoupon\n");
+sh($shop, 'add', '-A');
+sh($shop, 'commit', '-q', '-m', 'start');
+my $base = sh($shop, 'rev-parse', 'HEAD').trim;
+sub real(IO::Path $p --> Str) { $p.resolve.Str }
+my $shop-id = project-id(real($shop));
+
+fake-calls([]);
+my $server = Tako::Server.new(repo => $shop, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+LEAVE { $server.stop if $server }
+sub get(Str $path, *%headers) { http-request($port, 'GET', $path, :%headers) }
+my $p = "/api/projects/$shop-id";
+sub enc(Str $s) { $s.encode.list.map({ $_ ~~ (0x30..0x39) | (0x41..0x5A) | (0x61..0x7A) ?? .chr !! '%' ~ .fmt('%02X') }).join }
+
+#| A run folder with run.tako and its events (seq, time added).
+sub make-run(Str $id, Str $text, @events) {
+    my $dir = $shop.add(".tako/runs/$id");
+    $dir.add('blocks').mkdir(:p);
+    $dir.add('run.tako').spurt($text);
+    $dir.add('events.jsonl').spurt(log(|@events).map({ event-line($_) ~ "\n" }).join);
+    $dir
+}
+sub add-events(IO::Path $dir, @events) {
+    my @have = $dir.add('events.jsonl').lines.map({ from-json($_) });
+    my @all = log(|@have.map({ my %e = $_; %e<seq>:delete; %e<time>:delete; %e }), |@events);
+    $dir.add('events.jsonl').spurt(@all.map({ event-line($_) ~ "\n" }).join);
+}
+#| A worktree of `shop` at the path Tako gives run `id`, its node_modules linked.
+sub make-worktree(Str $id --> IO::Path) {
+    my $wt = $home.add(".tako/worktrees/$shop-id/$id");
+    $wt.parent.mkdir(:p);
+    sh($shop, 'worktree', 'add', '-q', '-b', "tako/$id", $wt.absolute, $base);
+    $shop.add('node_modules').symlink($wt.add('node_modules')) unless $WIN;
+    # What the setup leaves (runner.md §12): ignored files the agent never commits.
+    $wt.add('src/generated').mkdir(:p);
+    $wt.add('src/generated/api.js').spurt("// generated applyCoupon\n");
+    $wt.add('.env').spurt("SECRET=applyCoupon\n");
+    $wt
+}
+
+# --- Recording (api.md §49.9) ------------------------------------------------------------------
+
+my $out = fixtures-dir().add('files');
+sub clean(Str $text, Str $id = 'none' --> Str) {
+    scrub($text, repo => $shop, :$home, :$id, name => $id)
+        .subst('/Users/you/dev/notes', '/Users/you/dev/shop', :g).subst('-Users-you-dev-notes', '-Users-you-dev-shop', :g)
+}
+sub record-file(Str $name, $data, Str :$id = 'none') {
+    return unless $record;
+    my $f = $out.add($name);
+    $f.parent.mkdir(:p);
+    die "Not overwriting a fixture from before this recording: $f" if $f.e && !%*ENV<TAKO_RECORD_OVERWRITE>;
+    $f.spurt($data ~~ Blob ?? $data !! clean($data ~~ Str ?? $data !! to-json($data, :sorted-keys) ~ "\n", $id));
+    my @bad = $data ~~ Blob ?? () !! leaks($f.slurp);
+    ok !@bad, "recorded files/$name: no machine path" or diag @bad;
+}
+sub record-run(Str $name, IO::Path $dir, Str $id) {
+    return unless $record;
+    record-file("$name/run.tako", $dir.add('run.tako').slurp, :$id);
+    record-file("$name/events.jsonl", $dir.add('events.jsonl').slurp, :$id);
+    for $dir.add('blocks').dir.sort -> $f { record-file("$name/blocks/{$f.basename}", $f.slurp, :$id) }
+}
+
+# --- The worktree run (api.md §49.9 worktree-run) ----------------------------------------------
+
+my $feature = "start feature \{\n  task \"Add coupons to the cart\"\n}\n\npipeline feature(task: text) \{\n"
+            ~ "  stage build: raku-engineer <- task\n  stage fix: raku-engineer <- build.diff\n}\n";
+my $wid = '2026-12-10-feature-cart';
+my $wt = make-worktree($wid);
+my @links = $WIN ?? () !! ('node_modules',);
+my $wdir = make-run($wid, $feature, (
+    %( type => 'run-started', pipeline => 'feature', parameters => %( task => 'Add coupons to the cart' ),
+       skipped => [], conductor => 'tako' ),
+    %( type => 'worktree-created', path => $wt.absolute, branch => "tako/$wid", :$base, head => $base,
+       setup => [%( path => '.claude', how => 'copy' ), |($WIN ?? () !! (%( path => 'node_modules', how => 'link' ),))] )));
+my $t0 = snapshot($wt, exclude => @links);
+add-events($wdir, (%( type => 'block-started', block => 'build', exec => 1, performer => 'raku-engineer',
+                      session => '1b0d4c2e-1f3a-4b5c-8d6e-7f8a9b0c1d2e', round => 1, tree => $t0 ),));
+# build: writes cart.ts and coupon.ts (main thread), then `rm old-cart.ts && npm install` (a command).
+$wt.add('src/cart.ts').spurt("import \{ applyCoupon } from './coupon';\n\nexport function cart(items: number[], code = '') \{\n"
+                             ~ "  const total = items.reduce((a, b) => a + b, 0);\n  return applyCoupon(total, code);\n}\n");
+$wt.add('src/coupon.ts').spurt("export function applyCoupon(total: number, code: string) \{\n"
+                               ~ "  return code === 'TAKO10' ? total * 0.9 : total;\n}\n");
+$wt.add('src/old-cart.ts').unlink;
+$wt.add('package-lock.json').spurt("\{\"lockfileVersion\": 3, \"name\": \"shop\"}\n");
+$wdir.add('blocks/build.1.stream.jsonl').spurt(jsonl((
+    init-line(),
+    tool('toolu_b1', 'Edit', %( file_path => $wt.add('src/cart.ts').absolute, old_string => 'cart', new_string => 'cart' )),
+    tool('toolu_b2', 'Write', %( file_path => $wt.add('src/coupon.ts').absolute, content => '…' )),
+    tool('toolu_b3', 'Bash', %( command => 'rm src/old-cart.ts && npm install' )),
+    result-line(cost => 0.42))));
+my $t1 = snapshot($wt, exclude => @links);
+my %d1 = tree-diff($wt, $t0, $t1);
+$wdir.add('blocks/build.1.diff').spurt(%d1<diff>);
+add-events($wdir, (%( type => 'block-finished', block => 'build', exec => 1, cost => 0.42, duration => 95,
+                      files => %d1<files>.Array ),
+                   %( type => 'block-started', block => 'fix', exec => 1, performer => 'raku-engineer',
+                      session => '2c1e5d3f-2a4b-4c6d-9e7f-8a9b0c1d2e3f', round => 1, tree => $t1 )));
+# fix: explore edits cart.ts (a subagent).
+my @fix = init-line(),
+          tool('toolu_f1', 'Agent', %( subagent_type => 'explore', description => 'Round the total', prompt => '…' )),
+          task('a7e1c0de9f', 'toolu_f1', 'explore'),
+          tool('toolu_f2', 'Edit', %( file_path => $wt.add('src/cart.ts').absolute, old_string => 'total', new_string => 'total' ),
+               parent => 'toolu_f1', agent => 'a7e1c0de9f');
+$wdir.add('blocks/fix.1.stream.jsonl').spurt(jsonl(@fix));
+$wt.add('src/cart.ts').spurt($wt.add('src/cart.ts').slurp.subst('return applyCoupon(total, code);',
+                                                                 'return Math.round(applyCoupon(total, code));'));
+
+sub changes(Str $id, Str $q = '') { get("$p/runs/$id/files/changes$q") }
+
+subtest 'E94 while fix works: working, with its subagent' => {
+    my $r = changes($wid);
+    is $r<status>, 200, '200';
+    is-deeply $r<json><tree gone project>, ('worktree', Any, Any), 'tree, gone, project';
+    my %f = $r<json><files>.map({ .<path> => $_ });
+    is-deeply %f<src/cart.ts><by>.map(*<kind block agent>.List).List,
+        (('stage', 'build', 'raku-engineer'), ('working', 'fix', 'explore')), 'cart.ts: build, then fix working (explore)';
+    is %f<src/cart.ts><now>, 'modified', 'now modified';
+    ok !%f<node_modules>, 'the linked folder is no change';
+    record-file('worktree-run/changes.working.json', $r<json>, id => $wid);
+}
+
+$wdir.add('blocks/fix.1.stream.jsonl').spurt(jsonl((|@fix,
+    %( type => 'system', subtype => 'task_notification', task_id => 'a7e1c0de9f', status => 'completed' ),
+    result-line(cost => 0.18))));
+my $t2 = snapshot($wt, exclude => @links);
+my %d2 = tree-diff($wt, $t1, $t2);
+$wdir.add('blocks/fix.1.diff').spurt(%d2<diff>);
+add-events($wdir, (%( type => 'block-finished', block => 'fix', exec => 1, cost => 0.18, duration => 40,
+                      files => %d2<files>.Array ),));
+
+subtest 'E94 after the stages: stage, subagent, command' => {
+    my $r = changes($wid);
+    is $r<status>, 200, '200';
+    my %f = $r<json><files>.map({ .<path> => $_ });
+    is-deeply $r<json><files>.map(*<path>).List, <package-lock.json src/cart.ts src/coupon.ts src/old-cart.ts>, 'four files';
+    is-deeply %f<src/cart.ts><by>.map(*<kind block exec turn stage agent>.List).List,
+        (('stage', 'build', 1, Any, 'build', 'raku-engineer'), ('subagent', 'fix', 1, Any, 'fix', 'explore')),
+        'cart.ts: build (main thread), fix (explore)';
+    is-deeply %f<src/coupon.ts><by now>, ([%( kind => 'stage', block => 'build', exec => 1, turn => Any, stage => 'build',
+                                               agent => 'raku-engineer' ),], 'new'), 'coupon.ts: new, by build';
+    is-deeply %f<package-lock.json><by>[0]<kind stage agent>, ('command', 'build', Any), 'npm install: a command in build';
+    is %f<src/old-cart.ts><now>, 'deleted', 'old-cart.ts: deleted';
+    is %f<src/old-cart.ts><by>[0]<kind>, 'command', '…by a command (rm)';
+    is changes($wid, '?project=web')<status>, 404, 'an unknown project: 404';
+    is get("$p/files/changes")<status>, 404, 'E94 has no project root';
+    record-file('worktree-run/changes.json', $r<json>, id => $wid);
+}
+
+subtest 'E90: the top and src of the worktree' => {
+    my $r = get("$p/runs/$wid/files");
+    is $r<status>, 200, '200';
+    is $r<headers><x-content-type-options>, 'nosniff', 'nosniff';
+    my $j = $r<json>;
+    is-deeply $j<root tree project dir truncated>, ($wt.absolute, 'worktree', Any, '', False), 'root, tree, project, dir';
+    is $j<changed_total>, 4, 'changed_total counts the deleted file';
+    my %e = $j<entries>.map({ .<name> => $_ });
+    is-deeply $j<entries>.map(*<name>).head(3).List, <.claude docs fixtures>, 'folders first, by name';
+    is-deeply %e<src><kind changed>, ('folder', 3), 'src: 3 changed below (one deleted)';
+    is %e<package-lock.json><change>, 'new', 'a new file';
+    is %e<README.md><change>, Any, 'unchanged: null';
+    unless $WIN {
+        is-deeply %e<node_modules><kind target>, ('link', $shop.add('node_modules').absolute), 'the linked folder: a link';
+    }
+    ok !%e<.env>.defined || %e<.env><ignored>, '.env only as ignored';
+    my $s = get("$p/runs/$wid/files?dir=src")<json>;
+    my %s = $s<entries>.map({ .<name> => $_ });
+    is-deeply %s<generated><kind ignored>, ('folder', True), 'an ignored folder: greyed';
+    is %s<cart.ts><change>, 'modified', 'modified';
+    is %s<coupon.ts><change>, 'new', 'new';
+    nok %s<old-cart.ts>:exists, 'a deleted file has no entry';
+    like %s<cart.ts><mtime>, /^ \d**4 '-' \d\d '-' \d\d 'T' \d\d ':' \d\d ':' \d\d [ 'Z' | <[+-]> \d\d ':' \d\d ] $/, 'mtime with zone';
+    is %s<cart.ts><size>, $wt.add('src/cart.ts').s, 'size';
+    is-deeply %s<shared><kind target>, ('link', '../../shared'), 'a link with its target' unless $WIN;
+    record-file('worktree-run/tree.root.json', $j, id => $wid);
+    record-file('worktree-run/tree.src.json', $s, id => $wid);
+    is get("$p/runs/$wid/files?dir=src/generated")<status>, 404, 'an ignored folder is never listed';
+    is get("$p/runs/$wid/files?dir=node_modules")<status>, 404, 'a linked folder is never listed inside';
+    is get("$p/runs/$wid/files?dir=nope")<status>, 404, 'no such folder: 404';
+    is get("$p/runs/$wid/files?dir=../shop")<status>, 400, 'a .. dir: 400';
+}
+
+subtest 'E91: text, binary, image, too large, lossy, link; E92: an image with CSP' => {
+    sub file(Str $path) { get("$p/runs/$wid/files/file?path={enc($path)}") }
+    my $t = file('src/cart.ts');
+    is $t<status>, 200, '200';
+    is-deeply $t<json><path kind change binary image too_large lossy>, ('src/cart.ts', 'file', 'modified', False, Any, False, False),
+        'a text file';
+    is $t<json><text>, $wt.add('src/cart.ts').slurp, 'its text';
+    is $t<json><lines>, 6, 'lines';
+    record-file('file.text.json', $t<json>, id => $wid);
+    my $b = file('vendor/data.bin')<json>;
+    is-deeply $b<binary image text lines>, (True, Any, Any, Any), 'binary: no text';
+    record-file('file.binary.json', $b, id => $wid);
+    my $i = file('src/logo.png')<json>;
+    is-deeply $i<binary image text>, (True, 'png', Any), 'an image by its bytes';
+    record-file('file.image.json', $i, id => $wid);
+    record-file('logo.png', $PNG);
+    my $h = file('fixtures/huge.json')<json>;
+    is-deeply $h<too_large text binary>, (True, Any, False), 'over 1 MiB: too_large, no text';
+    record-file('file.too-large.json', $h, id => $wid);
+    my $l = file('src/latin1.txt')<json>;
+    is-deeply $l<lossy text>, (True, "caf\x[FFFD] au lait\n"), 'lossy: U+FFFD';
+    record-file('file.lossy.json', $l, id => $wid);
+    unless $WIN {
+        my $k = file('src/link-to-cart.ts');
+        is-deeply ($k<status>, $k<json><kind target text>), (200, ('link', 'cart.ts', Any)), 'a link inside: its target, never read';
+        record-file('file.link.json', $k<json>, id => $wid);
+    }
+    my $svg = file('src/icon.svg')<json>;
+    is-deeply $svg<binary image>, (False, Any), 'SVG is text';
+    ok $svg<text>.contains('<script>'), '…as a JSON string';
+    is file('src/page.html')<json><image>, Any, 'HTML is text';
+    is file('src/fake.png')<json><image>, Any, 'a .png holding HTML is no image';
+
+    my $img = get("$p/runs/$wid/files/image?path=src/logo.png");
+    is $img<status>, 200, 'E92: 200';
+    is-deeply $img<headers><content-type content-security-policy x-content-type-options cache-control>,
+        ('image/png', 'sandbox', 'nosniff', 'no-store'), 'type by bytes, CSP sandbox, nosniff, no-store';
+    is-deeply $img<bytes>, Buf.new($PNG.list), 'the bytes';
+    for <src/icon.svg src/page.html src/fake.png src/cart.ts> -> $f {
+        my $r = get("$p/runs/$wid/files/image?path=$f");
+        is-deeply ($r<status>, $r<json><error>), (400, 'Tako shows only PNG, JPEG, GIF and WebP images.'), "E92 refuses $f";
+        isnt $r<headers><content-type>, 'image/svg+xml', '…never as SVG';
+    }
+    $wt.add('src/big.png').spurt($PNG ~ Blob.new(0 xx (10 * 1024 * 1024)));
+    my $big = get("$p/runs/$wid/files/image?path=src/big.png");
+    is-deeply ($big<status>, $big<json><error>), (409, 'Too large to show; open it in your editor.'), 'over 10 MiB: 409';
+    $wt.add('src/big.png').unlink;
+}
+
+subtest 'E90 to E93: traversal, ignored, .git, links out, cross-site refused' => {
+    sub status(Str $q) { get("$p/runs/$wid/files/file?$q")<status> }
+    is status('path=..%2F..%2Fetc%2Fpasswd'), 400, 'an encoded ../: 400';
+    is status('path=%2Fetc%2Fpasswd'), 400, 'an absolute path: 400';
+    is status('path=src%2F..%2FREADME.md'), 400, 'a .. part: 400';
+    is status('path=src%00x'), 400, 'NUL: 400';
+    is status('path=%252e%252e%252fetc'), 404, 'double-encoded: a name nobody lists, 404';
+    is status('path=.git%2Fconfig'), 404, '.git/config: 404';
+    is status('path=.env'), 404, 'an ignored file: 404';
+    is status('path=src%2Fgenerated%2Fapi.js'), 404, 'a file in an ignored folder: 404';
+    is status('path=node_modules%2Fleft-pad.js'), 404, 'inside a linked folder: 404';
+    is status(''), 400, 'no path: 400';
+    unless $WIN {
+        my $r = get("$p/runs/$wid/files/file?path=src/shared");
+        is-deeply ($r<status>, $r<json><error>), (403, 'src/shared points outside this folder; Tako does not follow it.'),
+            'a link out: 403';
+        record-file('outside.json', $r<json>, id => $wid);
+    }
+    my $n = get("$p/runs/$wid/files/file?path=src/nope.ts");
+    is-deeply ($n<status>, $n<json><error>), (404, 'There is no file src/nope.ts here, or git ignores it.'), 'not listed: 404';
+    is $n<headers><x-content-type-options>, 'nosniff', 'nosniff on a refusal too';
+    record-file('not-listed.json', $n<json>, id => $wid);
+    my $x = get("$p/runs/$wid/files", sec-fetch-site => 'cross-site');
+    is $x<status>, 403, 'Sec-Fetch-Site cross-site: 403';
+    is get("$p/runs/$wid/files/image?path=src/logo.png", sec-fetch-site => 'same-site')<status>, 403, 'same-site: 403';
+    is get("$p/runs/$wid/files", sec-fetch-site => 'same-origin')<status>, 200, 'same-origin: 200';
+    is get("$p/runs/$wid/files", origin => 'http://evil.example')<status>, 403, 'another Origin: 403 (as today)';
+    is http-request($port, 'GET', "$p/runs/$wid/files", host => 'evil.example')<status>, 403, 'another Host: 403';
+    is http-request($port, 'POST', "$p/runs/$wid/files", body => {})<status>, 405, 'POST: 405';
+    is get("$p/runs/$wid/files/blame")<status>, 404, 'no such endpoint';
+    is get("$p/runs/nope/files")<status>, 404, 'no such run';
+}
+
+subtest 'E93: literal search, odd patterns, caps, ignored and linked never read' => {
+    sub search(Str $q, Str $more = '') { get("$p/runs/$wid/files/search?q={enc($q)}$more") }
+    my $r = search('applyCoupon');
+    is $r<status>, 200, '200';
+    my @paths = $r<json><matches>.map(*<path>).unique.sort;
+    is-deeply @paths.List, <fixtures/huge.json src/cart.ts src/coupon.ts src/page.html>, 'tracked and untracked; not .env, node_modules';
+    is $r<json><files>, 4, 'files';
+    my $m = $r<json><matches>.first(*<path> eq 'src/coupon.ts');
+    is-deeply $m<line text>, (1, 'export function applyCoupon(total: number, code: string) {'), 'line and text';
+    ok $r<json><matches>.first(*<path> eq 'fixtures/huge.json')<text>.ends-with('…'), 'a long line cut with …';
+    is $r<json><matches>.first(*<path> eq 'fixtures/huge.json')<text>.chars, 301, '…at 300 characters';
+    is-deeply $r<json><q case truncated>, ('applyCoupon', False, Any), 'q, case, not truncated';
+    is search('APPLYCOUPON')<json><files>, 4, 'not case-sensitive by default';
+    is search('APPLYCOUPON', '&case=1')<json><matches>.elems, 0, 'case=1';
+    record-file('search.json', search('applyCoupon(total')<json>, id => $wid);
+    my $l = search('the line');
+    is-deeply ($l<json><matches>.elems, $l<json><truncated>), (500, 'limit'), '500 matches, then limit';
+    record-file('search.limit.json', $l<json>, id => $wid);
+    is search('--help')<status>, 200, 'a leading -- is text';
+    is search('-e')<status>, 200, 'a leading -e is text';
+    is search('a.*b(')<json><matches>.elems, 0, 'regex meta is literal';
+    is search('(total')<json><files>, 2, 'a ( found literally';
+    is search('')<status>, 400, 'empty: 400';
+    is search("a\nb")<json><error>, 'Search for 1 to 200 characters on one line.', 'two lines: 400';
+    is search('x' x 201)<status>, 400, '201 characters: 400';
+    is search('x' x 200)<status>, 200, '200 characters: 200';
+    is search('../../shared')<json><matches>.elems, 0, 'a link is never read';
+}
+
+subtest 'E91, E93: git options as text and names, a folder swapped for a link out, an unreadable file' => {
+    sub search(Str $q) { get("$p/runs/$wid/files/search?q={enc($q)}") }
+    my $marker = $parent.add('pager-ran');
+    for "--open-files-in-pager=touch {$marker.absolute}", "-Otouch {$marker.absolute}", '--no-index', '-f/etc/passwd' -> $q {
+        is search($q)<status>, 200, "{$q.words.head}: searched as text";
+    }
+    nok $marker.e, 'no pager ran';
+    $wt.add('-n').spurt("dash-named file\n");
+    is-deeply search('dash-named')<json><matches>.map(*<path>).List, ('-n',), 'a file named -n is found';
+    is get("$p/runs/$wid/files/file?path=-n")<json><text>, "dash-named file\n", '…and read, never an option';
+    $wt.add('-n').unlink;
+    unless $WIN {
+        # A tracked folder replaced by a link out after git listed it (the index still names vendor/data.bin).
+        my $outside = $parent.add('outside');
+        $outside.mkdir;
+        $outside.add('data.bin').spurt("TOPSECRET\n");
+        $wt.add('vendor').rename($parent.add('vendor-kept'));
+        $outside.symlink($wt.add('vendor'));
+        my $r = get("$p/runs/$wid/files/file?path=vendor%2Fdata.bin");
+        is-deeply ($r<status>, $r<json><error>), (403, 'vendor points outside this folder; Tako does not follow it.'),
+            'a listed file under a folder now a link out: 403';
+        is search('TOPSECRET')<json><matches>.elems, 0, 'search never reads through it';
+        is get("$p/runs/$wid/files?dir=vendor")<status>, 404, 'E90 never lists inside it';
+        $wt.add('vendor').unlink;
+        $parent.add('vendor-kept').rename($wt.add('vendor'));
+        $wt.add('locked.txt').spurt("x\n");
+        $wt.add('locked.txt').chmod(0);
+        unless (try $wt.add('locked.txt').slurp).defined {   # root reads anyway
+            my $l = get("$p/runs/$wid/files/file?path=locked.txt");
+            is-deeply ($l<status>, $l<json><error>), (409, 'Tako cannot read locked.txt: Permission denied.'),
+                'a file the system refuses: 409, not 500';
+            is $l<headers><x-content-type-options>, 'nosniff', '…with nosniff';
+            is get("$p/runs/$wid/files/image?path=locked.txt")<status>, 409, 'E92 too';
+            record-file('unreadable.json', $l<json>, id => $wid);
+        }
+        $wt.add('locked.txt').chmod(0o644);
+        $wt.add('locked.txt').unlink;
+    }
+}
+
+# --- The main folder: a solo chat, the project root --------------------------------------------
+
+my $cid = '2026-12-10-solo-readme';
+my $chat = "start solo \{\n  task \"Tidy the README\"\n}\n\npipeline solo(task: text, context: text = \"\") \{\n"
+         ~ "  interactive stage work: claude <- task, context\n}\n";
+my $ta = snapshot($shop);
+$shop.add('README.md').spurt("# Shop\n\nA small shop.\n");
+my @c1 = init-line(), tool('toolu_c1', 'Edit', %( file_path => $shop.resolve.add('README.md').absolute, old_string => '#', new_string => '#' )),
+         result-line(cost => 0.05);
+my $tb = snapshot($shop);
+my $cdir = make-run($cid, $chat, (
+    %( type => 'run-started', pipeline => 'solo', parameters => %( task => 'Tidy the README', context => '' ),
+       skipped => [], conductor => 'tako' ),
+    %( type => 'block-started', block => 'work', exec => 1, performer => 'claude', session => '3d2f6e4a-3b5c-4d7e-8f9a-0b1c2d3e4f5a',
+       turn => 1, mode => 'manual', stream => 0, tree => $ta ),
+    %( type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1, cost => 0.05,
+       choices => [<answer accept>], tree => $tb ),
+    %( type => 'block-continued', block => 'work', exec => 1, reason => 'chat', turn => 2, mode => 'manual',
+       message => 'Add notes too', stream => 3, tree => $tb )));
+$cdir.add('blocks/work.1.turn-1.diff').spurt(tree-diff($shop, $ta, $tb)<diff>);
+$shop.add('notes.md').spurt("# Notes\n");
+$cdir.add('blocks/work.1.stream.jsonl').spurt(jsonl((|@c1, init-line(),
+    tool('toolu_c2', 'Agent', %( subagent_type => 'explore', description => 'Write notes' )),
+    task('b9e2f1a0c3', 'toolu_c2', 'explore'),
+    tool('toolu_c3', 'Write', %( file_path => $shop.resolve.add('notes.md').absolute, content => '# Notes' ),
+         parent => 'toolu_c2', agent => 'b9e2f1a0c3'),
+    result-line(cost => 0.07))));
+my $tc = snapshot($shop);
+$cdir.add('blocks/work.1.turn-2.diff').spurt(tree-diff($shop, $tb, $tc)<diff>);
+add-events($cdir, (%( type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 2, cost => 0.07,
+                      choices => [<answer accept>], tree => $tc ),));
+
+subtest 'A chat in the main folder: turn entries, one with agent; E90 on the main folder' => {
+    my $r = changes($cid);
+    is $r<status>, 200, '200';
+    is $r<json><tree>, 'main', 'tree main';
+    my %f = $r<json><files>.map({ .<path> => $_ });
+    is-deeply %f<README.md><by>.map(*<kind turn stage agent>.List).List, (('turn', 1, Any, Any),), 'README.md: turn 1';
+    is-deeply %f<notes.md><by>[0]<kind turn agent>, ('turn', 2, 'explore'), 'notes.md: turn 2 (explore)';
+    is-deeply %f<notes.md README.md>».<now>, ('new', 'modified'), 'now against HEAD';
+    record-file('main-chat/changes.json', $r<json>, id => $cid);
+    my $t = get("$p/runs/$cid/files");
+    is-deeply $t<json><tree root>, ('main', real($shop)), 'E90: the main folder (as Tako lists the project)';
+    is $t<json><entries>.first(*<name> eq 'README.md')<change>, 'modified', 'uncommitted changes highlighted';
+    record-file('main-chat/tree.root.json', $t<json>, id => $cid);
+    my $pr = get("$p/files");
+    is-deeply $pr<json><tree project>, ('main', Any), 'E90 {proj}: the main folder';
+    is $pr<json><entries>.first(*<name> eq 'notes.md')<change>, 'new', '…a new file';
+    is $pr<headers><x-content-type-options>, 'nosniff', 'nosniff';
+    record-file('project.tree.root.json', $pr<json>);
+    is get("$p/files/file?path=README.md")<json><text>, "# Shop\n\nA small shop.\n", 'E91 {proj}';
+    is get("$p/files/search?q=small")<json><files>, 1, 'E93 {proj}';
+    # A change in the main folder no turn's diff names: not this run's.
+    $shop.add('scratch.txt').spurt("mine\n");
+    my $u = changes($cid);
+    is-deeply $u<json><files>.first(*<path> eq 'scratch.txt')<by>.map(*<kind>).List, ('uncommitted',),
+        'E94: a change no diff names is uncommitted';
+    record-file('main-chat/changes.uncommitted.json', $u<json>, id => $cid);
+    $shop.add('scratch.txt').unlink;
+}
+
+# --- A conducted run (ADR-033) -----------------------------------------------------------------
+
+my $kid = '2026-12-10-feature-conducted';
+my $kwt = make-worktree($kid);
+my $kdir = make-run($kid, "start feature \{\n  task \"Add coupons to the cart\"\n  conductor session\n}\n\n"
+                          ~ "pipeline feature(task: text) \{\n  stage fix: raku-engineer <- task\n}\n", (
+    %( type => 'run-started', pipeline => 'feature', conductor => 'session',
+       conductor_prompt => %( file => 'conductor.md', hash => 'sha256:4be1c0de' ),
+       parameters => %( task => 'Add coupons to the cart' ), skipped => [] ),
+    %( type => 'worktree-created', path => $kwt.absolute, branch => "tako/$kid", :$base, head => $base,
+       setup => [|($WIN ?? () !! (%( path => 'node_modules', how => 'link' ),))] )));
+my $k0 = snapshot($kwt, exclude => @links);
+$kwt.add('src/cart.ts').spurt("export const cart = 2;\n");
+$kwt.add('src/coupon.ts').spurt("export const coupon = 1;\n");
+my @k1 = init-line(),
+         tool('toolu_k1', 'Agent', %( subagent_type => 'stage-fix', description => 'Fix the cart' )),
+         task('d1a1b2c3d4', 'toolu_k1', 'stage-fix'),
+         tool('toolu_k2', 'Edit', %( file_path => $kwt.add('src/cart.ts').absolute ), parent => 'toolu_k1', agent => 'd1a1b2c3d4'),
+         tool('toolu_k3', 'Agent', %( subagent_type => 'explore' ), parent => 'toolu_k1', agent => 'd1a1b2c3d4'),
+         task('e2b2c3d4e5', 'toolu_k3', 'explore'),
+         tool('toolu_k4', 'Write', %( file_path => $kwt.add('src/coupon.ts').absolute ), parent => 'toolu_k3', agent => 'e2b2c3d4e5'),
+         result-line(cost => 0.3);
+my $k1 = snapshot($kwt, exclude => @links);
+$kdir.add('blocks/conductor.1.turn-1.diff').spurt(tree-diff($kwt, $k0, $k1)<diff>);
+$kwt.add('package-lock.json').spurt("\{}\n");
+$kdir.add('blocks/conductor.1.stream.jsonl').spurt(jsonl((|@k1, init-line(),
+    tool('toolu_k5', 'Bash', %( command => 'npm install' )), result-line(cost => 0.4))));
+my $k2 = snapshot($kwt, exclude => @links);
+$kdir.add('blocks/conductor.1.turn-2.diff').spurt(tree-diff($kwt, $k1, $k2)<diff>);
+add-events($kdir, (
+    %( type => 'block-started', block => 'conductor', exec => 1, performer => 'claude', session => '4e3a7f5b-4c6d-4e8f-9a0b-1c2d3e4f5a6b',
+       turn => 1, mode => 'manual', stream => 0, prompt_file => 'conductor.md', tree => $k0 ),
+    %( type => 'block-waiting', block => 'conductor', exec => 1, reason => 'turn', turn => 1, choices => [<answer accept>], tree => $k1 ),
+    %( type => 'block-continued', block => 'conductor', exec => 1, reason => 'chat', turn => 2, mode => 'manual',
+       message => 'Install it', stream => @k1.elems, tree => $k1 ),
+    %( type => 'block-waiting', block => 'conductor', exec => 1, reason => 'turn', turn => 2, choices => [<answer accept>], tree => $k2 )));
+
+subtest 'A conducted run: the stage from stage-<id>, a command with stage null' => {
+    my $r = changes($kid);
+    is $r<status>, 200, '200';
+    my %f = $r<json><files>.map({ .<path> => .<by>[0] });
+    is-deeply %f<src/cart.ts><kind block turn stage agent>, ('stage', 'conductor', 1, 'fix', 'raku-engineer'), 'stage-fix: stage fix';
+    is-deeply %f<src/coupon.ts><kind stage agent>, ('subagent', 'fix', 'explore'), 'explore under stage-fix';
+    is-deeply %f<package-lock.json><kind turn stage agent>, ('command', 2, Any, Any), 'a command in turn 2: stage null';
+    record-file('conducted-run/changes.json', $r<json>, id => $kid);
+}
+
+# --- After the end commit, merged, discarded, missing, ready ----------------------------------
+
+subtest 'after: hand edits after the end commit' => {
+    sh($wt, 'add', '-A', '--', '.', |@links.map({ ":(exclude)$_" }));
+    sh($wt, 'commit', '-q', '-m', 'Tako run');
+    my $end = sh($wt, 'rev-parse', 'HEAD').trim;
+    $wdir.add('result.diff').spurt(sh($wt, 'diff', $base, $end));
+    add-events($wdir, (%( type => 'worktree-committed', commit => $end,
+                          files => <package-lock.json src/cart.ts src/coupon.ts src/old-cart.ts> ),
+                       %( type => 'run-finished', duration => 140, cost => 0.6 )));
+    $wt.add('README.md').spurt("# Shop\n\nEdited by hand.\n");
+    my $r = changes($wid);
+    my %f = $r<json><files>.map({ .<path> => $_ });
+    is-deeply %f<README.md><by>.map(*<kind>).List, ('after',), 'README.md: changed after the run ended';
+    is %f<README.md><now>, 'modified', 'now modified';
+    is %f<src/cart.ts><by>.elems, 2, 'the stages still named';
+    record-file('worktree-run/changes.after.json', $r<json>, id => $wid);
+    record-run('worktree-run', $wdir, $wid);
+}
+
+subtest 'merged and removed: 409 with gone; E94 still answers' => {
+    sh($shop, 'worktree', 'remove', '--force', $wt.absolute);
+    add-events($wdir, (%( type => 'worktree-merged', into => 'main', onto => $base, commit => $base ),
+                       %( type => 'worktree-removed' )));
+    my $r = get("$p/runs/$wid/files");
+    is-deeply ($r<status>, $r<json><gone>), (409, 'merged'), '409 merged';
+    is $r<json><error>, "This run's worktree is gone: it was merged into main on 10 Dec. Its changes are kept as diffs.", 'the text';
+    record-file('gone-merged.json', $r<json>, id => $wid);
+    is get("$p/runs/$wid/files/search?q=x")<status>, 409, 'no search';
+    is get("$p/runs/$wid/files/file?path=README.md")<status>, 409, 'no file';
+    my $c = changes($wid);
+    is-deeply ($c<status>, $c<json><gone tree>), (200, ('merged', 'worktree')), 'E94: 200, gone merged';
+    my %f = $c<json><files>.map({ .<path> => $_ });
+    is-deeply %f<src/old-cart.ts src/coupon.ts src/cart.ts>».<now>, ('deleted', 'new', 'modified'), 'now from the end commit and result.diff';
+    is %f<src/cart.ts><by>.elems, 2, 'by from the kept diffs';
+}
+
+subtest 'discarded, missing, ready, imported' => {
+    add-events($kdir, (%( type => 'worktree-discarded' ),));
+    my $d = get("$p/runs/$kid/files");
+    is-deeply ($d<status>, $d<json><gone>), (409, 'discarded'), 'discarded: 409';
+    like $d<json><error>, /'discarded on 10 Dec'/, '…with its day';
+    my $mid = '2026-12-10-feature-missing';
+    make-run($mid, $feature, (
+        %( type => 'run-started', pipeline => 'feature', parameters => %( task => 'x' ), skipped => [], conductor => 'tako' ),
+        %( type => 'worktree-created', path => $home.add('.tako/worktrees/gone-folder').absolute, branch => "tako/$mid",
+           :$base, head => $base, setup => [] ),
+        %( type => 'block-started', block => 'build', exec => 1, performer => 'raku-engineer' )));
+    is get("$p/runs/$mid/files")<json><gone>, 'missing', 'missing folder: gone missing';
+    my $rid = '2026-12-10-feature-ready';
+    make-run($rid, $feature, ());
+    my $ready = get("$p/runs/$rid/files");
+    is-deeply ($ready<status>, $ready<json><gone error>), (409, ('none', 'This run has no files yet.')), 'ready: none';
+}
+
+done-testing;

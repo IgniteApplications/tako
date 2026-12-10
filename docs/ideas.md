@@ -4,6 +4,7 @@ Parked ideas. Built ones are at the bottom, one line each.
 
 ## Open
 
+- **Security fix, do soon: E18 attachments serve repository .html/.svg raw at Tako's origin** (constraint check 2026-12-10, [files-panel-constraints.md](notes/files-panel-constraints.md) finding 5): `%TYPES` (Server.rakumod:120-125) sends `text/html` and `image/svg+xml` at :3422, so a script in an attached file runs with Tako's power to POST runs. Send them with `Content-Security-Policy: sandbox` + `X-Content-Type-Options: nosniff`, or as a download (`Content-Disposition: attachment`).
 - **Rewind and @-mentions in chat** (maintainer, 2026-12-01; parked 2026-12-04, not needed yet): both in README "Not built yet". (1) Rewind: pick an earlier message, drop everything after it, optionally roll the worktree back (Claude Code: Esc Esc, `/rewind`). (2) `@` autocompletes files and folders (E56 can feed it) and `@agent-name`. Rewind is the bigger win; check how `claude -p --resume` forks from an earlier message; architect + challenger first.
 - **Connectors for other AI providers** (maintainer, 2026-11-27; README says "coming soon"): today every chat and stage runs through Claude Code (lib/Tako/Claude.rakumod is the only performer). ACP checked 2026-12-01 (docs/notes/acp-constraints.md): keep Claude direct, add one ACP v1 performer. Wanted: Codex, Gemini CLI, GitHub Copilot (check an ACP adapter exists). Needs an ADR. Parked until he wants a non-Claude agent.
 - **Real parallel running** (maintainer, 2026-11-28; parked from Builder v2, ADR-022): a `parallel` runs its blocks one after another, read-only (R2, runner.md:376), so the canvas offers no parallel. Run the blocks at once (own worktree each, or still read-only), then `wrap-parallel` and "Run in parallel with…" on the canvas.
@@ -33,6 +34,7 @@ Parked ideas. Built ones are at the bottom, one line each.
 - **Spend of a cut-off turn** (backend QA, 2026-12-04): a killed turn's open messages are counted in the next turn's share. Drop them at `system/init` once a probe shows whether the resumed session's `total_cost_usd` includes the killed turn.
 - **A hand-written schedule `days` value is listed but never counted** (UX, 2026-12-06): `days: "every day"` typed into schedules.json shows in the Schedules list but is neither fired, counted in `! N` nor announced. read-schedules should reject an unknown `days` with a 409, as it does for a missing `time` (ADR-045).
 - **"unhandled Failure detected in DESTROY" noise in tests** (backend QA, 2026-12-10): t/39-builder-v2.rakutest:503 (test code) and Claude.rakumod:440 `exec-totals` print it; the runner lock one is fixed (`so $fh.lock(...)`).
+- **Check runner.lock semantics in one process** (CI repro, 2026-12-10): t/63 showed a second Runner on a run whose lock the server holds behaving differently on macOS (symlinked TMPDIR) than on Linux, and its release possibly dropping the server's lock. Confirm whether `IO::Handle.lock` is flock- or fcntl-like on each OS and that no server path opens a second Runner on a held run.
 
 ## From the tool research (2026-11-29)
 
@@ -40,7 +42,7 @@ Parked ideas. Built ones are at the bottom, one line each.
 
 Looked at JetBrains Air, n8n, Conductor, Cursor 3, GitHub Agent HQ and Imbue Sculptor. Ranked by "never open VS Code"; 11 ideas skipped because Tako has them or they are parked above. Sources in each line.
 
-2. **Files panel: browse, search, open, edit** (Air [tools](https://www.jetbrains.com/help/air/tools.html); M): a tree, find-in-files and the builder's CodeMirror editor, per project and per run's worktree.
+2. **Files panel: browse, search, open, edit** (Air [tools](https://www.jetbrains.com/help/air/tools.html); M): a tree, find-in-files and the builder's CodeMirror editor, per project and per run's worktree. Read-only v1 designed 2026-12-10 (ADR-048, api.md §49); editing is the next slice.
 3. **Terminal tab in the main folder or a run's worktree** (Air, [Conductor](https://www.conductor.build/docs/guides/parallel-agents/run-multiple-claude-code-sessions); L): xterm.js plus a pty behind the server, 127.0.0.1 only; needs a security review.
 5. **Push and open a PR from the result panel, with CI status** (Conductor, Cursor 3, GitHub Agent HQ; M): `gh pr create`, then checks and review comments, "Fix it" opens a chat.
 7. **Reviewer findings as line comments you accept or dismiss** (Air [agentic review](https://www.jetbrains.com/help/air/agentic-review.html); S, builds on #1).
@@ -82,6 +84,7 @@ Looked at JetBrains Air, n8n, Conductor, Cursor 3, GitHub Agent HQ and Imbue Scu
 - Desktop notification and `(N) Tako` in the tab title when a run waits (research #10) — ADR-046 (2026-12-06 to 2026-12-08; with no page open, tako fire opens the page)
 - A page tako fire opens shows a banner for what opened it (`new=1`); a dot on the tab icon; a bell hint in the Schedule panel — ADR-046 (2026-12-08)
 - Priority and to-dos per run and pipeline — ADR-047 (2026-12-10)
+- Files panel, read-only, with "changed by" per stage and subagent — ADR-048 (2026-12-10)
 
 ## Dropped
 

@@ -559,13 +559,20 @@ subtest '.tako/.gitignore and session folders' => {
     my $main = project-dir(repo => $repo, :$home);
     $repo.add('.git').mkdir;
     my $wt-dir = path-id(worktrees-home($repo, :$home)) ~ '-r2';
-    for $main, $main.parent.add("{$main.basename}--tako-worktrees-r1"), $main.parent.add($wt-dir),
-        $main.parent.add("{$main.basename}--claude-worktrees-x"), $main.parent.add("{$main.basename}-other") -> $d {
-        $d.mkdir;
-        $d.add("{$d.basename.chars}.jsonl").spurt("\n");
+    # The worktree folder's name holds TMPDIR twice; a long TMPDIR makes it longer than
+    # one folder name may be (255 bytes), so the folders cannot be made here.
+    if $wt-dir.encode.bytes > 255 {
+        skip "TMPDIR too long for the worktree's session folder name ({$wt-dir.encode.bytes} bytes)", 1;
     }
-    is session-files(repo => $repo, :$home).elems, 4,
-        'tako sessions reads the worktree folders too: ~/.tako/worktrees/<project-id>/<id>, old in-repo ones, Claude Code\'s';
+    else {
+        for $main, $main.parent.add("{$main.basename}--tako-worktrees-r1"), $main.parent.add($wt-dir),
+            $main.parent.add("{$main.basename}--claude-worktrees-x"), $main.parent.add("{$main.basename}-other") -> $d {
+            $d.mkdir;
+            $d.add("{$d.basename.chars}.jsonl").spurt("\n");
+        }
+        is session-files(repo => $repo, :$home).elems, 4,
+            'tako sessions reads the worktree folders too: ~/.tako/worktrees/<project-id>/<id>, old in-repo ones, Claude Code\'s';
+    }
 }
 
 # --- Hand edits, force, the new place -----------------------------------------------------

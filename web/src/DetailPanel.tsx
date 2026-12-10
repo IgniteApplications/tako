@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import type { AnswerMore, Block, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, LiveMessage, TakoEvent } from './contract';
 import type { BlockView } from './fold';
 import { blockHistory } from './history';
@@ -6,7 +6,8 @@ import { CHOICE_LABEL, blockTitle, clockTime, statusIcon, statusWords } from './
 import { ChatView, type LoadFile, type OpenLiveText } from './ChatView';
 import type { Repo } from './alsoProjects';
 import { Badge } from './Badge';
-import { DiffText } from './DiffText';
+import { DiffTargetContext, DiffText } from './DiffText';
+import type { DiffTarget } from './files';
 import { CommentBar, CommentsContext, useDrafts, type CommentsApi } from './DiffComments';
 import { commentCount, formatComments, type LineComment } from './comments';
 import { Markdown } from './Markdown';
@@ -98,6 +99,8 @@ export interface DetailPanelProps {
   commentsKey?: string | null;
   /** A gate outside a loop that tests it: Reject stops the run (runner.md R1). */
   rejectStops?: boolean;
+  /** The diff of this block a Files "changed by" line opened (api.md §49.8): shown open, scrolled to the file. */
+  diffTarget?: DiffTarget | null;
   /** E54 from this stage (api.md §30): offered on a stage of a finished or stopped run; null otherwise. */
   onRunAgain?: ((text: string, force: boolean) => Promise<void>) | null;
 }
@@ -111,6 +114,8 @@ function ResultFile({ title, repo = null, handle, block, exec, kind, load }: {
 }) {
   // A diff shown at a waiting gate takes comments (they become Reject's message); elsewhere it shows its numbers only.
   const key = `${block}/${exec}/${kind}`;
+  const target = useContext(DiffTargetContext);
+  const scrollTo = kind === 'diff' && target !== null && target.block === block && target.exec === exec ? target : null;
   const [file, setFile] = useState<{ key: string; text: string | null; error: string | null } | null>(null);
   /** Read again once Tako is back, when it failed only because Tako was stopped (api.md §37.5). */
   const fileBack = useAgain(file?.error === STOPPED);
@@ -132,7 +137,7 @@ function ResultFile({ title, repo = null, handle, block, exec, kind, load }: {
       {file.error !== null ? (
         <p role="alert" className={styles.error}>{file.error}</p>
       ) : kind === 'diff' ? (
-        <DiffText text={file.text ?? ''} id={`${block}/${exec}/${repo ?? ''}`} repo={handle} />
+        <DiffText text={file.text ?? ''} id={`${block}/${exec}/${repo ?? ''}`} repo={handle} scrollTo={scrollTo} />
       ) : file.text?.trim() ? (
         <Markdown text={file.text} />
       ) : (
@@ -144,9 +149,11 @@ function ResultFile({ title, repo = null, handle, block, exec, kind, load }: {
 
 /** An earlier execution's output and diff (E9, E10), read once opened: a rerun or a new round keeps them (api.md §30). */
 function EarlierResult({ block, exec, imported, load }: { block: string; exec: number; imported: boolean; load: LoadFile }) {
-  const [open, setOpen] = useState(false);
+  const target = useContext(DiffTargetContext);
+  // Opened by itself when a Files "changed by" line names this execution.
+  const [open, setOpen] = useState(target !== null && target.block === block && target.exec === exec);
   return (
-    <details className={styles.more} onToggle={(ev) => setOpen(ev.currentTarget.open)}>
+    <details className={styles.more} open={open} onToggle={(ev) => setOpen(ev.currentTarget.open)}>
       <summary>Output and diff of {block}.{exec}</summary>
       {open && (
         <>
@@ -199,7 +206,7 @@ export function DetailPanel(props: DetailPanelProps) {
   const {
     block, view, events, exec, inputs, loadFile, prompt, imported, conversation, attachmentUrl, layout,
     sentFor, actionError, focusFirst, onClose, onExpand, onBack, onAnswer, onContinue, onInterrupt, onType,
-    commentsKey = null, rejectStops = false, onRunAgain = null,
+    commentsKey = null, rejectStops = false, onRunAgain = null, diffTarget = null,
   } = props;
   const [text, setText] = useState('');
   const panel = useRef<HTMLElement>(null);
@@ -289,175 +296,180 @@ export function DetailPanel(props: DetailPanelProps) {
   const stopsWarning = rejectStops ? 'Reject stops the run, so no agent gets these comments.' : null;
 
   return (
-    <aside
-      ref={panel}
-      className={`${styles.panel} ${focus ? styles.focus : ''}`}
-      data-panel
-      aria-label={`Details of ${block.id}`}
-      onChange={onType}
-    >
-      <div className={styles.column}>
-        <header className={styles.head}>
-          <h2>{blockTitle(block)}</h2>
-          {focus ? (
-            <button type="button" className={styles.headButton} data-close onClick={onBack}>Back to pipeline</button>
-          ) : (
-            <span className={styles.headButtons}>
-              <button type="button" className={styles.headButton} onClick={onExpand}>Expand</button>
-              <button type="button" data-close onClick={onClose} aria-label="Close">×</button>
-            </span>
+    <DiffTargetContext.Provider value={diffTarget}>
+      <aside
+        ref={panel}
+        className={`${styles.panel} ${focus ? styles.focus : ''}`}
+        data-panel
+        aria-label={`Details of ${block.id}`}
+        onChange={onType}
+      >
+        <div className={styles.column}>
+          <header className={styles.head}>
+            <h2>{blockTitle(block)}</h2>
+            {focus ? (
+              <button type="button" className={styles.headButton} data-close onClick={onBack}>Back to pipeline</button>
+            ) : (
+              <span className={styles.headButtons}>
+                <button type="button" className={styles.headButton} onClick={onExpand}>Expand</button>
+                <button type="button" data-close onClick={onClose} aria-label="Close">×</button>
+              </span>
+            )}
+          </header>
+          <p className={styles.status}>
+            <span aria-hidden="true">{statusIcon(view)}</span> {statusWords(view)}
+          </p>
+          {view.asked !== null && <p className={styles.where} data-model>{detailModel(view.asked, view.model, runChoice(events, block.id))}</p>}
+          {accounts && block.kind === 'stage' && stageAccountWords([...accounts], events, block.id) !== null && (
+            <p className={styles.where} data-account>{stageAccountWords([...accounts], events, block.id)}</p>
           )}
-        </header>
-        <p className={styles.status}>
-          <span aria-hidden="true">{statusIcon(view)}</span> {statusWords(view)}
-        </p>
-        {view.asked !== null && <p className={styles.where} data-model>{detailModel(view.asked, view.model, runChoice(events, block.id))}</p>}
-        {accounts && block.kind === 'stage' && stageAccountWords([...accounts], events, block.id) !== null && (
-          <p className={styles.where} data-account>{stageAccountWords([...accounts], events, block.id)}</p>
-        )}
 
-        {ownWait?.text && <p className={styles.waitText}>{ownWait.text}</p>}
-        {ownWait?.choices.includes('answer') && (
-          <form
-            className={styles.answer}
-            onSubmit={(ev) => {
-              ev.preventDefault();
-              send();
-            }}
-          >
-            <textarea
-              value={text}
-              onChange={(ev) => setText(ev.target.value)}
-              onKeyDown={(ev) => {
-                if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
-                  ev.preventDefault();
-                  send();
-                }
+          {ownWait?.text && <p className={styles.waitText}>{ownWait.text}</p>}
+          {ownWait?.choices.includes('answer') && (
+            <form
+              className={styles.answer}
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                send();
               }}
-              rows={3}
-              aria-label="Your answer"
-            />
-            <button type="submit" disabled={!text.trim() || sent}>Answer</button>
-          </form>
-        )}
-        {gateWait && rejectText !== null && (
-          <div className={styles.answer}>
-            <span aria-hidden="true">Reject message</span>
-            <textarea ref={rejectBox} aria-label="Reject message" value={rejectText} rows={6} onChange={(ev) => setRejectText(ev.target.value)} />
-            {stopsWarning && <p className={styles.warn}>{stopsWarning}</p>}
-          </div>
-        )}
-        {ownWait && confirm !== null && (
-          <div
-            role="group"
-            aria-label={confirm === 'reject' ? 'Reject without the comments?' : 'Approve and drop the comments?'}
-            className={styles.confirm}
-          >
-            <p>{confirm === 'reject' ? `Reject without ${commentCount(drafted)}?` : `Approve and drop ${commentCount(shownCount)}?`}</p>
-            <div className={styles.choices}>
-              {confirm === 'reject' ? (
-                <>
-                  <button type="button" data-choice disabled={sent} onClick={() => addAndReject(ownWait)}>Add and reject</button>
-                  <button type="button" data-choice disabled={sent} onClick={() => answerGate('reject', ownWait, rejectText?.trim() ?? '')}>Reject without them</button>
-                </>
-              ) : (
-                <button type="button" data-choice disabled={sent} onClick={() => answerGate('approve', ownWait, '')}>Approve and drop</button>
-              )}
-              <button type="button" onClick={() => setConfirm(null)}>Cancel</button>
+            >
+              <textarea
+                value={text}
+                onChange={(ev) => setText(ev.target.value)}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
+                    ev.preventDefault();
+                    send();
+                  }
+                }}
+                rows={3}
+                aria-label="Your answer"
+              />
+              <button type="submit" disabled={!text.trim() || sent}>Answer</button>
+            </form>
+          )}
+          {gateWait && rejectText !== null && (
+            <div className={styles.answer}>
+              <span aria-hidden="true">Reject message</span>
+              <textarea ref={rejectBox} aria-label="Reject message" value={rejectText} rows={6} onChange={(ev) => setRejectText(ev.target.value)} />
+              {stopsWarning && <p className={styles.warn}>{stopsWarning}</p>}
             </div>
-          </div>
-        )}
-        {ownWait && confirm === null && ownWait.choices.some((c) => c !== 'answer') && (
-          <div className={styles.choices}>
-            {ownWait.choices.filter((c) => c !== 'answer').map((c) => (
-              <button key={c} type="button" data-choice disabled={sent} onClick={() => choose(c, ownWait)}>{CHOICE_LABEL[c]}</button>
-            ))}
-          </div>
-        )}
-        {shownError(actionError) && <p role="alert" className={styles.error}>{actionError}</p>}
-        {onRunAgain && <RunAgain key={block.id} stage={block.name ?? block.id} version={events.length} onRun={onRunAgain} />}
-
-        {conversation ? (
-          <>
-            {/* Open by itself once the block was run again (api.md §30): its earlier executions are there. */}
-            <details className={styles.more} open={events.some((e) => e.type === 'run-rewound' && e.blocks.includes(block.id))}>
-              <summary>Source and history</summary>
-              <SourceAndHistory {...props} />
-            </details>
-            <ChatView
-              key={conversation.exec}
-              block={block.id}
-              exec={conversation.exec}
-              events={events}
-              view={view}
-              firstMessage={conversation.firstMessage}
-              open={conversation.open}
-              reopen={conversation.reopen}
-              loadFile={loadFile}
-              attachmentUrl={attachmentUrl}
-              sentFor={sentFor}
-              canContinue={conversation.canContinue}
-              root={conversation.root}
-              repos={conversation.repos}
-              unsent={conversation.unsent}
-              onUnsent={conversation.onUnsent}
-              onMessages={conversation.onMessages}
-              showCard={conversation.showCard}
-              gates={conversation.gates}
-              showAsk={conversation.showAsk}
-              comments={imported ? null : comments}
-              gone={conversation.gone ?? null}
-              compose={conversation.compose}
-              startsRound={conversation.startsRound ?? null}
-              onAnswer={onAnswer}
-              onContinue={onContinue}
-              onInterrupt={onInterrupt}
-            />
-          </>
-        ) : (
-          <CommentsContext.Provider value={gateComments}>
-            {inputs.map((i) => (
-              <ResultFile
-                key={`${i.block}/${i.kind}`}
-                title={`${i.kind === 'diff' ? 'Diff' : 'Output'} of ${i.block}`}
-                repo={i.repo ?? null}
-                handle={i.handle}
-                block={i.block}
-                exec={i.exec}
-                kind={i.kind}
-                load={loadFile}
-              />
-            ))}
-            {gateComments && drafted > 0 && (
-              <CommentBar
-                buttons={[{ label: `Add ${commentCount(drafted)} to Reject`, onSend: fillReject }]}
-                blocked={null}
-                warning={rejectText === null ? stopsWarning : null}
-              />
-            )}
-            {hasResults && exec !== null && (
-              <>
-                <ResultFile title="Output" block={block.id} exec={exec} kind="output" load={loadFile} />
-                {imported ? (
-                  <section aria-label="Diff">
-                    <h3>Diff</h3>
-                    <p className={styles.none}>No diff (imported)</p>
-                  </section>
+          )}
+          {ownWait && confirm !== null && (
+            <div
+              role="group"
+              aria-label={confirm === 'reject' ? 'Reject without the comments?' : 'Approve and drop the comments?'}
+              className={styles.confirm}
+            >
+              <p>{confirm === 'reject' ? `Reject without ${commentCount(drafted)}?` : `Approve and drop ${commentCount(shownCount)}?`}</p>
+              <div className={styles.choices}>
+                {confirm === 'reject' ? (
+                  <>
+                    <button type="button" data-choice disabled={sent} onClick={() => addAndReject(ownWait)}>Add and reject</button>
+                    <button type="button" data-choice disabled={sent} onClick={() => answerGate('reject', ownWait, rejectText?.trim() ?? '')}>Reject without them</button>
+                  </>
                 ) : (
-                  <ResultFile title="Diff" block={block.id} exec={exec} kind="diff" load={loadFile} />
+                  <button type="button" data-choice disabled={sent} onClick={() => answerGate('approve', ownWait, '')}>Approve and drop</button>
                 )}
-              </>
-            )}
-            {prompt !== null && (
-              <section aria-label="Prompt">
-                <h3>Prompt</h3>
-                <pre className={styles.output}>{prompt}</pre>
-              </section>
-            )}
-            <SourceAndHistory {...props} />
-          </CommentsContext.Provider>
-        )}
-      </div>
-    </aside>
+                <button type="button" onClick={() => setConfirm(null)}>Cancel</button>
+              </div>
+            </div>
+          )}
+          {ownWait && confirm === null && ownWait.choices.some((c) => c !== 'answer') && (
+            <div className={styles.choices}>
+              {ownWait.choices.filter((c) => c !== 'answer').map((c) => (
+                <button key={c} type="button" data-choice disabled={sent} onClick={() => choose(c, ownWait)}>{CHOICE_LABEL[c]}</button>
+              ))}
+            </div>
+          )}
+          {shownError(actionError) && <p role="alert" className={styles.error}>{actionError}</p>}
+          {onRunAgain && <RunAgain key={block.id} stage={block.name ?? block.id} version={events.length} onRun={onRunAgain} />}
+
+          {conversation ? (
+            <>
+              {/* Open by itself once the block was run again (api.md §30), or a Files line names an earlier execution. */}
+              <details
+                className={styles.more}
+                open={events.some((e) => e.type === 'run-rewound' && e.blocks.includes(block.id)) || (diffTarget !== null && diffTarget.exec !== conversation.exec)}
+              >
+                <summary>Source and history</summary>
+                <SourceAndHistory {...props} />
+              </details>
+              <ChatView
+                key={conversation.exec}
+                block={block.id}
+                exec={conversation.exec}
+                events={events}
+                view={view}
+                firstMessage={conversation.firstMessage}
+                open={conversation.open}
+                reopen={conversation.reopen}
+                loadFile={loadFile}
+                attachmentUrl={attachmentUrl}
+                sentFor={sentFor}
+                canContinue={conversation.canContinue}
+                root={conversation.root}
+                repos={conversation.repos}
+                unsent={conversation.unsent}
+                onUnsent={conversation.onUnsent}
+                onMessages={conversation.onMessages}
+                showCard={conversation.showCard}
+                gates={conversation.gates}
+                showAsk={conversation.showAsk}
+                comments={imported ? null : comments}
+                gone={conversation.gone ?? null}
+                compose={conversation.compose}
+                startsRound={conversation.startsRound ?? null}
+                onAnswer={onAnswer}
+                onContinue={onContinue}
+                onInterrupt={onInterrupt}
+              />
+            </>
+          ) : (
+            <CommentsContext.Provider value={gateComments}>
+              {inputs.map((i) => (
+                <ResultFile
+                  key={`${i.block}/${i.kind}`}
+                  title={`${i.kind === 'diff' ? 'Diff' : 'Output'} of ${i.block}`}
+                  repo={i.repo ?? null}
+                  handle={i.handle}
+                  block={i.block}
+                  exec={i.exec}
+                  kind={i.kind}
+                  load={loadFile}
+                />
+              ))}
+              {gateComments && drafted > 0 && (
+                <CommentBar
+                  buttons={[{ label: `Add ${commentCount(drafted)} to Reject`, onSend: fillReject }]}
+                  blocked={null}
+                  warning={rejectText === null ? stopsWarning : null}
+                />
+              )}
+              {hasResults && exec !== null && (
+                <>
+                  <ResultFile title="Output" block={block.id} exec={exec} kind="output" load={loadFile} />
+                  {imported ? (
+                    <section aria-label="Diff">
+                      <h3>Diff</h3>
+                      <p className={styles.none}>No diff (imported)</p>
+                    </section>
+                  ) : (
+                    <ResultFile title="Diff" block={block.id} exec={exec} kind="diff" load={loadFile} />
+                  )}
+                </>
+              )}
+              {prompt !== null && (
+                <section aria-label="Prompt">
+                  <h3>Prompt</h3>
+                  <pre className={styles.output}>{prompt}</pre>
+                </section>
+              )}
+              <SourceAndHistory {...props} />
+            </CommentsContext.Provider>
+          )}
+        </div>
+      </aside>
+    </DiffTargetContext.Provider>
   );
 }
