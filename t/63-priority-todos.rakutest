@@ -93,7 +93,8 @@ subtest 'todo-change: limits, ids, gone, unchanged' => {
     is-deeply %c<event>, %( op => 'add', todo => %c<todo>, text => 'Check mobile Safari' ), '...the text trimmed';
     nok %c<todo> eq any(<t-aaaaaa t-bbbbbb t-cccccc>), '...never one this list used';
     for '', '   ', 'x' x 201, "two\nlines", "tab\there", "cr\r\nlf", "nul\x[0]here", "line\x[2028]sep", "nel\x[85]x", 42 -> $t {
-        is todo-change({ op => 'add', text => $t }, @l)<error>, TEXT-RULE, "text {$t.raku.substr(0, 20)}: 400";
+        is todo-change({ op => 'add', text => $t }, @l)<error>, TEXT-RULE,   # .raku keeps U+2028 raw; prove6 breaks the TAP line there
+           "text {$t.raku.substr(0, 20).subst(/<:Zl + :Zp>/, { '\x[' ~ .ord.base(16) ~ ']' }, :g)}: 400";
     }
     ok todo-change({ op => 'add', text => 'x' x 200 }, @l)<event>, '200 characters is fine';
     ok todo-change({ op => 'add', text => "\x[1F469]\x[200D]\x[1F4BB]" x 200 }, @l)<event>, '200 graphemes is fine';
@@ -450,11 +451,13 @@ subtest 'E86, E87 on hand-made runs: every op, limits, gone, unchanged; ready, s
     is-deeply $row<todos>, %( open => 1, done => 1 ), 'E1: one open, one done';
     is $row<state>, 'waiting', 'the run state unchanged';
     # The fixture's last event: a check of the deleted id, written by hand (the fold skips it).
-    my $hand = Tako::Runner.new(dir => run-of('todos-all-ops'), project => $shop, graph => {}, :$home);
-    $hand.todo(%( op => 'check', todo => $c ));
-    $hand.release;
+    # Straight to the log: the run is waiting, so the server's runner holds runner.lock
+    # (api.md §48.4, as E71). A second Runner here is refused wherever its lock path is the
+    # server's; only a symlinked TMPDIR (macOS /var) let it through, and its release then
+    # dropped the server's lock too.
+    Tako::EventLog.new(path => run-of('todos-all-ops').add('events.jsonl')).append(%( type => 'run-todo', op => 'check', todo => $c ));
     is-deeply e1-row($id)<todos>, %( open => 1, done => 1 ), 'a check of a deleted id: skipped';
-    ok lock-free(run-of('todos-all-ops')), 'runner.lock is free after E87';
+    nok lock-free(run-of('todos-all-ops')), 'a waiting run: its runner keeps runner.lock after E87';
     record-run('todos-all-ops');
 
     my $limit = '2026-12-10-solo-limit';
@@ -497,7 +500,7 @@ subtest 'E86, E87 on hand-made runs: every op, limits, gone, unchanged; ready, s
 
     is post("$runs/$imported/priority", { priority => 'low' })<status>, 200, 'an imported run: 200';
     is post("$runs/$imported/todos", { op => 'add', text => 'x' })<status>, 200, '...and a to-do';
-    for <todos-all-ops stopped-with-todos ready-with-priority archived-with-priority> -> $n {
+    for <stopped-with-todos ready-with-priority archived-with-priority> -> $n {
         ok lock-free(run-of($n)), "$n: runner.lock is free";
     }
 }
