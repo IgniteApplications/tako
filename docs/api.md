@@ -139,6 +139,10 @@ arrives on the stream, never from the POST response.
 | E83 | `POST /api/projects/{p}/account` | Set or clear the project's own account in `~/.tako/projects.json` (section 45) |
 | E84 | `POST /api/projects/{p}/pipelines/{name}/account` | Save or clear a pipeline's account in `~/.tako/projects.json` `pipeline_accounts`; its runs and schedules use it (section 45) |
 | E85 | `POST /api/accounts/{id}/remove` | Remove an account's entry from `~/.tako/accounts.json`; its folder and usage files stay; `default` is refused (section 45) |
+| E86 | `POST /api/runs/{id}/priority` | Set or clear a run's priority (high, medium, low); writes `run-priority` (section 48) |
+| E87 | `POST /api/runs/{id}/todos` | Add, edit, check, uncheck, move or delete one of a run's to-dos; writes `run-todo` (section 48) |
+| E88 | `POST /api/projects/{p}/pipelines/{name}/priority` | Set or clear a pipeline's priority in `~/.tako/pipelines.json`; runs copy it once at start (section 48) |
+| E89 | `POST /api/projects/{p}/pipelines/{name}/todos` | One to-do op on a pipeline's list in `~/.tako/pipelines.json` (section 48) |
 
 On start the server listens first, then recovers unfinished runs (runner.md §6).
 POSTs wait for the recovery; a GET in that moment may show a run before its
@@ -9230,3 +9234,217 @@ Report (first probe): (1) did a banner show, under which name and icon; (2) did 
 to allow notifications; (3) the `out.log` lines; (4) what System Settings ›
 Notifications lists for it (Script Editor? allowed?). With Focus off. If it
 asked or was off: allow it, bootout, run again, and report both runs.
+
+## 48. Priority and to-dos per run and per pipeline
+
+**Accepted 2026-12-10** ([ADR-047](decisions/ADR-047-priority-and-todos.md); the maintainer's three decisions are 48.13 #1 to #3).
+Facts: [the constraint check](notes/priority-todos-constraints.md). Runs keep both in their log: two new
+events, `run-priority` and `run-todo`, written as `run-status` is (§42.4). Pipelines have no log, so they
+keep both in one personal file, `~/.tako/pipelines.json`. Four endpoints, E86 to E89. No language item,
+no new process, no change to History's rules.
+
+### 48.1 Levels and colours (48.13 #1)
+
+| Level | Word | Token | Light | Dark |
+|---|---|---|---|---|
+| `high` | High | `--prio-high` (violet) | `#7a3fc8` | `#b392f0` |
+| `medium` | Medium | `--prio-medium` (teal) | `#0b7285` | `#4fb8c9` |
+| `low` | Low | `--prio-low` (slate) | `#5c6676` | `#a3abb8` |
+| `null` | nothing shown | | | |
+
+- **Always the word**, in its colour. No sign of its own: every sign is taken by a state (style.md:47-55; `■` is stopped).
+- **Never a pill** (style.md:61, needs-you only) and **never a left bar** (style.md:48, :52).
+- **The three hues mean priority only.** style.md's table gains the three tokens and that sentence.
+- **Contrast:** `ux-reviewer` checks 4.5:1 on `--surface` and `--surface-sunk` in both themes. It may change the lightness, never the hue family.
+
+### 48.2 Runs: `run-priority` and `run-todo`
+
+| Type | Written by | Fields |
+|---|---|---|
+| `run-priority` | E86; at start (48.3) | `priority`: `high`, `medium`, `low` or `null`. `from`: `"pipeline"` on the copy of 48.3, absent otherwise |
+| `run-todo` | E87 | `op`: `add`, `edit`, `check`, `uncheck`, `move`, `delete`. `todo`: the id. `text`: with `add` and `edit`. `after`: with `move`, an id or `null` (to the top) |
+
+```json
+{"seq":2,"time":"2026-12-10T09:00:01+01:00","type":"run-priority","priority":"high","from":"pipeline"}
+{"seq":9,"time":"2026-12-10T10:14:00+01:00","type":"run-todo","op":"add","todo":"t-3f9a1c","text":"Ask Ana about the error copy"}
+{"seq":10,"time":"2026-12-10T10:14:20+01:00","type":"run-todo","op":"add","todo":"t-77b0e2","text":"Check mobile Safari"}
+{"seq":11,"time":"2026-12-10T10:20:05+01:00","type":"run-todo","op":"move","todo":"t-77b0e2","after":null}
+{"seq":12,"time":"2026-12-10T11:02:44+01:00","type":"run-todo","op":"check","todo":"t-3f9a1c"}
+{"seq":13,"time":"2026-12-10T11:03:10+01:00","type":"run-priority","priority":"low"}
+```
+
+- **One event per change**, keyed by the to-do's id. Two tabs editing at once both land; nothing is overwritten.
+- **The fold:** `priority` = the last `run-priority` (`{"level", "from", "at"}`, or `null`). `todos` = the list in order, each `{"id", "text", "done"}`. `add` appends at the end.
+- **The fold skips an op on an unknown id**, and an `add` of an id already used: any id an earlier `add` used, a deleted one too (State.rakumod `todo-op`; `fold.ts` does the same). A `move` after an unknown id or itself is skipped too. A hand-edited log never breaks the run.
+- **Not activity:** both are skipped when `updated` is set (State.rakumod:385, fold.ts), so age and list order stay.
+- **Not a start:** both join `@NOT-A-START` (State.rakumod:62), `contract.ts:23` and fold.ts:134. A `ready` run with them stays `ready`; recovery never takes it up.
+- **No other state changes.** Needs-you, History rules 1 and 2, and the §15.1 words stay as they are (48.13 #4).
+
+### 48.3 A run starts with the pipeline's priority, copied once (48.13 #3)
+
+- **When:** E11, E4 and E79 start a run. After `run-started`, before the first `block-started`, the runner writes `run-priority` with `from: "pipeline"`.
+- **Only if:** the pipeline's entry (48.5) has a priority, and the run's log has no `run-priority` yet (a `ready` run set by hand keeps its own).
+- **Frozen.** Changing the pipeline's priority later never moves a started run. Changing the run's never touches the pipeline.
+- **To-dos are never copied.** The run starts with an empty list.
+- **No copy** on E54 (run again: same log), E16, or E37 (import).
+- **A broken `pipelines.json` never stops a start.** The run starts with no priority. Unlike the account (§45.2), a missing priority does no harm.
+
+### 48.4 E86 `POST /api/runs/{id}/priority`, E87 `POST /api/runs/{id}/todos`
+
+Both write one event through the run's runner, exactly as E71 (§42.4): `self!lock`, `$!log.append`, not `!emit`; a one-call runner for an ended run, released after. So they work on `ready`, running, waiting, finished, stopped, imported, conducted and archived runs. The UI changes on the event, never on the response (§1).
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs/2026-12-10-quick-login-copy/priority
+{"priority": "high"}
+200 {"seq": 14}
+POST …/priority  {"priority": null}
+200 {"seq": 15}
+POST …/priority  {"priority": null}   (already so)
+200 {"seq": null}
+400 {"error": "priority is high, medium, low, or null."}
+409 {"error": "Run 2026-12-10-quick-login-copy is conducted by another Tako process. Change it there, or when it has ended."}
+```
+
+```json
+POST /api/projects/-Users-you-dev-shop/runs/2026-12-10-quick-login-copy/todos
+{"op": "add", "text": "Ask Ana about the error copy"}
+200 {"seq": 9, "todo": "t-3f9a1c"}
+POST …/todos  {"op": "edit", "todo": "t-3f9a1c", "text": "Ask Ana about the error copy on mobile"}
+200 {"seq": 16, "todo": "t-3f9a1c"}
+POST …/todos  {"op": "move", "todo": "t-77b0e2", "after": null}
+200 {"seq": 11, "todo": "t-77b0e2"}
+POST …/todos  {"op": "check", "todo": "t-3f9a1c"}   (already checked)
+200 {"seq": null, "todo": "t-3f9a1c"}
+400 {"error": "A to-do is one line of 1 to 200 characters."}
+400 {"error": "A list holds at most 100 to-dos. Delete some done ones first."}
+409 {"error": "That to-do is gone: it was deleted, perhaps in another tab."}
+```
+
+| Rule | |
+|---|---|
+| `op` | One of the six. Required |
+| `text` | `add`, `edit`: trimmed, one line, 1 to 200 characters (graphemes), no control characters |
+| `todo` | Every op but `add`: an id in the folded list, else `409` "That to-do is gone…" |
+| `after` | `move`: an id in the list (not the moved one), or `null` for the top; a gone id is `409` |
+| Ids | Made by the server at `add`: `t-` plus 6 hex characters. A run's list never reuses an id it used before (the log remembers deleted ones). A pipeline's list (E89) only avoids the ids it holds now: `pipelines.json` keeps no deleted ids, so a deleted id may be made again (1 in 16 million per `add`) |
+| Limit | At most 100 to-dos, open and done together |
+| Unchanged | `check` on a checked one, `uncheck` on an open one, `edit` to the same text, `move` to where it is, the same priority: nothing written, `seq` null |
+| `409` | A gone to-do, or another process holds `runner.lock` (as E71) |
+
+### 48.5 Pipelines: `~/.tako/pipelines.json`
+
+```json
+{"version": 1,
+ "projects": {"-Users-you-dev-shop": {
+   "release": {"priority": "high",
+               "todos": [{"id": "t-0c41aa", "text": "Split the deploy stage", "done": false},
+                         {"id": "t-91be07", "text": "Drop the old smoke test", "done": true}]}}}}
+```
+
+- **Personal, one file.** Not in the `.tako` file (a language change, frozen into every run, shared by git) and not in the project's `.tako/` folder (tracked by git, copied into worktrees). Constraint check, finding 2.
+- **Keyed by E13 project id, then pipeline name.** Any name E15 lists, shipped ones too (as E84). No file: every pipeline has no priority and no to-dos.
+- **Written only by E88, E89 and E43**, under the server lock, temp file then rename. One op at a time on the current file, so two tabs both land (48.4's ops and limits).
+- **A file that does not parse** is never overwritten: E88 and E89 answer `409` "<path> is not valid JSON; fix or delete it first." E15 then shows `pipelines_problem` (48.6).
+- **Rename (E43) moves the entry** to the new name and removes the old key, after the file rename. A broken file refuses the rename first, with the `409` above (as §45.7). Unlike `pipeline_accounts` (copied, Server.rakumod:2289): a later pipeline of the old name must not inherit stale to-dos. A ready run that names the old name only loses its priority copy.
+- **Archive (E32) keeps the entry.** A restored pipeline has it again.
+- **E43 never renames onto a kept entry.** When the new name still has an entry (an archived or hand-removed pipeline of that name), E43 answers `409` before anything is renamed, so that entry is neither overwritten nor handed over: "\"ship\" still has priority or to-dos from an archived pipeline; Tako cannot clear them while it is archived. Pick another name, or restore \"ship\", clear them and archive it again (or delete its entry in /Users/you/.tako/pipelines.json)." E88 and E89 take only listed pipelines, so no endpoint clears an archived name's entry.
+- **Known and accepted:** a brand-new pipeline saved under an archived name (a new file, from the UI or by hand) starts with that entry's priority and to-dos. Clear them in the Pipelines list if it does not fit.
+- **A moved project folder** gets a new E13 id. Its pipelines fall back to none, as statuses do (§42.1). The old entry stays, never read.
+
+### 48.6 E88, E89 and E15
+
+| # | Path | Body |
+|---|---|---|
+| E88 | `POST /api/projects/{p}/pipelines/{name}/priority` | `{"priority": "high"}`, as E86 |
+| E89 | `POST /api/projects/{p}/pipelines/{name}/todos` | The ops of E87 |
+
+```json
+POST /api/projects/-Users-you-dev-shop/pipelines/release/todos
+{"op": "add", "text": "Split the deploy stage"}
+200 {"pipeline": "release", "todo": "t-0c41aa", "priority": "high",
+     "todos": [{"id": "t-0c41aa", "text": "Split the deploy stage", "done": false}]}
+404 {"error": "There is no pipeline \"relase\" in shop."}
+409 {"error": "/Users/you/.tako/pipelines.json is not valid JSON; fix or delete it first."}
+```
+
+- **Both answer the pipeline's whole entry.** No log here, so the answer is the truth and the UI takes it, as after E73 and E84.
+- **E15 template rows gain `priority` and `todos`** (the entry, or `null` and `[]`). E15 gains `pipelines_problem`: `null`, or the `409` text above.
+- **A second tab** sees a change on its next E15 read. Its own ops still land, because each op applies to the current file.
+- Limits, errors and unchanged ops as E87. Unchanged writes nothing and answers the entry as it is.
+
+### 48.7 E1, E33, E2
+
+- **Rows gain `priority`** (`"high"`, `"medium"`, `"low"` or `null`) **and `todos`** (`{"open": 2, "done": 3}`, `null` for an empty list). E1, E33, History's `?archived=1` too.
+- From the run memo, which re-folds on any append (§15.4): a change shows within one 5 s poll.
+- E2 carries the events. `fold.ts` folds the list (`foldTodos`) and the priority's `from`, on the same fixtures as State.
+
+### 48.8 What the UI shows
+
+| Where | Shows |
+|---|---|
+| Run row, second line | The priority word first, in its colour: "High · In review · your turn · work"; on a row that needs you, after the wait: "waiting for you · approval · approve · High". At the end, muted: " · 2 to-dos" (open ones only, none when 0). A click on "2 to-dos" opens the run with its To-dos panel; the rest of the row opens the run as before |
+| Run header, row 2 | Two chips with the settings chips (next to Account): **Priority: High ▾** (none: "Priority ▾", muted), then **To-dos 2** (open ones; none open: "To-dos"). Copied: the priority's tooltip says "Copied from the pipeline release at start" |
+| Priority picker | A popover: High, Medium, Low, None, the current one checked. Arrows move, Enter sets, Esc closes. One click sets (E86 or E88) and closes |
+| To-dos panel | One click on **To-dos** opens it beside the run or the pipeline, as the Accounts panel opens beside a chat. Its title names whose list it is: "To-dos · release". A checkbox, the text and × per to-do, in list order; a done one stays in place, struck through and muted. A field at the foot: Enter adds. Click the text to edit: Enter saves, Esc cancels. Reorder by drag or Alt+Shift+↑/↓ (ADR-032's hook, "Moved to 2 of 5"). Foot: "2 open · 3 done". A pipeline's panel adds one muted line: "Runs of release start with their own empty list." With `pipelines_problem`: that text, and the list is read-only |
+| Pipeline row | Name line: name, then the muted account; at its right two small chips, **High ▾** (the word in its colour; none: "Priority ▾") and **To-dos 2**. Action line, on one line: ▶ Run · Schedule… · Account… · Archive |
+| Filter | Next to **Status: All ▾** at the head of Runs, and at the head of Pipelines: **Priority: All ▾**, with All, High, Medium, Low, No priority. One choice per view. Status and priority filters combine (both must match). Filtered, Clear sits on its own line under the selects. Groups with no match hide; group heads and the rail keep `! N`. Kept in `tako.workspace` `priority`: `{"runs": "high", "pipelines": null}` |
+| Sort (48.13 #2) | Each group's ⋯ menu, next to "Sort by activity": **Sort by priority**, a check item for the whole left list (Runs and Pipelines). On: needs-you rows still first; then High, Medium, Low, none; within each, the own order (ADR-032) or the automatic one. A drop lands only within its own part and level. The Runs head says "Sorted by priority · Off". Kept in `tako.workspace` `sort: "priority"`. Off brings the drag order back untouched |
+
+### 48.9 Fixtures
+
+To be recorded from the real server, as §42.9:
+
+| Path | Content |
+|---|---|
+| `web/fixtures/priority/run-from-pipeline/` | A `quick` run of a pipeline set to High: `run-started`, then `run-priority` `from: "pipeline"`, later set to Low by hand |
+| `web/fixtures/priority/todos-all-ops/` | Three adds, an edit, check, uncheck, a move to the top, a delete, then a `check` of the deleted id (the fold skips it) |
+| `web/fixtures/priority/ready-with-priority/` | A `ready` run with `run-priority` only: still `ready`, not recovered; after Start, no copy over it |
+| `web/fixtures/priority/stopped-with-todos/` | `run-todo` after `run-stopped`: folds |
+| `web/fixtures/priority/archived-with-priority/` | Archived by hand, then a priority: stays in History |
+| `web/fixtures/priority/templates.shop.json` | E15 for `shop`: `release` High with two to-dos, `update-docs` none, `pipelines_problem: null` |
+| `web/fixtures/priority/templates.broken.json` | E15 with `pipelines_problem` set; every row `priority: null`, `todos: []` |
+| `web/fixtures/all-runs.json`, `shop.runs.json`, `blog.runs.json`, `not-a-start.json` | Rows gain `priority` and `todos`; one row each level; the two types join `not-a-start.json` |
+
+The fixture server answers E86 and E87 by appending to its in-memory log (as E71, fixtureSource.ts:886), and E88 and E89 in memory (`fixturePipelines.ts`, as fixtureStatuses.ts).
+
+### 48.10 Build checklist and tests
+
+**raku-engineer**
+- The two types in State's fold, `@NOT-A-START` and the `updated` skip; `Runner.priority`, `Runner.todo` as `Runner.status`; E86, E87 as E71; the copy at start (E11, E4, E79); `Tako::Pipelines` for the file, E88, E89; E15 fields; E43 moves the entry; E1 and E33 row fields.
+- Tests: the last priority wins and `null` clears; every op folds, unknown ids skipped; written after `run-stopped` and on a run archived by hand; `ready` stays `ready`; `updated` unchanged; the copy happens once, only without an earlier `run-priority`, never for to-dos, never on E54; a broken file starts the run without one; limits, gone ids and unchanged ops (`400`, `409`, `seq` null); a foreign `runner.lock` is `409`; E43 moves the key, a broken file refuses it; E32 keeps it; two interleaved adds both land.
+
+**react-engineer**
+- `contract.ts` (two event types, row fields, E15 fields), `data.ts` (E86 to E89), `fold.ts` on the same fixtures; tokens in `index.css` and style.md; row, header chips, picker, To-dos panel, pipeline row, filter, sort (48.8).
+- Tests: the word shows with its colour token and reads without colour; one click sets; the panel opens in one click from the header and the pipeline row; add, edit, check, delete, drag and keys; a gone to-do's `409` shows its text and re-folds; the filter combines with Status and keeps `! N`; sort keeps needs-you first, keeps the own order within a level, and Off restores it; the workspace keys survive a reload.
+
+### 48.11 Out
+
+Your own levels or colours; a priority on tabs; to-dos copied to runs; to-dos that keep a run out of History (48.13 #4); due dates, assignees, notes on a to-do; a to-do shared with a team or in the repository; the ticket's priority from Linear or Jira; a priority in the `.tako` language; "Clear done"; setting many runs at once; a priority or to-dos on History's pipeline rows; filters in History.
+
+### 48.12 Constraints I am treating as fixed
+
+| Constraint | Class | Where |
+|---|---|---|
+| `events.jsonl` is append-only and the only truth for a run; the fold reads no config | law | overview.md:69-94, runner.md §1 |
+| One writer per run log, under `runner.lock` | law | runner.md §6; Server.rakumod:3240-3247 |
+| Side events skip `!emit` and reach ended runs; a one-call runner is released | our code today | Runner.rakumod:516-524; Server.rakumod:2143 |
+| `@NOT-A-START` and the `updated` skip are one list per side | our code today, changed | State.rakumod:62, :385; contract.ts:23; fold.ts:134 |
+| Pipelines have no log; a pipeline's identity is its name | our code today | ADR-027; E43 |
+| `.tako/` except `runs/` is tracked by git and copied into worktrees | our code (R6) plus git | runner.md:359 |
+| The language is fixed at 12 items | law | building-blocks.md §2-3 |
+| Tako writes only `.tako/` and `~/.tako/` | law | overview.md |
+| A moved project gets a new E13 id | our code today | api.md §42.1 |
+| Amber, blue, red, green are reserved; only needs-you gets a pill; the left bar is taken | decided 2026-11-27 | style.md:3, :48, :52, :61 |
+| Everything reads without colour | decided | style.md:43 |
+| Needs-you rows come first, in any order | decided | ADR-016, ADR-032 |
+| The workspace holds choices, never a state | decided | ADR-019, §18.7 |
+| `pipeline_accounts` is copied on rename, kept on archive | our code today | §45.7; Server.rakumod:2289 |
+
+### 48.13 Decided (maintainer, 2026-12-10)
+
+1. **Fixed levels:** High, Medium, Low or none, each with its own colour outside amber, blue, red and green, always with the word.
+2. **Lists:** colour and word, plus a filter; the drag order stays; "Sort by priority" is one opt-in menu choice; needs-you stays on top either way.
+3. **A run copies the pipeline's priority once at start**, changeable after; to-dos are not copied.
+4. **Open to-dos do not keep a run out of History** (the default, taken 2026-12-10): a status already does that; a run's to-dos go to History with it and come back on Restore.
+
+**Architect's, veto here:** both stores (log for runs, `~/.tako/pipelines.json` for pipelines); one event per to-do change with server-made ids; E43 moves the entry instead of copying, and refuses (409) a name that still has an archived pipeline's entry; a broken file never stops a start; the three hues; one sort choice for the whole list; one priority filter per view.

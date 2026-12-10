@@ -136,7 +136,7 @@ describe('one list for every project (api.md §18.4, E33)', () => {
   const gate = { block: 'approve', reason: 'gate' as const, tool: null };
   const row = (id: string, waits: typeof gate[] = [], idle: 'running' | 'finished' = 'running') => ({
     id, pipeline: 'bugfix', state: waits.length ? 'waiting' as const : idle, waits, started: 't', updated: null, cost: 1,
-    problems: null, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null, account: null,
+    problems: null, imported: null, worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null, account: null, priority: null, todos: null,
   });
   const project = (id: string, name: string, runs: ReturnType<typeof row>[]): AllRunsProject => ({
     id, name, path: `/Users/you/dev/${name}`, history: { runs: 0, pipelines: 0 }, runs, unreadable: [],
@@ -253,7 +253,12 @@ describe('the project in every header (api.md §15.5 a)', () => {
     // Row 1 starts with the project and the run; row 2 with Set status (maintainer 2026-12-09).
     const row = (n: 'run' | 'settings') => header.querySelector(`[data-head-row="${n}"]`)?.textContent ?? '';
     await waitFor(() => expect(row('run')).toMatch(/^TA Tako ·bugfix-tkt-1234/));
-    expect(row('settings')).toMatch(/^Set status ▾.*pipeline bugfix/);
+    // The gate's panel opens beside it: row 2 drops its quiet text; closed, it shows again.
+    await screen.findByRole('complementary', { name: 'Details of approve' });
+    expect(row('settings')).toMatch(/^Set status ▾/);
+    expect(row('settings')).not.toContain('pipeline bugfix');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(row('settings')).toMatch(/^Set status ▾.*pipeline bugfix/));
     expect(within(header).getByTitle('/Users/you/dev/Tako').textContent).toBe('TA Tako ·');
   });
 

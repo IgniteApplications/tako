@@ -82,7 +82,7 @@ export function placeIn(
 
 /** Where an item from index `from` may be dropped (api.md §33.2 "Drop limits"): the insertion places `lo`..`hi` around
  *  the items of its own part (`parts[i]`: needs you). */
-export function dropRange(parts: readonly boolean[], from: number): [number, number] {
+export function dropRange(parts: readonly (boolean | string)[], from: number): [number, number] {
   let lo = from;
   while (lo > 0 && parts[lo - 1] === parts[from]) lo -= 1;
   let hi = from + 1;

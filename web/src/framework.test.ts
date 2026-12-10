@@ -9,7 +9,7 @@ const fw = (name: string, more: Partial<Framework> = {}): Framework => ({
   name, source: 'shipped', prompt: null, userClaudeMd: false, userSkills: true, autoMemory: true, templates: 'all', problem: null, ...more,
 });
 const tpl = (name: string, source: Template['source'] = 'shipped'): Template => ({
-  name, source, purpose: '', parameters: [{ name: 'task', kind: 'text', default: null }], optional: [], task: 'task', context: null, tree: 'worktree', problem: null, account: null,
+  name, source, purpose: '', parameters: [{ name: 'task', kind: 'text', default: null }], optional: [], task: 'task', context: null, tree: 'worktree', problem: null, account: null, priority: null, todos: [],
 });
 
 describe('frameworkOf', () => {

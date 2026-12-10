@@ -17,7 +17,7 @@ const NOTES = '-Users-you-dev-notes';
 const SHOP = '-Users-you-dev-shop';
 const run = (over: Partial<RunSummary>): RunSummary => ({
   id: 'r1', pipeline: 'bugfix', state: 'waiting', waits: [], started: null, updated: null, cost: null, imported: null, problems: null,
-  worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null, account: null,
+  worktrees: [], archived: null, projects: [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null, account: null, priority: null, todos: null,
   ...over,
 });
 const project = (runs: RunSummary[]): AllRunsProject => ({ id: SHOP, name: 'shop', path: '/shop', history: { runs: 0, pipelines: 0 }, runs, unreadable: [] });

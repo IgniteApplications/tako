@@ -7,6 +7,7 @@ import type {
   GitDraft, GitRefusal, GitStatus, QuitAnswer, RerunBody,
   ClaudeCommand, NewSnippet, Snippet, SnippetList, SnippetScope, SnippetText,
   RuleSwitches, RulesAnswer, RulesBody, MustBody, MustPreview, MustSuggest, RuleScope, StatusListBody, StatusLists,
+  PipelineEntry, Priority, TodoBody,
   Spend, SpendRange, Schedule, ScheduleBody, ScheduleSaved, ScheduleSwitched, Account, AccountReading,
 } from './contract';
 import { folderWords } from './labels';
@@ -19,6 +20,7 @@ import {
   parseGitDraft, parseGitRefusal, parseGitStatus, parseQuitStopping, parseQuitWorking,
   parseCommands, parseDeletedSnippet, parseSnippet, parseSnippetList, parseStaleSnippet,
   parseRules, parseRuleSet, parseMustSuggest, parseMustPreview, parseMustDeleted, parseStatusLists, parseStatusSet, parseSpend,
+  parsePipelineEntry, parsePrioritySet,
   parseSchedules, parseScheduleSaved, parseScheduleSwitched, parseScheduleDeleted,
   parseAccounts, parseAccountSaved, parseAccountReading, parseProjectAccount, parsePipelineAccount,
 } from './parse';
@@ -131,6 +133,15 @@ export interface StatusesApi {
   save(body: StatusListBody): Promise<StatusLists>;
 }
 
+/** E88 and E89 (api.md §48.6): a pipeline's priority and to-dos, `~/.tako/pipelines.json`. Each answers the pipeline's
+ *  whole entry, the truth for the page. Refused, each throws a `Refused` with the server's words (400, 404, 409). */
+export interface PipelinesApi {
+  /** E88: the level, or null for none. */
+  setPriority(project: string, name: string, priority: Priority | null): Promise<PipelineEntry>;
+  /** E89: one to-do op. */
+  todo(project: string, name: string, body: TodoBody): Promise<PipelineEntry>;
+}
+
 /** E75 to E78 (api.md §44.6 to §44.8): scheduled runs, `~/.tako/schedules.json`. Refused, each throws a `Refused` with
  *  the server's words (400, 404). E79 is `tako fire`'s alone: the UI never calls it. */
 export interface SchedulesApi {
@@ -241,6 +252,8 @@ export interface Server {
   rules: RulesApi;
   /** E72 and E73 (api.md §42.5). */
   statuses: StatusesApi;
+  /** E88 and E89 (api.md §48.6). */
+  pipelines: PipelinesApi;
   /** E74 (api.md §43.6): spend per project and per agent over `range`. Refused (400), it throws a `Refused`. */
   spend(range: SpendRange, account?: string): Promise<Spend>;
   /** E75 to E78 (api.md §44). */
@@ -322,6 +335,12 @@ export interface Source {
   /** E71 (api.md §42.4): your own status (an id of the project's list, or null) with its note. Resolves once the server
    *  wrote run-status (or nothing, when it was so already); refused (400, 409), it throws a `Refused`. */
   setStatus(id: string, status: string | null, note: string | null): Promise<void>;
+  /** E86 (api.md §48.4): the run's priority, or null for none. Resolves once the server wrote run-priority (or nothing,
+   *  when it was so already); the page changes on the event. Refused (400, 409), it throws a `Refused`. */
+  setPriority(id: string, priority: Priority | null): Promise<void>;
+  /** E87 (api.md §48.4): one to-do op. Resolves once the server wrote run-todo (or nothing, when unchanged); the page
+   *  changes on the event. Refused (400; 409 for a gone to-do), it throws a `Refused` with the server's words. */
+  todo(id: string, body: TodoBody): Promise<void>;
   /** E12: calls `onMessage` for every message of the execution's live text after `after`, now and as
    *  Claude writes them, until the execution stops running. Returns a stop function. */
   liveText(id: string, block: string, exec: number, after: number, onMessage: (m: LiveMessage) => void): () => void;
@@ -559,6 +578,14 @@ export function liveServer(fetchImpl: Fetch = defaultFetch, openStream: (url: st
       read: async () => parseStatusLists(await getJson(fetchImpl, '/api/statuses')),
       save: async (body) => parseStatusLists(await postJson(fetchImpl, '/api/statuses', body, 'Saving the statuses refused')),
     },
+    pipelines: {
+      setPriority: async (project, name, priority) => parsePipelineEntry(await postJson(
+        fetchImpl, `${projectPath(project)}/pipelines/${encodeURIComponent(name)}/priority`, { priority }, 'Setting the priority refused',
+      )),
+      todo: async (project, name, body) => parsePipelineEntry(await postJson(
+        fetchImpl, `${projectPath(project)}/pipelines/${encodeURIComponent(name)}/todos`, body, 'Changing the to-do refused',
+      )),
+    },
     // api.md §45.6: `account` absent counts `default`.
     spend: async (range, account) =>
       parseSpend(await getJson(fetchImpl, `/api/spend?${new URLSearchParams({ range, ...(account === undefined ? {} : { account }) })}`)),
@@ -759,6 +786,12 @@ export function liveSource(project: string, fetchImpl: Fetch = defaultFetch, ope
     },
     async setStatus(id, status, note) {
       parseStatusSet(await postJson(fetchImpl, `${runs}/${encodeURIComponent(id)}/status`, { status, note }, 'Setting the status refused'));
+    },
+    async setPriority(id, priority) {
+      parsePrioritySet(await postJson(fetchImpl, `${runs}/${encodeURIComponent(id)}/priority`, { priority }, 'Setting the priority refused'));
+    },
+    async todo(id, body) {
+      parsePrioritySet(await postJson(fetchImpl, `${runs}/${encodeURIComponent(id)}/todos`, body, 'Changing the to-do refused'), 'to-do response');
     },
     async blockFile(id, block, exec, kind, turn, project) {
       // The block id is percent-encoded: fix/review is fix%2Freview (api.md E9). A diff's turn and tree (§19.6).

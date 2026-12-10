@@ -48,6 +48,9 @@ import { fixtureSchedules } from './fixtureSchedules';
 import { parseSchedules } from './parse';
 import { scheduleOf } from './schedule';
 import { fixtureAccounts } from './fixtureAccounts';
+import { applyTodo, brokenWords, checkedPriority, fixturePipelines, pipelinesFile } from './fixturePipelines';
+import { foldPriority, foldTodos, todoCounts } from './priority';
+import type { Priority } from './contract';
 import { parseAccounts } from './parse';
 
 const files = import.meta.glob('../fixtures/**/*.{json,jsonl,tako,md,diff}', { query: '?raw', import: 'default', eager: true });
@@ -70,6 +73,12 @@ const projectsReadable = () => {
   if (fixtureProjectsFile.broken !== null) throw new Refused(409, fixtureProjectsFile.broken);
 };
 
+/** `~/.tako/pipelines.json` as the recorded server meets it (api.md §48.5): null, it reads; a text, the 409 E88, E89 and
+ *  E43 answer, and E15's `pipelines_problem`. Tests set it. */
+export const fixturePipelinesFile: { broken: string | null } = { broken: null };
+/** The 409's words for the recorded home (api.md §48.5). */
+export const PIPELINES_BROKEN = brokenWords('/Users/you/.tako/pipelines.json');
+
 /** The weekly level of an account other than `default` on the recorded server, by id (api.md §45.6); absent: 12%.
  *  Tests set it to put that account ahead of its pace; a new server reads it. */
 export const fixtureAccountWeek = new Map<string, number>();
@@ -80,9 +89,10 @@ export const fixtureReply = { ms: 1500 };
 /** Recordings of events.jsonl alone (api.md §45.12): the run whose graph, start and run file they share. */
 const SAME_SHAPE: Readonly<Record<string, string>> = { 'account-switch-lost': 'account-switch' };
 
-/** A recorded run's folder: fixtures/<id>/, or fixtures/statuses/<id>/ (api.md §42.9). */
+/** A recorded run's folder: fixtures/<id>/, or fixtures/statuses/<id>/ (api.md §42.9), or fixtures/priority/<id>/ (§48.9). */
 function runDir(id: string): string {
-  return files[`../fixtures/statuses/${id}/events.jsonl`] !== undefined ? `statuses/${id}` : id;
+  for (const set of ['statuses', 'priority']) if (files[`../fixtures/${set}/${id}/events.jsonl`] !== undefined) return `${set}/${id}`;
+  return id;
 }
 
 function fixtureFile(path: string): string {
@@ -163,6 +173,8 @@ type FixtureSource = Source & {
   /** The recorded server's accounts (api.md §45.2), set by it: E4's and E11's resolution for a pipeline (the body's
    *  `account` beats it), and the ids the registry knows. Null: run-started gets no `account`. */
   accounts: { resolve: (pipeline: string) => { id: string; from: AccountFrom }; known: (id: string) => boolean } | null;
+  /** The pipeline's priority a start copies (api.md §48.3), set by the recorded server; null: none to copy. */
+  pipelinePriority: ((pipeline: string) => Priority | null) | null;
   add(summary: RunSummary, run: FixtureRun, body: StartBody, attachments?: Attachment[], framework?: Framework): Promise<void>;
   /** The run whose turn holds the working tree (api.md §10.1): a block works, or a chat waits on a tool. */
   working(): string | null;
@@ -469,6 +481,9 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       ...(framework ? { framework: frozen(framework) } : {}),
       ...(r.projects ? { projects: r.projects, append_file: 'append.md' } : {}),
     });
+    // api.md §48.3: the pipeline's priority, copied once, unless the ready run had its own already.
+    const copied = source.pipelinePriority?.(r.graph.pipeline) ?? null;
+    if (copied !== null && !r.events.some((e) => e.type === 'run-priority')) write(r, { type: 'run-priority', priority: copied, from: 'pipeline' });
     for (const block of body.skipped) write(r, { type: 'block-skipped', block, reason: 'switched off' });
     if (worksInMainTree(r.graph)) return;
     write(r, {
@@ -489,7 +504,10 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
   const now = (s: RunSummary): RunSummary => {
     const bad = broken.get(s.id);
     if (bad) {
-      return { ...s, archived: foldArchived(bad.events), name: foldName(bad.events), problems: bad.problems.length, status: foldStatus(bad.events), resume: null };
+      return {
+        ...s, archived: foldArchived(bad.events), name: foldName(bad.events), problems: bad.problems.length, status: foldStatus(bad.events), resume: null,
+        priority: foldPriority(bad.events)?.level ?? null, todos: todoCounts(foldTodos(bad.events)),
+      };
     }
     const r = get(s.id);
     const run = foldRun(r);
@@ -506,6 +524,9 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
       // api.md §44.10: the log's `run-started.schedule`.
       schedule: scheduleOf(r.events),
       account: rowAccount(r.events),
+      // api.md §48.7: from the fold of the log.
+      priority: foldPriority(r.events)?.level ?? null,
+      todos: todoCounts(foldTodos(r.events)),
     };
   };
   /** E31 on a run archived by hand: only Discard and Clean up still apply (api.md §17.2). */
@@ -536,6 +557,7 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
     kind: 'fixtures',
     dailyCheck: null,
     accounts: null,
+    pipelinePriority: null,
     pipelineRenamed(from, to) {
       for (const s of summaries) {
         const r = runs.get(s.id);
@@ -886,6 +908,27 @@ function store(summaries: RunSummary[], runs: Map<string, FixtureRun>, broken: M
           ? { type: 'run-status', status: null, label: null, end: false, note: null }
           : { type: 'run-status', status, label: list[at].label, end: at === list.length - 1, note: next });
       }),
+    setPriority: (id, priority) =>
+      Promise.resolve().then(() => {
+        // E86 (api.md §48.4): any run, as E71; the same level writes nothing.
+        const log = logOf(id);
+        const level = checkedPriority(priority);
+        if ((foldPriority(log.events)?.level ?? null) === level) return;
+        write(log, { type: 'run-priority', priority: level });
+      }),
+    todo: (id, body) =>
+      Promise.resolve().then(() => {
+        // E87 (api.md §48.4): one op on the folded list; an unchanged op writes nothing.
+        const log = logOf(id);
+        const used = new Set(log.events.flatMap((e) => (e.type === 'run-todo' && e.op === 'add' ? [e.todo] : [])));
+        const next = applyTodo(foldTodos(log.events), body, used);
+        if (!next.changed) return;
+        write(log, {
+          type: 'run-todo', op: body.op, todo: next.todo,
+          ...(body.op === 'add' || body.op === 'edit' ? { text: next.todos.find((t) => t.id === next.todo)?.text ?? '' } : {}),
+          ...(body.op === 'move' ? { after: body.after } : {}),
+        });
+      }),
     liveText: (id, block, exec, after, onMessage) => replay(id, block, exec, after, onMessage, false),
     liveSubagents: (id, block, exec, after, onMessage) => replay(id, block, exec, after, onMessage, true),
     readSubagents: (id, block, exec) =>
@@ -1068,6 +1111,12 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
   };
   const accountsOf = (projectId: string) => ({ resolve: (pipeline: string) => acc.resolve(projectId, pipeline), known: acc.known });
   for (const [id, s] of sources) s.accounts = accountsOf(id);
+  // E88 and E89 (api.md §48.9): in memory, seeded from priority/templates.shop.json once it is recorded.
+  const pipes = fixturePipelines(
+    pipelinesFile(recordedPipelines(projects)), (id, name) => offeredIn(id).some((t) => t.name === name), (id) => project(id).name,
+    () => fixturePipelinesFile.broken,
+  );
+  for (const [id, s] of sources) s.pipelinePriority = (pipeline) => pipes.startPriority(id, pipeline);
   /** Removed from the list (E34, api.md §9.1): left out of E13 and E33, not a project for the other endpoints, until E14. */
   const hidden = new Set<string>();
   const listed = () => projects.filter((p) => !hidden.has(p.id));
@@ -1206,6 +1255,7 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
       Promise.resolve().then(async () => {
         // E43 (api.md §27.4): the file renamed, then what still names the old name: ready runs whose start names it.
         projectsReadable(); // api.md §45.7: the saved account must move with it
+        pipes.readable(); // api.md §48.5: and the priority and to-dos
         const { file, templates: uses } = await builder(id).rename(name, body.version, body.name);
         const runs = sources.get(id);
         const ready = file.name === name || !runs ? [] : (await runs.listRuns()).runs.filter((r) => r.state === 'ready' && r.pipeline === name).map((r) => r.id).sort();
@@ -1213,6 +1263,8 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
         if (file.name !== name && !offeredIn(id).some((t) => t.name === name)) runs?.pipelineRenamed(name, file.name);
         // api.md §45.7: the saved account moves to the new name in the same write.
         if (file.name !== name) acc.renamed(id, name, file.name);
+        // api.md §48.5: the entry moves; the old name keeps nothing.
+        if (file.name !== name) pipes.renamed(id, name, file.name);
         return { ...file, stillNamed: { runs: ready, templates: uses } };
       }),
     restoreTemplate: (id, file) => Promise.resolve().then(() => builder(id).restore(file)),
@@ -1234,7 +1286,9 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
         return {
           ...templates, archived: builder(id).archived(),
           // api.md §45.7: each row's saved account.
-          templates: offeredIn(id).filter((t) => offers(f, t)).map((t) => ({ ...t, account: acc.pipelineAccount(id, t.name) })),
+          templates: offeredIn(id).filter((t) => offers(f, t)).map((t) => ({ ...t, account: acc.pipelineAccount(id, t.name), ...pipes.entry(id, t.name) })),
+          // api.md §48.6.
+          pipelinesProblem: pipes.problem(),
         };
       }),
     frameworks: () => Promise.resolve().then(() => [...frameworks]),
@@ -1325,7 +1379,7 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
       await runs.add(
         {
           id: newId, pipeline: t.name, state: 'ready', waits: [], started: null, updated: null, cost: 0, problems: 0, imported: null, worktrees: [], archived: null,
-          projects: body.projects ?? [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null, account: null,
+          projects: body.projects ?? [], pause: null, ticket: null, name: null, status: null, resume: null, schedule: null, account: null, priority: null, todos: null,
         },
         {
           graph: { ...graph, file }, start, source: lines.join('\n'), events: [], listeners: new Set(),
@@ -1523,6 +1577,8 @@ export function fixtureServer({ accounts: withAccounts = false }: { accounts?: b
     // suggest.json, E67, E69 and E70 in memory.
     // E72 and E73 (api.md §42.9): statuses/statuses.json, changed in memory.
     statuses: fixtureStatuses(statusFile, (id) => listed().some((p) => p.id === id)),
+    // E88 and E89 (api.md §48.9).
+    pipelines: pipes.api,
     // E74 (api.md §43.8): spend/<range>.json by `range`.
     spend: fixtureSpend((range) => parseSpend(JSON.parse(fixtureFile(`spend/${range}.json`)), `spend/${range}.json`), { known: acc.known, usage: pacedFor }),
     schedules,
@@ -1616,6 +1672,13 @@ function recordedTickets(): FixtureTickets {
   return { linear: setup.linear.key, sites: setup.jira, known, memo: new Map() };
 }
 let tickets: FixtureTickets = recordedTickets();
+
+/** The pipeline entries of priority/templates.shop.json (api.md §48.9), under shop's E13 id; none before it is recorded. */
+function recordedPipelines(projects: readonly Project[]): Parameters<typeof pipelinesFile>[0] {
+  const shop = projects.find((p) => p.name === 'shop');
+  if (!shop || files['../fixtures/priority/templates.shop.json'] === undefined) return {};
+  return { [shop.id]: parseTemplates(JSON.parse(fixtureFile('priority/templates.shop.json')), 'priority/templates.shop.json').templates };
+}
 
 /** `~/.tako/statuses.json` of the recorded server (api.md §42.9); each fixtureServer starts from the recorded answer. */
 function recordedStatuses(): StatusFile {

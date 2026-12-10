@@ -836,3 +836,33 @@ describe('Quit Tako and "Tako is stopped" over HTTP (api.md §37)', () => {
     await expect(s.quit(false)).rejects.toThrow();
   });
 });
+
+describe('priority and to-dos (api.md §48.4, §48.6)', () => {
+  it('E86 and E87 POST to the run; a 409 throws the server\'s words', async () => {
+    const calls: { url: string; body: unknown }[] = [];
+    const s = liveSource(P, (url, init) => {
+      calls.push({ url, body: JSON.parse(String(init?.body)) });
+      return Promise.resolve(url.endsWith('/todos')
+        ? json({ error: 'That to-do is gone: it was deleted, perhaps in another tab.' }, 409)
+        : json({ seq: 14 }));
+    });
+    await s.setPriority('r1', 'high');
+    await expect(s.todo('r1', { op: 'check', todo: 't-3f9a1c' })).rejects.toThrow('That to-do is gone');
+    expect(calls).toEqual([
+      { url: `${RUNS}/r1/priority`, body: { priority: 'high' } },
+      { url: `${RUNS}/r1/todos`, body: { op: 'check', todo: 't-3f9a1c' } },
+    ]);
+  });
+
+  it('E88 and E89 POST to the pipeline and answer its whole entry', async () => {
+    const urls: string[] = [];
+    const entry = { pipeline: 'release', todo: 't-0c41aa', priority: 'high', todos: [{ id: 't-0c41aa', text: 'Split the deploy stage', done: false }] };
+    const s = liveServer((url) => {
+      urls.push(url);
+      return Promise.resolve(json(entry));
+    });
+    expect(await s.pipelines.todo(P, 'release', { op: 'add', text: 'Split the deploy stage' })).toEqual(entry);
+    await s.pipelines.setPriority(P, 'release', null);
+    expect(urls).toEqual([`/api/projects/${P}/pipelines/release/todos`, `/api/projects/${P}/pipelines/release/priority`]);
+  });
+});

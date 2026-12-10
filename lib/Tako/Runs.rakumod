@@ -309,6 +309,9 @@ sub run-summary(%run --> Hash) is export {
        # filled in by the caller that knows the folders (with-resume).
        status   => %s<status> // Any,
        resume   => Any,
+       # api.md §48.7: the level, null when none; open and done to-dos, null for an empty list.
+       priority => (%s<priority> // {})<level> // Any,
+       todos    => (%s<todos> ?? %( open => +%s<todos>.grep(!*<done>), done => +%s<todos>.grep(*<done>) ) !! Any),
        # api.md §19.7: the E13 ids of the other projects, by handle; [] without.
        projects => (%s<projects> // {}).sort(*.key).map({ project-id(.value) }).Array )
 }

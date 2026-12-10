@@ -26,6 +26,7 @@ use Tako::Snippets;
 use Tako::Commands;
 use Tako::Rules;
 use Tako::Statuses;
+use Tako::Pipelines;
 use Tako::Spend;
 use Tako::Schedule;
 use Tako::App;
@@ -731,8 +732,11 @@ method !route(%req --> Hash) {
         return $method eq 'POST' ?? self!set-project-account(%proj, %req) !! error(405, 'Use POST.');
     }
     if @p[2] eq 'pipelines' {
-        return error(404, 'No such endpoint.') unless @p.elems == 5 && @p[4] eq 'account';
-        return $method eq 'POST' ?? self!set-pipeline-account(%proj, @p[3], %req) !! error(405, 'Use POST.');
+        # api.md §48.6: E88, E89.
+        return error(404, 'No such endpoint.') unless @p.elems == 5 && @p[4] eq any <account priority todos>;
+        return error(405, 'Use POST.') unless $method eq 'POST';
+        return self!set-pipeline-account(%proj, @p[3], %req) if @p[4] eq 'account';
+        return self!pipeline-change(%proj, @p[3], @p[4], %req);
     }
     return self!git-route(%proj, @p[3..*].List, %req, $query) if @p[2] eq 'git';
     if @p[2] eq 'estimate' {
@@ -839,6 +843,13 @@ method !run-route(%proj, @p, %req, Str $query --> Hash) {
             }
             if @p[1] eq 'status' {
                 return $method eq 'POST' ?? self!run-status(%proj, @p[0], %req) !! error(405, 'Use POST.');
+            }
+            # api.md §48.4: E86, E87.
+            if @p[1] eq 'priority' {
+                return $method eq 'POST' ?? self!run-priority(%proj, @p[0], %req) !! error(405, 'Use POST.');
+            }
+            if @p[1] eq 'todos' {
+                return $method eq 'POST' ?? self!run-todo(%proj, @p[0], %req) !! error(405, 'Use POST.');
             }
             if @p[1] eq 'rename' {
                 return $method eq 'POST' ?? self!rename-run(%proj, @p[0], %req) !! error(405, 'Use POST.');
@@ -1813,6 +1824,8 @@ method !templates(%proj, Str $query = '' --> Hash) {
     my %shape;
     %shape{.pipeline.name} //= .pipeline.data for templates(repo => %proj<path>, :$!home);
     my %saved = pipeline-accounts(%proj<path>.Str, :$!home);
+    # api.md §48.6: each pipeline's priority and to-dos; a broken file shows none, and why.
+    my %pipes = read-pipelines(home => self!home);
     my @templates = template-infos(repo => %proj<path>, :$!home)
                     .grep({ offers-template(%fw, .<name>) }).map(-> %t {
         my @params = %t<parameters>.list;
@@ -1823,10 +1836,11 @@ method !templates(%proj, Str $query = '' --> Hash) {
            context => (@params.first({ .<kind> eq 'text' && .<name> eq 'context' }) ?? 'context' !! Any),
            problem => %t<problem> // Any,
            # api.md §45.7: the pipeline's saved account, null when none.
-           account => %saved{%t<name>} // Any )
+           account => %saved{%t<name>} // Any,
+           |pipeline-entry(%pipes, %proj<id>, %t<name>) )
     });
     json(200, { templates => @templates.Array, agents => agent-names(repo => %proj<path>, :$!home).Array,
-                archived => archived-templates(repo => %proj<path>).Array })
+                archived => archived-templates(repo => %proj<path>).Array, pipelines_problem => %pipes<problem> // Any })
 }
 
 # --- Building a pipeline (E26 to E28, api.md §13) ------------------------------------
@@ -2201,6 +2215,88 @@ method !set-statuses(%req --> Hash) {
     }
 }
 
+# --- Priority and to-dos (E86 to E89, api.md §48) ---------------------------------------
+
+#| E86: `run-priority` on any run, written through its runner as E71. The
+#| same level as the fold writes nothing (`seq` null).
+method !run-priority(%proj, Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my ($ok, $priority) = body-priority($body);
+    return error(400, PRIORITY-RULE) unless $ok;
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        return json(200, { seq => Any }) if ((%run<state><priority> // {})<level> // Str) eqv ($priority // Str);
+        my %e = self!with-runner(%proj, %run, *.priority($priority));
+        CATCH {
+            when X::Tako::Conflict {
+                return error(409, "Run $id is conducted by another Tako process. Change it there, or when it has ended.")
+            }
+        }
+        json(200, { seq => %e<seq> })
+    }
+}
+
+#| E87: one `run-todo`, checked against the folded list (Tako::Pipelines
+#| `todo-change`) under the server lock, so two tabs' ops both land in turn.
+method !run-todo(%proj, Str $id, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    $!lock.protect: {
+        my %run = self!load(%proj, $id) // return no-run($id);
+        my %s = %run<state>;
+        my %c = todo-change($body, (%s<todos> // []).list, used => (%s<todo-ids> // set()).keys.map({ $_ => True }).Hash);
+        return error(%c<status>, %c<error>) if %c<status>;
+        return json(200, { seq => Any, todo => %c<todo> }) if %c<unchanged>;
+        my %e = self!with-runner(%proj, %run, *.todo(%c<event>));
+        CATCH {
+            when X::Tako::Conflict {
+                return error(409, "Run $id is conducted by another Tako process. Change it there, or when it has ended.")
+            }
+        }
+        json(200, { seq => %e<seq>, todo => %c<todo> })
+    }
+}
+
+#| E88 (`what` priority) and E89 (`what` todos): pipeline `name`'s entry in
+#| ~/.tako/pipelines.json changed by one op on the current file, under the
+#| server lock; answers the whole entry. A file that cannot be read is 409
+#| and is never written. NAME is any pipeline E15 lists (as E84).
+method !pipeline-change(%proj, Str $name, Str $what, %req --> Hash) {
+    my $body = json-body(%req);
+    return $body if $body<bytes>:exists;
+    my ($ok, $priority) = body-priority($body);
+    return error(400, PRIORITY-RULE) if $what eq 'priority' && !$ok;
+    return error(404, "There is no pipeline \"$name\" in {%proj<name>}.")
+        unless template-infos(repo => %proj<path>, :$!home).first(*<name> eq $name);
+    my $home = self!home;
+    $!lock.protect: {
+        my %r = read-pipelines(:$home);
+        return error(409, %r<problem>) with %r<problem>;
+        my %entry = pipeline-entry(%r, %proj<id>, $name);
+        my %out = pipeline => $name;
+        if $what eq 'priority' {
+            unless (%entry<priority> // Str) eqv ($priority // Str) {
+                %entry<priority> = $priority;
+                write-pipeline-entry(%proj<id>, $name, %entry, :$home);
+            }
+        }
+        else {
+            my @todos = %entry<todos>.list.map(*.Hash);
+            my %c = todo-change($body, @todos);
+            return error(%c<status>, %c<error>) if %c<status>;
+            %out<todo> = %c<todo>;
+            with %c<event> -> %e {
+                todo-op(@todos, my %ids, %e);
+                %entry<todos> = @todos.Array;
+                write-pipeline-entry(%proj<id>, $name, %entry, :$home);
+            }
+        }
+        CATCH { default { return error(500, "Cannot write {pipelines-file(:$home).absolute}: {.message}") } }
+        json(200, %( |%out, |pipeline-entry(read-pipelines(:$home), %proj<id>, $name) ))
+    }
+}
+
 #| The `.tako/` templates and `ready` runs of the project that name
 #| pipeline `name` (E43 `still_named`, api.md §27.4): a `use` in another
 #| template, a ready run's `start`.
@@ -2261,11 +2357,21 @@ method !rename-template(%proj, Str $name, %req --> Hash) {
         # api.md §45.7: the saved account must go with the name; a broken
         # projects.json refuses the rename rather than dropping it.
         with projects-problem(:$!home) { return error(409, $_) }
+        # api.md §48.5: the priority and to-dos go with the name; a broken
+        # pipelines.json refuses the rename rather than leave them behind.
+        with read-pipelines(home => self!home)<problem> { return error(409, $_) }
         # Step 2: the new name, free in every source.
         my %v = self!template-view(%proj, $name) // return error(404, "There is no template \"$name\".");
         return json(200, %( |view-json(%v), still_named => self!still-named(%proj, $name) )) if $new eq $name;
         with @infos.first(*<name> eq $new) -> %taken {
             return error(409, "There is already a template \"$new\" (%taken<source>). Pick another name.");
+        }
+        # api.md §48.5: an archived (or removed) pipeline's entry is kept under
+        # its name; the move would overwrite it, or hand it to this pipeline.
+        with read-pipelines(home => self!home)<projects>{%proj<id>}{$new} {
+            return error(409, "\"$new\" still has priority or to-dos from an archived pipeline; Tako cannot clear them "
+                ~ "while it is archived. Pick another name, or restore \"$new\", clear them and archive it again "
+                ~ "(or delete its entry in {pipelines-file(home => self!home).absolute}).");
         }
         # Step 3: the file as the UI saw it.
         return json(409, %( error => 'The file changed on disk; nothing was renamed.', |view-json(%v) ))
@@ -2287,6 +2393,8 @@ method !rename-template(%proj, Str $name, %req --> Hash) {
         # api.md §45.7: the pipeline's saved account goes to the new name and
         # stays under the old one, for ready runs that still name it.
         with set-pipeline-account($repo.Str, $name, Nil, :$!home, copy-to => $new) { note "Tako: $_" }
+        # api.md §48.5: moved, not copied: a later pipeline of the old name starts with none.
+        try { move-pipeline-entry(%proj<id>, $name, $new, home => self!home); CATCH { default { note "Tako: {.message}" } } }
         my %after = self!template-view(%proj, $new, :$at) // return error(500, "The template \"$new\" was written to $at but cannot be read back.");
         json(200, %( |view-json(%after), still_named => self!still-named(%proj, $name) ))
     }

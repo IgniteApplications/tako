@@ -112,7 +112,7 @@ describe('the words (api.md §44.11)', () => {
 
 describe('the form\'s body (E76)', () => {
   const t: Template = {
-    name: 'quick', source: 'shipped', purpose: '', task: 'task', context: 'context', tree: 'worktree', problem: null, account: null,
+    name: 'quick', source: 'shipped', purpose: '', task: 'task', context: 'context', tree: 'worktree', problem: null, account: null, priority: null, todos: [],
     parameters: [
       { name: 'task', kind: 'text', default: null }, { name: 'context', kind: 'text', default: '' },
       { name: 'builder', kind: 'agent', default: 'claude' }, { name: 'verify', kind: 'text', default: 'make verify' },
@@ -155,7 +155,7 @@ describe('the recorded server (api.md §44.12)', () => {
 
   const world = (): ScheduleWorld => {
     const quick: Template = {
-      name: 'quick', source: 'shipped', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null,
+      name: 'quick', source: 'shipped', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null, priority: null, todos: [],
       parameters: [{ name: 'task', kind: 'text', default: null }], optional: [],
     };
     return {

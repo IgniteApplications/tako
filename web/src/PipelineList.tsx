@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Template, TemplateMove } from './contract';
+import type { Priority, Template, TemplateMove } from './contract';
 import type { Server } from './data';
 import { pipelineState } from './builderRules';
-import { moveIn, ownShown } from './sideList';
+import { ownOrder, ownShown, placeIn } from './sideList';
+import { byPriority, marksOf, matchesPriority, priorityPart, todoCounts, todosChip, type PipelineMarks, type PriorityFilter } from './priority';
+import { PriorityPicker, PriorityWord } from './PriorityPicker';
 import { useReorder } from './useReorder';
 import { schedulable } from './schedule';
 import { AccountPicker, useAccounts } from './AccountPicker';
@@ -20,10 +22,21 @@ interface Own { template: Template; state: { ready: boolean; words: string } | n
  *  shown. `onNames`: the names E15 lists now, so gone ones leave the order. `onSchedule` adds Schedule… beside Run, for a
  *  pipeline in its own worktree (api.md §44.11); `scheduled` gives a row's "scheduled · weekdays 07:00". With two or
  *  more accounts (api.md §45.11): a muted "· Work" for a saved account, and Account… saves it (E84), the one place that
- *  does, with New run's and Start's "Save Work for <pipeline>". Escape closes Account…. */
+ *  does, with New run's and Start's "Save Work for <pipeline>". Escape closes Account….
+ *  Priority and to-dos (api.md §48.8): the priority word after the name, Priority… (E88) and To-dos 2/5 (the panel) in
+ *  the action line; `marks` holds the entries as E15, E88 and E89 last said them; `readMarks` starts an E15 read and
+ *  answers the function that shows the project's, which drops it when an E88 or E89 answered meanwhile. `priorityFilter` shows only the matching rows; `sorted` puts High, Medium, Low, none in that order, each
+ *  in your own order, and a move stays within its level. */
 export function PipelineList({
   server, project, framework, again, current, order, onOpen, onKeep, onRun, onArchived, onOrder, onNames, onSchedule, scheduled, onAccount, projectAccount = null,
+  marks, readMarks, priorityFilter = null, sorted = false, onPriority, onTodos, todosOpen = null,
 }: {
+  marks?: PipelineMarks; readMarks?: () => (marks: PipelineMarks) => void;
+  priorityFilter?: PriorityFilter | null; sorted?: boolean;
+  /** E88; resolves once written. Refused, it throws the server's words. */
+  onPriority?: (name: string, level: Priority | null) => Promise<void>;
+  /** To-dos 2/5: opens (or closes) the pipeline's panel. `todosOpen`: the pipeline whose panel is open. */
+  onTodos?: (name: string) => void; todosOpen?: string | null;
   /** The project's own account (E13): what a pipeline with none saved falls to. */
   projectAccount?: string | null;
   server: Server; project: string; framework: string; again: string; current: string | null; order?: readonly string[];
@@ -58,6 +71,9 @@ export function PipelineList({
     ).finally(() => setSending(null));
   };
   const [own, setOwn] = useState<Own[]>([]);
+  /** The row whose Priority… is open. */
+  const [prioFor, setPrioFor] = useState<string | null>(null);
+  const entryOf = (t: Template) => marks?.entries[t.name] ?? { priority: t.priority, todos: t.todos };
   /** The other templates the last Archive took with it (a file that declares several, api.md §17.5). */
   const [also, setAlso] = useState<string[]>([]);
   /** A refused Archive, under its row. */
@@ -80,14 +96,17 @@ export function PipelineList({
   };
   useEffect(() => {
     let live = true;
+    const showMarks = readMarks?.();
     const offeredNow = server.templates(project, framework).then((o) => new Set(o.templates.map((t) => t.name)), () => null);
-    server.templates(project, 'full').then(async ({ templates }) => {
+    server.templates(project, 'full').then(async (list) => {
+      const { templates } = list;
       const mine = templates.filter((t) => t.source === 'repository');
       const [offered, files] = await Promise.all([
         offeredNow, Promise.all(mine.map((t) => server.template(project, t.name).catch(() => null))),
       ]);
       if (live) {
         onNames?.(mine.map((t) => t.name));
+        showMarks?.(marksOf(list));
         setOwn(mine.map((template, i) => ({
           template, state: files[i] ? pipelineState(files[i]) : null, offered: offered ? offered.has(template.name) : null,
         })));
@@ -98,9 +117,16 @@ export function PipelineList({
     };
   }, [server, project, framework, again]);
 
-  const shown = ownShown(own, (x) => x.template.name, () => false, order);
+  const inOwnOrder = ownShown(own, (x) => x.template.name, () => false, order);
+  const levelOf = (x: Own) => priorityPart(false, entryOf(x.template).priority);
+  const shown = (sorted ? byPriority(inOwnOrder, levelOf) : inOwnOrder).filter((x) => matchesPriority(priorityFilter, entryOf(x.template).priority));
   const names = shown.map((x) => x.template.name);
-  const drag = useReorder({ ids: names, axis: 'y', onMove: (name, to) => onOrder(moveIn(names, name, to)) });
+  // Sorted, a move stays within its level, and your own order keeps every pipeline, the filtered ones too.
+  const parts = sorted ? shown.map(levelOf) : undefined;
+  const drag = useReorder({
+    ids: names, parts, axis: 'y', limitWords: sorted ? 'Sorted by priority: a pipeline moves within its level' : undefined,
+    onMove: (name, to) => onOrder(placeIn(ownOrder(own.map((x) => x.template.name), order), names, name, to, (o) => parts === undefined || parts[names.indexOf(o)] === parts[names.indexOf(name)])),
+  });
 
   if (own.length === 0 && also.length === 0) return null;
   return (
@@ -109,6 +135,7 @@ export function PipelineList({
         {shown.map(({ template: t, state, offered }) => {
           // Run shows for a ready pipeline the framework offers that parses; Schedule… only beside it (api.md §44.11).
           const runnable = state?.ready === true && offered !== false && t.problem === null;
+          const entry = entryOf(t);
           return (
           <li
             key={t.name}
@@ -117,7 +144,8 @@ export function PipelineList({
             {...drag.handle(t.name)}
           >
             {/* Line 1 (maintainer 2026-12-09): the whole name, wrapped, never cut, and its saved account as a quiet
-                "· Work"; why it cannot run below it. The purpose is the tooltip. Line 2: the actions. */}
+                "· Work"; why it cannot run below it. The purpose is the tooltip. Right of it, its priority and to-dos as
+                two small chips (api.md §48.8). Line 2: the actions, on one line. */}
             <button
               type="button"
               className={styles.pipelineOpen}
@@ -142,6 +170,27 @@ export function PipelineList({
                 <span className={styles.pipelineState}><span aria-hidden="true">✎</span> {state.words}</span>
               )}
             </button>
+            {(onPriority || onTodos) && (
+              <span className={styles.pipelineChips}>
+                {onPriority && (
+                  <button
+                    type="button"
+                    aria-label={`Priority of ${t.name}`}
+                    aria-expanded={prioFor === t.name}
+                    aria-haspopup="dialog"
+                    data-priority-opener
+                    onClick={() => setPrioFor((f) => (f === t.name ? null : t.name))}
+                  >
+                    {entry.priority ? <PriorityWord level={entry.priority} /> : 'Priority'} ▾
+                  </button>
+                )}
+                {onTodos && (
+                  <button type="button" aria-label={`To-dos of ${t.name}`} aria-pressed={todosOpen === t.name} onClick={() => onTodos(t.name)}>
+                    {todosChip(todoCounts(entry.todos))}
+                  </button>
+                )}
+              </span>
+            )}
             <div className={styles.pipelineActions}>
             {runnable && (
               <button type="button" className={styles.pipelineRun} aria-label={`Run ${t.name}`} onClick={() => onRun(t.name)}>
@@ -174,6 +223,15 @@ export function PipelineList({
               Archive
             </button>
             </div>
+            {onPriority && prioFor === t.name && (
+              <PriorityPicker
+                place="row"
+                label={t.name}
+                level={entry.priority}
+                onSet={(level) => onPriority(t.name, level)}
+                onClose={() => setPrioFor(null)}
+              />
+            )}
             {scheduled?.(t.name) && <p className={styles.pipelineScheduled}>{scheduled(t.name)}</p>}
             {accounts && accountFor === t.name && (
               <p

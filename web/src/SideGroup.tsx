@@ -8,22 +8,25 @@ import styles from './App.module.css';
  *  two projects share a name (api.md §9.1); the badge stays the name's. `onRemove` adds a ⋯ menu with "Remove from list"
  *  (E34): refused, it throws the server's words, shown under the head. `onChanges` adds **Changes**: the project's main
  *  folder's git, in its tab (api.md §29.10). `drag`: the head moves the group (api.md §33.4). `onSortByActivity` and
- *  `onDefaultOrder` add their items to ⋯ while an own order is set (api.md §33.7 #4). */
+ *  `onDefaultOrder` add their items to ⋯ while an own order is set (api.md §33.7 #4). `sortByPriority` adds the check
+ *  item "Sort by priority" next to them, for the whole left list (api.md §48.8). `hidden`: a filter left nothing here. */
 export function SideGroup({
   name, label = name, path, count, needs, open, onToggle, onNew, onRemove, onChanges, drag, onSortByActivity, sortWords = 'Sort by activity', onDefaultOrder,
-  children,
+  sortByPriority, hidden, children,
 }: {
   name: string; label?: string; path: string; count: number | null; needs: number; open: boolean;
   onToggle: () => void; onNew?: () => void; onRemove?: () => Promise<void>; onChanges?: () => void;
   drag?: { item: DragItem; handle: DragHandle }; onSortByActivity?: () => void; onDefaultOrder?: () => void; children: ReactNode;
   /** The words of `onSortByActivity`'s item: "Default order" for pipelines, which E15 lists by name, not by activity. */
   sortWords?: string;
+  sortByPriority?: SortByPriority;
+  hidden?: boolean;
 }) {
   return (
-    <section className={styles.group} aria-label={label} data-reorder-area {...drag?.item}>
+    <section className={styles.group} aria-label={label} data-reorder-area hidden={hidden} {...drag?.item}>
       <GroupHead
         name={name} label={label} path={path} count={count} needs={needs} open={open} onToggle={onToggle} onNew={onNew} onRemove={onRemove} onChanges={onChanges}
-        handle={drag?.handle} onSortByActivity={onSortByActivity} sortWords={sortWords} onDefaultOrder={onDefaultOrder}
+        handle={drag?.handle} onSortByActivity={onSortByActivity} sortWords={sortWords} onDefaultOrder={onDefaultOrder} sortByPriority={sortByPriority}
       />
       {open && <div className={styles.groupBody}>{children}</div>}
     </section>
@@ -32,10 +35,13 @@ export function SideGroup({
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-function GroupHead({ name, label, path, count, needs, open, onToggle, onNew, onRemove, onChanges, handle, onSortByActivity, sortWords, onDefaultOrder }: {
+/** "Sort by priority" (api.md §48.8): on or off, and the switch. */
+export interface SortByPriority { on: boolean; onToggle: () => void }
+
+function GroupHead({ name, label, path, count, needs, open, onToggle, onNew, onRemove, onChanges, handle, onSortByActivity, sortWords, onDefaultOrder, sortByPriority }: {
   name: string; label: string; path: string; count: number | null; needs: number; open: boolean;
   onToggle: () => void; onNew?: () => void; onRemove?: () => Promise<void>; onChanges?: () => void;
-  handle?: DragHandle; onSortByActivity?: () => void; sortWords: string; onDefaultOrder?: () => void;
+  handle?: DragHandle; onSortByActivity?: () => void; sortWords: string; onDefaultOrder?: () => void; sortByPriority?: SortByPriority;
 }) {
   const [menu, setMenu] = useState(false);
   const [sending, setSending] = useState(false);
@@ -97,7 +103,7 @@ function GroupHead({ name, label, path, count, needs, open, onToggle, onNew, onR
         {onChanges && (
           <button type="button" className={styles.groupChanges} aria-label={`Open Changes for ${label}`} onClick={onChanges}>Changes</button>
         )}
-        {(onRemove || onSortByActivity || onDefaultOrder) && (
+        {(onRemove || onSortByActivity || onDefaultOrder || sortByPriority) && (
           <div ref={menuRef} className={styles.groupMenuWrap}>
             <button
               ref={toggleRef}
@@ -113,12 +119,20 @@ function GroupHead({ name, label, path, count, needs, open, onToggle, onNew, onR
             {menu && (
               <div role="menu" aria-label={label} className={styles.groupMenu}>
                 {onSortByActivity && <button type="button" role="menuitem" autoFocus onClick={() => pick(onSortByActivity)}>{sortWords}</button>}
+                {sortByPriority && (
+                  <button
+                    type="button" role="menuitemcheckbox" aria-checked={sortByPriority.on} autoFocus={!onSortByActivity}
+                    onClick={() => pick(sortByPriority.onToggle)}
+                  >
+                    <span aria-hidden="true" className={styles.menuCheck}>{sortByPriority.on ? '✓' : ''}</span>Sort by priority
+                  </button>
+                )}
                 {onDefaultOrder && (
-                  <button type="button" role="menuitem" autoFocus={!onSortByActivity} onClick={() => pick(onDefaultOrder)}>Default project order</button>
+                  <button type="button" role="menuitem" autoFocus={!onSortByActivity && !sortByPriority} onClick={() => pick(onDefaultOrder)}>Default project order</button>
                 )}
                 {onRemove && (
                   <>
-                    <button type="button" role="menuitem" autoFocus={!onSortByActivity && !onDefaultOrder} disabled={sending} onClick={remove}>
+                    <button type="button" role="menuitem" autoFocus={!onSortByActivity && !onDefaultOrder && !sortByPriority} disabled={sending} onClick={remove}>
                       Remove from list
                     </button>
                     <p className={styles.groupMenuNote}>You can add it again with Add project…</p>

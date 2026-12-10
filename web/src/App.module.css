@@ -484,6 +484,14 @@
 .groupMenu button:hover,
 .groupMenu button:focus-visible { background: var(--hover); }
 
+/* "Sort by priority" (api.md §48.8): its check, in a fixed column. */
+.menuCheck {
+  display: inline-block;
+  width: 1.2em;
+}
+
+.group[hidden] { display: none; }
+
 .groupMenuNote {
   margin: 2px 0 0;
   padding: 0 8px 2px;
@@ -1351,6 +1359,37 @@ button.runState.runReady {
   color: var(--text-muted);
 }
 
+/* A pipeline's priority and to-dos (api.md §48.8): two small chips right of the name, at its first line; the name wraps
+   beside them, never cut, so line 2's actions keep one line. */
+.pipelineChips {
+  display: flex;
+  flex: none;
+  align-self: flex-start;
+  gap: 3px;
+  padding: 3px 2px 0 0;
+}
+
+.pipelineChips > button {
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: normal;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pipelineChips > button:hover,
+.pipelineChips > button[aria-pressed='true'],
+.pipelineChips > button[aria-expanded='true'] {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
 /* Line 2 of a pipeline row: ▶ Run, Schedule…, Account…, Archive, under the name, so they never squeeze it. */
 .pipelineActions {
   display: flex;
@@ -1467,8 +1506,9 @@ button.runState.runReady {
 /* The status filter at the head of Runs (api.md §42.8). */
 .statusFilter {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
   padding: 4px 14px;
   font-size: 12px;
   color: var(--text-muted);
@@ -1480,6 +1520,12 @@ button.runState.runReady {
   background: none;
   border: 1px solid var(--line);
   border-radius: var(--r);
+}
+
+/* Clear after the Priority filter (api.md §48.8): on its own line, so the selects never cut it. */
+.filterClear {
+  flex-basis: 100%;
+  white-space: nowrap;
 }
 
 .statusFilter button {

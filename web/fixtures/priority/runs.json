@@ -1,0 +1,148 @@
+{
+  "archived": 1,
+  "runs": [
+    {
+      "account": "default",
+      "archived": null,
+      "cost": 0.0,
+      "id": "ready-with-priority",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "release",
+      "priority": "high",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "schedule": null,
+      "started": null,
+      "state": "ready",
+      "status": null,
+      "ticket": null,
+      "todos": null,
+      "updated": null,
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
+    },
+    {
+      "account": "default",
+      "archived": null,
+      "cost": 0.1,
+      "id": "run-from-pipeline",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "quick",
+      "priority": "low",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "schedule": null,
+      "started": "2026-12-10T13:55:07+01:00",
+      "state": "finished",
+      "status": null,
+      "ticket": null,
+      "todos": null,
+      "updated": "2026-12-10T13:55:08+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": {
+        "branch": "tako/run-from-pipeline",
+        "files": [
+          "login.txt"
+        ],
+        "state": "committed"
+      },
+      "worktrees": [
+        {
+          "branch": "tako/run-from-pipeline",
+          "files": [
+            "login.txt"
+          ],
+          "project": null,
+          "state": "committed"
+        }
+      ]
+    },
+    {
+      "account": "default",
+      "archived": null,
+      "cost": 0.0,
+      "id": "stopped-with-todos",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "solo",
+      "priority": null,
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "schedule": null,
+      "started": "2026-12-09T11:00:00+01:00",
+      "state": "stopped",
+      "status": null,
+      "ticket": null,
+      "todos": {
+        "done": 0,
+        "open": 1
+      },
+      "updated": "2026-12-09T11:00:00+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
+    },
+    {
+      "account": "default",
+      "archived": null,
+      "cost": 0.0,
+      "id": "todos-all-ops",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "solo",
+      "priority": null,
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "schedule": null,
+      "started": "2026-12-10T09:30:00+01:00",
+      "state": "waiting",
+      "status": null,
+      "ticket": null,
+      "todos": {
+        "done": 1,
+        "open": 1
+      },
+      "updated": "2026-12-10T09:30:00+01:00",
+      "waiting": [
+        "work"
+      ],
+      "waits": [
+        {
+          "block": "work",
+          "reason": "turn",
+          "subagent_type": null,
+          "tool": null
+        }
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
+    }
+  ]
+}

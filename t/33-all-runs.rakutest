@@ -124,10 +124,12 @@ if %*ENV<TAKO_RECORD_FIXTURES> {
 #| and §46 (`schedules`, `schedules_error`): web/fixtures/all-runs.json
 #| predates them; all-runs-two-accounts.json (t/60-accounts.rakutest) and
 #| all-runs-schedules.json (t/61-schedule-needs-you.rakutest) record them.
+#| Nor each row's `priority` and `todos` (api.md §48.7): web/fixtures/priority/
+#| runs.json and runs.archived.json (t/63-priority-todos.rakutest) record them.
 sub before-accounts(%a --> Hash) {
     %a<accounts>:delete;
     %a<schedules schedules_error>:delete;
-    .<account>:delete for %a<projects>.map({ |.<runs> });
+    .<account priority todos>:delete for %a<projects>.map({ |.<runs> });
     %a
 }
 

@@ -1,5 +1,6 @@
 // The open tabs, the rail's view and the opened groups (api.md §18.6, §18.7). Pure functions over a plain value, and
 // one storage key read and written in try/catch. Addresses and choices only: never a state, cost, wait or event.
+import { isPriorityFilter, type PriorityFilter } from './priority';
 
 /** A run, a pipeline in the builder, or a project's Changes (its main folder's git, api.md §29.10): one per project. */
 export type TabAddress =
@@ -23,6 +24,26 @@ export interface Workspace {
   order: ListOrder;
   /** The Runs filter by your own status (api.md §42.8): a label, or "none" for no status; absent: All. */
   filter?: string;
+  /** The Priority filter of Runs and of Pipelines (api.md §48.8); null or absent: All. */
+  priority?: PriorityFilters;
+  /** "Sort by priority" (api.md §48.8): on for the whole left list; absent: off, your own order as it is. */
+  sort?: 'priority';
+}
+
+/** One Priority filter per view (api.md §48.8). */
+export interface PriorityFilters { runs: PriorityFilter | null; pipelines: PriorityFilter | null }
+
+/** The Priority filter of `view` set (null: All). Both All: the key goes. */
+export function setPriorityFilter(ws: Workspace, view: keyof PriorityFilters, filter: PriorityFilter | null): Workspace {
+  const now: PriorityFilters = { runs: ws.priority?.runs ?? null, pipelines: ws.priority?.pipelines ?? null, [view]: filter };
+  const { priority: _old, ...rest } = ws;
+  return now.runs === null && now.pipelines === null ? rest : { ...rest, priority: now };
+}
+
+/** "Sort by priority" on or off; off leaves your own order untouched (api.md §48.8). */
+export function setSortByPriority(ws: Workspace, on: boolean): Workspace {
+  const { sort: _old, ...rest } = ws;
+  return on ? { ...rest, sort: 'priority' } : rest;
 }
 
 /** Your own order of the left list (api.md §33.1): ids and names only, by E13 project id. A list without an entry keeps
@@ -205,7 +226,17 @@ export function parseWorkspace(v: unknown): Workspace {
   const open: Record<string, boolean> = {};
   if (isObj(v.open)) for (const [k, b] of Object.entries(v.open)) if (typeof b === 'boolean') open[k] = b;
   const filter = typeof v.filter === 'string' && v.filter !== '' ? { filter: v.filter } : {};
-  return { view, tabs, active: active ?? (tabs.length > 0 ? 0 : null), open, order: readOrder(v.order), ...filter };
+  const priority = readPriority(v.priority);
+  const sort = v.sort === 'priority' ? { sort: 'priority' as const } : {};
+  return { view, tabs, active: active ?? (tabs.length > 0 ? 0 : null), open, order: readOrder(v.order), ...filter, ...(priority ? { priority } : {}), ...sort };
+}
+
+/** `priority` (api.md §48.8): a filter per view, each a choice or null; anything else is All. */
+function readPriority(v: unknown): PriorityFilters | null {
+  if (!isObj(v)) return null;
+  const runs = isPriorityFilter(v.runs) ? v.runs : null;
+  const pipelines = isPriorityFilter(v.pipelines) ? v.pipelines : null;
+  return runs === null && pipelines === null ? null : { runs, pipelines };
 }
 
 /** A list of ids, each once; anything else: none. */
@@ -239,7 +270,11 @@ function readOrder(v: unknown): ListOrder {
 export function serializeWorkspace(ws: Workspace): string {
   const order = Object.keys(ws.order).length > 0 ? { order: ws.order } : {};
   const filter = ws.filter === undefined ? {} : { filter: ws.filter };
-  return JSON.stringify({ v: 1, view: ws.view, active: ws.active, tabs: ws.tabs.map((t) => ({ ...address(t), kept: t.kept })), open: ws.open, ...order, ...filter });
+  const priority = ws.priority === undefined ? {} : { priority: ws.priority };
+  const sort = ws.sort === undefined ? {} : { sort: ws.sort };
+  return JSON.stringify({
+    v: 1, view: ws.view, active: ws.active, tabs: ws.tabs.map((t) => ({ ...address(t), kept: t.kept })), open: ws.open, ...order, ...filter, ...priority, ...sort,
+  });
 }
 
 /** The recorded runs keep their own key, so recorded tabs never mix with real ones. */

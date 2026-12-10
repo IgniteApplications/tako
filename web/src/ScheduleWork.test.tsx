@@ -35,7 +35,7 @@ const said = (el: Element) => [...el.childNodes].map((n) => (n instanceof Elemen
 
 describe('Schedule… on a pipeline row', () => {
   const t = (name: string, over: Partial<Template> = {}): Template => ({
-    name, source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null, parameters: [], optional: [], ...over,
+    name, source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null, priority: null, todos: [], parameters: [], optional: [], ...over,
   });
 
   it('shows only beside Run: a ready pipeline the framework offers, in its own worktree, with no problem', async () => {
@@ -45,7 +45,7 @@ describe('Schedule… on a pipeline row', () => {
     const server: Server = {
       ...real,
       // E15 under the framework leaves `not-offered` out; under `full`, every one.
-      templates: async (_, framework) => ({ templates: framework === 'full' ? all : all.filter((x) => x.name !== 'not-offered'), agents: [], archived: [] }),
+      templates: async (_, framework) => ({ templates: framework === 'full' ? all : all.filter((x) => x.name !== 'not-offered'), agents: [], archived: [], pipelinesProblem: null }),
       // E27: `draft` has no stages yet.
       template: async (_, name) => (name === 'draft' ? { ...ready, graph: ready.graph && { ...ready.graph, blocks: [] } } : ready),
     };
@@ -188,13 +188,13 @@ describe('the form keeps a draft', () => {
 
 describe('the form, alone', () => {
   const t: Template = {
-    name: 'nightly', source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null,
+    name: 'nightly', source: 'repository', purpose: '', task: 'task', context: null, tree: 'worktree', problem: null, account: null, priority: null, todos: [],
     parameters: [{ name: 'task', kind: 'text', default: null }], optional: [],
   };
   const form = (save: (b: ScheduleBody) => Promise<ScheduleSaved>, bellHint?: boolean) => {
     render(
       <SchedulePanel
-        project="p" projectName="shop" pipeline="nightly" editing={null} load={async () => ({ templates: [t], agents: [], archived: [] })}
+        project="p" projectName="shop" pipeline="nightly" editing={null} load={async () => ({ templates: [t], agents: [], archived: [], pipelinesProblem: null })}
         usage={null} dailyPause={false} bellHint={bellHint} save={save} switchOn={() => new Promise(() => {})} onSaved={() => {}} onClose={() => {}}
       />,
     );
@@ -241,7 +241,7 @@ describe('the form, alone', () => {
     const refusal = 'Framework pipelines does not offer the template nightly.';
     render(
       <SchedulePanel
-        project="p" projectName="shop" pipeline="nightly" editing={null} load={async () => ({ templates: [], agents: [], archived: [] })}
+        project="p" projectName="shop" pipeline="nightly" editing={null} load={async () => ({ templates: [], agents: [], archived: [], pipelinesProblem: null })}
         usage={null} dailyPause={false} save={() => Promise.reject(new Refused(400, refusal))} switchOn={() => new Promise(() => {})}
         onSaved={() => {}} onClose={() => {}}
       />,

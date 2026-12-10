@@ -1,0 +1,40 @@
+{
+  "archived": 1,
+  "runs": [
+    {
+      "account": "default",
+      "archived": {
+        "at": "2026-12-10T13:55:04+01:00",
+        "by": "user"
+      },
+      "cost": 0.0,
+      "id": "archived-with-priority",
+      "imported": null,
+      "name": null,
+      "pause": null,
+      "pipeline": "solo",
+      "priority": "medium",
+      "problems": 0,
+      "projects": [
+      ],
+      "resume": null,
+      "schedule": null,
+      "started": "2026-12-08T10:00:00+01:00",
+      "state": "stopped",
+      "status": null,
+      "ticket": null,
+      "todos": {
+        "done": 0,
+        "open": 1
+      },
+      "updated": "2026-12-10T13:55:04+01:00",
+      "waiting": [
+      ],
+      "waits": [
+      ],
+      "worktree": null,
+      "worktrees": [
+      ]
+    }
+  ]
+}

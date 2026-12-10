@@ -32,6 +32,7 @@ Parked ideas. Built ones are at the bottom, one line each.
 - **Spend ranges on a summer-time change day** (backend QA, 2026-12-04): `today`, `week` and `30d` use now's UTC offset (Rakudo's `$*TZ` is fixed), so today's midnight can be an hour off on a change day; `all` is fixed. Needs the offset at any instant (native `localtime`, Windows too), which touches all of Tako.
 - **Spend of a cut-off turn** (backend QA, 2026-12-04): a killed turn's open messages are counted in the next turn's share. Drop them at `system/init` once a probe shows whether the resumed session's `total_cost_usd` includes the killed turn.
 - **A hand-written schedule `days` value is listed but never counted** (UX, 2026-12-06): `days: "every day"` typed into schedules.json shows in the Schedules list but is neither fired, counted in `! N` nor announced. read-schedules should reject an unknown `days` with a 409, as it does for a missing `time` (ADR-045).
+- **"unhandled Failure detected in DESTROY" noise in tests** (backend QA, 2026-12-10): t/39-builder-v2.rakutest:503 (test code) and Claude.rakumod:440 `exec-totals` print it; the runner lock one is fixed (`so $fh.lock(...)`).
 
 ## From the tool research (2026-11-29)
 
@@ -80,6 +81,7 @@ Looked at JetBrains Air, n8n, Conductor, Cursor 3, GitHub Agent HQ and Imbue Scu
 - A failed schedule shows outside Pipelines — ADR-045, in the Runs `! N` and a line atop Runs (2026-12-06)
 - Desktop notification and `(N) Tako` in the tab title when a run waits (research #10) — ADR-046 (2026-12-06 to 2026-12-08; with no page open, tako fire opens the page)
 - A page tako fire opens shows a banner for what opened it (`new=1`); a dot on the tab icon; a bell hint in the Schedule panel — ADR-046 (2026-12-08)
+- Priority and to-dos per run and pipeline — ADR-047 (2026-12-10)
 
 ## Dropped
 

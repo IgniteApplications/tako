@@ -34,6 +34,10 @@
   --on-stopped: #ffffff;
   --diff-add: #dcf1e1;
   --diff-del: #fbe1e3;
+  /* Priority (api.md §48.1): these three hues mean priority only, always with the word. */
+  --prio-high: #7a3fc8;      /* violet */
+  --prio-medium: #0b7285;    /* teal */
+  --prio-low: #5c6676;       /* slate */
   /* Project badges (style.md "Project badge"): one value per token in both themes, away from the signal hues. */
   --badge-1: #0e7a72;
   --badge-2: #7048c0;
@@ -90,6 +94,9 @@
     --on-stopped: #1e1f22;
     --diff-add: #253c2c;
     --diff-del: #4a2a2e;
+    --prio-high: #b392f0;
+    --prio-medium: #4fb8c9;
+    --prio-low: #a3abb8;
     --code-keyword: #c77dbb;
     --code-name: #56a8f5;
     --code-string: #6aab73;

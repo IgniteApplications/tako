@@ -1,0 +1,162 @@
+/* Priority and to-dos (api.md §48.8): the word in its colour, the picker, the To-dos panel. Never a pill, never a left
+   bar: the word alone, in the level's hue (§48.1). */
+
+/* The colour comes from the level's token (PRIORITY_TOKENS, set on the word). */
+.prioHigh,
+.prioMedium,
+.prioLow { font-weight: 600; }
+
+/* A row's open to-dos at its end, muted; a click on them opens the run with its To-dos panel. */
+.todosWords { color: var(--text-muted); }
+.todosWords:hover { text-decoration: underline; }
+
+/* The header's chips sit with the settings chips; "Priority ▾" with none is muted. */
+.chipWrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.none { color: var(--text-muted); }
+
+.picker {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 5;
+  width: 160px;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.12);
+  font-size: 13px;
+  font-weight: normal;
+  color: var(--text);
+  text-align: left;
+  white-space: normal;
+}
+
+/* Under a pipeline row's Priority…: its own line in the row, as Account… opens. */
+.underRow {
+  position: static;
+  flex-basis: 100%;
+  width: auto;
+  margin: 2px 8px 4px 30px;
+  box-shadow: none;
+}
+
+.picker button {
+  display: block;
+  width: 100%;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--r);
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.picker button:hover,
+.picker button:focus-visible { background: var(--hover); }
+
+.check {
+  display: inline-block;
+  width: 1.2em;
+  color: var(--text);
+}
+
+.error {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--error);
+}
+
+/* ---- The To-dos panel ---- */
+
+.title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.list {
+  margin: 4px 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 3px 0;
+}
+
+.list li[data-drop='before'] { box-shadow: 0 -2px 0 var(--text); }
+.list li[data-drop='after'] { box-shadow: 0 2px 0 var(--text); }
+.list li[data-dragging] { opacity: 0.5; }
+
+.list input[type='checkbox'] { margin-top: 3px; }
+
+.text {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+
+/* Done stays in place, struck through and muted. */
+.done {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.edit {
+  flex: 1;
+  min-width: 0;
+}
+
+.field {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 3px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.remove {
+  padding: 0 4px;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.remove:hover { color: var(--text); }
+
+.muted {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.said {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

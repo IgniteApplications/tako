@@ -37,10 +37,11 @@ export function edgeSpeed(pos: number, view: readonly [number, number], own: rea
   return 0;
 }
 
-/** `ids`: the list as shown. `parts`: per item, needs you (api.md §33.2 drop limits); none: one part. `onMove`: `id` goes to
+/** `ids`: the list as shown. `parts`: per item, needs you (api.md §33.2 drop limits), or its part while sorted by priority
+ *  (§48.8); none: one part. `onMove`: `id` goes to
  *  index `to` of the shown list. `limitWords`: said when a key move meets the needs-you part's edge. */
 export function useReorder({ ids, parts, axis, onMove, limitWords }: {
-  ids: readonly string[]; parts?: readonly boolean[]; axis: 'x' | 'y'; onMove: (id: string, to: number) => void; limitWords?: string;
+  ids: readonly string[]; parts?: readonly (boolean | string)[]; axis: 'x' | 'y'; onMove: (id: string, to: number) => void; limitWords?: string;
 }): Reorder {
   const els = useRef(new Map<string, HTMLElement>());
   const refs = useRef(new Map<string, (el: HTMLElement | null) => void>());
@@ -270,7 +271,9 @@ export function Reorderable({ children, ...props }: Parameters<typeof useReorder
 
 /** A text field or an editor: there Alt+Shift+arrows select words (api.md §33.5). */
 function typing(t: EventTarget): boolean {
-  return t instanceof HTMLElement && (t.isContentEditable || t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement);
+  // A checkbox types nothing: a to-do's moves from its box too (api.md §48.8).
+  const field = t instanceof HTMLInputElement && t.type !== 'checkbox';
+  return t instanceof HTMLElement && (t.isContentEditable || field || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement);
 }
 
 /** The part of `box` (its rect `r`) that shows the list: below a sticky head (the side column's), along `axis`. */

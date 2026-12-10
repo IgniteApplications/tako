@@ -386,7 +386,10 @@ describe('run-renamed (api.md §27.1)', () => {
 
   it('the "not a start" list is the shared fixture\'s, the one the server tests too (web/fixtures/not-a-start.json)', () => {
     expect([...NOT_A_START]).toEqual(notAStart());
-    for (const type of notAStart()) expect(movesRun(ev({ seq: 1, type, ...(type === 'run-renamed' ? { name: 'x' } : {}) }))).toBe(false);
+    for (const type of notAStart()) {
+      const more = type === 'run-renamed' ? { name: 'x' } : type === 'run-todo' ? { op: 'add', todo: 't-1', text: 'x' } : {};
+      expect(movesRun(ev({ seq: 1, type, ...more }))).toBe(false);
+    }
     expect(movesRun(ev({ seq: 1, type: 'run-started' }))).toBe(true);
     expect(movesRun(ev({ seq: 1, type: 'run-ticket', ticket: null }))).toBe(true);
   });

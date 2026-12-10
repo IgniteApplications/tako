@@ -299,7 +299,8 @@ subtest 'E15 templates and agents' => {
                        parameters => [{ name => 'task', kind => 'text', default => Any },
                                       { name => 'context', kind => 'text', default => '' },
                                       { name => 'builder', kind => 'agent', default => 'builder' }],
-                       optional => [], task => 'task', context => 'context', tree => 'worktree', problem => Any }, 'every field';
+                       optional => [], task => 'task', context => 'context', tree => 'worktree', problem => Any,
+                       priority => Any, todos => [] }, 'every field (api.md §48.6: priority and todos too)';
     is @t.first(*<name> eq 'solo')<tree>, 'main', 'tree: solo works in the main tree';
     is @t.first(*<name> eq 'bugfix')<tree>, 'worktree', '...bugfix in a worktree';
     my %w = @t.first(*<name> eq 'waits');

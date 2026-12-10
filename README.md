@@ -709,6 +709,21 @@ to it, and a chat's **Done** button is not the Done status.
   `cleanupPeriodDays` in `~/.claude/settings.json` yourself (Claude Code
   suggests 3650 for about ten years); Tako never writes that file.
 
+### Priority and to-dos
+
+Give a run or a pipeline a priority (High, Medium, Low or none) and a
+short to-do list of your own: **Priority ▾** and **To-dos** in a run's
+header, **Priority…** and **To-dos** on a pipeline's row.
+
+- **A run keeps both in its log**, so two tabs can edit at once and nothing
+  is lost. A pipeline keeps them in `~/.tako/pipelines.json`, for you only;
+  renaming the pipeline takes them along, archiving keeps them.
+- **A new run copies its pipeline's priority once**, when it starts. You can
+  change it after; the pipeline's to-dos stay with the pipeline.
+- **Nothing runs because of them.** Open to-dos never hold a run out of
+  History, and a broken `pipelines.json` never stops a start (Tako names
+  the file and leaves it alone until you fix or delete it).
+
 ### Scheduled runs (macOS)
 
 **Schedule…** on a pipeline row starts that pipeline by itself on

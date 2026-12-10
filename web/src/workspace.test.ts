@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   EMPTY_WORKSPACE, closeTab, closeTabs, keepTab, loadWorkspace, moveTab, openTab, parseWorkspace, pruneProjects, pruneRows, renameInOrder, renameTab,
-  saveWorkspace, serializeWorkspace, setGroupOrder, setRowOrder, type TabAddress, type Workspace,
+  saveWorkspace, serializeWorkspace, setGroupOrder, setPriorityFilter, setRowOrder, setSortByPriority, type TabAddress, type Workspace,
 } from './workspace';
 
 const run = (r: string, project = 'p'): TabAddress => ({ kind: 'run', project, run: r });
@@ -199,5 +199,20 @@ describe('your own order (api.md §33.1, §33.3)', () => {
     const ws = setRowOrder(EMPTY_WORKSPACE, 'pipelines', 'p', ['feature', 'review', 'fix']);
     expect(renameInOrder(ws, 'p', 'review', 'review-fix').order.pipelines).toEqual({ p: ['feature', 'review-fix', 'fix'] });
     expect(renameInOrder(ws, 'p', 'nope', 'x')).toBe(ws);
+  });
+});
+
+describe('priority filter and sort (api.md §48.8)', () => {
+  it('survive a reload; an unknown value is All; both All and sort off leave no key', () => {
+    let ws = setPriorityFilter(EMPTY_WORKSPACE, 'runs', 'high');
+    ws = setSortByPriority(ws, true);
+    const back = parseWorkspace(JSON.parse(serializeWorkspace(ws)));
+    expect(back.priority).toEqual({ runs: 'high', pipelines: null });
+    expect(back.sort).toBe('priority');
+    expect(parseWorkspace({ v: 1, priority: { runs: 'urgent', pipelines: 'none' }, sort: 'name' })).toMatchObject({ priority: { runs: null, pipelines: 'none' } });
+    expect(parseWorkspace({ v: 1, sort: 'name' }).sort).toBeUndefined();
+    const off = setSortByPriority(setPriorityFilter(ws, 'runs', null), false);
+    expect(JSON.parse(serializeWorkspace(off))).not.toHaveProperty('priority');
+    expect(JSON.parse(serializeWorkspace(off))).not.toHaveProperty('sort');
   });
 });

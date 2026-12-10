@@ -1,0 +1,727 @@
+use Test;
+use lib 't/lib';
+use TakoTest;
+use TakoFixtures;
+use JSON::Fast;
+use Tako::State;
+use Tako::EventLog;
+use Tako::Runner;
+use Tako::Runs;
+use Tako::Server;
+use Tako::Pipelines;
+use Tako::Projects;
+
+# Priority and to-dos per run and per pipeline (docs/api.md §48, ADR-047):
+# `run-priority` and `run-todo` and their fold, the copy at start, E86 to
+# E89, `~/.tako/pipelines.json` (rename moves the entry, archive keeps it, a
+# broken file never stops a start), E15 and the E1/E33 rows. Scratch HOME
+# and repositories, the fake claude, free ports; never port 8256 or the real
+# ~/.tako or ~/.claude. TAKO_RECORD_FIXTURES=1 records web/fixtures/priority/.
+
+%*ENV<HOME> = temp-dir('tako-git-home').absolute;     # git reads no ~/.gitconfig of the user's
+%*ENV<GIT_CONFIG_NOSYSTEM> = '1';
+
+my $web = fixtures-dir();
+my $record = so %*ENV<TAKO_RECORD_FIXTURES>;
+
+sub log(**@e) { @e.kv.map(-> $i, %e { %( seq => $i + 1, time => "2026-12-10T10:00:{($i + 10).fmt('%02d')}+01:00", |%e ) }).List }
+sub ev(Tako::Runner $r, Str $type) { $r.log.events.grep(*<type> eq $type).List }
+sub prio($p, *%more) { %( type => 'run-priority', priority => $p, |%more ) }
+sub td(Str $op, Str $todo, *%more) { %( type => 'run-todo', :$op, :$todo, |%more ) }
+sub texts(@todos) { @todos.map({ "{.<text>}{'+' if .<done>}" }).join(' ') }
+
+my %started = type => 'run-started', pipeline => 'quick', parameters => {};
+
+# --- The fold (api.md §48.2) ----------------------------------------------------------------
+
+subtest 'fold: the last run-priority wins, null clears; not activity, not a start' => {
+    my %s = fold({}, ());
+    is-deeply (%s<priority> // Any, %s<todos>.List), (Any, ()), 'no event: no priority, no to-dos';
+    my @e = log(%started, %( type => 'block-started', block => 'b', exec => 1 ),
+                prio('high', from => 'pipeline'), prio('low'));
+    %s = fold({ blocks => [{ id => 'b', kind => 'stage' },] }, @e);
+    is-deeply %s<priority>, %( level => 'low', from => Any, at => @e[3]<time> ), 'the last one, with its time';
+    is-deeply fold({}, @e[^3])<priority><level from>:v.List, <high pipeline>, 'the copy keeps from: pipeline';
+    is %s<updated>, @e[1]<time>, 'not activity: updated stays';
+    is %s<blocks><b><state>, 'running', 'no other state changes';
+    is fold({}, (|@e, %( |prio(Any), seq => 5, time => 'T' )))<priority>, Any, 'null clears it';
+    is fold({}, (|@e, %( |prio('urgent'), seq => 5, time => 'T' )))<priority>, Any, 'an unknown level: none';
+    for <run-priority run-todo> -> $t { ok $t ∈ @NOT-A-START, "$t is not a start" }
+    is-deeply @NOT-A-START.List, from-json($web.add('not-a-start.json').slurp)<types>.List,
+        '@NOT-A-START is web/fixtures/not-a-start.json';
+    my @ready = log(prio('high'), td('add', 't-1', text => 'A'));
+    is-deeply (fold({}, @ready)<run>, fold({}, @ready)<updated>), ('ready', Any), 'a log of only these: ready, no updated';
+}
+
+subtest 'fold: every to-do op; unknown ids, a used id and a bad move are skipped' => {
+    my @e = log(td('add', 'a', text => 'A'), td('add', 'b', text => 'B'), td('add', 'c', text => 'C'),
+                td('edit', 'b', text => 'B2'), td('check', 'a'), td('check', 'c'), td('uncheck', 'c'),
+                td('move', 'c', after => Any), td('move', 'a', after => 'c'), td('delete', 'b'));
+    is texts(fold({}, @e)<todos>), 'C A+', 'add, edit, check, uncheck, move to top, move after, delete';
+    my @more = log(td('check', 'b'), td('edit', 'zz', text => 'Z'), td('add', 'b', text => 'again'),
+                   td('add', 'a', text => 'twice'), td('move', 'a', after => 'a'), td('move', 'a', after => 'gone'),
+                   td('delete', 'nope'), td('frob', 'a'), %( type => 'run-todo', op => 'add', text => 'no id' ));
+    my @skip = (|@e, |@more.map({ %( |$_, seq => $_<seq> + 10 ) }));
+    is texts(fold({}, @skip)<todos>), 'C A+', 'each skipped: a deleted id, an unknown one, a used id, a bad move';
+    is-deeply fold({}, @skip)<todo-ids>.keys.sort.List, <a b c>, 'todo-ids: every id an add used';
+    is fold({}, @e)<updated>, Any, 'to-dos are not activity';
+}
+
+subtest 'rows: priority is the level, todos counts open and done, null when empty' => {
+    my sub row(@e) { run-summary(%( id => 'x', state => fold({}, @e), named => Any, problems => [] )) }
+    is-deeply row(log(prio('medium')))<priority todos>:v.List, ('medium', Any), 'medium, no to-dos: null';
+    my %r = row(log(td('add', 'a', text => 'A'), td('add', 'b', text => 'B'), td('check', 'b')));
+    is-deeply (%r<priority>, %r<todos>), (Any, %( open => 1, done => 1 )), 'no priority: null; one open, one done';
+    is row(log(td('add', 'a', text => 'A'), td('delete', 'a')))<todos>, Any, 'all deleted: null';
+}
+
+subtest 'open to-dos do not keep a run out of History (48.14)' => {
+    my @merged = log(%started, %( type => 'worktree-created', path => '/nowhere', branch => 'tako/x', base => 'a' ),
+                     %( type => 'block-started', block => 'b', exec => 1 ), %( type => 'block-finished', block => 'b', exec => 1 ),
+                     %( type => 'worktree-committed', commit => 'c', files => ['f'] ), %( type => 'run-finished' ),
+                     %( type => 'worktree-merged', into => 'main', onto => 'o', commit => 'm' ), %( type => 'worktree-removed' ),
+                     td('add', 'a', text => 'Ask Ana'), prio('high'));
+    is-deeply fold({}, @merged)<archived>, %( at => @merged[7]<time>, by => 'auto' ), 'merged with an open to-do: History, at the merge';
+}
+
+# --- The rules of an op (api.md §48.4) -----------------------------------------------------------
+
+subtest 'todo-change: limits, ids, gone, unchanged' => {
+    my @l = %( id => 't-aaaaaa', text => 'A', done => False ), %( id => 't-bbbbbb', text => 'B', done => True );
+    my %c = todo-change({ op => 'add', text => '  Check mobile Safari  ' }, @l, used => { 't-cccccc' => True });
+    like %c<todo>, /^ 't-' <[0..9a..f]> ** 6 $/, 'add: a new id t- and 6 hex';
+    is-deeply %c<event>, %( op => 'add', todo => %c<todo>, text => 'Check mobile Safari' ), '...the text trimmed';
+    nok %c<todo> eq any(<t-aaaaaa t-bbbbbb t-cccccc>), '...never one this list used';
+    for '', '   ', 'x' x 201, "two\nlines", "tab\there", "cr\r\nlf", "nul\x[0]here", "line\x[2028]sep", "nel\x[85]x", 42 -> $t {
+        is todo-change({ op => 'add', text => $t }, @l)<error>, TEXT-RULE, "text {$t.raku.substr(0, 20)}: 400";
+    }
+    ok todo-change({ op => 'add', text => 'x' x 200 }, @l)<event>, '200 characters is fine';
+    ok todo-change({ op => 'add', text => "\x[1F469]\x[200D]\x[1F4BB]" x 200 }, @l)<event>, '200 graphemes is fine';
+    my @full = (^100).map({ %( id => "t-{.fmt('%06x')}", text => 'x', done => True ) });
+    is-deeply todo-change({ op => 'add', text => 'one more' }, @full)<status error>:v.List, (400, LIMIT-RULE), '100: 400';
+    is todo-change({ op => 'frob' }, @l)<status>, 400, 'unknown op: 400';
+    is todo-change({ text => 'x' }, @l)<status>, 400, 'no op: 400';
+    is todo-change({ op => 'check' }, @l)<status>, 400, 'no todo: 400';
+    is-deeply todo-change({ op => 'check', todo => 't-zzzzzz' }, @l)<status error>:v.List, (409, GONE), 'gone: 409';
+    is todo-change({ op => 'edit', todo => 't-zzzzzz', text => 'x' }, @l)<status>, 409, 'edit of a gone one: 409';
+    is todo-change({ op => 'move', todo => 't-aaaaaa', after => 't-zzzzzz' }, @l)<status>, 409, 'move after a gone one: 409';
+    is todo-change({ op => 'move', todo => 't-aaaaaa', after => 't-aaaaaa' }, @l)<status>, 400, 'move after itself: 400';
+    is todo-change({ op => 'move', todo => 't-aaaaaa' }, @l)<status>, 400, 'move without after: 400';
+    ok todo-change({ op => 'check', todo => 't-bbbbbb' }, @l)<unchanged>, 'check a checked one: unchanged';
+    ok todo-change({ op => 'uncheck', todo => 't-aaaaaa' }, @l)<unchanged>, 'uncheck an open one: unchanged';
+    ok todo-change({ op => 'edit', todo => 't-aaaaaa', text => ' A ' }, @l)<unchanged>, 'edit to the same text: unchanged';
+    ok todo-change({ op => 'move', todo => 't-aaaaaa', after => Any }, @l)<unchanged>, 'move the first to the top: unchanged';
+    ok todo-change({ op => 'move', todo => 't-bbbbbb', after => 't-aaaaaa' }, @l)<unchanged>, 'move to where it is: unchanged';
+    is-deeply todo-change({ op => 'move', todo => 't-bbbbbb', after => Any }, @l)<event>,
+        %( op => 'move', todo => 't-bbbbbb', after => Any ), 'move to the top: the event';
+    is-deeply todo-change({ op => 'delete', todo => 't-bbbbbb' }, @l)<event>, %( op => 'delete', todo => 't-bbbbbb' ), 'delete';
+    is-deeply body-priority({ priority => 'high' }), (True, 'high'), 'priority high';
+    is-deeply body-priority({ priority => Any }), (True, Nil), 'priority null';
+    for { priority => 'urgent' }, { priority => 1 }, {} -> $b { nok body-priority($b)[0], "{$b.raku}: 400" }
+}
+
+# --- ~/.tako/pipelines.json (api.md §48.5) -----------------------------------------------------
+
+subtest 'pipelines.json: none without a file; write, empty entries removed, move, other keys kept' => {
+    my $home = temp-home();
+    is-deeply read-pipelines(:$home), %( projects => {}, problem => Any ), 'no file: no entries, no problem';
+    is-deeply pipeline-entry(read-pipelines(:$home), '-p', 'release'), %( priority => Any, todos => [] ), 'an entry: null and []';
+    write-pipeline-entry('-p', 'release', %( priority => 'high', todos => [%( id => 't-000001', text => 'A', done => False ),] ), :$home);
+    is pipeline-priority('-p', 'release', :$home), 'high', 'written and read';
+    is pipeline-priority('-q', 'release', :$home), Str, 'another project id (a moved folder): none';
+    my %j = from-json(pipelines-file(:$home).slurp);
+    is %j<version>, 1, 'version 1';
+    %j<mine> = 'kept';
+    pipelines-file(:$home).spurt(to-json(%j));
+    move-pipeline-entry('-p', 'release', 'ship', :$home);
+    is-deeply (pipeline-priority('-p', 'release', :$home), pipeline-priority('-p', 'ship', :$home)), (Str, 'high'), 'moved, the old key gone';
+    is from-json(pipelines-file(:$home).slurp)<mine>, 'kept', 'other keys kept';
+    write-pipeline-entry('-p', 'ship', %( priority => Any, todos => [] ), :$home);
+    is-deeply from-json(pipelines-file(:$home).slurp)<projects>, {}, 'an empty entry and project removed';
+    nok pipelines-file(:$home).parent.dir.grep(*.basename.ends-with('.tmp')), 'no temp file left';
+}
+
+subtest 'pipelines.json broken: empty, a folder, a FIFO, unreadable, not JSON, a bad entry' => {
+    my $home = temp-home();
+    my $file = pipelines-file(:$home);
+    $file.parent.mkdir;
+    my @cases = 'empty' => { $file.spurt('') }, 'not JSON' => { $file.spurt('{oops') },
+                'a list' => { $file.spurt('[]') }, 'projects a list' => { $file.spurt('{"projects": []}') },
+                'a bad level' => { $file.spurt('{"projects": {"-p": {"r": {"priority": "urgent"}}}}') },
+                'a to-do without text' => { $file.spurt('{"projects": {"-p": {"r": {"todos": [{"id": "t-1", "done": false}]}}}}') },
+                'two to-dos of one id' => { $file.spurt('{"projects": {"-p": {"r": {"todos": [{"id": "t-1", "text": "a", "done": false}, {"id": "t-1", "text": "b", "done": false}]}}}}') },
+                'a folder' => { $file.mkdir };
+    @cases.push('a FIFO' => { run 'mkfifo', $file.absolute }) unless $*DISTRO.is-win;
+    @cases.push('unreadable' => { $file.spurt('{}'); $file.chmod(0o000) })
+        unless $*DISTRO.is-win || (run('id', '-u', :out).out.slurp(:close).trim eq '0');
+    for @cases -> (:key($what), :value(&make)) {
+        try $file.chmod(0o644); try $file.unlink; try $file.rmdir;
+        make();
+        my %r = read-pipelines(:$home);
+        like %r<problem>, /^ "{$file.absolute} " .* '; fix or delete it first.' $/, "$what: named";
+        is pipeline-priority('-p', 'r', :$home), Str, "$what: no priority, no error";
+        dies-ok { write-pipeline-entry('-p', 'r', %( priority => 'low', todos => [] ), :$home) }, "$what: never written";
+        dies-ok { move-pipeline-entry('-p', 'r', 's', :$home) }, "$what: never moved";
+    }
+    try $file.chmod(0o644); try $file.unlink; try $file.rmdir;
+}
+
+# --- The runner: side writes and the copy at start (api.md §48.3, §48.4) ------------------------
+
+subtest 'Runner.priority, Runner.todo: on a ready run, after run-stopped, on a run archived by hand' => {
+    my $repo = make-repo();
+    my $r = fake-runner($repo, graph(stage('build', 'builder')));
+    $r.priority('high');
+    $r.todo(%( op => 'add', todo => 't-000001', text => 'A' ));
+    is $r.state<run>, 'ready', 'a ready run: still ready';
+    nok $r.recover.defined, 'recover leaves it alone';
+    is types($r), <run-priority run-todo>, 'nothing else written';
+    $r.release;
+    fake-calls([{ lines => [init-line()], sleep => 30 },]);
+    $r = fake-runner($repo, graph(stage('build', 'builder')));
+    $r.start(parameters => {});
+    $r.log.append({ type => 'run-stopped' });
+    $r.priority('low');
+    $r.todo(%( op => 'add', todo => 't-000002', text => 'B' ));
+    is-deeply ($r.state<priority><level>, texts($r.state<todos>)), ('low', 'B'), 'after run-stopped: written and folded';
+    $r.archive;
+    $r.priority(Nil);
+    is-deeply ($r.state<priority>, $r.state<archived><by>), (Any, 'user'), 'archived by hand: written, still by hand';
+    $r.release;
+}
+
+subtest 'the copy at start: once, only without an earlier run-priority, never to-dos, a broken file starts without' => {
+    my $repo = make-repo();
+    my $home = temp-home();
+    my $id = project-id($repo.resolve.Str);
+    write-pipeline-entry($id, 'test', %( priority => 'high', todos => [%( id => 't-000001', text => 'P', done => False ),] ), :$home);
+    fake-calls([ok-call(),]);
+    my $r = fake-runner($repo, graph(stage('build', 'builder')), :$home);
+    $r.start(parameters => {});
+    is-deeply types($r), <run-started run-priority>, 'run-priority right after run-started';
+    is-deeply ev($r, 'run-priority')[0]<priority from>:v.List, <high pipeline>, 'the level, from: pipeline';
+    is $r.state<todos>.elems, 0, 'to-dos never copied';
+    $r.run;
+    is types($r)[2], 'block-started build', '...before the first block-started';
+    write-pipeline-entry($id, 'test', %( priority => 'low', todos => [] ), :$home);
+    is $r.state<priority><level>, 'high', 'a later change of the pipeline never moves the run';
+    $r.release;
+
+    my $ready = fake-runner($repo, graph(stage('build', 'builder')), :$home);
+    $ready.priority('medium');
+    fake-calls([ok-call(),]);
+    $ready.start(parameters => {});
+    is-deeply ev($ready, 'run-priority').map(*<priority>).List, ('medium',), 'a ready run set by hand keeps its own: no copy';
+    $ready.release;
+
+    pipelines-file(:$home).spurt('{oops');
+    fake-calls([ok-call(),]);
+    my $broken = fake-runner($repo, graph(stage('build', 'builder')), :$home);
+    lives-ok { $broken.start(parameters => {}) }, 'a broken pipelines.json: the run starts';
+    is-deeply (ev($broken, 'run-started').elems, ev($broken, 'run-priority').elems), (1, 0), '...without a priority';
+    $broken.release;
+    # Fixed later: neither a second start nor recovery copies it (only start does, once).
+    pipelines-file(:$home).unlink;
+    write-pipeline-entry($id, 'test', %( priority => 'high', todos => [] ), :$home);
+    my $again = Tako::Runner.new(dir => $broken.dir, :$repo, graph => graph(stage('build', 'builder')),
+                                 claude => fake-command(), sleep => -> $ { }, :$home);
+    throws-like { $again.start(parameters => {}) }, X::Tako::Conflict, 'a second start is refused';
+    fake-calls([ok-call(),]);
+    $again.recover;
+    is ev($again, 'run-priority').elems, 0, '...and neither it nor recovery copies the priority';
+    $again.release;
+
+    my $moved = $repo.parent.add("{$repo.basename}-moved");
+    $repo.rename($moved);
+    pipelines-file(:$home).spurt(to-json({ version => 1, projects => { $id => { test => { priority => 'high' } } } }));
+    fake-calls([ok-call(),]);
+    my $m = fake-runner($moved, graph(stage('build', 'builder')), :$home);
+    $m.start(parameters => {});
+    is ev($m, 'run-priority').elems, 0, 'a moved project folder: a new id, no copy';
+    $m.release;
+}
+
+# --- The server -------------------------------------------------------------------------------
+
+my $parent = temp-dir('tako-priority');
+my $home = temp-home();
+$home.add('.claude/projects').mkdir;
+my $shop = make-repo().rename($parent.add('shop'));
+$shop = $parent.add('shop');
+$shop.add('.tako').mkdir;
+$shop.add('.tako/release.tako').spurt("pipeline release(task: text) \{\n  stage build: builder <- task\n}\n");
+$shop.add('.tako/update-docs.tako').spurt("pipeline update-docs(task: text) \{\n  stage docs: builder <- task\n}\n");
+sub real(IO::Path $p --> Str) { $p.resolve.Str }
+
+fake-calls([]);
+my $server = Tako::Server.new(repo => $shop, port => 0, :$home, claude => fake-command(), poll => 0.2).start;
+my $port = $server.port;
+LEAVE { $server.stop if $server }
+sub http(Str $method, Str $path, :$body --> Hash) { http-request($port, $method, $path, :$body) }
+sub get(Str $path) { http('GET', $path) }
+sub post(Str $path, $body = {}) { http('POST', $path, :$body) }
+my $shop-id = project-id(real($shop));
+my $p = "/api/projects/$shop-id";
+
+my $chat-text = "start solo \{\n  task \"Fix the login\"\n}\n\npipeline solo(task: text, context: text = \"\") \{\n"
+              ~ "  interactive stage work: claude <- task, context\n}\n";
+my $release-text = "start release \{\n  task \"Ship 2.4\"\n}\n\npipeline release(task: text) \{\n"
+                 ~ "  stage build: builder <- task\n}\n";
+
+#| A run folder with run.tako and, with events, events.jsonl (seq, time added).
+sub make-run(Str $id, Str $text, Str :$at = '2026-12-09T09:00:00+01:00', **@events) {
+    my $dir = $shop.add(".tako/runs/$id");
+    $dir.mkdir(:p);
+    $dir.add('run.tako').spurt($text);
+    my $seq = 0;
+    $dir.add('events.jsonl').spurt(@events.map({ event-line(%( seq => ++$seq, time => $at, |$_ )) ~ "\n" }).join) if @events;
+    $dir
+}
+sub chat-done(Str $session) {
+    %( type => 'run-started', pipeline => 'solo', parameters => { task => 'Fix the login', context => '' },
+       skipped => [], conductor => 'tako' ),
+    %( type => 'block-started', block => 'work', exec => 1, session => $session, turn => 1, mode => 'manual' ),
+    %( type => 'block-waiting', block => 'work', exec => 1, reason => 'turn', turn => 1, choices => [<answer accept>] ),
+}
+sub finished(Str $session) {
+    |chat-done($session),
+    %( type => 'human-answered', block => 'work', exec => 1, choice => 'accept', waiting => 3 ),
+    %( type => 'block-finished', block => 'work', exec => 1, files => [] ),
+    %( type => 'run-finished' )
+}
+sub run-json(Str $id) { get("$p/runs/$id")<json> }
+sub wait-for(Str $id, &cond, Real :$seconds = 90) {
+    my $end = now + $seconds;
+    while now < $end {
+        my $j = run-json($id);
+        return $j if $j && cond($j);
+        sleep 0.1;
+    }
+    diag "wait-for $id: {run-json($id)<events>.tail.raku}";
+    Nil
+}
+sub e1-row(Str $id) {
+    get("$p/runs")<json><runs>.first(*<id> eq $id) // get("$p/runs?archived=1")<json><runs>.first(*<id> eq $id)
+}
+sub template-row(Str $name) { get("$p/templates")<json><templates>.first(*<name> eq $name) }
+sub lock-free(IO::Path $dir --> Bool) {
+    my $pr = run $*EXECUTABLE, '-e',
+        'my $fh = @*ARGS[0].IO.open(:a); exit(1) unless try { $fh.lock(:non-blocking); True }; $fh.unlock; exit 0',
+        $dir.add('runner.lock').absolute, :out, :err;
+    $pr.out.slurp(:close); $pr.err.slurp(:close);
+    $pr.exitcode == 0
+}
+
+my %ids;           # fixture name -> run id
+sub run-of(Str $name) { $shop.add(".tako/runs/%ids{$name}") }
+
+# --- Recording (api.md §48.9): each fixture as soon as it is what §48.9 says ---------------------
+
+#| The day the fixtures are dated: every time moves by whole days from the
+#| recording day to it, so a re-recording gives the same dates.
+my constant FIXTURE-DAY = Date.new('2026-12-10');
+my $shift = FIXTURE-DAY - Date.today;
+sub shift-days(Str $text --> Str) {
+    return $text unless $shift;
+    $text.subst(/ \d ** 4 '-' \d\d '-' \d\d 'T' \d\d ':' \d\d ':' \d\d [ '.' \d+ ]? [ 'Z' | <[+-]> \d\d ':' \d\d ] /,
+                { DateTime.new(~$/).later(days => $shift).Str }, :g)
+}
+#| TEXT with the scratch paths as in the fixtures (/Users/you/dev/shop).
+sub clean(Str $text, Str $id, Str $name --> Str) {
+    shift-days(scrub($text, repo => $shop, :$home, :$id, :$name)
+        .subst('/Users/you/dev/notes', '/Users/you/dev/shop', :g).subst('-Users-you-dev-notes', '-Users-you-dev-shop', :g))
+}
+my $out = $web.add('priority');
+my @names = <archived-with-priority ready-with-priority run-from-pipeline stopped-with-todos todos-all-ops>;
+my %recorded-rows;
+sub record-run(Str $name) {
+    return unless $record;
+    my $id = %ids{$name};
+    my $to = $out.add($name);
+    $to.mkdir(:p);
+    my &c = -> Str $t { clean($t, $id, $name) };
+    my %run = run-json($id);
+    my $dir = run-of($name);
+    $to.add('run.tako').spurt(c($dir.add('run.tako').slurp));
+    $to.add('events.jsonl').spurt(c($dir.add('events.jsonl').slurp));
+    $to.add('graph.json').spurt(c(to-json(%run<graph>, :sorted-keys)) ~ "\n");
+    $to.add('start.json').spurt(c(to-json(%run<start>, :sorted-keys)) ~ "\n");
+    for $dir.dir(test => / ^ 'result.' .* 'diff' $ /) -> $f { $to.add($f.basename).spurt(c($f.slurp)) }
+    my @bad = $to.dir.map({ |leaks(.slurp) }).unique;
+    ok !@bad, "recorded $name: no machine path" or diag @bad;
+    %recorded-rows{$name} = from-json(c(to-json(e1-row($id))));      # the E1 row as it is now
+}
+sub record-json(Str $file, $data) {
+    return unless $record;
+    $out.mkdir(:p);
+    $out.add($file).spurt(clean(to-json($data, :sorted-keys), 'none', 'none') ~ "\n");
+    my @bad = leaks($out.add($file).slurp);
+    ok !@bad, "recorded $file: no machine path" or diag @bad;
+}
+
+subtest 'E88, E89: every op on a pipeline, the whole entry answered, E15 rows' => {
+    my $r = post("$p/pipelines/release/priority", { priority => 'high' });
+    is $r<status>, 200, 'E88: 200';
+    is-deeply $r<json>, %( pipeline => 'release', priority => 'high', todos => [] ), '...the whole entry';
+    is-deeply post("$p/pipelines/release/priority", { priority => 'high' })<json><priority>, 'high', 'unchanged: the entry as it is';
+    is post("$p/pipelines/release/priority", { priority => 'urgent' })<json><error>, PRIORITY-RULE, 'bad level: 400';
+    my $no = post("$p/pipelines/relase/priority", { priority => 'low' });
+    is-deeply ($no<status>, $no<json><error>), (404, 'There is no pipeline "relase" in shop.'), 'unknown pipeline: 404';
+    is get("$p/pipelines/release/priority")<status>, 405, 'GET: 405';
+    $r = post("$p/pipelines/release/todos", { op => 'add', text => 'Split the deploy stage' });
+    is $r<status>, 200, 'E89 add: 200';
+    my $a = $r<json><todo>;
+    like $a, /^ 't-' <[0..9a..f]> ** 6 $/, '...a new id';
+    is-deeply $r<json>, %( pipeline => 'release', todo => $a, priority => 'high',
+                           todos => [%( id => $a, text => 'Split the deploy stage', done => False ),] ), '...the whole entry';
+    my $b = post("$p/pipelines/release/todos", { op => 'add', text => 'Drop the old smoke test' })<json><todo>;
+    my $c = post("$p/pipelines/release/todos", { op => 'add', text => 'Temp' })<json><todo>;
+    is post("$p/pipelines/release/todos", { op => 'edit', todo => $c, text => 'Temp 2' })<json><todos>[2]<text>, 'Temp 2', 'edit';
+    is post("$p/pipelines/release/todos", { op => 'check', todo => $b })<json><todos>[1]<done>, True, 'check';
+    is post("$p/pipelines/release/todos", { op => 'uncheck', todo => $b })<json><todos>[1]<done>, False, 'uncheck';
+    is post("$p/pipelines/release/todos", { op => 'move', todo => $c, after => Any })<json><todos>[0]<id>, $c, 'move to the top';
+    is post("$p/pipelines/release/todos", { op => 'move', todo => $c, after => $b })<json><todos>.map(*<id>).List, ($a, $b, $c).List,
+        'move after another';
+    is post("$p/pipelines/release/todos", { op => 'delete', todo => $c })<json><todos>.elems, 2, 'delete';
+    my $gone = post("$p/pipelines/release/todos", { op => 'check', todo => $c });
+    is-deeply ($gone<status>, $gone<json><error>), (409, GONE), 'a gone one: 409';
+    is post("$p/pipelines/release/todos", { op => 'add', text => '' })<json><error>, TEXT-RULE, 'empty text: 400';
+    post("$p/pipelines/release/todos", { op => 'check', todo => $b });
+    is post("$p/pipelines/release/todos", { op => 'check', todo => $b })<status>, 200, 'unchanged check: 200';
+    is post("$p/pipelines/solo/priority", { priority => 'low' })<status>, 200, 'a shipped pipeline too';
+    is template-row('solo')<priority>, 'low', '...in E15';
+    post("$p/pipelines/solo/priority", { priority => Any });
+    my $row = template-row('release');
+    is-deeply ($row<priority>, $row<todos>.map(*<text>).List), ('high', ('Split the deploy stage', 'Drop the old smoke test')),
+        'E15: release High with two to-dos';
+    is-deeply template-row('update-docs')<priority todos>:v.List, (Any, []), 'E15: update-docs none';
+    is get("$p/templates")<json><pipelines_problem>, Any, 'E15: pipelines_problem null';
+    record-json('templates.shop.json', get("$p/templates")<json>) if $record;
+}
+
+subtest 'E89: two writers at once both land' => {
+    my @r = await (^6).map(-> $n { start { post("$p/pipelines/update-docs/todos", { op => 'add', text => "Tab $n" }) } });
+    ok @r.all ~~ { .<status> == 200 }, 'six adds at once: 200 each';
+    is-deeply template-row('update-docs')<todos>.map(*<text>).sort.List, (^6).map({ "Tab $_" }).List, 'all six there';
+    is template-row('update-docs')<todos>.map(*<id>).unique.elems, 6, 'six ids';
+    for template-row('update-docs')<todos>.list -> $t { post("$p/pipelines/update-docs/todos", { op => 'delete', todo => $t<id> }) }
+    is-deeply template-row('update-docs')<todos>, [], 'deleted again';
+}
+
+subtest 'E86, E87 on hand-made runs: every op, limits, gone, unchanged; ready, stopped, archived, imported' => {
+    %ids<todos-all-ops> = '2026-12-10-solo-fix-the-login';
+    %ids<stopped-with-todos> = '2026-12-09-solo-stopped';
+    %ids<ready-with-priority> = '2026-12-10-release-ship';
+    %ids<archived-with-priority> = '2026-12-08-solo-archived';
+    make-run(%ids<todos-all-ops>, $chat-text, at => '2026-12-10T09:30:00+01:00', |chat-done('S-login'));
+    make-run(%ids<stopped-with-todos>, $chat-text, at => '2026-12-09T11:00:00+01:00', |chat-done('S-stop')[^2], %( type => 'run-stopped' ));
+    make-run(%ids<ready-with-priority>, $release-text);
+    make-run(%ids<archived-with-priority>, $chat-text, at => '2026-12-08T10:00:00+01:00', |chat-done('S-arch')[^2],
+             %( type => 'run-stopped' ));
+    my $imported = '2026-11-24-imported';
+    make-run($imported, $chat-text, at => '2026-11-24T10:00:00+01:00',
+             %( type => 'run-started', pipeline => 'solo', parameters => { task => 'x', context => '' }, skipped => [],
+                conductor => 'session', imported => { session => 'S-imp' } ), %( type => 'run-finished' ));
+
+    my $id = %ids<todos-all-ops>;
+    my $runs = "$p/runs";
+    my sub op(%b) { post("$runs/$id/todos", %b) }
+    my $r = op({ op => 'add', text => 'Ask Ana about the error copy' });
+    is $r<status>, 200, 'E87 add: 200';
+    ok $r<json><seq>, '...names the seq';
+    my $a = $r<json><todo>;
+    my $b = op({ op => 'add', text => 'Check mobile Safari' })<json><todo>;
+    my $c = op({ op => 'add', text => 'Drop the banner' })<json><todo>;
+    is op({ op => 'edit', todo => $a, text => 'Ask Ana about the error copy on mobile' })<status>, 200, 'edit';
+    is op({ op => 'check', todo => $a })<status>, 200, 'check';
+    is-deeply op({ op => 'check', todo => $a })<json>, %( seq => Any, todo => $a ), 'check again: seq null';
+    is op({ op => 'uncheck', todo => $a })<status>, 200, 'uncheck';
+    is op({ op => 'check', todo => $a })<status>, 200, 'check';
+    is op({ op => 'move', todo => $b, after => Any })<status>, 200, 'move to the top';
+    is op({ op => 'move', todo => $b, after => Any })<json><seq>, Any, 'again: seq null';
+    is op({ op => 'delete', todo => $c })<status>, 200, 'delete';
+    my $gone = op({ op => 'check', todo => $c });
+    is-deeply ($gone<status>, $gone<json><error>), (409, GONE), 'check the deleted one: 409';
+    is op({ op => 'add', text => "a\nb" })<json><error>, TEXT-RULE, 'two lines: 400';
+    is op({ op => 'frob' })<status>, 400, 'unknown op: 400';
+    is post("$runs/nope/todos", { op => 'add', text => 'x' })<status>, 404, 'no run: 404';
+    my %s = run-json($id);
+    my $row = e1-row($id);
+    is-deeply $row<todos>, %( open => 1, done => 1 ), 'E1: one open, one done';
+    is $row<state>, 'waiting', 'the run state unchanged';
+    # The fixture's last event: a check of the deleted id, written by hand (the fold skips it).
+    my $hand = Tako::Runner.new(dir => run-of('todos-all-ops'), project => $shop, graph => {}, :$home);
+    $hand.todo(%( op => 'check', todo => $c ));
+    $hand.release;
+    is-deeply e1-row($id)<todos>, %( open => 1, done => 1 ), 'a check of a deleted id: skipped';
+    ok lock-free(run-of('todos-all-ops')), 'runner.lock is free after E87';
+    record-run('todos-all-ops');
+
+    my $limit = '2026-12-10-solo-limit';
+    make-run($limit, $chat-text, |finished('S-limit'));
+    my $dir = $shop.add(".tako/runs/$limit");
+    my $tail = (1..100).map({ event-line(%( seq => 6 + $_, time => '2026-12-10T10:00:00+01:00', |td('add', "t-{.fmt('%06x')}", text => 'x') )) ~ "\n" }).join;
+    $dir.add('events.jsonl').spurt($dir.add('events.jsonl').slurp ~ $tail);
+    is post("$runs/$limit/todos", { op => 'add', text => 'one more' })<json><error>, LIMIT-RULE, '100 to-dos: 400';
+
+    my $pr = post("$runs/$id/priority", { priority => 'high' });
+    is $pr<status>, 200, 'E86: 200';
+    is post("$runs/$id/priority", { priority => 'high' })<json><seq>, Any, 'the same: seq null';
+    is post("$runs/$id/priority", { priority => 'urgent' })<json><error>, PRIORITY-RULE, 'bad level: 400';
+    is post("$runs/$id/priority", {})<status>, 400, 'no priority: 400';
+    ok post("$runs/$id/priority", { priority => Any })<json><seq>, 'null: written';
+    is e1-row($id)<priority>, Any, '...cleared';
+    is post("$runs/$id/priority", { priority => Any })<json><seq>, Any, 'null again: seq null';
+
+    is post("$runs/%ids<stopped-with-todos>/todos", { op => 'add', text => 'Pick it up after the holidays' })<status>, 200,
+        'a stopped run: 200';
+    is run-json(%ids<stopped-with-todos>)<events>.tail<type>, 'run-todo', '...written after run-stopped';
+    is e1-row(%ids<stopped-with-todos>)<state>, 'stopped', '...still stopped';
+    record-run('stopped-with-todos');
+
+    my $tako = run-of('ready-with-priority').add('run.tako').slurp;
+    is post("$runs/%ids<ready-with-priority>/priority", { priority => 'high' })<status>, 200, 'a ready run: 200';
+    $row = e1-row(%ids<ready-with-priority>);
+    is-deeply ($row<state>, $row<priority>), ('ready', 'high'), 'E1: still ready, High';
+    is run-of('ready-with-priority').add('run.tako').slurp, $tako, 'run.tako not changed';
+    record-run('ready-with-priority');
+
+    my $arch = %ids<archived-with-priority>;
+    is post("$runs/$arch/archive")<status>, 200, 'E31 archive by hand';
+    is post("$runs/$arch/priority", { priority => 'medium' })<status>, 200, 'E86 on a run archived by hand: 200';
+    is post("$runs/$arch/todos", { op => 'add', text => 'Write the release note' })<status>, 200, 'E87 too';
+    $row = e1-row($arch);
+    is-deeply ($row<archived><by>, $row<priority>), ('user', 'medium'), 'still in History by hand, Medium';
+    ok get("$runs?archived=1")<json><runs>.first(*<id> eq $arch), "listed in History's ?archived=1";
+    record-run('archived-with-priority');
+
+    is post("$runs/$imported/priority", { priority => 'low' })<status>, 200, 'an imported run: 200';
+    is post("$runs/$imported/todos", { op => 'add', text => 'x' })<status>, 200, '...and a to-do';
+    for <todos-all-ops stopped-with-todos ready-with-priority archived-with-priority> -> $n {
+        ok lock-free(run-of($n)), "$n: runner.lock is free";
+    }
+}
+
+subtest 'E87: two writers at once both land' => {
+    my $id = %ids<stopped-with-todos>;
+    my $before = e1-row($id)<todos><open>;
+    my @r = await (^6).map(-> $n { start { post("$p/runs/$id/todos", { op => 'add', text => "Tab $n" }) } });
+    ok @r.all ~~ { .<status> == 200 }, 'six adds at once: 200 each';
+    is e1-row($id)<todos><open>, $before + 6, 'all six folded';
+    is @r.map(*<json><todo>).unique.elems, 6, 'six ids';
+    is @r.map(*<json><seq>).unique.elems, 6, 'six seqs';
+    for @r.map(*<json><todo>) -> $t { post("$p/runs/$id/todos", { op => 'delete', todo => $t }) }
+    is e1-row($id)<todos><open>, $before, 'deleted again';
+}
+
+subtest 'E86, E87: 409 while another process holds runner.lock' => {
+    my $id = '2026-12-10-solo-held';
+    my $dir = make-run($id, $chat-text, |chat-done('S-held'));
+    my $holder = Proc::Async.new($*EXECUTABLE, '-e',
+        'my $fh = @*ARGS[0].IO.open(:a); $fh.lock(:non-blocking); say "locked"; sleep 60', $dir.add('runner.lock').absolute);
+    my $ready = Promise.new;
+    $holder.stdout.tap({ $ready.keep if !$ready && .contains('locked') });
+    $holder.stderr.tap(-> $ { });
+    my $done = $holder.start;
+    kill-at-exit($holder);
+    await Promise.anyof($ready, Promise.in(30));
+    my $words = "Run $id is conducted by another Tako process. Change it there, or when it has ended.";
+    # The server's stderr to a file while refused: a refused lock leaves no
+    # "unhandled Failure detected in DESTROY" (Runner.rakumod, `so` on the lock).
+    my $err-file = temp-dir('tako-held-stderr').add('stderr.txt');
+    my $err = $err-file.open(:w);
+    my $was = PROCESS::<$ERR>;
+    PROCESS::<$ERR> = $err;
+    my $r = post("$p/runs/$id/priority", { priority => 'high' });
+    is-deeply ($r<status>, $r<json><error>), (409, $words), 'E86: 409, the words of §48.4';
+    $r = post("$p/runs/$id/todos", { op => 'add', text => 'x' });
+    is-deeply ($r<status>, $r<json><error>), (409, $words), 'E87: 409';
+    # A Failure is finalized on the thread that made it, at its next work: GC, then requests.
+    for ^5 { VM.request-garbage-collection; get("$p/runs/$id") for ^4; sleep 0.1 }
+    PROCESS::<$ERR> = $was;
+    $err.close;
+    unlike $err-file.slurp, /'unhandled Failure'/, 'no "unhandled Failure" on stderr';
+    $holder.kill(SIGKILL);
+    my $gone = try await $done;
+    is post("$p/runs/$id/priority", { priority => 'high' })<status>, 200, 'free again: 200';
+}
+
+sub quick-run(Str $task, %files) {
+    fake-calls([ok-call('Built.', so => {}, write => %files),]);
+    my $r = post("$p/runs", { template => 'quick', parameters => { :$task, builder => 'builder', verify => 'git --version' } });
+    die "E11: $r<body>" unless $r<status> == 200;
+    my $id = $r<json><id>;
+    wait-for($id, { (.<worktree> // {})<state> eq 'committed' });
+    $id
+}
+
+subtest 'E11 copies the pipeline priority once; E86 changes it; E54 copies nothing' => {
+    is post("$p/pipelines/quick/priority", { priority => 'high' })<status>, 200, 'quick set to High (E88)';
+    my $id = %ids<run-from-pipeline> = quick-run('Fix the login copy', { 'login.txt' => "Sign in\n" });
+    my @e = run-json($id)<events>.list;
+    is-deeply @e[^2].map(*<type>).List, <run-started run-priority>, 'run-started, then run-priority';
+    is-deeply @e[1]<priority from>:v.List, <high pipeline>, '...High, from: pipeline';
+    ok @e.first(*<type> eq 'block-started')<seq> > @e[1]<seq>, '...before the first block-started';
+    nok @e.first(*<type> eq 'run-todo'), 'the pipeline\'s to-dos are not copied';
+    is post("$p/pipelines/quick/priority", { priority => 'medium' })<status>, 200, 'the pipeline changes';
+    is e1-row($id)<priority>, 'high', '...the run does not';
+    is post("$p/runs/$id/priority", { priority => 'low' })<status>, 200, 'E86 Low by hand';
+    is-deeply (e1-row($id)<priority>, template-row('quick')<priority>), <low medium>, '...the pipeline keeps Medium';
+    record-run('run-from-pipeline');
+    fake-calls([ok-call('Built again.', so => {}, write => { 'login.txt' => "Log in\n" }),]);
+    my $r = post("$p/runs/$id/rerun", { block => 'build', force => True });
+    is $r<status>, 200, 'E54: 200' or diag $r<body>;
+    wait-for($id, { .<state> eq 'finished' && .<events>.first(*<type> eq 'run-rewound') });
+    is-deeply run-json($id)<events>.grep(*<type> eq 'run-priority').map(*<priority>).List, <high low>, 'E54 copies nothing';
+    is e1-row($id)<priority>, 'low', '...still Low';
+    post("$p/pipelines/quick/priority", { priority => Any });
+}
+
+subtest 'E4: a ready run with its own priority starts without a copy over it' => {
+    my $id = %ids<ready-with-priority>;
+    is post("$p/pipelines/release/priority", { priority => 'low' })<status>, 200, 'release set to Low';
+    fake-calls([ok-call('Shipped.', so => {}, write => { 'ship.txt' => "2.4\n" }),]);
+    my $r = post("$p/runs/$id/start", {});
+    is $r<status>, 200, 'E4: 200' or diag $r<body>;
+    wait-for($id, { .<state> ne 'ready' && .<state> ne 'running' });
+    is-deeply run-json($id)<events>.grep(*<type> eq 'run-priority').map(*<priority>).List, ('high',), 'no copy over its own';
+    is e1-row($id)<priority>, 'high', '...still High';
+    post("$p/pipelines/release/priority", { priority => 'high' });
+}
+
+subtest 'a broken pipelines.json: 409 on E88 and E89, E15 names it, a start goes on, E43 is refused' => {
+    my $file = pipelines-file(:$home);
+    my $kept = $file.slurp;
+    $file.spurt('{oops');
+    my $words = "{$file.absolute} is not valid JSON; fix or delete it first.";
+    my $r = post("$p/pipelines/release/priority", { priority => 'low' });
+    is-deeply ($r<status>, $r<json><error>), (409, $words), 'E88: 409 naming it';
+    $r = post("$p/pipelines/release/todos", { op => 'add', text => 'x' });
+    is-deeply ($r<status>, $r<json><error>), (409, $words), 'E89: 409';
+    is $file.slurp, '{oops', 'the file untouched';
+    my %t = get("$p/templates")<json>;
+    is %t<pipelines_problem>, $words, 'E15: pipelines_problem';
+    ok %t<templates>.all ~~ { !.<priority>.defined && .<todos> eqv [] }, 'E15: every row null and []';
+    record-json('templates.broken.json', %t) if $record;
+    my $v = get("$p/templates/release")<json><version>;
+    $r = post("$p/templates/release/rename", { version => $v, name => 'ship' });
+    is-deeply ($r<status>, $r<json><error>), (409, $words), 'E43: refused first';
+    ok $shop.add('.tako/release.tako').f && !$shop.add('.tako/ship.tako').e, '...nothing renamed';
+    my $id = quick-run('Fix the footer', { 'footer.txt' => "f\n" });
+    ok $id, 'E11 starts a run';
+    is run-json($id)<events>.grep(*<type> eq 'run-priority').elems, 0, '...without a priority';
+    $file.unlink; $file.mkdir;
+    like get("$p/templates")<json><pipelines_problem>, /'is not a file'/, 'a folder: E15 names it';
+    is post("$p/pipelines/release/priority", { priority => 'low' })<status>, 409, '...E88 409';
+    $file.rmdir;
+    $file.spurt($kept);
+}
+
+subtest 'E43 moves the entry; E32 keeps it; a restored pipeline has it again' => {
+    my $v = get("$p/templates/release")<json><version>;
+    my $r = post("$p/templates/release/rename", { version => $v, name => 'ship' });
+    is $r<status>, 200, 'E43: 200' or diag $r<body>;
+    my %e = pipeline-entry(read-pipelines(:$home), $shop-id, 'ship');
+    is-deeply (%e<priority>, %e<todos>.elems), ('high', 2), 'the new name has the priority and to-dos';
+    is-deeply pipeline-entry(read-pipelines(:$home), $shop-id, 'release'), %( priority => Any, todos => [] ),
+        'the old key is gone';
+    is-deeply template-row('ship')<priority>, 'high', 'E15 row of the new name';
+    my $arch = post("$p/templates/ship/archive");
+    is $arch<status>, 200, 'E32 archive';
+    is pipeline-entry(read-pipelines(:$home), $shop-id, 'ship')<priority>, 'high', 'archive keeps the entry';
+    my $name = $arch<json><file>.IO.basename;
+    is post("$p/archive/$name/restore")<status>, 200, 'restored';
+    is template-row('ship')<priority>, 'high', 'the restored pipeline has it again';
+}
+
+subtest 'E43 to a name an archived pipeline left an entry under: 409, nothing moved; cleared, it goes' => {
+    my $arch = post("$p/templates/ship/archive");
+    is $arch<status>, 200, 'ship archived, its entry kept';
+    my %ship = pipeline-entry(read-pipelines(:$home), $shop-id, 'ship');
+    my $words = "\"ship\" still has priority or to-dos from an archived pipeline; Tako cannot clear them while it is "
+              ~ "archived. Pick another name, or restore \"ship\", clear them and archive it again "
+              ~ "(or delete its entry in {pipelines-file(:$home).absolute}).";
+    sub rename-docs() { post("$p/templates/update-docs/rename", { version => get("$p/templates/update-docs")<json><version>, name => 'ship' }) }
+    my $r = rename-docs();
+    is-deeply ($r<status>, $r<json><error>), (409, $words), 'update-docs (no entry) to ship: 409, the words';
+    is-deeply pipeline-entry(read-pipelines(:$home), $shop-id, 'ship'), %ship, '...ship\'s entry not handed over';
+    ok $shop.add('.tako/update-docs.tako').f && !$shop.add('.tako/ship.tako').e, '...nothing renamed';
+    is post("$p/pipelines/update-docs/priority", { priority => 'low' })<status>, 200, 'update-docs set to Low';
+    $r = rename-docs();
+    is $r<status>, 409, 'update-docs (Low) to ship: 409';
+    is-deeply pipeline-entry(read-pipelines(:$home), $shop-id, 'ship'), %ship, '...ship\'s entry not overwritten';
+    is pipeline-entry(read-pipelines(:$home), $shop-id, 'update-docs')<priority>, 'low', '...update-docs keeps Low';
+    # The way the words offer: restore, clear, archive again.
+    is post("$p/archive/{$arch<json><file>.IO.basename}/restore")<status>, 200, 'ship restored';
+    post("$p/pipelines/ship/priority", { priority => Any });
+    post("$p/pipelines/ship/todos", %( op => "delete", todo => .<id> )) for %ship<todos>.list;
+    is post("$p/templates/ship/archive")<status>, 200, '...cleared and archived again';
+    $r = rename-docs();
+    is $r<status>, 200, 'now the rename goes' or diag $r<body>;
+    is-deeply pipeline-entry(read-pipelines(:$home), $shop-id, 'ship'), %( priority => 'low', todos => [] ),
+        '...with update-docs\'s entry';
+}
+
+subtest 'E1, E33 and E2 carry priority and todos' => {
+    my @all = get("$p/runs")<json><runs>.list;
+    ok @all.all ~~ { (.<priority>:exists) && (.<todos>:exists) }, 'every E1 row has both keys';
+    my $e33 = get('/api/all-runs')<json><projects>.first(*<id> eq $shop-id)<runs>;
+    my $id = %ids<todos-all-ops>;
+    is-deeply $e33.first(*<id> eq $id)<todos>, e1-row($id)<todos>, 'E33: the same as E1';
+    ok $e33.all ~~ { (.<priority>:exists) && (.<todos>:exists) }, 'every E33 row has both keys';
+    ok run-json($id)<events>.first(*<type> eq 'run-todo'), 'E2 carries the events';
+    if $record {
+        # Each row as E1 gave it when its run was recorded (a ready run before E4 started it).
+        my @rows = @names.map({ %recorded-rows{$_} }).grep(!*<archived>).Array;
+        my @history = @names.map({ %recorded-rows{$_} }).grep(*<archived>).Array;
+        record-json('runs.json', { runs => @rows, archived => +@history });
+        record-json('runs.archived.json', { runs => @history, archived => +@history });
+    }
+}
+
+subtest 'the fixtures of §48.9 folded: state, priority and to-dos as recorded' => {
+    my $dir = $web.add('priority');
+    is-deeply $dir.dir.grep(*.d)».basename.sort.List, @names.List, 'the five run fixtures';
+    my %rows = (|from-json($dir.add('runs.json').slurp)<runs>, |from-json($dir.add('runs.archived.json').slurp)<runs>)
+               .map({ .<id> => $_ });
+    is-deeply %rows.keys.sort.List, @names.List, 'each listed in runs.json or runs.archived.json';
+    for @names -> $name {
+        my @events = read-events($dir.add("$name/events.jsonl"));
+        for from-json($dir.add("$name/graph.json").slurp) // {}, {} -> %g {
+            my %s = fold(%g, @events);
+            my %row = %rows{$name};
+            is-deeply (%s<run>, (%s<priority> // {})<level> // Any, %s<archived> // Any),
+                      (%row<state>, %row<priority>, %row<archived>), "$name, {%g ?? 'with' !! 'without'} the graph";
+            is-deeply (%s<todos> ?? %( open => +%s<todos>.grep(!*<done>), done => +%s<todos>.grep(*<done>) ) !! Any), %row<todos>,
+                "$name: the to-dos as the row counts them";
+        }
+    }
+    is-deeply %rows.values.map(*<priority>).grep(*.defined).sort.List, <high low medium>, 'one row each level';
+    ok %rows.values.first({ !.<priority>.defined }), '...and one with none';
+    my @rp = read-events($dir.add('run-from-pipeline/events.jsonl'));
+    is-deeply @rp[^2].map(*<type>).List, <run-started run-priority>, 'run-from-pipeline: run-started, run-priority';
+    is-deeply @rp[1]<priority from>:v.List, <high pipeline>, '...High from the pipeline';
+    is fold({}, @rp)<priority><level>, 'low', '...later Low by hand';
+    my @ta = read-events($dir.add('todos-all-ops/events.jsonl')).grep(*<type> eq 'run-todo');
+    is-deeply @ta.map(*<op>).List, <add add add edit check uncheck check move delete check>, 'todos-all-ops: the ops in order';
+    my $deleted = @ta.first(*<op> eq 'delete')<todo>;
+    is @ta.tail<todo>, $deleted, '...the last checks the deleted id';
+    is-deeply fold({}, read-events($dir.add('todos-all-ops/events.jsonl')))<todos>.map(*<text>).List,
+        ('Check mobile Safari', 'Ask Ana about the error copy on mobile'), '...folded: the moved one first, the deleted one gone';
+    is-deeply read-events($dir.add('ready-with-priority/events.jsonl')).map(*<type>).List, ('run-priority',),
+        'ready-with-priority: run-priority only';
+    is-deeply read-events($dir.add('stopped-with-todos/events.jsonl')).map(*<type>).tail(2).List, <run-stopped run-todo>,
+        'stopped-with-todos: run-todo after run-stopped';
+    is-deeply read-events($dir.add('archived-with-priority/events.jsonl')).map(*<type>).grep(* ne 'run-todo').tail(2).List,
+        <run-archived run-priority>, 'archived-with-priority: archived, then a priority';
+    my %shop = from-json($dir.add('templates.shop.json').slurp);
+    my %rel = %shop<templates>.first(*<name> eq 'release');
+    is-deeply (%rel<priority>, %rel<todos>.elems), ('high', 2), 'templates.shop.json: release High with two to-dos';
+    is-deeply %shop<templates>.first(*<name> eq 'update-docs')<priority todos>:v.List, (Any, []), '...update-docs none';
+    ok (%shop<pipelines_problem>:exists) && !%shop<pipelines_problem>.defined, '...pipelines_problem null';
+    my %broken = from-json($dir.add('templates.broken.json').slurp);
+    like %broken<pipelines_problem>, /'pipelines.json is not valid JSON'/, 'templates.broken.json: the problem';
+    ok %broken<templates>.all ~~ { !.<priority>.defined && .<todos> eqv [] }, '...every row null and []';
+}
+
+done-testing;

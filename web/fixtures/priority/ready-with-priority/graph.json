@@ -1,0 +1,37 @@
+{
+  "blocks": [
+    {
+      "id": "build",
+      "inputs": [
+        {
+          "maybe": false,
+          "ref": "task",
+          "result": null
+        }
+      ],
+      "interactive": false,
+      "kind": "stage",
+      "line": 6,
+      "name": "build",
+      "optional": false,
+      "performer": {
+        "kind": "agent",
+        "name": "builder",
+        "project": null
+      },
+      "task": null,
+      "when": null
+    }
+  ],
+  "file": ".tako/runs/ready-with-priority/run.tako",
+  "line": 5,
+  "parameters": [
+    {
+      "default": null,
+      "kind": "text",
+      "line": 5,
+      "name": "task"
+    }
+  ],
+  "pipeline": "release"
+}

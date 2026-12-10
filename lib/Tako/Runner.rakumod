@@ -11,6 +11,7 @@ use Tako::Conductor;
 use Tako::Rules;
 use Tako::Accounts;
 use Tako::Projects;
+use Tako::Pipelines;
 use JSON::Fast;
 
 #| Runs one run, block by block (docs/runner.md). Each step folds the event
@@ -227,7 +228,7 @@ method !lock() {
     $HELD.protect: {
         die X::Tako::Conflict.new(message => $refused) if %HELD{$path};
         my $fh = $path.IO.open(:a);
-        unless try { $fh.lock(:non-blocking); True } {
+        unless so $fh.lock(:non-blocking) {   # `so` handles the Failure a held lock gives (no DESTROY warning)
             $fh.close;
             die X::Tako::Conflict.new(message => $refused);
         }
@@ -456,6 +457,7 @@ method start(:%parameters, :@skip is copy, Str :$conductor = 'tako', :%framework
                       |(schedule => %schedule if %schedule),
                       |(daily_budget => False unless $daily-budget),
                       |(projects => %all if %all), |(append_file => 'append.md' if %projects), :%rules, :%account);
+    self!copy-priority;
     self!emit(type => 'block-skipped', block => $_, reason => 'switched off') for @skip;
     if %base { self!create-worktree(%base); self!ensure-tree }
     self!index-conductor if %prompt;
@@ -522,6 +524,32 @@ method status($status, :$label, :$end, :$note --> Hash) {
     $!log.append(%( type => 'run-status', status => $status ~~ Str ?? $status !! Any,
                     label => $status ~~ Str ?? $label !! Any, end => $status ~~ Str ?? so($end) !! False,
                     note => $status ~~ Str && $note ~~ Str ?? $note !! Any ))
+}
+
+#| E86 (api.md §48.4): `run-priority`, the level or Nil (none). It
+#| changes no state, so it is written after `run-stopped` too, as E71's.
+method priority($priority --> Hash) {
+    self!lock;
+    $!log.append(%( type => 'run-priority', priority => $priority ~~ Str ?? $priority !! Any ))
+}
+
+#| E87 (api.md §48.4): one `run-todo`, its fields as Tako::Pipelines
+#| `todo-change` made them (the server checked them against the fold). As
+#| E71's, written after `run-stopped` too.
+method todo(%fields --> Hash) {
+    self!lock;
+    $!log.append(%( type => 'run-todo', |%fields ))
+}
+
+#| api.md §48.3: right after `run-started`, the pipeline's priority from
+#| ~/.tako/pipelines.json, once, as `from: "pipeline"`; only when the
+#| pipeline has one and the log has no `run-priority` yet (a ready run set
+#| by hand keeps its own). A broken file never stops the start.
+method !copy-priority(--> Nil) {
+    return if $!log.events.first(*<type> eq 'run-priority');
+    my $real = (try $!project.resolve) // $!project;
+    my $level = pipeline-priority(project-id($real.Str), %!graph<pipeline> // '', :$!home) // return;
+    $!log.append(%( type => 'run-priority', priority => $level, from => 'pipeline' ));
 }
 
 #| Steps 3 to 5 of "Making it" (runner.md §12): plan the setup, write

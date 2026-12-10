@@ -27,8 +27,13 @@ The tokens live in `web/src/index.css`. Light is the default; dark follows the s
 | `--done` | `#23833c` | `#5fb865` | the ✓ word |
 | `--error` | `#c9283b` | `#f75464` | problems, a refused action, destructive confirm |
 | `--diff-add` / `--diff-del` | `#dcf1e1` / `#fbe1e3` | `#253c2c` / `#4a2a2e` | diff lines (the `+`/`-` sign says it too) |
+| `--prio-high` | `#7a3fc8` | `#b392f0` | the word High (violet; api.md §48.1) |
+| `--prio-medium` | `#0b7285` | `#4fb8c9` | the word Medium (teal) |
+| `--prio-low` | `#5c6676` | `#a3abb8` | the word Low (slate) |
 
 Muted text meets 4.5:1 on its surface in both themes. Amber text has its own token (`--waiting`) because the fill amber is too light to read on white.
+
+Priority colours are used for priority only: the word's text, always with the word (High, Medium, Low), never a pill or a left bar.
 
 ## Type, spacing, radii
 

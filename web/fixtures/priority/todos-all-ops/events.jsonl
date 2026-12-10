@@ -1,0 +1,13 @@
+{"seq":1,"time":"2026-12-10T09:30:00+01:00","type":"run-started","conductor":"tako","parameters":{"task":"Fix the login","context":""},"pipeline":"solo","skipped":[]}
+{"seq":2,"time":"2026-12-10T09:30:00+01:00","type":"block-started","block":"work","exec":1,"mode":"manual","session":"S-login","turn":1}
+{"seq":3,"time":"2026-12-10T09:30:00+01:00","type":"block-waiting","block":"work","exec":1,"choices":["answer","accept"],"reason":"turn","turn":1}
+{"seq":4,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","op":"add","text":"Ask Ana about the error copy","todo":"t-01cbc0"}
+{"seq":5,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","op":"add","text":"Check mobile Safari","todo":"t-55c2c6"}
+{"seq":6,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","op":"add","text":"Drop the banner","todo":"t-945fb8"}
+{"seq":7,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","op":"edit","text":"Ask Ana about the error copy on mobile","todo":"t-01cbc0"}
+{"seq":8,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","op":"check","todo":"t-01cbc0"}
+{"seq":9,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","op":"uncheck","todo":"t-01cbc0"}
+{"seq":10,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","op":"check","todo":"t-01cbc0"}
+{"seq":11,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","after":null,"op":"move","todo":"t-55c2c6"}
+{"seq":12,"time":"2026-12-10T13:55:00+01:00","type":"run-todo","op":"delete","todo":"t-945fb8"}
+{"seq":13,"time":"2026-12-10T13:55:01+01:00","type":"run-todo","op":"check","todo":"t-945fb8"}

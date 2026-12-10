@@ -58,8 +58,46 @@ sub conducted(@events --> Bool) is export {
 #| holding only these is a `ready` run, which recovery never takes up and
 #| E4 may still start. The one list on the Raku side; the web side's
 #| `movesRun` (web/src/fold.ts) tests against the same fixture,
-#| web/fixtures/not-a-start.json. `run-status` since api.md §42.2.
-constant @NOT-A-START is export = <run-archived run-restored run-renamed run-status>;
+#| web/fixtures/not-a-start.json. `run-status` since api.md §42.2;
+#| `run-priority` and `run-todo` since §48.2.
+constant @NOT-A-START is export = <run-archived run-restored run-renamed run-status run-priority run-todo>;
+
+#| The event types that are not activity (api.md §27.1, §42.2, §48.2):
+#| they never set `updated`, so age, list order and auto-archive stay.
+constant @NOT-ACTIVITY = <run-renamed run-status run-priority run-todo>;
+
+#| The levels of a priority (api.md §48.1), highest first.
+constant @PRIORITIES is export = <high medium low>;
+
+#| One `run-todo` folded into `@todos` (each `{id, text, done}`, in order;
+#| api.md §48.2). `%ids` holds every id an `add` used, so a deleted id is
+#| never added again. An op on an unknown id, an `add` of a used id, a
+#| `move` after an unknown id or itself: skipped, so a hand-edited log never
+#| breaks the run.
+sub todo-op(@todos, %ids, %e --> Nil) is export {
+    my $id = %e<todo>;
+    return unless $id ~~ Str;
+    my $k = @todos.first(*<id> eq $id, :k);
+    given %e<op> // '' {
+        when 'add' {
+            return if %ids{$id} || %e<text> !~~ Str;
+            %ids{$id} = True;
+            @todos.push: %( :$id, text => %e<text>, done => False );
+        }
+        when 'edit'    { @todos[$k]<text> = %e<text> if $k.defined && %e<text> ~~ Str }
+        when 'check'   { @todos[$k]<done> = True  if $k.defined }
+        when 'uncheck' { @todos[$k]<done> = False if $k.defined }
+        when 'delete'  { @todos.splice($k, 1) if $k.defined }
+        when 'move' {
+            return without $k;
+            my $after = %e<after>;
+            return if $after.defined && ($after !~~ Str || $after eq $id || !@todos.first(*<id> eq $after));
+            my $t = @todos.splice($k, 1)[0];
+            my $at = $after.defined ?? @todos.first(*<id> eq $after, :k) + 1 !! 0;
+            @todos.splice($at, 0, $t);
+        }
+    }
+}
 
 #| Whether the event starts a run: any type but those of @NOT-A-START.
 sub moves-run(%e --> Bool) is export { (%e<type> // '') ∉ @NOT-A-START }
@@ -175,6 +213,11 @@ sub run-ending(@events --> Str) is export {
 #| is null. Its `label` and `end` are as they were when it was set: the
 #| fold never reads the list. Not activity: it does not set `updated`.
 #|
+#| `priority` (api.md §48.2): the last `run-priority` as `{level, from,
+#| at}` (`from` "pipeline" on the copy at start, else Nil), or Nil. `todos`:
+#| the list folded from `run-todo` (todo-op), `todo-ids` every id an `add`
+#| used. Neither is activity, neither starts a run.
+#|
 #| `archived` (api.md §17.1): Nil, or `{at, by}` for a run in History. The
 #| last `run-archived` or `run-restored` decides (`by` user); without
 #| either, a run with nothing left to do and no status, or its last one
@@ -195,6 +238,7 @@ sub fold(%graph, @events --> Hash) is export {
     # History (api.md §17.1): the last run-archived / run-restored, if any.
     my ($marked, $mark) = False, Nil;
     my $in-use = Str;                   # api.md §45.5: the account of the newest launch
+    my (@todos, %todo-ids);             # api.md §48.2: the list, and every id an `add` used
 
     for @events.kv -> $i, %e {
         my $id = %e<block>;
@@ -376,13 +420,20 @@ sub fold(%graph, @events --> Hash) is export {
                           note => %e<note> ~~ Str ?? %e<note> !! Any, at => %e<time> )
                     !! Nil;
             }
+            # api.md §48.2: the last one wins; null clears.
+            when 'run-priority' {
+                %out<priority> = %e<priority> ~~ Str && %e<priority> eq any(@PRIORITIES)
+                    ?? %( level => %e<priority>, from => %e<from> ~~ Str ?? %e<from> !! Any, at => %e<time> )
+                    !! Nil;
+            }
+            when 'run-todo' { todo-op(@todos, %todo-ids, %e) }
             when 'run-archived' { $marked = True; $mark = %( at => %e<time>, by => 'user' ) }
             when 'run-restored' { $marked = True; $mark = Nil }
             # limit-wait and recovered change no state.
         }
-        # A rename or a status is not activity (api.md §27.1, §42.2): age,
-        # order and auto-archive stay.
-        %out<updated> = %e<time> unless %e<type> eq 'run-renamed' | 'run-status';
+        # A rename, a status, a priority or a to-do is not activity (api.md
+        # §27.1, §42.2, §48.2): age, order and auto-archive stay.
+        %out<updated> = %e<time> unless %e<type> eq any(@NOT-ACTIVITY);
     }
 
     # Containers take their state from their own events and their children.
@@ -438,6 +489,8 @@ sub fold(%graph, @events --> Hash) is export {
            # api.md §25.4: the subagent that asks; null when the main thread does.
            subagent_type => $tool ?? %blocks{$id}<wait><subagent_type> // Any !! Any )
     }).Array;
+    %out<todos> = @todos.map(*.Hash).Array;
+    %out<todo-ids> = %todo-ids.keys.Set;
     %out<cost> = [+] %blocks.values.map(*<cost>);
     %out<account-in-use> = $in-use // (%out<account> // {})<id> // 'default';
     # api.md §23.4: why a paused run is paused, from its last `run-paused`.

@@ -248,7 +248,8 @@ describe('App on the recorded runs', () => {
     await screen.findByText('done · approved');
     const runs = screen.getByRole('navigation', { name: 'Runs' });
     fireEvent.click(within(runs).getByText('quick-worktree'));
-    await within(screen.getByRole('main')).findByText('pipeline quick');
+    // Its result opens beside it (the header's quiet text then steps aside).
+    await screen.findByRole('complementary', { name: 'Result of quick-worktree' });
     await waitFor(() => expect(within(runs).queryByText('bugfix-tkt-1234')).toBeNull());
     // The rail's History: Tako's group counts it (6 runs, 2 pipelines).
     fireEvent.click(within(screen.getByRole('navigation', { name: 'Views' })).getByRole('button', { name: 'History' }));

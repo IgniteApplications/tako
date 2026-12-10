@@ -260,8 +260,12 @@ describe('two or more accounts', () => {
     await waitFor(() => expect(open.querySelector('.pipelineName')?.textContent).toBe('nightly · Private'));
     expect(open.querySelector('[data-pipeline-account]')?.textContent).toBe('Private');
     expect(open.querySelector('.pipelineName')?.className).toBe('pipelineName');
-    // Line 2: the actions, in their own box after the name, in this order.
-    const actions = open.nextElementSibling as HTMLElement;
+    // Beside it, priority and to-dos as two small chips (api.md §48.8).
+    const chips = open.nextElementSibling as HTMLElement;
+    expect(chips.className).toBe('pipelineChips');
+    expect([...chips.children].map((b) => b.getAttribute('aria-label'))).toEqual(['Priority of nightly', 'To-dos of nightly']);
+    // Line 2: the actions, in their own box after them, in this order.
+    const actions = chips.nextElementSibling as HTMLElement;
     expect(actions.className).toBe('pipelineActions');
     expect([...actions.children].map((b) => b.getAttribute('aria-label'))).toEqual(['Run nightly', 'Schedule nightly', 'Account of nightly', 'Archive nightly']);
   });

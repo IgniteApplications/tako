@@ -13,6 +13,7 @@ import {
   RULE_SWITCH_NAMES, RULE_FROM, RULE_FORCES, PERMISSION_EFFECTS, type RuleRow, type RuleSwitches, type RulesAnswer,
   MUST_TEMPLATES, RULE_SCOPES, type MustOfRow, type MustPreview, type MustSuggest, type MustSuggestion,
   type OwnStatus, type Resume, type StatusChoice, type StatusLists,
+  PRIORITIES, TODO_OPS, type PipelineEntry, type Priority, type Todo, type TodoCounts,
   SPEND_RANGES, type Spend, type SpendAgent, type SpendProject,
   SCHEDULE_DAYS, SKIP_REASONS, type AllRunsSchedule, type RunSchedule, type Schedule, type ScheduleEntry, type ScheduleFacts, type ScheduleLast, type ScheduleSaved,
   type ScheduleSwitched,
@@ -340,6 +341,27 @@ export function parseEvent(v: unknown, path = 'event'): TakoEvent {
         note: nullable(o, 'note', path, str),
       };
     }
+    // api.md §48.2: null clears; `from` only on the copy at start. A hand-edited log never breaks the run: a level the
+    // server does not know reads as none, as State.rakumod folds it.
+    case 'run-priority':
+      return {
+        ...base, type, priority: PRIORITIES.find((p) => p === o.priority) ?? null,
+        ...(o.from === 'pipeline' ? { from: 'pipeline' as const } : {}),
+      };
+    // api.md §48.2: `text` with add and edit, `after` with move. A hand-edited line State.rakumod's `todo-op` skips (an
+    // unknown op, a field of the wrong kind) never throws: it stays in the log for its seq, as an `add` without id or
+    // text, which foldTodos skips; its id is never taken, so a later `add` of it folds as on the server.
+    case 'run-todo': {
+      const op = TODO_OPS.find((x) => x === o.op);
+      const todo = typeof o.todo === 'string' ? o.todo : undefined;
+      const text = typeof o.text === 'string' ? o.text : undefined;
+      const after = o.after === undefined || o.after === null ? null : typeof o.after === 'string' ? o.after : undefined;
+      const skipped = { ...base, type, op: 'add' as const, todo: '' };
+      if (op === undefined || todo === undefined) return skipped;
+      if (op === 'add' || op === 'edit') return text === undefined ? skipped : { ...base, type, op, todo, text };
+      if (op === 'move') return after === undefined ? skipped : { ...base, type, op, todo, after };
+      return { ...base, type, op, todo };
+    }
     // api.md §30.1: `text` absent when there is no note.
     case 'run-rewound':
       return {
@@ -518,6 +540,41 @@ function runSummary(v: unknown, path: string): RunSummary {
     schedule: nullable(o, 'schedule', path, runSchedule),
     // Absent from a server before api.md §45: not known.
     account: nullable(o, 'account', path, str),
+    // Absent from a server before api.md §48: none.
+    priority: nullable(o, 'priority', path, priorityOf),
+    todos: nullable(o, 'todos', path, todoCounts),
+  };
+}
+
+/** A priority level (api.md §48.1). */
+function priorityOf(o: Obj, k: string, path: string): Priority {
+  return oneOf(o, k, PRIORITIES, path);
+}
+
+/** A row's `todos` (api.md §48.7). */
+function todoCounts(o: Obj, k: string, path: string): TodoCounts {
+  const t = object(o, k, path);
+  const p = `${path}.${k}`;
+  return { open: num(t, 'open', p), done: num(t, 'done', p) };
+}
+
+function todo(v: unknown, path: string): Todo {
+  const o = obj(v, path);
+  return { id: str(o, 'id', path), text: str(o, 'text', path), done: bool(o, 'done', path) };
+}
+
+/** E86's and E87's answer (api.md §48.4): the seq written, null when nothing changed. E87's `todo` is not needed: the
+ *  page changes on the event. */
+export function parsePrioritySet(v: unknown, path = 'priority response'): number | null {
+  return nullable(obj(v, path), 'seq', path, num);
+}
+
+/** E88's and E89's answer (api.md §48.6): the pipeline's whole entry. */
+export function parsePipelineEntry(v: unknown, path = 'pipeline entry response'): PipelineEntry {
+  const o = obj(v, path);
+  return {
+    pipeline: str(o, 'pipeline', path), priority: nullable(o, 'priority', path, priorityOf), todos: list(o, 'todos', path, todo),
+    todo: nullable(o, 'todo', path, str),
   };
 }
 
@@ -1066,6 +1123,9 @@ function template(v: unknown, path: string): Template {
     problem: o.problem === undefined ? null : nullable(o, 'problem', path, str),
     // Absent from a server before api.md §45: none saved.
     account: nullable(o, 'account', path, str),
+    // Absent from a server before api.md §48: none.
+    priority: nullable(o, 'priority', path, priorityOf),
+    todos: o.todos === undefined || o.todos === null ? [] : list(o, 'todos', path, todo),
   };
 }
 
@@ -1076,6 +1136,8 @@ export function parseTemplates(v: unknown, path = 'templates response'): Templat
     templates: list(o, 'templates', path, template), agents: list(o, 'agents', path, asString),
     // Absent from a server before History (api.md §17.6): none.
     archived: o.archived === undefined ? [] : list(o, 'archived', path, archivedTemplate),
+    // Absent from a server before api.md §48: no problem.
+    pipelinesProblem: nullable(o, 'pipelines_problem', path, str),
   };
 }
 

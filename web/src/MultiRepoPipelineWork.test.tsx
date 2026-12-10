@@ -66,6 +66,10 @@ describe('one result per repository (api.md §19.12)', () => {
   it('the run header names both worktrees, each branch in the tooltip', async () => {
     open(spied().server);
     const header = await runHeader();
+    // With the result open beside it, the header drops its quiet text; closed, it names where the run works.
+    await panel();
+    expect(within(header).queryByText('worktrees · shop, shop-web')).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
     const where = await within(header).findByText('worktrees · shop, shop-web');
     expect(where.getAttribute('title')).toBe('shop: tako/2026-11-27-fullstack-discount\nshop-web: tako/2026-11-27-fullstack-discount');
   });

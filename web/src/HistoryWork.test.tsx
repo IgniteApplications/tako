@@ -344,8 +344,11 @@ describe('pipeline rows (polish)', () => {
     // Name and hint are two lines of the open button (App.module.css stacks them; jsdom applies no CSS); Archive is on the
     // action line after it (maintainer 2026-12-09).
     expect([...open.children].map((c) => c.className)).toEqual(['pipelineName', 'pipelineState']);
-    expect(open.nextElementSibling?.className).toBe('pipelineActions');
-    expect(open.nextElementSibling?.lastElementChild?.getAttribute('aria-label')).toBe('Archive review-fix');
+    // Between them, the priority and to-dos chips at the name's right (api.md §48.8).
+    expect(open.nextElementSibling?.className).toBe('pipelineChips');
+    const actions = open.nextElementSibling?.nextElementSibling;
+    expect(actions?.className).toBe('pipelineActions');
+    expect(actions?.lastElementChild?.getAttribute('aria-label')).toBe('Archive review-fix');
   });
 });
 

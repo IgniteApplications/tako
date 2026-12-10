@@ -32,6 +32,7 @@
     "Tako::Jira": "lib/Tako/Jira.rakumod",
     "Tako::Linear": "lib/Tako/Linear.rakumod",
     "Tako::Parse": "lib/Tako/Parse.rakumod",
+    "Tako::Pipelines": "lib/Tako/Pipelines.rakumod",
     "Tako::Plan": "lib/Tako/Plan.rakumod",
     "Tako::Projects": "lib/Tako/Projects.rakumod",
     "Tako::Readiness": "lib/Tako/Readiness.rakumod",

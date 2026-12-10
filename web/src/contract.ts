@@ -20,7 +20,7 @@ export const EVENT_TYPES = [
   'run-started', 'block-started', 'block-continued', 'block-finished', 'block-skipped',
   'block-failed', 'block-waiting', 'human-answered', 'loop-round', 'limit-wait',
   'run-paused', 'run-resumed', 'run-stopped', 'run-finished', 'recovered', 'block-interrupted',
-  'run-archived', 'run-restored', 'run-ticket', 'run-renamed', 'run-rewound', 'run-status',
+  'run-archived', 'run-restored', 'run-ticket', 'run-renamed', 'run-rewound', 'run-status', 'run-priority', 'run-todo',
   'worktree-created', 'worktree-committed', 'worktree-merged', 'worktree-discarded', 'worktree-removed', 'worktree-failed',
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -152,6 +152,18 @@ export type RunRenamedEvent = EventBase & { type: 'run-renamed'; block?: undefin
 export type RunStatusEvent = EventBase & {
   type: 'run-status'; block?: undefined; status: string | null; label: string | null; end: boolean; note: string | null;
 };
+/** The fixed levels (api.md §48.1), highest first. None is `null`. */
+export const PRIORITIES = ['high', 'medium', 'low'] as const;
+export type Priority = (typeof PRIORITIES)[number];
+/** E86 and the copy at start (api.md §48.2, §48.3): the run's priority, or null (none). `from: "pipeline"` only on the
+ *  copy a start makes. Changes no block and no run state. */
+export type RunPriorityEvent = EventBase & { type: 'run-priority'; block?: undefined; priority: Priority | null; from?: 'pipeline' };
+/** The six to-do changes (api.md §48.2). */
+export const TODO_OPS = ['add', 'edit', 'check', 'uncheck', 'move', 'delete'] as const;
+export type TodoOp = (typeof TODO_OPS)[number];
+/** E87 (api.md §48.2): one change to one to-do, keyed by its server-made id. `text` with `add` and `edit`; `after` with
+ *  `move`: an id, or null for the top. Changes no block and no run state. */
+export type RunTodoEvent = EventBase & { type: 'run-todo'; block?: undefined; op: TodoOp; todo: string; text?: string; after?: string | null };
 /** E54 (api.md §30.1): the run opens again from stage `from`. `blocks`: the ids set back to `pending`, computed by the
  *  server; `tree`: the snapshot the worktree is put back to; `text`: the note, absent when none. */
 export type RunRewoundEvent = EventBase & { type: 'run-rewound'; block?: undefined; from: string; blocks: string[]; tree: string; text?: string };
@@ -211,7 +223,8 @@ export type TakoEvent =
   | BlockWaitingEvent | HumanAnsweredEvent | BlockFinishedEvent | LoopRoundEvent
   | BlockStartedEvent | BlockContinuedEvent | BlockFailedEvent | BlockSkippedEvent | LimitWaitEvent | RunStartedEvent | RunEvent
   | RunPausedEvent | RunResumedEvent
-  | BlockInterruptedEvent | WorktreeEvent | RunTicketEvent | RunRenamedEvent | RunRewoundEvent | RunStatusEvent;
+  | BlockInterruptedEvent | WorktreeEvent | RunTicketEvent | RunRenamedEvent | RunRewoundEvent | RunStatusEvent
+  | RunPriorityEvent | RunTodoEvent;
 
 // ---- Stage graph (api.md §4) ----
 
@@ -278,6 +291,21 @@ export interface StatusLists {
   default: StatusChoice[]; defaultFrom: 'mine' | 'built-in'; projects: Record<string, StatusChoice[]>; problem: string | null;
 }
 
+/** One to-do (api.md §48.2, §48.5), in list order. */
+export interface Todo { id: string; text: string; done: boolean }
+/** A row's `todos` (api.md §48.7): how many are open and done; a row with an empty list has null. */
+export interface TodoCounts { open: number; done: number }
+/** The fold of a run's priority (api.md §48.2): the last `run-priority`, `from` "pipeline" for the copy at start. */
+export interface RunPriority { level: Priority; from: 'pipeline' | null; at: string }
+/** E87's and E89's body (api.md §48.4): one op. */
+export type TodoBody =
+  | { op: 'add'; text: string }
+  | { op: 'edit'; todo: string; text: string }
+  | { op: 'check' | 'uncheck' | 'delete'; todo: string }
+  | { op: 'move'; todo: string; after: string | null };
+/** E88's and E89's answer (api.md §48.6): the pipeline's whole entry, the truth for the page. `todo`: E89's id. */
+export interface PipelineEntry { pipeline: string; priority: Priority | null; todos: Todo[]; todo: string | null }
+
 /** E73's body (api.md §42.5): one whole list replaced; an entry without `id` is new. `statuses: null` removes the list. */
 export type StatusListBody =
   | { scope: 'default'; statuses: { id?: string; label: string }[] | null }
@@ -313,6 +341,10 @@ export interface RunSummary {
   schedule: RunSchedule | null;
   /** api.md §45.5: the account in use; null from a server before it. */
   account: string | null;
+  /** api.md §48.7: the run's priority; null when none, and from a server before it. */
+  priority: Priority | null;
+  /** api.md §48.7: open and done to-dos; null for an empty list, and from a server before it. */
+  todos: TodoCounts | null;
 }
 
 /** Why a run is paused (api.md §23.4): `you` pressed Pause (E6), or it reached its `budget`. `next`: the stage that did not
@@ -523,11 +555,19 @@ export interface Template {
   problem: string | null;
   /** The pipeline's saved account (api.md §45.7 E84), an id; null when none is saved, and from a server before it. */
   account: string | null;
+  /** api.md §48.6: the pipeline's priority; null when none, and from a server before it. */
+  priority: Priority | null;
+  /** api.md §48.6: the pipeline's to-dos in order; [] when none, and from a server before it. */
+  todos: Todo[];
 }
 /** One pipeline in History (api.md §17.6): `name` is where Restore puts it, `file` its path in `.tako/archive/`. */
 export interface ArchivedTemplate { name: string; file: string; purpose: string }
 /** E15. `agents`: what an `agent` parameter can name, `claude` first. `archived`: the project's pipelines in History. */
-export interface Templates { templates: Template[]; agents: string[]; archived: ArchivedTemplate[] }
+export interface Templates {
+  templates: Template[]; agents: string[]; archived: ArchivedTemplate[];
+  /** api.md §48.6: `~/.tako/pipelines.json` does not parse, the 409's words; else null, and from a server before it. */
+  pipelinesProblem: string | null;
+}
 
 /** E32's answer (api.md §17.5): where the file is now, and every template that moved with it. */
 export interface TemplateMove { file: string; names: string[] }

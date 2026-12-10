@@ -1,0 +1,360 @@
+{
+  "agents": [
+    "claude",
+    "builder",
+    "reviewer"
+  ],
+  "archived": [
+  ],
+  "pipelines_problem": "/Users/you/.tako/pipelines.json is not valid JSON; fix or delete it first.",
+  "templates": [
+    {
+      "account": null,
+      "context": null,
+      "name": "release",
+      "optional": [
+      ],
+      "parameters": [
+        {
+          "default": null,
+          "kind": "text",
+          "name": "task"
+        }
+      ],
+      "priority": null,
+      "problem": null,
+      "purpose": "",
+      "source": "repository",
+      "task": "task",
+      "todos": [
+      ],
+      "tree": "worktree"
+    },
+    {
+      "account": null,
+      "context": null,
+      "name": "update-docs",
+      "optional": [
+      ],
+      "parameters": [
+        {
+          "default": null,
+          "kind": "text",
+          "name": "task"
+        }
+      ],
+      "priority": null,
+      "problem": null,
+      "purpose": "",
+      "source": "repository",
+      "task": "task",
+      "todos": [
+      ],
+      "tree": "worktree"
+    },
+    {
+      "account": null,
+      "context": "context",
+      "name": "solo",
+      "optional": [
+      ],
+      "parameters": [
+        {
+          "default": null,
+          "kind": "text",
+          "name": "task"
+        },
+        {
+          "default": "",
+          "kind": "text",
+          "name": "context"
+        }
+      ],
+      "priority": null,
+      "problem": null,
+      "purpose": "a chat with plain Claude Code, no pipeline. It starts with the task and, if you like, more information; press Done when you are finished.",
+      "source": "shipped",
+      "task": "task",
+      "todos": [
+      ],
+      "tree": "main"
+    },
+    {
+      "account": null,
+      "context": "context",
+      "name": "quick",
+      "optional": [
+      ],
+      "parameters": [
+        {
+          "default": null,
+          "kind": "text",
+          "name": "task"
+        },
+        {
+          "default": "",
+          "kind": "text",
+          "name": "context"
+        },
+        {
+          "default": null,
+          "kind": "agent",
+          "name": "builder"
+        },
+        {
+          "default": "make verify",
+          "kind": "text",
+          "name": "verify"
+        }
+      ],
+      "priority": null,
+      "problem": null,
+      "purpose": "a small, clear task. One builder makes the change, then the project's verify command runs. No gates, no review.",
+      "source": "shipped",
+      "task": "task",
+      "todos": [
+      ],
+      "tree": "worktree"
+    },
+    {
+      "account": null,
+      "context": "context",
+      "name": "bugfix",
+      "optional": [
+        {
+          "interactive": true,
+          "name": "explain"
+        }
+      ],
+      "parameters": [
+        {
+          "default": null,
+          "kind": "text",
+          "name": "ticket"
+        },
+        {
+          "default": "",
+          "kind": "text",
+          "name": "context"
+        },
+        {
+          "default": null,
+          "kind": "agent",
+          "name": "builder"
+        },
+        {
+          "default": "qa-engineer",
+          "kind": "agent",
+          "name": "tester"
+        }
+      ],
+      "priority": null,
+      "problem": null,
+      "purpose": "a bug from a ticket. The builder fixes it, an independent review and QA check the diff until QA is clean, then you approve.",
+      "source": "shipped",
+      "task": "ticket",
+      "todos": [
+      ],
+      "tree": "worktree"
+    },
+    {
+      "account": null,
+      "context": "context",
+      "name": "feature",
+      "optional": [
+        {
+          "interactive": false,
+          "name": "fit"
+        },
+        {
+          "interactive": false,
+          "name": "accept"
+        },
+        {
+          "interactive": true,
+          "name": "explain"
+        },
+        {
+          "interactive": false,
+          "name": "test-plan"
+        }
+      ],
+      "parameters": [
+        {
+          "default": null,
+          "kind": "text",
+          "name": "ticket"
+        },
+        {
+          "default": "",
+          "kind": "text",
+          "name": "context"
+        },
+        {
+          "default": null,
+          "kind": "agent",
+          "name": "builder"
+        },
+        {
+          "default": "business-analyst",
+          "kind": "agent",
+          "name": "analyst"
+        },
+        {
+          "default": "software-architect",
+          "kind": "agent",
+          "name": "architect"
+        },
+        {
+          "default": "qa-engineer",
+          "kind": "agent",
+          "name": "tester"
+        },
+        {
+          "default": "code-reviewer",
+          "kind": "agent",
+          "name": "reviewer"
+        },
+        {
+          "default": "product-owner-validator",
+          "kind": "agent",
+          "name": "product-owner"
+        },
+        {
+          "default": "test-plan-author",
+          "kind": "agent",
+          "name": "test-planner"
+        }
+      ],
+      "priority": null,
+      "problem": null,
+      "purpose": "a ticket from spec to test plan. Spec and your approval first, then build and QA until clean, code review until it passes, a product check and your final approval.",
+      "source": "shipped",
+      "task": "ticket",
+      "todos": [
+      ],
+      "tree": "worktree"
+    },
+    {
+      "account": null,
+      "context": "context",
+      "name": "spec",
+      "optional": [
+        {
+          "interactive": false,
+          "name": "review"
+        },
+        {
+          "interactive": true,
+          "name": "explain"
+        }
+      ],
+      "parameters": [
+        {
+          "default": null,
+          "kind": "text",
+          "name": "task"
+        },
+        {
+          "default": "",
+          "kind": "text",
+          "name": "context"
+        },
+        {
+          "default": "",
+          "kind": "text",
+          "name": "feature"
+        },
+        {
+          "default": null,
+          "kind": "agent",
+          "name": "builder"
+        },
+        {
+          "default": "ai-engineer",
+          "kind": "agent",
+          "name": "lead"
+        },
+        {
+          "default": "software-architect",
+          "kind": "agent",
+          "name": "architect"
+        },
+        {
+          "default": "constraint-challenger",
+          "kind": "agent",
+          "name": "challenger"
+        },
+        {
+          "default": "qa-engineer",
+          "kind": "agent",
+          "name": "tester"
+        },
+        {
+          "default": "code-reviewer",
+          "kind": "agent",
+          "name": "reviewer"
+        },
+        {
+          "default": "product-owner-validator",
+          "kind": "agent",
+          "name": "product-owner"
+        }
+      ],
+      "priority": null,
+      "problem": null,
+      "purpose": "spec-driven development. The spec is a file, specs/FEATURE.md, that you approve; the architect and the constraint challenger attack the plan side by side; the lead splits it into tasks; build, review and QA loop until clean; the product owner checks the result against the spec file. Merge from the result: the spec lands in the same commit as the code.",
+      "source": "shipped",
+      "task": "task",
+      "todos": [
+      ],
+      "tree": "worktree"
+    },
+    {
+      "account": null,
+      "context": "context",
+      "name": "analysis",
+      "optional": [
+        {
+          "interactive": true,
+          "name": "discuss"
+        }
+      ],
+      "parameters": [
+        {
+          "default": null,
+          "kind": "text",
+          "name": "question"
+        },
+        {
+          "default": "",
+          "kind": "text",
+          "name": "context"
+        },
+        {
+          "default": "software-architect",
+          "kind": "agent",
+          "name": "architect"
+        },
+        {
+          "default": "constraint-challenger",
+          "kind": "agent",
+          "name": "challenger"
+        },
+        {
+          "default": "ai-engineer",
+          "kind": "agent",
+          "name": "summarizer"
+        }
+      ],
+      "priority": null,
+      "problem": null,
+      "purpose": "a question to think through, not to build. Read-only agents look at it side by side, one summary joins their views, then you can question the summary in the chat panel.",
+      "source": "shipped",
+      "task": "question",
+      "todos": [
+      ],
+      "tree": "worktree"
+    }
+  ]
+}

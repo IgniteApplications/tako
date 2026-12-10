@@ -631,7 +631,7 @@ export function fixtureTemplates(
     task: f.graph?.parameters.some((p) => p.name === 'task') ? 'task' : null,
     context: f.graph?.parameters.some((p) => p.name === 'context') ? 'context' : null,
     problem: f.graph === null ? f.problems[0]?.message ?? 'does not parse' : null,
-    account: null,
+    account: null, priority: null, todos: [],
   });
   /** Not this project's own: a shipped or home one is copied first (E26 `from`), unknown is 404. */
   const own = (name: string): Stored => {

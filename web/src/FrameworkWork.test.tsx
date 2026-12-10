@@ -182,6 +182,10 @@ describe('the run header names the run\'s framework and template', () => {
     open();
     // The run's header comes first; the result panel, open by itself, has its own.
     const head = (await screen.findAllByRole('banner'))[0];
+    // With a panel open the quiet text steps aside: close it first.
+    await screen.findByRole('complementary', { name: 'Result of quick-worktree' });
+    expect(within(head).queryByText('pipeline quick')).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
     // The framework is the template's tooltip: the header line keeps room for the project and the run.
     expect((await within(head).findByText('pipeline quick')).getAttribute('title')).toBe('Framework full');
     expect(within(head).queryByText('Framework full')).toBeNull();

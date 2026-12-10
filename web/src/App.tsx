@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import type {
   Account, AccountReading, AccountUsage, AllRuns, AllRunsProject, AllRunsSchedule, AnswerMore, ClaudeUsage, DailyBudget, Block, FolderQuery, BlockFileKind, BlockWaitingEvent, ChatBody, Choice, Framework, Graph, NewRunBody, Project, RunDetail, RunStatus,
   RunSummary, TakoEvent, Template, TemplateFile, TemplateRenamed, Templates, Resume, StatusListBody, StatusLists, Schedule,
+  Priority, Todo, TodoBody,
 } from './contract';
 import { Refused, SERVER_DOWN, connect, endsOrReopens, type Server, type Source } from './data';
 import { STOPPED, STOPPED_GRACE_MS, shownError } from './presence';
@@ -15,6 +16,13 @@ import {
   statusTitle, type ShownStatus,
 } from './ownStatus';
 import statusStyles from './Status.module.css';
+import { PriorityPicker, PriorityWord } from './PriorityPicker';
+import { TodosPanel } from './TodosPanel';
+import {
+  PRIORITY_FILTERS, PRIORITY_FILTER_WORDS, byPriority, copiedWords, foldPriority, foldTodos, matchesPriority, priorityPart, todoCounts, todosChip,
+  marksOf, todosRowWords, type PipelineMarks, type PriorityFilter, type PriorityPart,
+} from './priority';
+import priorityStyles from './Priority.module.css';
 import { CONDUCTOR, CONDUCTS_WORDS, hasStageAgents, inPipeline, inferStates, isConducted, withConductor } from './conduct';
 import { flowOf, placeFlow } from './flow';
 import { FlowBand, FlowDrawing, FlowScroller } from './FlowDrawing';
@@ -70,7 +78,8 @@ import { frameworkOf } from './framework';
 import { errorField, optionalBlocks, startBody, startDraft, type StartDraft } from './start';
 import {
   EMPTY_WORKSPACE, activateTab, activeTab, closeTab, closeTabs, keepTab, loadWorkspace, moveTab, openTab, pruneProjects, pruneRows, renameInOrder,
-  renameTab, saveWorkspace, sameTab, setGroupOrder, setRowOrder, tabKey, workspaceKey, type Tab, type TabAddress, type View, type Workspace,
+  renameTab, saveWorkspace, sameTab, setGroupOrder, setPriorityFilter, setRowOrder, setSortByPriority, tabKey, workspaceKey, type Tab, type TabAddress,
+  type View, type Workspace,
 } from './workspace';
 import { groupOpen, groupOrder, hasLive, ownOrder, ownShown, placeIn, sessionOrder, startedNeeding } from './sideList';
 import { Reorderable, useReorder, type DragHandle, type DragItem, type Reorder } from './useReorder';
@@ -112,26 +121,35 @@ const runKey = (project: string, run: string) => `${project}\u0000${run}`;
 
 /** A row of the left list: E33's row, or the active run's own fold. `own`: your own status as shown (api.md §42.6). */
 interface Row { summary: RunSummary; state: RunStatus; status: RunStatusView; cost: number | null; archive: boolean; own: ShownStatus | null }
+/** Whose To-dos panel is open (api.md §48.8). */
+type TodosFor = { kind: 'run'; project: string; run: string } | { kind: 'pipeline'; project: string; name: string };
+
 /** `all`: every run of the group while a filter shows only `rows` (api.md §42.8). */
 interface Group { project: AllRunsProject; rows: Row[]; needs: number; all?: string[] }
 
 /** A project's runs in your own order (api.md §33.2): those that need you on top, the rest below; with no own order,
- *  E33's. A drag or Alt+Shift+↑/↓ gives `onOrder` the whole own order. */
-function RunRows({ rows, all = rows.map((r) => r.summary.id), order, onOrder, children }: {
+ *  E33's. A drag or Alt+Shift+↑/↓ gives `onOrder` the whole own order. `sorted` (api.md §48.8): needs you still first, then
+ *  High, Medium, Low, none, each in that order; a drop lands only within its own part and level, and the own order
+ *  comes back untouched once it is off. */
+function RunRows({ rows, all = rows.map((r) => r.summary.id), order, onOrder, sorted = false, children }: {
   rows: readonly Row[]; order: readonly string[] | undefined; onOrder: (list: string[]) => void;
   /** Every run of the group when a filter shows only some (api.md §42.8): a move keeps the hidden ones in the order. */
   all?: readonly string[];
+  sorted?: boolean;
   children: (shown: Row[], drag: Reorder) => ReactNode;
 }) {
   const idOf = (r: Row) => r.summary.id;
   const needs = (r: Row) => r.status.needsYou;
+  const level = (r: Row): PriorityPart | boolean => (sorted ? priorityPart(needs(r), r.summary.priority) : needs(r));
   // No own order: E33's, never sorted again (it already puts what needs you first).
-  const shown = order === undefined ? [...rows] : ownShown(rows, idOf, needs, order);
+  const own = order === undefined ? [...rows] : ownShown(rows, idOf, needs, order);
+  const shown = sorted ? byPriority(own, (r) => priorityPart(needs(r), r.summary.priority)) : own;
   const ids = shown.map(idOf);
-  const parts = shown.map(needs);
+  const parts = shown.map(level);
   const part = (id: string) => parts[ids.indexOf(id)];
   const drag = useReorder({
-    ids, parts, axis: 'y', limitWords: 'Runs that need you stay on top', onMove: (id, to) => onOrder(placeIn(ownOrder([...all], order), ids, id, to, (o) => part(o) === part(id))),
+    ids, parts, axis: 'y', limitWords: sorted ? 'Sorted by priority: a run moves within its level' : 'Runs that need you stay on top',
+    onMove: (id, to) => onOrder(placeIn(ownOrder([...all], order), ids, id, to, (o) => part(o) === part(id))),
   });
   return (
     <>
@@ -231,6 +249,14 @@ export function App({
     list === null ? list : list.map((a) => (a.id === r.account ? { ...a, usage: newerUsage(a.usage, r.usage) } : a))), []);
   /** Accounts… (api.md §45.11): from the usage line's ⋯ and New run's project settings. */
   const [accountsOpen, setAccountsOpen] = useState(false);
+  /** The To-dos panel (api.md §48.8): the open run's, from its header, or a pipeline's, from its row. */
+  const [todosFor, setTodosFor] = useState<TodosFor | null>(null);
+  /** A run's panel shows on its own tab only. */
+  const todosShown = todosFor !== null && (todosFor.kind === 'pipeline' || (todosFor.project === project && todosFor.run === runId));
+  /** Accounts… or To-dos beside the run: either takes the side panel's place (api.md §45.11, §48.8). */
+  const aside = accountsOpen || todosShown;
+  /** The pipelines' priority and to-dos per project (api.md §48.6): the last E15 read, then each E88 and E89 answer. */
+  const [pipelineMarks, setPipelineMarks] = useState<Record<string, PipelineMarks>>({});
   /** Counts "Add account…" from the run header's chip while Accounts… shows: its Add field opens, focused. */
   const [accountsAddAsk, setAccountsAddAsk] = useState(0);
   /** E15's saved account of a ready run's pipeline, for Start's preset (api.md §45.2); by project and pipeline. */
@@ -760,6 +786,9 @@ export function App({
   /** Your own status (api.md §42.2), folded from the log, and its history newest first. */
   const ownState = useMemo(() => foldStatus(events), [events]);
   const ownHistory = useMemo(() => statusHistory(events), [events]);
+  /** The open run's priority and to-dos (api.md §48.2), from its log. */
+  const runPriority = useMemo(() => foldPriority(events), [events]);
+  const runTodos = useMemo(() => foldTodos(events), [events]);
   /** The header's model and effort (api.md §24.6); a click on a ready run's focuses Start's general picker. */
   const modelWords = useMemo(() => (graph && run ? runModelWords(graph, run, events, run.status === 'ready' ? draft : null) : null), [graph, run, events, draft]);
   const [focusModel, setFocusModel] = useState(0);
@@ -833,7 +862,7 @@ export function App({
     if (active === null || active === document.body) setFocusStart((n) => n + 1);
     setStartOpen(true);
   }, [ready, foldedId, scheduleOpen]);
-  const showStart = ready && startOpen && selected === null && !scheduleOpen && !accountsOpen;
+  const showStart = ready && startOpen && selected === null && !scheduleOpen && !aside;
 
   const select = useCallback((id: string | null, byKey = false) => {
     focusWhenOpen.current = null;
@@ -875,7 +904,7 @@ export function App({
   }, [unmerged, foldedId, newRunOpen, scheduleOpen, select]);
   /** Every repository's end is committed (or settled): the results can be shown. */
   const resultsIn = worktrees.length > 0 && worktrees.every((w) => w.state !== 'open');
-  const showResult = resultOpen && resultsIn && selected === null && !newRunOpen && !scheduleOpen && !showStart && !accountsOpen;
+  const showResult = resultOpen && resultsIn && selected === null && !newRunOpen && !scheduleOpen && !showStart && !aside;
   const openResult = useCallback(() => {
     select(null);
     setNewRun(null);
@@ -1095,11 +1124,11 @@ export function App({
   const focus = block !== null && !newRunOpen && !scheduleOpen && (expanded ?? (chatLike || single?.id === block.id));
 
   /** The Rules panel shows beside a focused chat, else in place of a block's panel; a run's only on its own tab. */
-  const showRules = rulesFor !== null && !newRunOpen && !scheduleOpen && !accountsOpen && !showStart && !showResult && (selected === null || focus)
+  const showRules = rulesFor !== null && !newRunOpen && !scheduleOpen && !aside && !showStart && !showResult && (selected === null || focus)
     && (rulesFor.run === null || (rulesFor.run === runId && rulesFor.project === project));
   /** Schedule… (api.md §44.11) takes the panel's place as New run does; New run, a block, Start, Result or Rules opened by
    *  hand close it. */
-  const scheduleShown = scheduleOpen && !newRunOpen && !accountsOpen;
+  const scheduleShown = scheduleOpen && !newRunOpen && !aside;
   useEffect(() => {
     if (newRunOpen) setScheduling(null);
   }, [newRunOpen]);
@@ -1150,12 +1179,16 @@ export function App({
 
   // Escape goes back from the focused stage to the pipeline, else closes the detail panel.
   useEffect(() => {
-    if (selected === null && !showStart && !newRunOpen && !showResult && !showRules && !scheduleShown && !accountsOpen) return;
+    if (selected === null && !showStart && !newRunOpen && !showResult && !showRules && !scheduleShown && !aside) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape') return;
-      // Accounts… is on top of everything else: it closes first.
+      // Accounts… is on top of everything else: it closes first; To-dos next.
       if (accountsOpen) {
         setAccountsOpen(false);
+        return;
+      }
+      if (todosShown) {
+        setTodosFor(null);
         return;
       }
       // In the focused stage, Escape in a text box only leaves the box; the next one goes back to the pipeline.
@@ -1171,7 +1204,7 @@ export function App({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [selected, showStart, newRunOpen, showResult, showRules, scheduleShown, closeRules, close, focus, accountsOpen]);
+  }, [selected, showStart, newRunOpen, showResult, showRules, scheduleShown, closeRules, close, focus, accountsOpen, aside, todosShown]);
 
   /** The active run tab is kept: any POST from it, and anything typed in it (api.md §18.6). */
   const keepRun = useCallback(() => {
@@ -1403,8 +1436,9 @@ export function App({
       const facts = { state: run.status, waits: foldedWaits(run), worktrees: results, problems: r.problems, home: homeHandle(p), pause, held: stopped };
       // Its name too, from the log: a rename shows on its row with its event, before E33 is read again (api.md §27.3).
       // Its status too, from the log: set here, it shows on its row with its event (api.md §42.4).
+      // Its priority and to-dos too, from the log (api.md §48.7).
       return {
-        summary: { ...r, name, status: ownState }, state: run.status, status: runStatus(facts, blockNamer(graph)), cost, archive: archivable({ ...facts, archived }),
+        summary: { ...r, name, status: ownState, priority: runPriority?.level ?? null, todos: todoCounts(runTodos) }, state: run.status, status: runStatus(facts, blockNamer(graph)), cost, archive: archivable({ ...facts, archived }),
         own: shownStatus(ownState, listOf(p)),
       };
     }
@@ -1413,7 +1447,7 @@ export function App({
     return {
       summary: r, state: r.state, status: runStatus(facts, blockNamer(graphs.get(runKey(p, r.id)))), cost: r.cost, archive, own: shownStatus(r.status, listOf(p)),
     };
-  }, [project, runId, run, graph, results, archived, graphs, homeHandle, pause, name, stopped, ownState, listOf]);
+  }, [project, runId, run, graph, results, archived, graphs, homeHandle, pause, name, stopped, ownState, listOf, runPriority, runTodos]);
   const groups: Group[] = useMemo(() => (allRuns ?? []).map((p) => {
     const rows = p.runs.map((r) => rowOf(p.id, r));
     return { project: p, rows, needs: rows.filter((r) => r.status.needsYou).length };
@@ -1445,6 +1479,69 @@ export function App({
     if (p === project && id === runId) followAgain.current?.();
     void refreshRuns();
   }, [server, project, runId, refreshRuns]);
+  /** E86 and E87 on the open run (api.md §48.4): the page changes on the event; the stream is opened again for an ended
+   *  run, as after E71, and E33 is read again for its row. */
+  const setRunPriority = useCallback(async (p: string, id: string, level: Priority | null) => {
+    if (!server) throw new Error(SERVER_DOWN);
+    await server.runs(p).setPriority(id, level);
+    if (p === project && id === runId) followAgain.current?.();
+    void refreshRuns();
+  }, [server, project, runId, refreshRuns]);
+  const runTodo = useCallback(async (p: string, id: string, body: TodoBody) => {
+    if (!server) throw new Error(SERVER_DOWN);
+    await server.runs(p).todo(id, body);
+    if (p === project && id === runId) followAgain.current?.();
+    void refreshRuns();
+  }, [server, project, runId, refreshRuns]);
+  /** E15 reads of the marks per project, shown in the order asked; an E88 or E89 answer drops every read asked before it,
+   *  so a list read before the change never replaces the answer (api.md §48.6). */
+  const marksReads = useRef(new Map<string, { asked: number; shown: number }>());
+  const marksRead = (p: string) => {
+    const r = marksReads.current.get(p) ?? { asked: 0, shown: 0 };
+    marksReads.current.set(p, r);
+    return r;
+  };
+  /** An E15 read of project `p` starts: the function shows its answer, unless a newer read or an answer came first. */
+  const readMarks = useCallback((p: string) => {
+    const r = marksRead(p);
+    const n = ++r.asked;
+    return (marks: PipelineMarks) => {
+      if (n < r.shown) return;
+      r.shown = n;
+      setPipelineMarks((m) => ({ ...m, [p]: marks }));
+    };
+  }, []);
+  /** A pipeline's entry as E88 or E89 answered it (api.md §48.6): the truth for the page. */
+  const markPipeline = useCallback((p: string, name: string, entry: { priority: Priority | null; todos: Todo[] }) => {
+    const r = marksRead(p);
+    r.shown = r.asked + 1;
+    setPipelineMarks((m) => ({
+      ...m, [p]: { entries: { ...m[p]?.entries, [name]: { priority: entry.priority, todos: entry.todos } }, problem: m[p]?.problem ?? null },
+    }));
+  }, []);
+  /** E15 read again (a gone to-do's 409, api.md §48.10): the project's entries as it lists them now. */
+  const rereadPipelines = useCallback(async (p: string) => {
+    if (!server) return;
+    const show = readMarks(p);
+    const list = await server.templates(p, 'full').catch(() => null);
+    if (list) show(marksOf(list));
+  }, [server, readMarks]);
+  const setPipelinePriority = useCallback(async (p: string, name: string, level: Priority | null) => {
+    if (!server) throw new Error(SERVER_DOWN);
+    const entry = await server.pipelines.setPriority(p, name, level);
+    markPipeline(p, entry.pipeline, entry);
+  }, [server, markPipeline]);
+  const pipelineTodo = useCallback(async (p: string, name: string, body: TodoBody) => {
+    if (!server) throw new Error(SERVER_DOWN);
+    try {
+      const entry = await server.pipelines.todo(p, name, body);
+      markPipeline(p, entry.pipeline, entry);
+    } catch (err) {
+      // Gone (deleted in another tab): its words show, and the list is read again.
+      if (err instanceof Refused && err.status === 409) void rereadPipelines(p);
+      throw err;
+    }
+  }, [server, markPipeline, rereadPipelines]);
   /** How many listed runs carry `id` under the list of `scope` for project `p` (the editor's "2 runs keep …"). */
   const statusUsers = useCallback((p: string, id: string, scope: 'project' | 'default') => groups
     .filter((g) => (scope === 'project' ? g.project.id === p : statusLists?.projects[g.project.id] === undefined))
@@ -1770,6 +1867,23 @@ export function App({
   const headKey = project !== null && loaded ? runKey(project, loaded.id) : null;
   const headPicker = picker !== null && picker.where === 'head' && picker.key === headKey;
   const toggleHeadPicker = () => setPicker((now) => (now?.where === 'head' && now.key === headKey || headKey === null ? null : { key: headKey, where: 'head' }));
+  /** The header's priority picker (api.md §48.8): open for the run of `headKey`. */
+  const [prioFor, setPrioFor] = useState<string | null>(null);
+  const headPrio = prioFor !== null && prioFor === headKey;
+  const closePrio = useCallback(() => setPrioFor(null), []);
+  /** The header's To-dos chip opens or closes the run's panel, in one click. */
+  const headTodos = todosFor?.kind === 'run' && todosShown;
+  const toggleTodos = () => {
+    if (project === null || runId === null) return;
+    setAccountsOpen(false);
+    setTodosFor(headTodos ? null : { kind: 'run', project, run: runId });
+  };
+  /** A click on a run row's "2 to-dos" opens that run with its To-dos panel, in one click (api.md §48.8). */
+  const openRunTodos = (p: string, run: string) => {
+    openRun(p, run);
+    setAccountsOpen(false);
+    setTodosFor({ kind: 'run', project: p, run });
+  };
   /** "Can resume until …" (api.md §42.6): the server's `resume`, the row's (read every 5 s) before E2's; only while the
    *  folded status is set and not the last, so a change shows with its event. */
   const headResume: Resume | null = ownState === null || ownState.end || project === null || !loaded
@@ -1823,7 +1937,7 @@ export function App({
   };
   // Accounts… takes the side panel's place while open (api.md §45.11), as New run and Schedule… do; a focused chat stays
   // and Accounts… shows beside it, as Rules does, so the chip can switch it while Accounts… is open.
-  const panel = !newRunOpen && !scheduleOpen && (!accountsOpen || focus) && !building && block && blockView && graph && loaded && (
+  const panel = !newRunOpen && !scheduleOpen && (!aside || focus) && !building && block && blockView && graph && loaded && (
     <DetailPanel
       key={block.id}
       block={block}
@@ -1992,6 +2106,7 @@ export function App({
     // The block panel comes back when Accounts… closes without taking the focus from its opener.
     setFocusPanel(0);
     setAccountsAddAsk((n) => (add ? n + 1 : accountsOpen ? n : 0));
+    setTodosFor(null);
     setAccountsOpen(true);
   };
   /** The run header's chip (maintainer 2026-12-08): always there with E80's list, one account too. With two or more, a
@@ -2082,6 +2197,40 @@ export function App({
       else openScheduleRow(t.kind === 'schedule' ? t.id : null);
     });
   };
+  // ---- Priority (api.md §48.8) ----
+
+  /** The Priority filter of Runs and of Pipelines; null: All. */
+  const runsPriority = ws.priority?.runs ?? null;
+  const pipelinesPriority = ws.priority?.pipelines ?? null;
+  const sortedByPriority = ws.sort === 'priority';
+  /** The one check item in every group's ⋯, for the whole left list. */
+  const sortByPriority = { on: sortedByPriority, onToggle: () => setWs((w) => setSortByPriority(w, w.sort !== 'priority')) };
+  /** **Priority: All ▾** with All, High, Medium, Low, No priority; filtered, Clear on its own line. */
+  const priorityFilterBox = (view: 'runs' | 'pipelines') => {
+    const chosen = view === 'runs' ? runsPriority : pipelinesPriority;
+    return (
+      <>
+        <select
+          aria-label="Priority"
+          value={chosen ?? ''}
+          onChange={(ev) => {
+            const value = PRIORITY_FILTERS.find((f) => f === ev.target.value) ?? null;
+            setWs((w) => setPriorityFilter(w, view, value));
+          }}
+        >
+          <option value="">Priority: All</option>
+          {PRIORITY_FILTERS.map((f: PriorityFilter) => <option key={f} value={f}>{PRIORITY_FILTER_WORDS[f]}</option>)}
+        </select>
+        {/* Clear on its own line under the selects, so it is never cut. */}
+        {chosen !== null && (
+          <span className={styles.filterClear}>
+            <button type="button" aria-label="Clear priority" onClick={() => setWs((w) => setPriorityFilter(w, view, null))}>Clear</button>
+          </span>
+        )}
+      </>
+    );
+  };
+
   const runsView = (
     <>
       {/* Schedules that need you (api.md §46.3): one line each, above the groups; never hidden by the status filter. */}
@@ -2159,7 +2308,16 @@ export function App({
             </button>
           </>
         )}
+        {/* Priority (api.md §48.8): combines with Status, both must match. */}
+        {priorityFilterBox('runs')}
       </div>
+      {/* Sort by priority is on (api.md §48.8): said at the head of Runs, Off one click away. */}
+      {sortedByPriority && (
+        <p className={styles.statusFilter}>
+          Sorted by priority <span aria-hidden="true">·</span>
+          <button type="button" onClick={() => setWs((w) => setSortByPriority(w, false))}>Off</button>
+        </p>
+      )}
       {statusFilter !== null && countOf(statusFilter) === 0 && <p className={styles.statusEmpty}>{noMatchWords(statusFilter)}</p>}
       {moved !== null && (
         <p role="status" className={styles.movedNote}>
@@ -2170,15 +2328,20 @@ export function App({
       )}
       {groupList(groups
         .filter((g) => g.rows.length > 0 || g.project.unreadable.length > 0 || (projectOf(g.project.id)?.orphans.count ?? 0) > 0)
-        .map((g) => (statusFilter === null ? g : {
-          ...g, all: g.rows.map((r) => r.summary.id), rows: g.rows.filter((r) => r.status.needsYou || matchesFilter(statusFilter, r.own)),
-        })),
+        .map((g) => (statusFilter === null && runsPriority === null ? g : {
+          // A run that needs you stays in view whatever the filters (api.md §42.8, §48.8).
+          ...g, all: g.rows.map((r) => r.summary.id),
+          rows: g.rows.filter((r) => r.status.needsYou || (matchesFilter(statusFilter, r.own) && matchesPriority(runsPriority, r.summary.priority))),
+        }))
+        // Filtered by priority, a group with no match hides (api.md §48.8); the rail keeps its `! N`.
+        .filter((g) => runsPriority === null || g.rows.length > 0),
       (g) => g.project.id, (g) => g.needs > 0, ({ project: p, rows, needs, all }, drag) => (
         <SideGroup
           key={p.id}
           drag={drag}
           onSortByActivity={ws.order.runs?.[p.id] ? () => setWs((w) => setRowOrder(w, 'runs', p.id, null)) : undefined}
           onDefaultOrder={defaultOrder}
+          sortByPriority={sortByPriority}
           name={p.name}
           label={projectLabel(p.id)}
           path={p.path}
@@ -2193,7 +2356,9 @@ export function App({
           onRemove={() => removeProject(p.id)}
           onChanges={() => openChanges(p.id)}
         >
-          <RunRows rows={rows} all={all} order={ws.order.runs?.[p.id]} onOrder={(list) => setWs((w) => setRowOrder(w, 'runs', p.id, list))}>
+          <RunRows
+            rows={rows} all={all} order={ws.order.runs?.[p.id]} onOrder={(list) => setWs((w) => setRowOrder(w, 'runs', p.id, list))} sorted={sortedByPriority}
+          >
             {(shown, drag) => (
               <ul aria-label={`Runs in ${projectLabel(p.id)}`} className={styles.runList}>
                 {shown.map(({ summary: r, status, cost, archive, own }) => {
@@ -2206,7 +2371,7 @@ export function App({
                         type="button"
                         className={status.needsYou ? styles.runWaiting : undefined}
                         aria-current={p.id === project && r.id === runId ? 'true' : undefined}
-                        onClick={() => openRun(p.id, r.id)}
+                        onClick={(ev) => (ev.target instanceof Element && ev.target.closest('[data-row-todos]') ? openRunTodos(p.id, r.id) : openRun(p.id, r.id))}
                         onDoubleClick={() => openRun(p.id, r.id, true)}
                       >
                         <span className={styles.runName}>
@@ -2215,6 +2380,9 @@ export function App({
                         </span>
                         {/* Status words below the name; cost and age right of it. Their " · " stays in the text, hidden on screen. */}
                         <span className={styles.runMeta}>
+                          {/* The priority word first, in its colour (api.md §48.8); on a row that needs you, after the wait,
+                              so the wait leads. The name keeps the whole first line. */}
+                          {r.priority && !status.needsYou && <><PriorityWord level={r.priority} />{' · '}</>}
                           {r.ticket && <><SmallTicket ticket={r.ticket} state />{' '}</>}
                           {/* Your own status first, in the text colour; a removed one in italics (api.md §42.8). */}
                           {own && (
@@ -2233,7 +2401,10 @@ export function App({
                             <span className={scheduleStyles.scheduled}><span aria-hidden="true">{CLOCK}</span> {scheduledWords(r.schedule)} · </span>
                           )}
                           <StatusText status={status} />
+                          {r.priority && status.needsYou && <>{' · '}<PriorityWord level={r.priority} /></>}
                           {hint !== null && <span className={statusStyles.headLine}> · {hint}</span>}
+                          {/* The open to-dos at the end, muted; a click on them opens the run with its To-dos (api.md §48.8). */}
+                          {todosRowWords(r.todos) !== null && <> · <span className={priorityStyles.todosWords} data-row-todos>{todosRowWords(r.todos)}</span></>}
                           <span className={styles.sep}> · </span>
                         </span>
                         <span className={styles.runCost}>{cost === null ? 'cost unknown' : formatCost(cost)}</span>
@@ -2326,15 +2497,30 @@ export function App({
     const key = `pipelines:${p.id}`;
     const framework = projectOf(p.id)?.framework ?? 'full';
     const current = building?.project === p.id ? building.name : made?.project === p.id ? made.name : null;
+    const marks = pipelineMarks[p.id];
+    // Filtered by priority, a group with no match hides (api.md §48.8); kept mounted, so its list is still read.
+    const noMatch = pipelinesPriority !== null && marks !== undefined
+      && !Object.values(marks.entries).some((e) => matchesPriority(pipelinesPriority, e.priority));
     return (
       <SideGroup
         key={p.id} name={p.name} label={projectLabel(p.id)} path={p.path} count={null} needs={0} open={shelfOpen(key)} onToggle={() => toggleShelf(key)}
         onRemove={() => removeProject(p.id)} onChanges={() => openChanges(p.id)} drag={drag} onDefaultOrder={defaultOrder}
         onSortByActivity={ws.order.pipelines?.[p.id] ? () => setWs((w) => setRowOrder(w, 'pipelines', p.id, null)) : undefined} sortWords="Default order"
+        sortByPriority={sortByPriority} hidden={noMatch}
       >
         <PipelineList
           server={server}
           project={p.id}
+          marks={marks}
+          readMarks={() => readMarks(p.id)}
+          priorityFilter={pipelinesPriority}
+          sorted={sortedByPriority}
+          onPriority={(name, level) => setPipelinePriority(p.id, name, level)}
+          todosOpen={todosShown && todosFor?.kind === 'pipeline' && todosFor.project === p.id ? todosFor.name : null}
+          onTodos={(name) => {
+            setAccountsOpen(false);
+            setTodosFor((now) => (now?.kind === 'pipeline' && now.project === p.id && now.name === name ? null : { kind: 'pipeline', project: p.id, name }));
+          }}
           framework={framework}
           again={`${pipelinesAgain}`}
           current={current}
@@ -2463,10 +2649,11 @@ export function App({
     else select(id);
     setExpanded(true); // a chip keeps the focus layout
   };
-  const withPanel = accountsOpen
+  const withPanel = aside
     || (building ? newRunOpen || scheduleShown : (block && !focus) || showStart || newRunOpen || showResult || showRules || scheduleShown);
-  /** Rules or Accounts beside the run: the header's row 2 then drops its quiet text (maintainer 2026-12-09). */
-  const quietOff = accountsOpen || showRules;
+  /** Any panel beside the run (a stage, Start, the result, Rules, Accounts, To-dos): the header's row 2 then drops its
+   *  quiet text (maintainer 2026-12-09). */
+  const quietOff = withPanel;
   const builderInitial = building ? initials.current.get(tabKey(building)) ?? null : null;
   // E26's answer is only where the builder starts: a later visit to the tab reads E27.
   const buildingKey = building ? tabKey(building) : null;
@@ -2501,6 +2688,8 @@ export function App({
           {sideAdd}
           {ws.view === 'runs' && runsView}
           {ws.view === 'pipelines' && scheduleList}
+          {/* Priority at the head of Pipelines (api.md §48.8). */}
+          {ws.view === 'pipelines' && server && <div className={styles.statusFilter}>{priorityFilterBox('pipelines')}</div>}
           {ws.view === 'pipelines' && pipelinesView}
           {ws.view === 'history' && historyView}
           {ws.view === 'sessions' && sessionsView}
@@ -2816,7 +3005,39 @@ export function App({
                 />
               )}
               {accountChip}
-              {/* With Rules or Accounts open, row 2 drops its quiet text (the model as plain words, folder, pipeline) instead
+              {/* Priority and to-dos (api.md §48.8), with the settings chips: "Priority: High ▾" (none: "Priority ▾", muted), then
+                  "To-dos 3", which opens the panel beside the run. A copied priority says so in its tooltip. */}
+              {server && source && (
+                <span className={priorityStyles.chipWrap}>
+                  <button
+                    type="button"
+                    className={styles.control}
+                    aria-label={`Priority: ${runPriority ? runPriority.level : 'none'}`}
+                    aria-expanded={headPrio}
+                    aria-haspopup="dialog"
+                    title={runPriority?.from === 'pipeline' && pipeline !== null ? copiedWords(pipeline) : undefined}
+                    data-priority-opener
+                    onClick={() => setPrioFor((now) => (now === headKey ? null : headKey))}
+                  >
+                    {runPriority ? <>Priority: <PriorityWord level={runPriority.level} /></> : <span className={priorityStyles.none}>Priority</span>} ▾
+                  </button>
+                  {headPrio && (
+                    <PriorityPicker
+                      label={runLabel(loaded.id, name)}
+                      level={runPriority?.level ?? null}
+                      onSet={(level) => {
+                        keepRun();
+                        return setRunPriority(project, loaded.id, level);
+                      }}
+                      onClose={closePrio}
+                    />
+                  )}
+                </span>
+              )}
+              {server && source && (
+                <button type="button" className={styles.control} aria-pressed={headTodos} onClick={toggleTodos}>{todosChip(todoCounts(runTodos))}</button>
+              )}
+              {/* With a side panel open, row 2 drops its quiet text (the model as plain words, folder, pipeline) instead
                   of wrapping it onto more lines (maintainer 2026-12-09); the chips stay, in full. */}
               {modelWords && (modelWords.chat !== null || ready || !quietOff) && (
                 <RunModel
@@ -2957,7 +3178,7 @@ export function App({
           onDiscard={() => setNewRun((n) => (n === null ? n : { project: n.project, preferred: null, opened: ++opens.current, pick: null, hidden: false }))}
           preferred={newRun.preferred}
           pick={newRun.pick}
-          hidden={newRun.hidden || accountsOpen}
+          hidden={newRun.hidden || aside}
           // The builder opens with the room New run had; New run is put away with what was typed, for New run or Run.
           onEdit={async (t) => {
             if (builderHeld.current) return;
@@ -3088,6 +3309,29 @@ export function App({
       {accountsOpen && server && (
         <AccountsPanel api={server.accounts} onChange={setAccounts} onClose={() => setAccountsOpen(false)} addAsked={accountsAddAsk} />
       )}
+      {/* To-dos (api.md §48.8), beside the run or the pipeline. */}
+      {todosShown && todosFor && server && (todosFor.kind === 'run' ? (
+        <TodosPanel
+          key={`run:${todosFor.project}:${todosFor.run}`}
+          label={runLabel(todosFor.run, name)}
+          todos={runTodos}
+          onOp={(body) => {
+            keepRun();
+            return runTodo(todosFor.project, todosFor.run, body);
+          }}
+          onClose={() => setTodosFor(null)}
+        />
+      ) : (
+        <TodosPanel
+          key={`pipeline:${todosFor.project}:${todosFor.name}`}
+          label={todosFor.name}
+          pipeline={todosFor.name}
+          todos={pipelineMarks[todosFor.project]?.entries[todosFor.name]?.todos ?? []}
+          problem={pipelineMarks[todosFor.project]?.problem ?? null}
+          onOp={(body) => pipelineTodo(todosFor.project, todosFor.name, body)}
+          onClose={() => setTodosFor(null)}
+        />
+      ))}
       {!focus && panel}
     </div>
     </ChatAccountContext.Provider>

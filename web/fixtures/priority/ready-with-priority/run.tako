@@ -1,0 +1,7 @@
+start release {
+  task "Ship 2.4"
+}
+
+pipeline release(task: text) {
+  stage build: builder <- task
+}

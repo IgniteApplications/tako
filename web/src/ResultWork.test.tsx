@@ -83,9 +83,11 @@ describe('the result panel (api.md §11.4)', () => {
     open(withMerge(OK).source);
     await resultPanel();
     const header = await runHeader();
-    expect(within(header).getByText('worktree · tako/quick-worktree').tagName).toBe('SPAN');
+    // A panel beside the run: the quiet text steps aside (maintainer 2026-12-09).
+    expect(within(header).queryByText('worktree · tako/quick-worktree')).toBeNull();
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByRole('complementary', { name: 'Result of quick-worktree' })).toBeNull();
+    expect(within(header).getByText('worktree · tako/quick-worktree').tagName).toBe('SPAN');
     fireEvent.click(within(header).getByRole('button', { name: 'waiting for you · result to merge' }));
     expect(await resultPanel()).toBeTruthy();
   });
@@ -502,7 +504,9 @@ describe('polish after the UX check', () => {
   it('the header says where the run works, on one line with the whole text as a tooltip', async () => {
     open(withMerge(OK).source);
     const header = await runHeader();
-    const where = within(header).getByText('worktree · tako/quick-worktree');
+    await resultPanel();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    const where = await within(header).findByText('worktree · tako/quick-worktree');
     expect(where.getAttribute('title')).toBe('worktree · tako/quick-worktree');
     expect(within(header).getByText('quick-worktree').getAttribute('title')).toBe('quick-worktree');
   });
